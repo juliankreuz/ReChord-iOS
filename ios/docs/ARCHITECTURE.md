@@ -74,6 +74,14 @@ Keep dependencies strictly acyclic:
   - `ReChordUI/Player/SyncedLyricsView.swift` (`~648` lines)
   - `ReChordUI/Components/SongActionsMenu.swift` (`~641` lines)
 
+## Intentionally Omitted Features & Policy Parity
+Matches repo-root [`docs/UPSTREAM-SYNC-POLICY.md`](../../docs/UPSTREAM-SYNC-POLICY.md):
+- **No Radio Bottom Tab:** Radio lives under Home below Explore (toggleable section), never as a 5th bottom tab.
+- **No Seasonal / Festive Overlays:** Keep **Obsidian Vinyl R** branding consistent year-round.
+- **No Manual YouTube Premium Audio Toggle:** Keep audio quality/auth handling automatic and account-safe.
+- **AutoMix Artwork Transitions:** Gate strictly to the **Default** Now Playing skin when Video Mode and layout previews are inactive (off on Vinyl, Poster, Tape Deck, and Video Mode).
+- **Bundled / Offline-Safe Behavior:** Avoid reintroducing brittle external downloads for core audio analysis features.
+
 ## Known Project Constraints (Verify Before Changing)
 - **Deployment Target Mismatch:** `ReChord.xcodeproj/project.pbxproj` sets `IPHONEOS_DEPLOYMENT_TARGET = 18.0` at project level and `27.0` on the app target, while `Package.swift` declares `.iOS(.v18)` / `.macOS(.v15)`. Reconcile only when explicitly authorized.
 - **Single App ID Sideloading:** Keep the app free of unnecessary App Extensions / PlugIns so free Apple ID sideloading (SideStore/AltStore) continues to consume only 1 App ID.

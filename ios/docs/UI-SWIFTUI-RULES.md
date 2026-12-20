@@ -16,7 +16,8 @@ Match Android `app/src/main/java/com/music/bitchord/ui/theme/Theme.kt` exactly a
 - **AccentRed (`#FA2D48`):** Reserved strictly for Replay rank badges, destructive actions, and liked heart states where Android uses it.
 - **Typography Weight Calibration (`SFProDisplay`):** Match Apple Music's slightly lighter visual hierarchy—titles use Semibold where Material defaults feel Bold, metadata uses Medium/Regular cleanly, and body text stays Regular.
 - **BANNED Colors & Accents:** Never introduce purple, violet, or indigo accents (`#8B5CF6`, `.indigo`, `.purple`), hardcoded purple player `MeshGradient`s, or unstyled stock blue `.tint` on buttons, sliders, toggles, tabs, or badges.
-- *Known code drift to align later:* `ReChordTheme.swift` currently maps Dark `surfaceContainerHigh` to `#242426` (one step above Android's `#1C1C1E`) and AMOLED `surfaceContainerHigh` to `#141416` (Android uses `#000000`).
+- **Brand Identity:** Keep **Obsidian Vinyl R** icon/branding consistent year-round (no seasonal/festive overlays).
+- **AutoMix Artwork Gating:** Enable AutoMix artwork transitions only on the **Default** skin when Video Mode and layout previews are inactive (off on Vinyl, Poster, Tape Deck, and Video Mode).
 
 ## Exact Root Navigation, Unified Top Bar & Tab Bar Order (`AppChromeBars.kt` Parity — Hard)
 - **Online & Local mode:** Bottom tabs MUST be in the exact order: **`Home` · `Library` · `Local` · `Search`**.
@@ -93,3 +94,11 @@ Every song row across Home, Library, Local, Search, Queue, and Now Playing `⋯`
 
 ## Visual Verification Gate (Hard)
 Before reporting iOS UI work done, follow the 3-way Simulator verification in [TESTING-AND-RELEASE.md](TESTING-AND-RELEASE.md): capture **settled** PNG screenshots (never mid-transition) of affected screens, skins, themes, orientations, and toggles; inspect critically for optical alignment, padding waste, overlap, contrast, and real artwork; and confirm clean console logs.
+
+## Known Code Gaps to Align Later (Tracked Backlog — Docs Only)
+Current SwiftUI files audited against Android (no Swift code edited in the docs-alignment pass):
+- `ReChordTheme.swift`: Dark `surfaceContainerHigh` is `#242426` (Android uses `#1C1C1E`); AMOLED `surfaceContainerHigh` is `#141416` (Android uses `#000000`); `rechordGlassSurface` / `rechordGlassCircle` need a crisp solid fallback when `reduceDynamicBlur` is enabled.
+- `SyncedLyricsView.swift`: Lines 34–40 currently show `ProgressView()` + `"Fetching synced lyrics…"` instead of the unified `AnimatedLyricsDots` pulsing cue.
+- `SongActionsMenu.swift`: Uses `"Copy Log"` instead of `"Copy Diagnostic Log"`; `SleepTimerSheet` lacks `Custom` duration + `Fade out` toggle; menu lacks Android's `Select Songs`, `Upgrade Quality` / `Revert to Original`, `Convert to Video` / `Convert to Audio`, `Add/Remove Playlist`, `Upload to WebDAV`, `Remove from Cache`, `Change Artwork`, `Remove from Library`, `Delete from Device`, `Open Folder`, and `AutoMix Overview` (wire only once backing handlers exist).
+- `HomeView.swift`: No toggleable **Radio** section under Explore yet.
+- `LibraryView.swift` / `LocalMusicView.swift`: No dynamic data-driven **Sort** menus yet (using `Name` instead of `"Title"` on Artists/Album Artists/Subscriptions/Genres/Folders).

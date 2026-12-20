@@ -20,6 +20,7 @@ Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `Aud
   - Keep `UIBackgroundModes: [audio]` intact in `App/Info.plist`.
 - **Now Playing & Remote Commands (`NowPlayingBridge`):** Keep lock-screen title, artist, album, duration, elapsed time, playback rate, artwork, and `RemoteCommandHandlers` synchronized with the active deck only.
 - **CoreAudio USB Rate Matching:** Prefix USB-specific controls and labels clearly (`"USB only"`, `"CoreAudio USB"`). Never show raw internal error codes in user-facing DAC/output messages.
+- **Output Errors, Volume & Lead-In Silence:** Output/route failures must never skip tracks or spend track retry budgets. Keep shown volume equal to applied volume across output switches and slider drags. Apply USB lead-in silence only when DAC, driver, sample rate, or bit depth changes—never on built-in/AirPlay outputs, same-format track changes, or same-format seeks.
 
 ## Switch to Music Video (Hard Reliability Rule)
 - `ReChordPlayerEngine` MUST expose `@Observable`-backed `activeVideoPlayer` and `hasActiveVideoTrack` state so toggling Music Video immediately triggers SwiftUI updates and mounts `MusicVideoPlayerView` with live frames.

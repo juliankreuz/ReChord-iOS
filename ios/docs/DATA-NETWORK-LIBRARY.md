@@ -8,6 +8,7 @@ Covers `ReChordCore` persistence, `ReChordLibrary`, and `ReChordNetwork`. Read a
 - **Transient Failure Hygiene:** Never cache offline errors, timeouts, or malformed/partial responses over valid cached data. Retain valid caches across transient failures.
 - **Memory & Downsampling Hygiene:** Cap in-memory caches and use bounded `ImageIO` downsampling (`CGImageSourceCreateThumbnailAtIndex` + safe RGBA redraw to prevent `-6680` pixel buffer failures) inside `ArtworkCache`. Never decode full-resolution artwork into small list thumbnails.
 - **Task Cancellation:** Cancel obsolete fetches on track change, search query update, account switch, or view disappearance. Guard late results by track ID / request key so stale responses never flash onto the current item.
+- **Compute Once & Avoid `O(n²)`:** Index large libraries by unique track ID (`Dictionary` / `Set`) instead of repeated linear array scans inside loops. Derive sorted/filtered projections once on state change, never inside SwiftUI `body`.
 
 ## Secrets, Privacy & Diagnostics
 - **Secrets in Keychain Only:** Store tokens, sign-in credentials, WebDAV/server secrets, and ListenBrainz tokens exclusively in `KeychainStore`—never in `UserDefaults`, `AppSettings`, logs, or source code.
@@ -29,13 +30,13 @@ Covers `ReChordCore` persistence, `ReChordLibrary`, and `ReChordNetwork`. Read a
   - Validate decoded payloads and handle missing fields, rate limits, and auth expiry without crashing.
 - **Open Add-Ons & `JavaScriptCore` Sandbox (`AddonClient` / `JavaScriptModuleRuntime`):**
   - Enforce `ModuleSandboxPolicy` on all JS-backed add-on executions; fail closed with `ModuleSandboxError` / `AddonError`.
-  - Preserve `q`-only add-on compatibility and structured metadata decoding (`AddonManifest`, `AddonTrack`, `AddonSearchResponse`, `AddonStreamResponse`).
+  - Preserve `q`-only add-on compatibility (ranking up to 15 candidates) and structured metadata decoding (`AddonManifest`, `AddonTrack`, `AddonSearchResponse`, `AddonStreamResponse`).
   - Keep bulk add-on import (`BulkAddonImportResult`) resilient—one invalid line must not discard valid add-ons.
 - **Remote Libraries (`WebDAVClient` / `RemoteLibraryStore`):**
   - Close/cancel URLSession tasks and file streams cleanly on every error, cancellation, or early-exit path.
   - Keep server credentials in `KeychainStore` (not plain `RemoteServerConfig` JSON).
 - **Downloads (`DownloadStore`):** Track states deterministically (`DownloadState`), write atomically to final destination only after completion, and avoid losing already-downloaded tracks on failed retries.
-- **Lyrics (`LyricsService` / `LyricsStore` / `LyricsParser`):** Retain original lyrics in memory when displaying translations, keep timestamps/alignment (`LyricLine`, `LyricWord`, `LyricSyllable`) intact, and discard partial/malformed provider responses without overwriting valid lyrics.
+- **Lyrics & Translation (`LyricsService` / `LyricsStore` / `LyricsParser`):** Retain original lyrics in memory when displaying translations, keep timestamps/alignment (`LyricLine`, `LyricWord`, `LyricSyllable`) intact, batch translation slots cleanly, cancel pending requests on song/locale change, discard partial/malformed responses without overwriting valid lyrics, project word-synced progress proportionally onto translated text, honor `reduceAnimation` with instant swap, and keep any translation cache bounded (memory + compressed disk).
 - **Social & Listen Together (`ListenBrainzClient` / `ListenTogetherStore`):**
   - Validate Listen Together URLs (`ListenTogetherURLValidation`) and keep server clock sync (`ServerClock`) isolated from audio playback failures.
   - Queue failed scrobbles safely (`PendingScrobble`) and handle `ScrobbleSubmissionOutcome` cleanly.
