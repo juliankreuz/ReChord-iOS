@@ -29,10 +29,18 @@ public final class OnlineMusicStore {
     public static let maxBulkImportURLs = 50
 
     public private(set) var homeShelves: [BrowseShelf] = []
+    public private(set) var recentsShelf: BrowseShelf?
     public private(set) var exploreShelves: [BrowseShelf] = []
+    public private(set) var moodGenreSections: [MoodGenreSection] = []
+    public private(set) var topPicks: [TopPick] = []
+    public private(set) var homeContinuationToken: String?
     public private(set) var isLoadingHome: Bool = false
+    public private(set) var isLoadingMoreHome: Bool = false
+    public private(set) var isLoadingExplore: Bool = false
     public private(set) var isSignedInToYouTube: Bool = false
+    public private(set) var authRevision: Int = 0
     public private(set) var lastHomeError: String?
+    public private(set) var sessionExpiredNotice: String?
 
     public var addons: [AddonConfig] {
         didSet { persistAddons() }
@@ -45,6 +53,9 @@ public final class OnlineMusicStore {
 
     private let defaults: UserDefaults
     private var addonClients: [String: AddonClient] = [:]
+    private var homeLoadGeneration: Int = 0
+    private var exploreLoadGeneration: Int = 0
+    private var moodCategoryCache: [String: [BrowseShelf]] = [:]
     private static let addonsKey = "rechord.network.addons"
 
     public init(
@@ -76,10 +87,40 @@ public final class OnlineMusicStore {
         isSignedInToYouTube = await innerTube.isSignedIn
     }
 
-    public func saveYouTubeSession(_ credentials: YouTubeSessionCredentials?) async {
+    /// Immediately persists the YouTube Music session, invalidates any in-flight guest feed load,
+    /// and clears stale guest shelves so the Home screen transitions cleanly into loading.
+    public func applyYouTubeSession(_ credentials: YouTubeSessionCredentials?) async {
         await innerTube.setSession(credentials)
         await refreshAuthState()
-        await refreshHome()
+
+        homeLoadGeneration += 1
+        exploreLoadGeneration += 1
+        authRevision += 1
+
+        homeShelves = []
+        recentsShelf = nil
+        exploreShelves = []
+        moodGenreSections = []
+        topPicks = []
+        homeContinuationToken = nil
+        lastHomeError = nil
+        sessionExpiredNotice = nil
+        moodCategoryCache.removeAll()
+        isLoadingHome = false
+        isLoadingMoreHome = false
+    }
+
+    /// Forces a fresh reload of both Home (with Recents + Top Picks) and Explore (with Moods & Genres).
+    public func refreshAllFeedsAfterAuthChange() async {
+        async let homeTask: Void = refreshHome(force: true)
+        async let exploreTask: Void = refreshExplore(force: true)
+        _ = await (homeTask, exploreTask)
+    }
+
+    /// Saves (or clears) the YouTube Music session and awaits a fresh Home + Explore reload.
+    public func saveYouTubeSession(_ credentials: YouTubeSessionCredentials?) async {
+        await applyYouTubeSession(credentials)
+        await refreshAllFeedsAfterAuthChange()
     }
 
     public func saveYouTubeCookie(_ cookie: String?) async {
@@ -90,30 +131,267 @@ public final class OnlineMusicStore {
         }
     }
 
-    public func refreshHome() async {
-        guard !isLoadingHome else { return }
+    /// Refreshes the full Home feed: `FEmusic_home` (+ automatic first continuation page if sparse)
+    /// and `FEmusic_history` (Recents) in parallel, then synthesizes `topPicks`.
+    public func refreshHome(force: Bool = false) async {
+        if !force && isLoadingHome { return }
+        if force {
+            homeLoadGeneration += 1
+        }
+        let generation = homeLoadGeneration
         isLoadingHome = true
         lastHomeError = nil
-        defer { isLoadingHome = false }
-        do {
-            let page = try await innerTube.browseHome()
-            homeShelves = page.shelves
-        } catch {
+        sessionExpiredNotice = nil
+        defer {
+            if generation == homeLoadGeneration {
+                isLoadingHome = false
+            }
+        }
+
+        let signedIn = await innerTube.isSignedIn
+        if generation == homeLoadGeneration {
+            isSignedInToYouTube = signedIn
+        }
+
+        async let homeResult: Result<BrowsePage, Error> = {
+            do {
+                return .success(try await self.innerTube.browseHome())
+            } catch {
+                return .failure(error)
+            }
+        }()
+
+        async let historySongs: [Song] = {
+            guard signedIn else { return [] }
+            return (try? await self.innerTube.browseHistory()) ?? []
+        }()
+
+        let (homeOutcome, recents) = await (homeResult, historySongs)
+        guard generation == homeLoadGeneration else { return }
+
+        switch homeOutcome {
+        case .success(let firstPage):
+            var shelves = firstPage.shelves
+            var nextToken = firstPage.continuationToken
+
+            // YouTube Music's page 1 often returns only 2-3 shelves; pull 1 continuation immediately
+            // so Home opens with a rich set of categories like Android.
+            if shelves.count < 5, let token = nextToken {
+                if let page2 = try? await innerTube.browseContinuation(token: token),
+                   generation == homeLoadGeneration {
+                    shelves = Self.mergeUniqueShelves(existing: shelves, incoming: page2.shelves)
+                    nextToken = page2.continuationToken
+                }
+            }
+            guard generation == homeLoadGeneration else { return }
+
+            if !recents.isEmpty {
+                recentsShelf = BrowseShelf(
+                    id: "recents",
+                    title: "Recents",
+                    items: recents.map { .song($0) },
+                    layout: .list
+                )
+            } else {
+                recentsShelf = nil
+            }
+            homeShelves = shelves
+            homeContinuationToken = nextToken
+            rebuildTopPicks()
+
+        case .failure(let error):
+            if let ytError = error as? InnerTubeError, ytError == .sessionExpired {
+                sessionExpiredNotice = ytError.localizedDescription
+            }
             lastHomeError = error.localizedDescription
         }
     }
 
-    public func refreshExplore() async {
+    /// Loads the next `FEmusic_home` continuation page as the user scrolls near the bottom of Home.
+    public func loadMoreHome() async {
+        guard !isLoadingHome, !isLoadingMoreHome, let token = homeContinuationToken else { return }
+        let generation = homeLoadGeneration
+        isLoadingMoreHome = true
+        defer {
+            if generation == homeLoadGeneration {
+                isLoadingMoreHome = false
+            }
+        }
+
         do {
-            let page = try await innerTube.browseExplore()
-            exploreShelves = page.shelves
+            let nextPage = try await innerTube.browseContinuation(token: token)
+            guard generation == homeLoadGeneration else { return }
+            homeShelves = Self.mergeUniqueShelves(existing: homeShelves, incoming: nextPage.shelves)
+            homeContinuationToken = nextPage.continuationToken
+            rebuildTopPicks()
         } catch {
-            // Keep prior shelves on transient offline error
+            // Stop retrying a broken continuation token until the next full refresh.
+            if generation == homeLoadGeneration {
+                homeContinuationToken = nil
+            }
         }
     }
 
-    public func browseCollection(browseId: String) async throws -> BrowsePage {
-        try await innerTube.browse(browseId: browseId)
+    public func refreshExplore(force: Bool = false) async {
+        if !force && isLoadingExplore { return }
+        if force {
+            exploreLoadGeneration += 1
+        }
+        let generation = exploreLoadGeneration
+        isLoadingExplore = true
+        defer {
+            if generation == exploreLoadGeneration {
+                isLoadingExplore = false
+            }
+        }
+
+        async let explorePage: BrowsePage? = try? await innerTube.browseExplore()
+        async let moods: [MoodGenreSection]? = try? await innerTube.browseMoodAndGenres()
+
+        let (page, moodSections) = await (explorePage, moods)
+        guard generation == exploreLoadGeneration else { return }
+
+        if let page {
+            exploreShelves = page.shelves
+        }
+        if let moodSections, !moodSections.isEmpty {
+            moodGenreSections = moodSections
+        }
+        rebuildTopPicks()
+    }
+
+    /// Fetches playlist shelves for a specific Mood or Genre category, caching results in memory.
+    public func browseMoodCategory(browseId: String = TopPickMood.categoryBrowseId, params: String?) async throws -> [BrowseShelf] {
+        let cacheKey = "\(browseId):\(params ?? "")"
+        if let cached = moodCategoryCache[cacheKey] {
+            return cached
+        }
+        let page = try await innerTube.browse(browseId: browseId, params: params)
+        if moodCategoryCache.count >= 48 {
+            moodCategoryCache.removeAll()
+        }
+        moodCategoryCache[cacheKey] = page.shelves
+        return page.shelves
+    }
+
+    public func browseCollection(browseId: String, params: String? = nil) async throws -> BrowsePage {
+        try await innerTube.browse(browseId: browseId, params: params)
+    }
+
+    /// Combines Recents + Home shelves + optional Explore supplements (Top Songs, Trending)
+    /// filtered and ordered via Android's `HomeSections.arrange`.
+    public func arrangedHomeShelves(overrides: [String: Bool], hideVideos: Bool) -> [BrowseShelf] {
+        var combined: [BrowseShelf] = []
+        if let recentsShelf {
+            combined.append(recentsShelf)
+        }
+        combined.append(contentsOf: homeShelves)
+
+        // Include Explore's Top Songs & Trending shelves as optional Home supplements (matching Android).
+        for shelf in exploreShelves {
+            let key = shelf.sectionKey
+            if key == HomeSections.topSongs || key == HomeSections.trending {
+                combined.append(shelf)
+            }
+        }
+
+        return HomeFeedArranger.arrange(
+            shelves: combined,
+            overrides: overrides,
+            hideVideos: hideVideos
+        )
+    }
+
+    private func rebuildTopPicks() {
+        var picks: [TopPick] = []
+        var usedImages: Set<String> = []
+
+        func normalizedArtKey(_ url: URL?) -> String? {
+            guard let raw = url?.absoluteString, !raw.isEmpty else { return nil }
+            let withoutEq = raw.components(separatedBy: "=").first ?? raw
+            return withoutEq.components(separatedBy: "?").first ?? withoutEq
+        }
+
+        let allShelves = homeShelves + exploreShelves
+
+        // 1. Latest Release / New Albums card
+        let releaseShelf = allShelves.first {
+            let lower = $0.title.lowercased()
+            return lower.contains("new release") || lower.contains("albums") || lower.contains("fresh")
+        }
+        if let releaseCol = releaseShelf?.items.compactMap({ item -> BrowseCollection? in
+            if case .collection(let c) = item, c.kind == .album { return c }
+            return nil
+        }).first {
+            if let key = normalizedArtKey(releaseCol.thumbnailURL) { usedImages.insert(key) }
+            picks.append(TopPick(
+                id: "release:\(releaseCol.browseId)",
+                kind: .latestRelease,
+                eyebrow: "New Release",
+                title: releaseCol.title,
+                subtitle: releaseCol.subtitle,
+                thumbnailURL: releaseCol.thumbnailURL,
+                browseId: releaseCol.browseId
+            ))
+        }
+
+        // 2. Song Recommendations (from Quick Picks / Mixed / Daily Discover / Recents)
+        let songPool: [Song] = (homeShelves.flatMap(\.items) + (recentsShelf?.items ?? [])).compactMap { item in
+            if case .song(let s) = item { return s }
+            return nil
+        }
+        var songPicksAdded = 0
+        for song in songPool where songPicksAdded < 2 {
+            let artKey = normalizedArtKey(song.thumbnailURL)
+            if let artKey, !usedImages.insert(artKey).inserted { continue }
+            picks.append(TopPick(
+                id: "song:\(song.videoId)",
+                kind: .relatedSong,
+                eyebrow: "Picked for You",
+                title: song.title,
+                subtitle: song.artist,
+                thumbnailURL: song.thumbnailURL,
+                songs: [song] + songPool.filter { $0.videoId != song.videoId }.prefix(15)
+            ))
+            songPicksAdded += 1
+        }
+
+        // 3. Artist & Similar / Featured Playlists
+        let collectionPool: [BrowseCollection] = allShelves.flatMap(\.items).compactMap { item in
+            if case .collection(let c) = item { return c }
+            return nil
+        }
+        let artistOrMixPool = collectionPool.filter { $0.kind == .artist } + collectionPool.filter { $0.kind == .playlist }
+        var artistPicksAdded = 0
+        for col in artistOrMixPool where artistPicksAdded < 2 {
+            let artKey = normalizedArtKey(col.thumbnailURL)
+            if let artKey, !usedImages.insert(artKey).inserted { continue }
+            picks.append(TopPick(
+                id: "artist:\(col.browseId)",
+                kind: .artistAndSimilar,
+                eyebrow: col.kind == .artist ? "Artist Spotlight" : "Made for You",
+                title: col.title,
+                subtitle: col.subtitle,
+                thumbnailURL: col.thumbnailURL,
+                browseId: col.browseId,
+                isArtistCollection: col.kind == .artist
+            ))
+            artistPicksAdded += 1
+        }
+
+        topPicks = picks
+    }
+
+    private static func mergeUniqueShelves(existing: [BrowseShelf], incoming: [BrowseShelf]) -> [BrowseShelf] {
+        var result = existing
+        var seen = Set(existing.map { "\($0.sectionKey)|\($0.title.lowercased())" })
+        for shelf in incoming {
+            let key = "\(shelf.sectionKey)|\(shelf.title.lowercased())"
+            if seen.insert(key).inserted {
+                result.append(shelf)
+            }
+        }
+        return result
     }
 
     // MARK: - Unified Multi-Source Search

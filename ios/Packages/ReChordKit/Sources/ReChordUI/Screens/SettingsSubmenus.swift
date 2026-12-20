@@ -232,11 +232,94 @@ struct ContentPreferencesSettingsSubmenu: View {
                         colors: colors
                     )
                 }
+
+                ReChordSettingsGroup(header: "Home", colors: colors) {
+                    NavigationLink {
+                        HomeSectionsSettingsSubmenu(settings: settings)
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "rectangle.grid.1x2",
+                            title: "Home Sections",
+                            subtitle: "Choose which Featured cards and Home shelves appear",
+                            showChevron: true,
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .padding(.bottom, 24)
         }
         .background(colors.background.ignoresSafeArea())
         .navigationTitle("Content Preferences")
+    }
+}
+
+/// Home screen section visibility switches mirroring Android's `HomeSectionSettings`.
+struct HomeSectionsSettingsSubmenu: View {
+    let settings: AppSettings
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    private let featuredEntries: [(key: String, icon: String, title: String)] = [
+        (HomeSections.carousel, "sparkles.rectangle.stack", "Show Featured Carousel"),
+        (HomeSections.continueListening, "play.circle", "Continue Listening"),
+        (HomeSections.release, "sparkles", "New from Your Artists"),
+        (HomeSections.song, "music.note", "Song Recommendations"),
+        (HomeSections.artist, "person.2", "Artist Recommendations"),
+    ]
+
+    private let shelfEntries: [(key: String, icon: String, title: String)] = [
+        (HomeSections.recents, "clock.arrow.circlepath", "Recents"),
+        (HomeSections.explore, "square.grid.2x2", "Explore"),
+        (HomeSections.radio, "dot.radiowaves.left.and.right", "Radio"),
+        (HomeSections.quickPicks, "text.badge.star", "Quick Picks"),
+        (HomeSections.moods, "tag", "Find Your Mood"),
+        (HomeSections.topSongs, "chart.bar", "Top Songs"),
+        (HomeSections.trending, "chart.line.uptrend.xyaxis", "Trending"),
+    ]
+
+    var body: some View {
+        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+        ScrollView {
+            VStack(spacing: 16) {
+                ReChordSettingsGroup(header: "Featured Carousel", colors: colors) {
+                    ForEach(Array(featuredEntries.enumerated()), id: \.element.key) { index, entry in
+                        if index > 0 { ReChordRowDivider(colors: colors) }
+                        ReChordSettingsToggleRow(
+                            icon: entry.icon,
+                            title: entry.title,
+                            isOn: Binding(
+                                get: { settings.isHomeSectionVisible(entry.key) },
+                                set: { settings.setHomeSectionVisible(entry.key, $0) }
+                            ),
+                            colors: colors
+                        )
+                    }
+                }
+
+                ReChordSettingsGroup(header: "Home Shelves", colors: colors) {
+                    ForEach(Array(shelfEntries.enumerated()), id: \.element.key) { index, entry in
+                        if index > 0 { ReChordRowDivider(colors: colors) }
+                        ReChordSettingsToggleRow(
+                            icon: entry.icon,
+                            title: entry.title,
+                            isOn: Binding(
+                                get: { settings.isHomeSectionVisible(entry.key) },
+                                set: { settings.setHomeSectionVisible(entry.key, $0) }
+                            ),
+                            colors: colors
+                        )
+                    }
+                }
+            }
+            .padding(.bottom, 24)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle("Home Sections")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
     }
 }
 

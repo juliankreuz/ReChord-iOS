@@ -5,9 +5,10 @@ import CryptoKit
 import Foundation
 import ReChordCore
 
-public enum InnerTubeError: Error, LocalizedError, Sendable {
+public enum InnerTubeError: Error, LocalizedError, Sendable, Equatable {
     case invalidURL
     case httpStatus(Int)
+    case sessionExpired
     case invalidJSON
     case unplayable(String)
 
@@ -15,6 +16,7 @@ public enum InnerTubeError: Error, LocalizedError, Sendable {
         switch self {
         case .invalidURL: return "Invalid InnerTube endpoint URL."
         case .httpStatus(let code): return "YouTube Music responded with HTTP \(code)."
+        case .sessionExpired: return "Your YouTube Music session expired. Please sign in again."
         case .invalidJSON: return "Unable to decode YouTube Music response."
         case .unplayable(let reason): return reason
         }
@@ -29,6 +31,7 @@ public struct YouTubeSessionCredentials: Sendable, Equatable, Codable {
     public let authUser: String
     public let visitorData: String?
     public let clientVersion: String?
+    public let loggedIn: Bool
 
     public init(
         cookie: String,
@@ -36,7 +39,8 @@ public struct YouTubeSessionCredentials: Sendable, Equatable, Codable {
         pageId: String? = nil,
         authUser: String = "0",
         visitorData: String? = nil,
-        clientVersion: String? = nil
+        clientVersion: String? = nil,
+        loggedIn: Bool = false
     ) {
         self.cookie = cookie
         self.dataSyncId = dataSyncId
@@ -44,6 +48,7 @@ public struct YouTubeSessionCredentials: Sendable, Equatable, Codable {
         self.authUser = authUser.isEmpty ? "0" : authUser
         self.visitorData = visitorData
         self.clientVersion = clientVersion
+        self.loggedIn = loggedIn
     }
 }
 
@@ -55,6 +60,32 @@ private struct PersistedSessionMetadata: Codable {
     let clientVersion: String?
 }
 
+/// Parsed identity from `https://music.youtube.com/` live HTML shell (mirrors Android `Innertube.SessionScope`).
+public struct InnerTubeSessionShell: Sendable, Equatable {
+    public let loggedIn: Bool
+    public let pageId: String?
+    public let dataSyncId: String?
+    public let authUser: String
+    public let visitorData: String?
+    public let clientVersion: String?
+
+    public init(
+        loggedIn: Bool,
+        pageId: String?,
+        dataSyncId: String?,
+        authUser: String,
+        visitorData: String?,
+        clientVersion: String?
+    ) {
+        self.loggedIn = loggedIn
+        self.pageId = pageId
+        self.dataSyncId = dataSyncId
+        self.authUser = authUser
+        self.visitorData = visitorData
+        self.clientVersion = clientVersion
+    }
+}
+
 /// Actor-isolated YouTube Music InnerTube client (`WEB_REMIX` + multi-client `player` requests).
 public actor InnerTubeClient {
     public static let shared = InnerTubeClient()
@@ -64,15 +95,25 @@ public actor InnerTubeClient {
     private static let cookieKeychainAccount = "rechord.ytm.sessionCookie"
     private static let metadataKeychainAccount = "rechord.ytm.sessionMetadata"
     private static let visitorRegex = try? NSRegularExpression(pattern: "Cg[A-Za-z0-9_%-]{40,}")
+    private static let loggedInRegex = try? NSRegularExpression(pattern: #""LOGGED_IN"\s*:\s*(true|false)"#)
+    private static let dataSyncIdRegex = try? NSRegularExpression(pattern: #""DATASYNC_ID"\s*:\s*"([^"]+)""#)
+    private static let pageIdRegex = try? NSRegularExpression(pattern: #""DELEGATED_SESSION_ID"\s*:\s*"([^"]+)""#)
+    private static let sessionIndexRegex = try? NSRegularExpression(pattern: #""SESSION_INDEX"\s*:\s*"?(\d+)"#)
+    private static let visitorDataRegex = try? NSRegularExpression(pattern: #""VISITOR_DATA"\s*:\s*"([^"]+)""#)
+    private static let clientVersionRegex = try? NSRegularExpression(pattern: #""INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)""#)
 
     private let session: URLSession
     private let keychain: KeychainStore
     private var cookie: String?
     private var visitorData: String?
+    private var visitorDataIsSessionBound: Bool = false
     private var webRemixVersion: String = PlayerClientProfile.webRemix.clientVersion
     private var authUser: String = "0"
     private var pageId: String?
     private var dataSyncId: String?
+    private var sessionScopeResolved: Bool = false
+    private var scopeGeneration: Int = 0
+    private var scopeTask: Task<Void, Never>?
 
     public init(session: URLSession? = nil, keychain: KeychainStore = KeychainStore()) {
         self.keychain = keychain
@@ -89,17 +130,111 @@ public actor InnerTubeClient {
         if let rawMeta = try? keychain.string(forAccount: Self.metadataKeychainAccount),
            let data = rawMeta.data(using: .utf8),
            let meta = try? JSONDecoder().decode(PersistedSessionMetadata.self, from: data) {
-            self.dataSyncId = meta.dataSyncId
-            self.pageId = meta.pageId
+            let normalizedPageId = Self.nonEmpty(meta.pageId)
+            // Self-heal any legacy Keychain entry that stored raw `DATASYNC_ID` containing `"||"`.
+            let normalizedSyncId = normalizedPageId ?? Self.normalizeDataSyncId(meta.dataSyncId)
+            self.pageId = normalizedPageId
+            self.dataSyncId = normalizedSyncId
             self.authUser = meta.authUser.isEmpty ? "0" : meta.authUser
-            self.visitorData = meta.visitorData
-            if let version = meta.clientVersion, !version.isEmpty {
+            self.visitorData = Self.nonEmpty(meta.visitorData)
+            if let version = Self.nonEmpty(meta.clientVersion), Self.isValidWebRemixVersion(version) {
                 self.webRemixVersion = version
             }
+            // Persist migrated metadata immediately if raw `||` was cleaned up.
+            if normalizedSyncId != meta.dataSyncId {
+                let cleaned = PersistedSessionMetadata(
+                    dataSyncId: normalizedSyncId,
+                    pageId: normalizedPageId,
+                    authUser: self.authUser,
+                    visitorData: self.visitorData,
+                    clientVersion: self.webRemixVersion
+                )
+                if let encoded = try? JSONEncoder().encode(cleaned),
+                   let json = String(data: encoded, encoding: .utf8) {
+                    try? keychain.setString(json, forAccount: Self.metadataKeychainAccount)
+                }
+            }
         }
+        // Always refresh session scope against live music.youtube.com on cold relaunch (matching Android `Innertube.kt`).
+        self.sessionScopeResolved = false
     }
 
-    // MARK: - Account Session & SAPISIDHASH
+    // MARK: - DataSyncId & Cookie Hygiene (Android DataSyncId.kt / YtMusicLoginScreen.kt Parity)
+
+    /// Normalizes YouTube's `DATASYNC_ID` (`"<account>||<delegated>"` or `"<account>||"`) to the single ID
+    /// Google expects in `context.user.onBehalfOfUser`. Sending a raw value containing `"||"` triggers HTTP 401.
+    public static func normalizeDataSyncId(_ raw: String?) -> String? {
+        guard let trimmed = nonEmpty(raw) else { return nil }
+        guard let separatorRange = trimmed.range(of: "||") else {
+            return trimmed
+        }
+        let after = String(trimmed[separatorRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !after.isEmpty {
+            return after
+        }
+        let before = String(trimmed[..<separatorRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return before.isEmpty ? nil : before
+    }
+
+    /// Filters a WebView cookie jar strictly to cookies applicable to `https://music.youtube.com`
+    /// (excluding `.google.com` / `accounts.google.com` cookies that collide on `SAPISID` / `SID`)
+    /// and deduplicates by cookie name preferring the most specific host (`music.youtube.com` > `.youtube.com`).
+    public static func filterYouTubeMusicCookies(_ cookies: [HTTPCookie]) -> String {
+        let now = Date()
+        var chosen: [String: (specificity: Int, value: String)] = [:]
+        for cookie in cookies {
+            if let expires = cookie.expiresDate, expires <= now {
+                continue
+            }
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let specificity: Int
+            if domain == "music.youtube.com" {
+                specificity = 3
+            } else if domain == "youtube.com" {
+                specificity = 2
+            } else {
+                // Exclude google.com, accounts.google.com, studio.youtube.com, etc.
+                continue
+            }
+            let existing = chosen[cookie.name]
+            if existing == nil || specificity >= existing!.specificity {
+                chosen[cookie.name] = (specificity, cookie.value)
+            }
+        }
+        return chosen.keys.sorted().compactMap { name in
+            guard let entry = chosen[name] else { return nil }
+            return "\(name)=\(entry.value)"
+        }.joined(separator: "; ")
+    }
+
+    /// Parses live `ytcfg` identity fields from the HTML of `https://music.youtube.com/`.
+    public static func parseSessionShell(html: String) -> InnerTubeSessionShell {
+        let loggedIn = firstCapture(loggedInRegex, in: html) == "true"
+        let clientVersion = nonEmpty(firstCapture(clientVersionRegex, in: html))
+            .flatMap { isValidWebRemixVersion($0) ? $0 : nil }
+        guard loggedIn else {
+            return InnerTubeSessionShell(
+                loggedIn: false,
+                pageId: nil,
+                dataSyncId: nil,
+                authUser: "0",
+                visitorData: nil,
+                clientVersion: clientVersion
+            )
+        }
+        let pageId = nonEmpty(firstCapture(pageIdRegex, in: html))
+        let dataSyncId = pageId ?? normalizeDataSyncId(firstCapture(dataSyncIdRegex, in: html))
+        let authUser = nonEmpty(firstCapture(sessionIndexRegex, in: html)) ?? "0"
+        let visitorData = nonEmpty(firstCapture(visitorDataRegex, in: html))
+        return InnerTubeSessionShell(
+            loggedIn: true,
+            pageId: pageId,
+            dataSyncId: dataSyncId,
+            authUser: authUser,
+            visitorData: visitorData,
+            clientVersion: clientVersion
+        )
+    }
 
     /// Builds an authentic iOS/iPadOS Mobile Safari User-Agent matching WebKit's real browser fingerprint.
     /// Avoids spoofing desktop Windows Chrome inside `WKWebView`, which triggers Google's "browser may not be secure" block.
@@ -117,59 +252,71 @@ public actor InnerTubeClient {
         return "Mozilla/5.0 (iPhone; CPU iPhone OS \(underscoredVersion) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(dottedVersion) Mobile/15E148 Safari/604.1"
     }
 
+    // MARK: - Account Session & SAPISIDHASH
+
     public var isSignedIn: Bool {
         guard let cookie, !cookie.isEmpty else { return false }
         return Self.extractSAPISID(fromCookie: cookie) != nil
     }
 
     public func setSession(_ credentials: YouTubeSessionCredentials?) {
-        let trimmedCookie = credentials?.cookie.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let credentials, let normalizedCookie = trimmedCookie, !normalizedCookie.isEmpty else {
+        scopeGeneration += 1
+        scopeTask?.cancel()
+        scopeTask = nil
+
+        let trimmedCookie = Self.nonEmpty(credentials?.cookie)
+        guard let credentials, let normalizedCookie = trimmedCookie else {
             cookie = nil
             visitorData = nil
+            visitorDataIsSessionBound = false
             pageId = nil
             dataSyncId = nil
             authUser = "0"
             webRemixVersion = PlayerClientProfile.webRemix.clientVersion
+            sessionScopeResolved = false
             try? keychain.remove(account: Self.cookieKeychainAccount)
             try? keychain.remove(account: Self.metadataKeychainAccount)
             return
         }
 
-        let cleanDataSyncId = credentials.dataSyncId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanPageId = credentials.pageId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanVisitor = credentials.visitorData?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanVersion = credentials.clientVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanAuthUser = credentials.authUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPageId = Self.nonEmpty(credentials.pageId)
+        let cleanDataSyncId = cleanPageId ?? Self.normalizeDataSyncId(credentials.dataSyncId)
+        let cleanVisitor = Self.nonEmpty(credentials.visitorData)
+        let cleanVersion = Self.nonEmpty(credentials.clientVersion)
+            .flatMap { Self.isValidWebRemixVersion($0) ? $0 : nil }
+        let cleanAuthUser = Self.nonEmpty(credentials.authUser) ?? "0"
 
         cookie = normalizedCookie
-        dataSyncId = (cleanDataSyncId?.isEmpty == false) ? cleanDataSyncId : nil
-        pageId = (cleanPageId?.isEmpty == false) ? cleanPageId : nil
-        visitorData = (cleanVisitor?.isEmpty == false) ? cleanVisitor : nil
-        authUser = cleanAuthUser.isEmpty ? "0" : cleanAuthUser
-        if let cleanVersion, !cleanVersion.isEmpty {
+        if credentials.loggedIn {
+            // Verified live page capture (mirrors Android `adoptSessionScope`).
+            // Only skip the desktop shell fetch if we already received a valid `1.x` WEB_REMIX version.
+            pageId = cleanPageId
+            dataSyncId = cleanDataSyncId
+            authUser = cleanAuthUser
+            visitorData = cleanVisitor
+            visitorDataIsSessionBound = cleanVisitor != nil
+            sessionScopeResolved = (cleanVersion != nil)
+        } else {
+            // Manual cookie paste or unverified metadata: defer scope hydration to live `fetchSessionScope()`.
+            pageId = cleanPageId
+            dataSyncId = cleanDataSyncId
+            authUser = cleanAuthUser
+            visitorData = cleanVisitor
+            visitorDataIsSessionBound = false
+            sessionScopeResolved = false
+        }
+
+        if let cleanVersion {
             webRemixVersion = cleanVersion
         } else {
             webRemixVersion = PlayerClientProfile.webRemix.clientVersion
         }
 
-        try? keychain.setString(normalizedCookie, forAccount: Self.cookieKeychainAccount)
-        let metadata = PersistedSessionMetadata(
-            dataSyncId: dataSyncId,
-            pageId: pageId,
-            authUser: authUser,
-            visitorData: visitorData,
-            clientVersion: cleanVersion?.isEmpty == false ? cleanVersion : nil
-        )
-        if let encoded = try? JSONEncoder().encode(metadata),
-           let json = String(data: encoded, encoding: .utf8) {
-            try? keychain.setString(json, forAccount: Self.metadataKeychainAccount)
-        }
+        persistCurrentSession()
     }
 
     public func setSessionCookie(_ newCookie: String?) {
-        let trimmed = newCookie?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let trimmed, !trimmed.isEmpty {
+        if let trimmed = Self.nonEmpty(newCookie) {
             setSession(YouTubeSessionCredentials(cookie: trimmed))
         } else {
             setSession(nil)
@@ -188,7 +335,8 @@ public actor InnerTubeClient {
             pageId: pageId,
             authUser: authUser,
             visitorData: visitorData,
-            clientVersion: webRemixVersion
+            clientVersion: webRemixVersion,
+            loggedIn: sessionScopeResolved
         )
     }
 
@@ -223,7 +371,87 @@ public actor InnerTubeClient {
         return "SAPISIDHASH \(timestampSeconds)_\(hex)"
     }
 
-    // MARK: - Visitor Data Bootstrap
+    // MARK: - Session Scope & Visitor Data Hydration
+
+    /// Hydrates live `LOGGED_IN`, normalized `DATASYNC_ID`, `DELEGATED_SESSION_ID`, `SESSION_INDEX`,
+    /// `VISITOR_DATA`, and `INNERTUBE_CLIENT_VERSION` from `https://music.youtube.com/` on relaunch or 401.
+    public func ensureSessionScope(force: Bool = false) async {
+        guard let activeCookie = cookie, !activeCookie.isEmpty else { return }
+        if !force && sessionScopeResolved { return }
+
+        if let existingTask = scopeTask {
+            if !force {
+                await existingTask.value
+                return
+            }
+            existingTask.cancel()
+            scopeTask = nil
+        }
+
+        scopeGeneration += 1
+        let gen = scopeGeneration
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performSessionScopeFetch(expectedCookie: activeCookie)
+        }
+        scopeTask = task
+        await task.value
+        if scopeGeneration == gen {
+            scopeTask = nil
+        }
+    }
+
+    private func performSessionScopeFetch(expectedCookie: String) async {
+        guard let url = URL(string: "\(PlayerClientProfile.musicOrigin)/") else {
+            sessionScopeResolved = true
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(PlayerClientProfile.webUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.acceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
+        request.setValue(expectedCookie, forHTTPHeaderField: "Cookie")
+        if let sapisid = Self.extractSAPISID(fromCookie: expectedCookie) {
+            request.setValue(
+                Self.sapisidHash(sapisid: sapisid, origin: PlayerClientProfile.musicOrigin),
+                forHTTPHeaderField: "Authorization"
+            )
+        }
+
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let html = String(data: data, encoding: .utf8) else {
+            // Network/offline failure: keep normalized cached scope rather than clobbering credentials.
+            sessionScopeResolved = true
+            return
+        }
+
+        // Guard against account switching while fetch was in flight.
+        guard cookie == expectedCookie else { return }
+
+        let shell = Self.parseSessionShell(html: html)
+        if let version = shell.clientVersion {
+            webRemixVersion = version
+        }
+        if shell.loggedIn {
+            pageId = shell.pageId
+            dataSyncId = shell.dataSyncId
+            authUser = shell.authUser
+            if let shellVisitor = shell.visitorData {
+                visitorData = shellVisitor
+                visitorDataIsSessionBound = true
+            }
+        } else {
+            // Shell reported signed-out: NEVER send an unverified `onBehalfOfUser` or `X-Goog-PageId`.
+            pageId = nil
+            dataSyncId = nil
+            authUser = "0"
+            visitorDataIsSessionBound = false
+        }
+        sessionScopeResolved = true
+        persistCurrentSession()
+    }
 
     public func ensureVisitorData(forceRefresh: Bool = false) async -> String? {
         if !forceRefresh, let visitorData, !visitorData.isEmpty {
@@ -240,6 +468,7 @@ public actor InnerTubeClient {
                let swiftRange = Range(match.range, in: text) {
                 let minted = String(text[swiftRange])
                 self.visitorData = minted
+                self.visitorDataIsSessionBound = false
                 return minted
             }
         }
@@ -253,9 +482,37 @@ public actor InnerTubeClient {
         return InnerTubeParser.parseBrowsePage(json)
     }
 
+    public func browseContinuation(token: String) async throws -> BrowsePage {
+        let json = try await postMusic(
+            endpoint: "browse",
+            queryItems: [
+                URLQueryItem(name: "ctoken", value: token),
+                URLQueryItem(name: "continuation", value: token),
+                URLQueryItem(name: "type", value: "next"),
+            ],
+            bodyExtras: ["continuation": token]
+        )
+        return InnerTubeParser.parseHomeContinuation(json)
+    }
+
+    public func browseHistory() async throws -> [Song] {
+        guard isSignedIn else { return [] }
+        let json = try await postMusic(endpoint: "browse", bodyExtras: ["browseId": "FEmusic_history"])
+        return InnerTubeParser.parseHistorySongs(json)
+    }
+
     public func browseExplore() async throws -> BrowsePage {
         let json = try await postMusic(endpoint: "browse", bodyExtras: ["browseId": "FEmusic_explore"])
         return InnerTubeParser.parseBrowsePage(json)
+    }
+
+    public func browseMoodAndGenres() async throws -> [MoodGenreSection] {
+        let json = try await postMusic(endpoint: "browse", bodyExtras: ["browseId": "FEmusic_moods_and_genres"])
+        return InnerTubeParser.parseMoodAndGenres(json)
+    }
+
+    public func browseMoodCategory(params: String) async throws -> BrowsePage {
+        try await browse(browseId: TopPickMood.categoryBrowseId, params: params)
     }
 
     public func browseLibrary() async throws -> BrowsePage {
@@ -299,6 +556,9 @@ public actor InnerTubeClient {
         profile: PlayerClientProfile,
         poToken: String? = nil
     ) async throws -> Data {
+        if cookie != nil, profile.clientName == "WEB_REMIX" || profile.clientName == "WEB" {
+            await ensureSessionScope()
+        }
         let visitor = await ensureVisitorData()
         let base = profile.origin == PlayerClientProfile.musicOrigin ? Self.musicBase : Self.youtubeBase
         guard var components = URLComponents(string: "\(base)/player") else {
@@ -309,7 +569,7 @@ public actor InnerTubeClient {
 
         var clientObj: [String: Any] = [
             "clientName": profile.clientName,
-            "clientVersion": profile.clientVersion,
+            "clientVersion": profile.clientName == "WEB_REMIX" ? webRemixVersion : profile.clientVersion,
             "hl": Self.currentLanguageCode(),
             "gl": Self.currentRegionCode(),
         ]
@@ -337,7 +597,10 @@ public actor InnerTubeClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(profile.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(profile.clientId, forHTTPHeaderField: "X-YouTube-Client-Name")
-        request.setValue(profile.clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        request.setValue(
+            profile.clientName == "WEB_REMIX" ? webRemixVersion : profile.clientVersion,
+            forHTTPHeaderField: "X-YouTube-Client-Version"
+        )
         if let visitor { request.setValue(visitor, forHTTPHeaderField: "X-Goog-Visitor-Id") }
         if let origin = profile.origin {
             request.setValue(origin, forHTTPHeaderField: "Origin")
@@ -345,7 +608,7 @@ public actor InnerTubeClient {
             request.setValue("\(origin)/", forHTTPHeaderField: "Referer")
         }
         if let cookie, profile.clientName == "WEB_REMIX" || profile.clientName == "WEB" {
-            applyAuthHeaders(to: &request, cookie: cookie, origin: profile.origin ?? PlayerClientProfile.musicOrigin)
+            applyAuthHeaders(to: &request, cookie: cookie, origin: profile.origin ?? PlayerClientProfile.musicOrigin, includeDelegatedScope: true)
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -360,18 +623,74 @@ public actor InnerTubeClient {
 
     private func postMusic(
         endpoint: String,
+        queryItems: [URLQueryItem] = [],
         bodyExtras: [String: Any],
         includeAuth: Bool = true
+    ) async throws -> [String: Any] {
+        if includeAuth && cookie != nil {
+            await ensureSessionScope()
+        }
+
+        do {
+            return try await performPostMusic(
+                endpoint: endpoint,
+                queryItems: queryItems,
+                bodyExtras: bodyExtras,
+                includeAuth: includeAuth,
+                includeDelegatedScope: true
+            )
+        } catch InnerTubeError.httpStatus(401) where includeAuth && cookie != nil {
+            // Self-heal HTTP 401: refresh live session scope once from music.youtube.com.
+            await ensureSessionScope(force: true)
+            do {
+                return try await performPostMusic(
+                    endpoint: endpoint,
+                    queryItems: queryItems,
+                    bodyExtras: bodyExtras,
+                    includeAuth: true,
+                    includeDelegatedScope: true
+                )
+            } catch InnerTubeError.httpStatus(401) {
+                // Second fallback: retry once without `onBehalfOfUser` / `X-Goog-PageId` in case of channel mismatch.
+                if dataSyncId != nil || pageId != nil {
+                    dataSyncId = nil
+                    pageId = nil
+                    persistCurrentSession()
+                    do {
+                        return try await performPostMusic(
+                            endpoint: endpoint,
+                            queryItems: queryItems,
+                            bodyExtras: bodyExtras,
+                            includeAuth: true,
+                            includeDelegatedScope: false
+                        )
+                    } catch InnerTubeError.httpStatus(401) {
+                        throw InnerTubeError.sessionExpired
+                    }
+                }
+                throw InnerTubeError.sessionExpired
+            }
+        }
+    }
+
+    private func performPostMusic(
+        endpoint: String,
+        queryItems: [URLQueryItem],
+        bodyExtras: [String: Any],
+        includeAuth: Bool,
+        includeDelegatedScope: Bool
     ) async throws -> [String: Any] {
         let visitor = await ensureVisitorData()
         guard var components = URLComponents(string: "\(Self.musicBase)/\(endpoint)") else {
             throw InnerTubeError.invalidURL
         }
         let hl = Self.currentLanguageCode()
-        components.queryItems = [
+        var mergedQuery = [
             URLQueryItem(name: "prettyPrint", value: "false"),
             URLQueryItem(name: "hl", value: hl),
         ]
+        mergedQuery.append(contentsOf: queryItems)
+        components.queryItems = mergedQuery
         guard let url = components.url else { throw InnerTubeError.invalidURL }
 
         var clientObj: [String: Any] = [
@@ -383,8 +702,8 @@ public actor InnerTubeClient {
         if let visitor { clientObj["visitorData"] = visitor }
 
         var userObj: [String: Any] = ["lockedSafetyMode": false]
-        if includeAuth, let dataSyncId {
-            userObj["onBehalfOfUser"] = dataSyncId
+        if includeAuth, includeDelegatedScope, let normalizedSync = Self.normalizeDataSyncId(dataSyncId) {
+            userObj["onBehalfOfUser"] = normalizedSync
         }
 
         var body: [String: Any] = [
@@ -402,6 +721,7 @@ public actor InnerTubeClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(PlayerClientProfile.webUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.acceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
         request.setValue(PlayerClientProfile.musicOrigin, forHTTPHeaderField: "Origin")
         request.setValue(PlayerClientProfile.musicOrigin, forHTTPHeaderField: "X-Origin")
         request.setValue("\(PlayerClientProfile.musicOrigin)/", forHTTPHeaderField: "Referer")
@@ -410,7 +730,12 @@ public actor InnerTubeClient {
         if let visitor { request.setValue(visitor, forHTTPHeaderField: "X-Goog-Visitor-Id") }
 
         if includeAuth, let cookie {
-            applyAuthHeaders(to: &request, cookie: cookie, origin: PlayerClientProfile.musicOrigin)
+            applyAuthHeaders(
+                to: &request,
+                cookie: cookie,
+                origin: PlayerClientProfile.musicOrigin,
+                includeDelegatedScope: includeDelegatedScope
+            )
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -429,13 +754,59 @@ public actor InnerTubeClient {
         return json
     }
 
-    private func applyAuthHeaders(to request: inout URLRequest, cookie: String, origin: String) {
+    private func applyAuthHeaders(
+        to request: inout URLRequest,
+        cookie: String,
+        origin: String,
+        includeDelegatedScope: Bool
+    ) {
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
         request.setValue(authUser, forHTTPHeaderField: "X-Goog-AuthUser")
-        if let pageId { request.setValue(pageId, forHTTPHeaderField: "X-Goog-PageId") }
+        if includeDelegatedScope, let pageId, !pageId.isEmpty {
+            request.setValue(pageId, forHTTPHeaderField: "X-Goog-PageId")
+        }
         if let sapisid = Self.extractSAPISID(fromCookie: cookie) {
             request.setValue(Self.sapisidHash(sapisid: sapisid, origin: origin), forHTTPHeaderField: "Authorization")
         }
+    }
+
+    private func persistCurrentSession() {
+        guard let cookie, !cookie.isEmpty else { return }
+        try? keychain.setString(cookie, forAccount: Self.cookieKeychainAccount)
+        let metadata = PersistedSessionMetadata(
+            dataSyncId: Self.normalizeDataSyncId(dataSyncId),
+            pageId: pageId,
+            authUser: authUser,
+            visitorData: visitorData,
+            clientVersion: webRemixVersion
+        )
+        if let encoded = try? JSONEncoder().encode(metadata),
+           let json = String(data: encoded, encoding: .utf8) {
+            try? keychain.setString(json, forAccount: Self.metadataKeychainAccount)
+        }
+    }
+
+    private static func isValidWebRemixVersion(_ version: String) -> Bool {
+        // WEB_REMIX versions always look like "1.YYYYMMDD.XX.XX" (never mobile web "2.x").
+        version.hasPrefix("1.")
+    }
+
+    private static func nonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func firstCapture(_ regex: NSRegularExpression?, in text: String) -> String? {
+        guard let regex else { return nil }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: nsRange),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[range])
     }
 
     private static func currentLanguageCode() -> String {
@@ -444,5 +815,11 @@ public actor InnerTubeClient {
 
     private static func currentRegionCode() -> String {
         Locale.current.region?.identifier ?? "US"
+    }
+
+    private static func acceptLanguageHeader() -> String {
+        let lang = currentLanguageCode()
+        let region = currentRegionCode()
+        return "\(lang)-\(region),\(lang);q=0.9"
     }
 }

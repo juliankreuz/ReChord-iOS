@@ -394,11 +394,49 @@ struct ReChordCoreTests {
 
         let reloaded = AppSettings(defaults: defaults)
         #expect(!reloaded.showHomeRadio)
+        #expect(!reloaded.isHomeSectionVisible(HomeSections.radio))
         #expect(reloaded.likedSongsSort == LibrarySortOption(field: .artist, direction: .ascending))
         #expect(reloaded.downloadsSort == LibrarySortOption(field: .duration, direction: .descending))
         #expect(reloaded.localSongsSort == LibrarySortOption(field: .year, direction: .descending))
         #expect(reloaded.localAlbumsSort == LibrarySortOption(field: .trackCount, direction: .descending))
         #expect(reloaded.localArtistsSort == LibrarySortOption(field: .trackCount, direction: .descending))
         #expect(reloaded.localFoldersSort == LibrarySortOption(field: .title, direction: .descending))
+    }
+
+    @Test("HomeSections visibility defaults, localized shelf key mapping, and AppSettings override persistence")
+    @MainActor
+    func homeSectionsParityAndPersistence() {
+        #expect(HomeSections.visible(HomeSections.recents, overrides: [:]))
+        #expect(HomeSections.visible(HomeSections.explore, overrides: [:]))
+        #expect(HomeSections.visible(HomeSections.radio, overrides: [:]))
+        #expect(HomeSections.visible(HomeSections.quickPicks, overrides: [:]))
+        #expect(HomeSections.visible(HomeSections.moods, overrides: [:]))
+        #expect(!HomeSections.visible(HomeSections.topSongs, overrides: [:]))
+        #expect(!HomeSections.visible(HomeSections.trending, overrides: [:]))
+        #expect(HomeSections.visible(HomeSections.trending, overrides: [HomeSections.trending: true]))
+
+        #expect(HomeSections.key(title: "Recently played") == HomeSections.recents)
+        #expect(HomeSections.key(title: "Lựa chọn nhanh") == HomeSections.quickPicks)
+        #expect(HomeSections.key(title: "Mixed for you") == "feed:mixed for you")
+        #expect(HomeSections.removed(title: "New music videos"))
+        #expect(!HomeSections.removed(title: "Quick picks"))
+        #expect(TopPickMood.coreMoods.count == 7)
+        #expect(TopPickMood.allCases.count == 28)
+
+        let suiteName = "rechord.home.sections.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        settings.setHomeSectionVisible(HomeSections.trending, true)
+        settings.setHomeSectionVisible(HomeSections.moods, false)
+        settings.setHomeSectionVisible(HomeSections.radio, false)
+        #expect(!settings.showHomeRadio)
+
+        let reloaded = AppSettings(defaults: defaults)
+        #expect(reloaded.isHomeSectionVisible(HomeSections.trending))
+        #expect(!reloaded.isHomeSectionVisible(HomeSections.moods))
+        #expect(!reloaded.isHomeSectionVisible(HomeSections.radio))
+        #expect(!reloaded.showHomeRadio)
     }
 }

@@ -144,7 +144,7 @@ public final class AppSettings {
         didSet { saveCodable(customEqPresets, forKey: Keys.customEqPresets) }
     }
 
-    // MARK: - Content Preferences
+    // MARK: - Content Preferences & Home Sections
     public var contentLanguage: String {
         didSet { defaults.set(contentLanguage, forKey: Keys.contentLanguage) }
     }
@@ -161,7 +161,21 @@ public final class AppSettings {
         didSet { defaults.set(hideHomeVideos, forKey: Keys.hideHomeVideos) }
     }
     public var showHomeRadio: Bool {
-        didSet { defaults.set(showHomeRadio, forKey: Keys.showHomeRadio) }
+        didSet {
+            defaults.set(showHomeRadio, forKey: Keys.showHomeRadio)
+            if homeSectionOverrides[HomeSections.radio] != showHomeRadio {
+                homeSectionOverrides[HomeSections.radio] = showHomeRadio
+            }
+        }
+    }
+    public var homeSectionOverrides: [String: Bool] {
+        didSet {
+            saveCodable(homeSectionOverrides, forKey: Keys.homeSectionOverrides)
+            let radioVisible = HomeSections.visible(HomeSections.radio, overrides: homeSectionOverrides)
+            if showHomeRadio != radioVisible {
+                showHomeRadio = radioVisible
+            }
+        }
     }
     public var squareVideoThumbnails: Bool {
         didSet { defaults.set(squareVideoThumbnails, forKey: Keys.squareVideoThumbnails) }
@@ -360,7 +374,13 @@ public final class AppSettings {
         self.hideExplicitContent = defaults.object(forKey: Keys.hideExplicitContent) as? Bool ?? false
         self.preferAudioOnly = defaults.object(forKey: Keys.preferAudioOnly) as? Bool ?? false
         self.hideHomeVideos = defaults.object(forKey: Keys.hideHomeVideos) as? Bool ?? false
-        self.showHomeRadio = defaults.object(forKey: Keys.showHomeRadio) as? Bool ?? true
+        var loadedHomeOverrides: [String: Bool] = Self.loadCodable(defaults, forKey: Keys.homeSectionOverrides) ?? [:]
+        let legacyShowRadio = defaults.object(forKey: Keys.showHomeRadio) as? Bool
+        if let legacyShowRadio, loadedHomeOverrides[HomeSections.radio] == nil {
+            loadedHomeOverrides[HomeSections.radio] = legacyShowRadio
+        }
+        self.homeSectionOverrides = loadedHomeOverrides
+        self.showHomeRadio = HomeSections.visible(HomeSections.radio, overrides: loadedHomeOverrides)
         self.squareVideoThumbnails = defaults.object(forKey: Keys.squareVideoThumbnails) as? Bool ?? false
 
         self.nowPlayingSkin = defaults.string(forKey: Keys.nowPlayingSkin).flatMap(NowPlayingSkin.init) ?? .default
@@ -418,6 +438,18 @@ public final class AppSettings {
         self.likedSongs = Self.loadCodable(defaults, forKey: Keys.likedSongs) ?? []
         let loadedDisliked: [String] = Self.loadCodable(defaults, forKey: Keys.dislikedSongIds) ?? []
         self.dislikedSongIds = Set(loadedDisliked)
+    }
+
+    /// Returns whether a Home section key is currently enabled.
+    public func isHomeSectionVisible(_ key: String) -> Bool {
+        HomeSections.visible(key, overrides: homeSectionOverrides)
+    }
+
+    /// Updates a Home section visibility toggle and persists it atomically.
+    public func setHomeSectionVisible(_ key: String, _ visible: Bool) {
+        var next = homeSectionOverrides
+        next[key] = visible
+        homeSectionOverrides = next
     }
 
     /// Computes the active `EqCurve` based on current manual/tone-pad settings.
@@ -558,6 +590,7 @@ public final class AppSettings {
         static let preferAudioOnly = "rechord.content.preferAudioOnly"
         static let hideHomeVideos = "rechord.content.hideHomeVideos"
         static let showHomeRadio = "rechord.content.showHomeRadio"
+        static let homeSectionOverrides = "rechord.home.sectionOverrides"
         static let squareVideoThumbnails = "rechord.content.squareVideoThumbnails"
 
         static let nowPlayingSkin = "rechord.ui.nowPlayingSkin"
@@ -585,7 +618,7 @@ public final class AppSettings {
         static let localMusicLayout = "rechord.local.layout"
         static let localIgnoreArticles = "rechord.local.ignoreArticles"
         static let localMinDurationSeconds = "rechord.local.minDurationSeconds"
-        static let autoScanLocalOnLaunch = "rechord.local.autoScanOnLaunch"
+        static let autoScanLocalOnLaunch = "rechord.local.autoScanLocalOnLaunch"
 
         static let maxArtworkCacheMb = "rechord.storage.maxArtworkCacheMb"
         static let cacheStreamedAudio = "rechord.storage.cacheStreamedAudio"

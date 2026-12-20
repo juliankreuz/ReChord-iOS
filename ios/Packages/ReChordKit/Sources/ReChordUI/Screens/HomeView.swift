@@ -1,5 +1,6 @@
 // ReChordUI — Home screen (Android HomeScreen.kt + Apple Music layout grammar).
-// Monochrome palette, cached high-res album art, top-right Settings button, and universal SongActionsMenu.
+// Top-left ReChord logo, Top Picks carousel, Recents/Quick Picks 4-row horizontal pager,
+// Explore & Radio shortcuts, Find Your Mood tiles, personalized editorial shelves with continuation paging.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import ReChordAudio
@@ -19,67 +20,11 @@ public struct HomeView: View {
 
     @State private var showSignIn = false
     @State private var selectedCollection: BrowseCollection?
+    @State private var selectedMood: HomeMoodDestination?
+    @State private var showExplorePage = false
+    @State private var showRadioPage = false
+    @State private var showAllMoodsPage = false
     @State private var infoSong: Song?
-    @State private var loadingRadioId: String?
-
-    private struct HomeRadioStation: Identifiable, Hashable {
-        let id: String
-        let title: String
-        let subtitle: String
-        let query: String
-        let symbol: String
-    }
-
-    private var radioStations: [HomeRadioStation] {
-        var list: [HomeRadioStation] = []
-        if let seed = player.currentSong ?? player.settings.likedSongs.first {
-            list.append(HomeRadioStation(
-                id: "personal-mix",
-                title: "My Mix Radio",
-                subtitle: "Inspired by \(seed.artist)",
-                query: "\(seed.artist) \(seed.title)",
-                symbol: "waveform"
-            ))
-        }
-        list.append(contentsOf: [
-            HomeRadioStation(
-                id: "discover",
-                title: "Discover Radio",
-                subtitle: "Fresh picks & essentials",
-                query: "indie electronic chill mix",
-                symbol: "dot.radiowaves.left.and.right"
-            ),
-            HomeRadioStation(
-                id: "chill",
-                title: "Chill & Ambient",
-                subtitle: "Relaxed late-night listening",
-                query: "ambient chill instrumental",
-                symbol: "moon.stars"
-            ),
-            HomeRadioStation(
-                id: "acoustic",
-                title: "Acoustic Sessions",
-                subtitle: "Unplugged & live studio cuts",
-                query: "acoustic sessions live",
-                symbol: "guitars"
-            ),
-            HomeRadioStation(
-                id: "focus",
-                title: "Deep Focus",
-                subtitle: "Lo-fi & steady instrumental flow",
-                query: "lofi study beats instrumental",
-                symbol: "headphones"
-            ),
-            HomeRadioStation(
-                id: "energy",
-                title: "High Energy",
-                subtitle: "Upbeat tracks & driving tempo",
-                query: "upbeat workout electronic hits",
-                symbol: "bolt.fill"
-            ),
-        ])
-        return list
-    }
 
     public init(
         player: ReChordPlayerEngine,
@@ -97,78 +42,175 @@ public struct HomeView: View {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
+    private var overrides: [String: Bool] {
+        player.settings.homeSectionOverrides
+    }
+
+    private var arrangedShelves: [BrowseShelf] {
+        online.arrangedHomeShelves(
+            overrides: overrides,
+            hideVideos: player.settings.hideHomeVideos
+        )
+    }
+
+    private var featuredPicks: [TopPick] {
+        guard HomeSections.visible(HomeSections.carousel, overrides: overrides) else { return [] }
+        var cards: [TopPick] = []
+        if HomeSections.visible(HomeSections.continueListening, overrides: overrides),
+           let current = player.currentSong {
+            cards.append(TopPick(
+                id: "continue:\(current.videoId)",
+                kind: .continueListening,
+                eyebrow: player.isPlaying ? "Now Playing" : "Continue Listening",
+                title: current.title,
+                subtitle: current.artist,
+                thumbnailURL: current.thumbnailURL,
+                songs: [current]
+            ))
+        }
+        for pick in online.topPicks {
+            switch pick.kind {
+            case .latestRelease:
+                if HomeSections.visible(HomeSections.release, overrides: overrides) {
+                    cards.append(pick)
+                }
+            case .relatedSong, .rediscoverLiked:
+                if HomeSections.visible(HomeSections.song, overrides: overrides) {
+                    cards.append(pick)
+                }
+            case .artistAndSimilar:
+                if HomeSections.visible(HomeSections.artist, overrides: overrides) {
+                    cards.append(pick)
+                }
+            case .continueListening:
+                break
+            }
+        }
+        return cards
+    }
+
+    private var showExploreShortcut: Bool {
+        HomeSections.visible(HomeSections.explore, overrides: overrides)
+    }
+
+    private var showRadioShortcut: Bool {
+        HomeSections.visible(HomeSections.radio, overrides: overrides)
+    }
+
+    private var showMoodsShelf: Bool {
+        HomeSections.visible(HomeSections.moods, overrides: overrides)
+    }
+
     public var body: some View {
         NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 26) {
-                    accountStatusBanner
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 26) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("home-top")
 
-                    if !library.snapshot.albums.isEmpty {
-                        localAlbumsShelf
-                    }
-
-                    if online.isLoadingHome && online.homeShelves.isEmpty {
-                        HStack {
-                            Spacer()
-                            ProgressView("Loading shelves…")
-                                .tint(colors.primary)
-                                .padding(.vertical, 36)
-                            Spacer()
+                        if !featuredPicks.isEmpty {
+                            topPicksCarousel
                         }
-                    } else if let err = online.lastHomeError, online.homeShelves.isEmpty {
-                        ContentUnavailableView {
-                            Label("Offline Mode", systemImage: "wifi.slash")
-                        } description: {
-                            Text(err)
-                        } actions: {
-                            Button("Retry") {
-                                Task { await online.refreshHome() }
+
+                        accountStatusBanner
+
+                        if !library.snapshot.albums.isEmpty {
+                            localAlbumsShelf
+                        }
+
+                        if online.isLoadingHome && arrangedShelves.isEmpty {
+                            HStack {
+                                Spacer()
+                                ProgressView("Loading shelves…")
+                                    .tint(colors.primary)
+                                    .padding(.vertical, 36)
+                                Spacer()
                             }
-                            .buttonStyle(ReChordActionButtonStyle(prominent: true))
-                            .frame(maxWidth: 160)
-                        }
-                    } else {
-                        ForEach(visibleShelves(online.homeShelves)) { shelf in
-                            browseShelfSection(shelf)
-                        }
+                        } else if let err = online.lastHomeError, arrangedShelves.isEmpty {
+                            homeErrorState(message: err)
+                        } else {
+                            let shelves = arrangedShelves
+                            let shortcutsIndex = shelves.firstIndex(where: { $0.sectionKey != HomeSections.recents }) ?? shelves.count
+                            let moodIndex = shelves.firstIndex(where: {
+                                $0.sectionKey != HomeSections.recents && $0.sectionKey != HomeSections.quickPicks
+                            }) ?? shelves.count
 
-                        if !online.exploreShelves.isEmpty {
-                            VStack(alignment: .leading, spacing: 18) {
-                                Text("Explore")
-                                    .font(.system(size: 22, weight: .bold))
-                                    .foregroundStyle(colors.onBackground)
-                                    .padding(.horizontal, 16)
-                                    .padding(.top, 6)
+                            ForEach(Array(shelves.enumerated()), id: \.element.id) { index, shelf in
+                                if index == shortcutsIndex && (showExploreShortcut || showRadioShortcut) {
+                                    homeShortcutsBlock
+                                }
+                                if index == moodIndex && showMoodsShelf {
+                                    findYourMoodShelf
+                                }
+                                shelfView(shelf)
+                                    .onAppear {
+                                        if index >= max(0, shelves.count - 2) && online.homeContinuationToken != nil {
+                                            Task { await online.loadMoreHome() }
+                                        }
+                                    }
+                            }
 
-                                ForEach(visibleShelves(online.exploreShelves)) { shelf in
-                                    browseShelfSection(shelf)
+                            if shortcutsIndex == shelves.count && (showExploreShortcut || showRadioShortcut) {
+                                homeShortcutsBlock
+                            }
+                            if moodIndex == shelves.count && showMoodsShelf {
+                                findYourMoodShelf
+                            }
+
+                            if online.isLoadingMoreHome {
+                                HStack {
+                                    Spacer()
+                                    ProgressView()
+                                        .tint(colors.primary)
+                                        .padding(.vertical, 12)
+                                    Spacer()
                                 }
                             }
                         }
                     }
-
-                    if player.settings.showHomeRadio {
-                        radioSection
+                    .padding(.top, 8)
+                    .padding(.bottom, 20)
+                }
+                .onChange(of: online.authRevision) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("home-top", anchor: .top)
                     }
                 }
-                .padding(.vertical, 12)
             }
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle("Home")
+            .navigationTitle("")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .refreshable {
-                async let h: Void = online.refreshHome()
-                async let e: Void = online.refreshExplore()
+                async let h: Void = online.refreshHome(force: true)
+                async let e: Void = online.refreshExplore(force: true)
                 _ = await (h, e)
             }
             .task {
                 if online.homeShelves.isEmpty {
                     await online.refreshHome()
                 }
-                if online.exploreShelves.isEmpty {
+                if online.exploreShelves.isEmpty && online.moodGenreSections.isEmpty {
                     await online.refreshExplore()
                 }
             }
             .toolbar {
+                #if os(iOS)
+                ToolbarItem(placement: .topBarLeading) {
+                    ReChordLogoMark(color: colors.onBackground, size: 32)
+                        .fixedSize()
+                        .padding(.leading, 2)
+                }
+                #else
+                ToolbarItem(placement: .navigation) {
+                    ReChordLogoMark(color: colors.onBackground, size: 28)
+                        .fixedSize()
+                }
+                #endif
+
                 ToolbarItem(placement: .primaryAction) {
                     if let onOpenSettings {
                         TopBarSettingsButton(
@@ -196,13 +238,104 @@ public struct HomeView: View {
             .navigationDestination(item: $selectedCollection) { collection in
                 BrowseCollectionDetailView(collection: collection, player: player, online: online)
             }
+            .navigationDestination(item: $selectedMood) { destination in
+                MoodCategoryDetailView(destination: destination, player: player, online: online)
+            }
+            .navigationDestination(isPresented: $showExplorePage) {
+                HomeExploreDetailView(player: player, online: online)
+            }
+            .navigationDestination(isPresented: $showRadioPage) {
+                HomeRadioDetailView(player: player, library: library, online: online)
+            }
+            .navigationDestination(isPresented: $showAllMoodsPage) {
+                AllMoodsGridView(player: player, online: online, colors: colors)
+            }
         }
         .tint(colors.primary)
     }
 
+    // MARK: - Featured / Top Picks Carousel (Android TopPicksShelf Parity)
+
+    private var topPicksCarousel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Top Picks for You")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(colors.onBackground)
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(featuredPicks) { pick in
+                        Button {
+                            handleTopPickTap(pick)
+                        } label: {
+                            TopPickCardView(pick: pick, colors: colors)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func handleTopPickTap(_ pick: TopPick) {
+        if !pick.songs.isEmpty {
+            player.playCollection(pick.songs, startIndex: 0)
+        } else if let browseId = pick.browseId {
+            selectedCollection = BrowseCollection(
+                browseId: browseId,
+                title: pick.title,
+                subtitle: pick.subtitle,
+                thumbnailURL: pick.thumbnailURL,
+                kind: pick.isArtistCollection ? .artist : (pick.kind == .latestRelease ? .album : .playlist)
+            )
+        }
+    }
+
+    // MARK: - Account / Session Banner
+
     @ViewBuilder
     private var accountStatusBanner: some View {
-        if !online.isSignedInToYouTube {
+        if let expired = online.sessionExpiredNotice {
+            HStack(spacing: 14) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(colors.onBackground)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("YouTube Music Session Expired")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(colors.onBackground)
+                    Text(expired)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+
+                Button("Sign In") {
+                    showSignIn = true
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(colors.onPrimary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(colors.primary, in: Capsule())
+                .buttonStyle(.plain)
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(colors.surfaceVariant)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(colors.outline, lineWidth: 0.75)
+            )
+            .padding(.horizontal, 16)
+        } else if !online.isSignedInToYouTube {
             HStack(spacing: 14) {
                 Image(systemName: "person.crop.circle")
                     .font(.system(size: 26, weight: .regular))
@@ -244,6 +377,249 @@ public struct HomeView: View {
         }
     }
 
+    private func homeErrorState(message: String) -> some View {
+        ContentUnavailableView {
+            Label(
+                online.sessionExpiredNotice != nil ? "Session Expired" : "Unable to Load Home",
+                systemImage: online.sessionExpiredNotice != nil ? "person.crop.circle.badge.exclamationmark" : "wifi.slash"
+            )
+        } description: {
+            Text(message)
+        } actions: {
+            HStack(spacing: 12) {
+                if online.sessionExpiredNotice != nil {
+                    Button("Sign In") {
+                        showSignIn = true
+                    }
+                    .buttonStyle(ReChordActionButtonStyle(prominent: true))
+                    .frame(maxWidth: 140)
+                }
+                Button("Retry") {
+                    Task { await online.refreshHome(force: true) }
+                }
+                .buttonStyle(ReChordActionButtonStyle(prominent: online.sessionExpiredNotice == nil))
+                .frame(maxWidth: 140)
+            }
+        }
+    }
+
+    // MARK: - Compact Home Shortcuts (Android HomeShortcutsBlock Parity)
+
+    private var homeShortcutsBlock: some View {
+        VStack(spacing: 0) {
+            Divider()
+                .overlay(colors.outline)
+                .padding(.horizontal, 16)
+
+            if showExploreShortcut {
+                Button {
+                    showExplorePage = true
+                } label: {
+                    homeShortcutRow(icon: "square.grid.2x2", title: "Explore")
+                }
+                .buttonStyle(.plain)
+            }
+
+            if showExploreShortcut && showRadioShortcut {
+                Divider()
+                    .overlay(colors.outline)
+                    .padding(.leading, 56)
+                    .padding(.trailing, 16)
+            }
+
+            if showRadioShortcut {
+                Button {
+                    showRadioPage = true
+                } label: {
+                    homeShortcutRow(icon: "dot.radiowaves.left.and.right", title: "Radio")
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+                .overlay(colors.outline)
+                .padding(.horizontal, 16)
+        }
+    }
+
+    private func homeShortcutRow(icon: String, title: String) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(colors.primary)
+                .frame(width: 24)
+            Text(title)
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(colors.onBackground)
+                .lineLimit(1)
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(colors.onSurfaceVariant.opacity(0.6))
+        }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Find Your Mood Shelf (Android FindYourMoodShelf Parity)
+
+    private var findYourMoodShelf: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Find Your Mood")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(colors.onBackground)
+                Spacer()
+                Button("Show all") {
+                    showAllMoodsPage = true
+                }
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(colors.onSurfaceVariant)
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(TopPickMood.coreMoods) { mood in
+                        Button {
+                            selectedMood = HomeMoodDestination(
+                                title: mood.displayTitle,
+                                browseId: TopPickMood.categoryBrowseId,
+                                params: mood.params
+                            )
+                        } label: {
+                            MoodSquareTile(mood: mood, width: 152, colors: colors)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    // MARK: - Shelf Rendering (List Pager vs. Card Carousel)
+
+    @ViewBuilder
+    private func shelfView(_ shelf: BrowseShelf) -> some View {
+        if shelf.layout == .list {
+            compactTrackPagerShelf(shelf)
+        } else {
+            browseShelfSection(shelf)
+        }
+    }
+
+    /// 4-rows-per-column horizontally paged track shelf (mirrors Android `RecentShelf` / `Quick picks` / `Listen again`).
+    private func compactTrackPagerShelf(_ shelf: BrowseShelf) -> some View {
+        let chunks = stride(from: 0, to: shelf.items.count, by: 4).map { start in
+            Array(shelf.items[start..<min(start + 4, shelf.items.count)])
+        }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(shelf.title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(colors.onBackground)
+                if !shelf.subtitle.isEmpty {
+                    Text(shelf.subtitle)
+                        .font(.system(size: 13))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                }
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { _, column in
+                        VStack(spacing: 6) {
+                            ForEach(column) { item in
+                                compactShelfRow(item, in: shelf)
+                            }
+                        }
+                        .frame(width: 312)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func compactShelfRow(_ item: BrowseItem, in shelf: BrowseShelf) -> some View {
+        let isCurrentSong: Bool = {
+            if case .song(let song) = item {
+                return player.currentSong?.videoId == song.videoId
+            }
+            return false
+        }()
+
+        return HStack(spacing: 10) {
+            Button {
+                handleTap(item, in: shelf)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        switch item {
+                        case .song(let song):
+                            SongArtworkView(song: song, size: 48, cornerRadius: 7)
+                        case .collection(let col):
+                            SongArtworkView(
+                                remoteURL: col.thumbnailURL,
+                                size: 48,
+                                cornerRadius: col.kind == .artist ? 24 : 7,
+                                placeholderSymbol: col.kind == .artist ? "person.fill" : "music.note.list"
+                            )
+                        }
+                        if isCurrentSong && player.isPlaying {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color.black.opacity(0.45))
+                                .frame(width: 48, height: 48)
+                            Image(systemName: "waveform")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(Color.white)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(colors.onBackground)
+                            .lineLimit(1)
+                        Text(item.subtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if case .song(let song) = item {
+                SongRowOverflowButton(
+                    song: song,
+                    player: player,
+                    online: online,
+                    colors: colors,
+                    onOpenSongInfo: { infoSong = song }
+                )
+            }
+        }
+        .padding(.vertical, 2)
+        .contextMenu {
+            if case .song(let song) = item {
+                SongActionsMenuItems(
+                    song: song,
+                    player: player,
+                    online: online,
+                    onOpenSongInfo: { infoSong = song }
+                )
+            }
+        }
+    }
+
     private var localAlbumsShelf: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Local Music")
@@ -280,10 +656,17 @@ public struct HomeView: View {
 
     private func browseShelfSection(_ shelf: BrowseShelf) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(shelf.title)
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(colors.onBackground)
-                .padding(.horizontal, 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(shelf.title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(colors.onBackground)
+                if !shelf.subtitle.isEmpty {
+                    Text(shelf.subtitle)
+                        .font(.system(size: 13))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                }
+            }
+            .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 14) {
@@ -337,103 +720,6 @@ public struct HomeView: View {
         }
     }
 
-    private func visibleShelves(_ shelves: [BrowseShelf]) -> [BrowseShelf] {
-        guard player.settings.hideHomeVideos else { return shelves }
-        return shelves.filter { !$0.title.localizedCaseInsensitiveContains("video") }
-    }
-
-    private var radioSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Radio")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(colors.onBackground)
-                Spacer()
-                Button {
-                    player.settings.showHomeRadio = false
-                } label: {
-                    Text("Hide")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(colors.onSurfaceVariant)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
-                    ForEach(radioStations) { station in
-                        Button {
-                            startRadioStation(station)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    ZStack {
-                                        Circle()
-                                            .fill(colors.primary.opacity(0.12))
-                                            .frame(width: 36, height: 36)
-                                        if loadingRadioId == station.id {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                                .tint(colors.primary)
-                                        } else {
-                                            Image(systemName: station.symbol)
-                                                .font(.system(size: 16, weight: .semibold))
-                                                .foregroundStyle(colors.onBackground)
-                                        }
-                                    }
-                                    Spacer()
-                                    Image(systemName: "play.fill")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(colors.onSurfaceVariant)
-                                }
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(station.title)
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(colors.onBackground)
-                                        .lineLimit(1)
-                                    Text(station.subtitle)
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(colors.onSurfaceVariant)
-                                        .lineLimit(2)
-                                }
-                            }
-                            .padding(14)
-                            .frame(width: 172, height: 118, alignment: .topLeading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(colors.surfaceVariant)
-                            )
-                            .overlay {
-                                if colors.isAmoled {
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .stroke(colors.outline, lineWidth: 0.75)
-                                }
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(loadingRadioId != nil)
-                    }
-                }
-                .padding(.horizontal, 16)
-            }
-        }
-    }
-
-    private func startRadioStation(_ station: HomeRadioStation) {
-        loadingRadioId = station.id
-        Task {
-            defer { loadingRadioId = nil }
-            let onlineSongs = await online.search(query: station.query, scope: .youtube)
-            if !onlineSongs.isEmpty {
-                player.playCollection(onlineSongs, startIndex: 0, shuffle: true)
-            } else if !library.snapshot.songs.isEmpty {
-                player.playCollection(library.snapshot.songs, startIndex: 0, shuffle: true)
-            }
-        }
-    }
-
     private func handleTap(_ item: BrowseItem, in shelf: BrowseShelf) {
         switch item {
         case .song(let song):
@@ -445,6 +731,649 @@ public struct HomeView: View {
             player.playCollection(songs.isEmpty ? [song] : songs, startIndex: idx)
         case .collection(let col):
             selectedCollection = col
+        }
+    }
+}
+
+// MARK: - Top Pick Hero Card
+
+private struct TopPickCardView: View {
+    let pick: TopPick
+    let colors: ReChordColors
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            SongArtworkView(
+                remoteURL: pick.thumbnailURL,
+                size: 288,
+                cornerRadius: 0,
+                placeholderSymbol: pick.isArtistCollection ? "person.fill" : "music.note"
+            )
+            .frame(width: 244, height: 288)
+            .clipped()
+
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.0),
+                    Color.black.opacity(0.32),
+                    Color.black.opacity(0.84),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(pick.eyebrow.uppercased())
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(0.6)
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .lineLimit(1)
+                Text(pick.title)
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(Color.white)
+                    .lineLimit(2)
+                if !pick.subtitle.isEmpty {
+                    Text(pick.subtitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .lineLimit(1)
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 244, height: 288)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(colors.outline.opacity(0.65), lineWidth: 0.75)
+        )
+    }
+}
+
+// MARK: - Mood Tile & Moods Grid (Android FindYourMoodShelf / MoodGridPage Parity)
+
+struct HomeMoodDestination: Hashable, Identifiable {
+    var id: String { "\(browseId):\(params ?? title)" }
+    let title: String
+    let browseId: String
+    let params: String?
+}
+
+private struct MoodSquareTile: View {
+    let mood: TopPickMood
+    let width: CGFloat?
+    let colors: ReChordColors
+
+    private var gradientPair: (Color, Color) {
+        switch mood {
+        case .energy, .motivation, .sports:
+            return (Color(red: 0.62, green: 0.24, blue: 0.12), Color(red: 0.90, green: 0.44, blue: 0.16))
+        case .relax, .chill, .aloneTime, .wellbeing:
+            return (Color(red: 0.11, green: 0.34, blue: 0.42), Color(red: 0.20, green: 0.56, blue: 0.62))
+        case .feelingBlue, .heartbreak, .sleep:
+            return (Color(red: 0.13, green: 0.20, blue: 0.34), Color(red: 0.22, green: 0.36, blue: 0.56))
+        case .feelGood, .morning, .summertime, .holiday:
+            return (Color(red: 0.72, green: 0.45, blue: 0.10), Color(red: 0.92, green: 0.68, blue: 0.22))
+        case .focus, .work, .commuting:
+            return (Color(red: 0.15, green: 0.26, blue: 0.24), Color(red: 0.26, green: 0.46, blue: 0.40))
+        case .love, .evening, .eatingCooking:
+            return (Color(red: 0.54, green: 0.14, blue: 0.22), Color(red: 0.80, green: 0.28, blue: 0.34))
+        case .party, .social, .weekend, .gaming:
+            return (Color(red: 0.18, green: 0.36, blue: 0.20), Color(red: 0.32, green: 0.62, blue: 0.30))
+        case .afterHours, .home, .fitness, .outdoors:
+            return (Color(red: 0.22, green: 0.22, blue: 0.25), Color(red: 0.38, green: 0.38, blue: 0.42))
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                LinearGradient(
+                    colors: [gradientPair.0, gradientPair.1],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                Circle()
+                    .fill(Color.white.opacity(0.12))
+                    .frame(width: 92, height: 92)
+                    .offset(x: -24, y: -22)
+
+                Image(systemName: mood.sfSymbol)
+                    .font(.system(size: 34, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.92))
+
+                VStack {
+                    HStack {
+                        Spacer()
+                        ReChordLogoMark(color: .white, size: 15)
+                            .padding(9)
+                    }
+                    Spacer()
+                }
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(colors.outline.opacity(0.6), lineWidth: 0.75)
+            )
+
+            Text(mood.displayTitle)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(colors.onBackground)
+                .lineLimit(1)
+        }
+        .frame(width: width, alignment: .leading)
+    }
+}
+
+private struct AllMoodsGridView: View {
+    let player: ReChordPlayerEngine
+    let online: OnlineMusicStore
+    let colors: ReChordColors
+
+    @State private var selectedMood: HomeMoodDestination?
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14),
+    ]
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: 18) {
+                ForEach(TopPickMood.allCases) { mood in
+                    Button {
+                        selectedMood = HomeMoodDestination(
+                            title: mood.displayTitle,
+                            browseId: TopPickMood.categoryBrowseId,
+                            params: mood.params
+                        )
+                    } label: {
+                        MoodSquareTile(mood: mood, width: nil, colors: colors)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle("Moods & Activities")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .navigationDestination(item: $selectedMood) { destination in
+            MoodCategoryDetailView(destination: destination, player: player, online: online)
+        }
+    }
+}
+
+// MARK: - Mood / Genre Category Detail Page
+
+private struct MoodCategoryDetailView: View {
+    let destination: HomeMoodDestination
+    let player: ReChordPlayerEngine
+    let online: OnlineMusicStore
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    @State private var shelves: [BrowseShelf] = []
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+    @State private var selectedCollection: BrowseCollection?
+    @State private var infoSong: Song?
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 24) {
+                if isLoading {
+                    HStack {
+                        Spacer()
+                        ProgressView()
+                            .tint(colors.primary)
+                            .padding(.vertical, 48)
+                        Spacer()
+                    }
+                } else if let errorMessage {
+                    ContentUnavailableView {
+                        Label("Unable to Load Category", systemImage: "wifi.slash")
+                    } description: {
+                        Text(errorMessage)
+                    }
+                } else if shelves.isEmpty {
+                    ContentUnavailableView(
+                        "No Playlists Found",
+                        systemImage: "music.note.list",
+                        description: Text("Try another mood or genre category.")
+                    )
+                } else {
+                    ForEach(shelves) { shelf in
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(shelf.title)
+                                .font(.system(size: 19, weight: .bold))
+                                .foregroundStyle(colors.onBackground)
+                                .padding(.horizontal, 16)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 14) {
+                                    ForEach(shelf.items) { item in
+                                        Button {
+                                            switch item {
+                                            case .song(let song):
+                                                let songs = shelf.items.compactMap { entry -> Song? in
+                                                    if case .song(let s) = entry { return s }
+                                                    return nil
+                                                }
+                                                let idx = songs.firstIndex(where: { $0.videoId == song.videoId }) ?? 0
+                                                player.playCollection(songs.isEmpty ? [song] : songs, startIndex: idx)
+                                            case .collection(let col):
+                                                selectedCollection = col
+                                            }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                switch item {
+                                                case .song(let song):
+                                                    SongArtworkView(song: song, size: 152, cornerRadius: 10)
+                                                case .collection(let col):
+                                                    SongArtworkView(
+                                                        remoteURL: col.thumbnailURL,
+                                                        size: 152,
+                                                        cornerRadius: col.kind == .artist ? 76 : 10,
+                                                        placeholderSymbol: col.kind == .artist ? "person.fill" : "music.note.list"
+                                                    )
+                                                }
+                                                Text(item.title)
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundStyle(colors.onBackground)
+                                                    .lineLimit(1)
+                                                Text(item.subtitle)
+                                                    .font(.system(size: 12.5))
+                                                    .foregroundStyle(colors.onSurfaceVariant)
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: 152, alignment: .leading)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            if case .song(let song) = item {
+                                                SongActionsMenuItems(
+                                                    song: song,
+                                                    player: player,
+                                                    online: online,
+                                                    onOpenSongInfo: { infoSong = song }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 14)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle(destination.title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .navigationDestination(item: $selectedCollection) { col in
+            BrowseCollectionDetailView(collection: col, player: player, online: online)
+        }
+        .sheet(item: $infoSong) { song in
+            SongInfoSheet(song: song)
+        }
+        .task {
+            isLoading = true
+            defer { isLoading = false }
+            do {
+                shelves = try await online.browseMoodCategory(
+                    browseId: destination.browseId,
+                    params: destination.params
+                )
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Explore Destination Page (Android Explore Parity)
+
+private struct HomeExploreDetailView: View {
+    let player: ReChordPlayerEngine
+    let online: OnlineMusicStore
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    @State private var selectedCollection: BrowseCollection?
+    @State private var selectedMood: HomeMoodDestination?
+    @State private var infoSong: Song?
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 26) {
+                if online.isLoadingExplore && online.exploreShelves.isEmpty && online.moodGenreSections.isEmpty {
+                    HStack {
+                        Spacer()
+                        ProgressView("Loading Explore…")
+                            .tint(colors.primary)
+                            .padding(.vertical, 48)
+                        Spacer()
+                    }
+                } else {
+                    ForEach(online.exploreShelves) { shelf in
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(shelf.title)
+                                .font(.system(size: 20, weight: .bold))
+                                .foregroundStyle(colors.onBackground)
+                                .padding(.horizontal, 16)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 14) {
+                                    ForEach(shelf.items) { item in
+                                        Button {
+                                            switch item {
+                                            case .song(let song):
+                                                let songs = shelf.items.compactMap { entry -> Song? in
+                                                    if case .song(let s) = entry { return s }
+                                                    return nil
+                                                }
+                                                let idx = songs.firstIndex(where: { $0.videoId == song.videoId }) ?? 0
+                                                player.playCollection(songs.isEmpty ? [song] : songs, startIndex: idx)
+                                            case .collection(let col):
+                                                selectedCollection = col
+                                            }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                switch item {
+                                                case .song(let song):
+                                                    SongArtworkView(song: song, size: 152, cornerRadius: 10)
+                                                case .collection(let col):
+                                                    SongArtworkView(
+                                                        remoteURL: col.thumbnailURL,
+                                                        size: 152,
+                                                        cornerRadius: col.kind == .artist ? 76 : 10,
+                                                        placeholderSymbol: col.kind == .artist ? "person.fill" : "music.note.list"
+                                                    )
+                                                }
+                                                Text(item.title)
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundStyle(colors.onBackground)
+                                                    .lineLimit(1)
+                                                Text(item.subtitle)
+                                                    .font(.system(size: 12.5))
+                                                    .foregroundStyle(colors.onSurfaceVariant)
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: 152, alignment: .leading)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            if case .song(let song) = item {
+                                                SongActionsMenuItems(
+                                                    song: song,
+                                                    player: player,
+                                                    online: online,
+                                                    onOpenSongInfo: { infoSong = song }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                        }
+                    }
+
+                    ForEach(online.moodGenreSections) { section in
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(section.title)
+                                .font(.system(size: 20, weight: .bold))
+                                .foregroundStyle(colors.onBackground)
+                                .padding(.horizontal, 16)
+
+                            LazyVGrid(
+                                columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                                spacing: 10
+                            ) {
+                                ForEach(section.items) { item in
+                                    Button {
+                                        selectedMood = HomeMoodDestination(
+                                            title: item.title,
+                                            browseId: item.browseId,
+                                            params: item.params
+                                        )
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                                .fill(stripeColor(for: item.stripeColorARGB))
+                                                .frame(width: 4, height: 24)
+                                            Text(item.title)
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundStyle(colors.onBackground)
+                                                .lineLimit(1)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 46)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(colors.surfaceVariant)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(colors.outline, lineWidth: 0.5)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 14)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle("Explore")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .refreshable {
+            await online.refreshExplore(force: true)
+        }
+        .task {
+            if online.exploreShelves.isEmpty || online.moodGenreSections.isEmpty {
+                await online.refreshExplore()
+            }
+        }
+        .navigationDestination(item: $selectedCollection) { col in
+            BrowseCollectionDetailView(collection: col, player: player, online: online)
+        }
+        .navigationDestination(item: $selectedMood) { dest in
+            MoodCategoryDetailView(destination: dest, player: player, online: online)
+        }
+        .sheet(item: $infoSong) { song in
+            SongInfoSheet(song: song)
+        }
+    }
+
+    private func stripeColor(for argb: UInt32?) -> Color {
+        guard let argb else { return colors.primary }
+        let r = Double((argb >> 16) & 0xFF) / 255.0
+        let g = Double((argb >> 8) & 0xFF) / 255.0
+        let b = Double(argb & 0xFF) / 255.0
+        return Color(red: r, green: g, blue: b)
+    }
+}
+
+// MARK: - Radio Destination Page
+
+private struct HomeRadioDetailView: View {
+    let player: ReChordPlayerEngine
+    let library: LocalLibraryStore
+    let online: OnlineMusicStore
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    @State private var loadingRadioId: String?
+
+    private struct Station: Identifiable, Hashable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let query: String
+        let symbol: String
+    }
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    private var stations: [Station] {
+        var list: [Station] = []
+        if let seed = player.currentSong ?? player.settings.likedSongs.first {
+            list.append(Station(
+                id: "personal-mix",
+                title: "My Mix Radio",
+                subtitle: "Inspired by \(seed.artist)",
+                query: "\(seed.artist) \(seed.title)",
+                symbol: "waveform"
+            ))
+        }
+        list.append(contentsOf: [
+            Station(
+                id: "discover",
+                title: "Discover Radio",
+                subtitle: "Fresh picks & essentials",
+                query: "indie electronic chill mix",
+                symbol: "dot.radiowaves.left.and.right"
+            ),
+            Station(
+                id: "chill",
+                title: "Chill & Ambient",
+                subtitle: "Relaxed late-night listening",
+                query: "ambient chill instrumental",
+                symbol: "moon.stars"
+            ),
+            Station(
+                id: "acoustic",
+                title: "Acoustic Sessions",
+                subtitle: "Unplugged & live studio cuts",
+                query: "acoustic sessions live",
+                symbol: "guitars"
+            ),
+            Station(
+                id: "focus",
+                title: "Deep Focus",
+                subtitle: "Lo-fi & steady instrumental flow",
+                query: "lofi study beats instrumental",
+                symbol: "headphones"
+            ),
+            Station(
+                id: "energy",
+                title: "High Energy",
+                subtitle: "Upbeat tracks & driving tempo",
+                query: "upbeat workout electronic hits",
+                symbol: "bolt.fill"
+            ),
+        ])
+        return list
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(
+                columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                spacing: 12
+            ) {
+                ForEach(stations) { station in
+                    Button {
+                        startStation(station)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                ZStack {
+                                    Circle()
+                                        .fill(colors.primary.opacity(0.12))
+                                        .frame(width: 36, height: 36)
+                                    if loadingRadioId == station.id {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(colors.primary)
+                                    } else {
+                                        Image(systemName: station.symbol)
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(colors.onBackground)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(station.title)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(colors.onBackground)
+                                    .lineLimit(1)
+                                Text(station.subtitle)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(colors.surfaceVariant)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(colors.outline, lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(loadingRadioId != nil)
+                }
+            }
+            .padding(16)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle("Radio")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+
+    private func startStation(_ station: Station) {
+        loadingRadioId = station.id
+        Task {
+            defer { loadingRadioId = nil }
+            let onlineSongs = await online.search(query: station.query, scope: .youtube)
+            if !onlineSongs.isEmpty {
+                player.playCollection(onlineSongs, startIndex: 0, shuffle: true)
+            } else if !library.snapshot.songs.isEmpty {
+                player.playCollection(library.snapshot.songs, startIndex: 0, shuffle: true)
+            }
         }
     }
 }

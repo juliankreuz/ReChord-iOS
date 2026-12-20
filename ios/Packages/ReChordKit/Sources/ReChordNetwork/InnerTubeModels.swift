@@ -265,15 +265,85 @@ public struct BrowseCollection: Sendable, Hashable, Identifiable {
     }
 }
 
+/// Layout style for a Home/Explore shelf (mirrors Android `ShelfLayout`).
+public enum BrowseShelfLayout: String, Sendable, Hashable {
+    /// Horizontal row of square album/playlist cards or circular artist cards.
+    case carousel
+    /// Horizontally-paged 4-rows-per-column compact track list (Recents, Quick picks, Listen again).
+    case list
+}
+
 public struct BrowseShelf: Sendable, Hashable, Identifiable {
     public let id: String
     public let title: String
+    public let subtitle: String
     public let items: [BrowseItem]
+    public let layout: BrowseShelfLayout
+    public let subjectBrowseId: String?
+    public let moreBrowseId: String?
+    public let moreParams: String?
 
-    public init(id: String = UUID().uuidString, title: String, items: [BrowseItem]) {
+    public init(
+        id: String = UUID().uuidString,
+        title: String,
+        subtitle: String = "",
+        items: [BrowseItem],
+        layout: BrowseShelfLayout = .carousel,
+        subjectBrowseId: String? = nil,
+        moreBrowseId: String? = nil,
+        moreParams: String? = nil
+    ) {
         self.id = id
         self.title = title
+        self.subtitle = subtitle
         self.items = items
+        self.layout = layout
+        self.subjectBrowseId = subjectBrowseId
+        self.moreBrowseId = moreBrowseId
+        self.moreParams = moreParams
+    }
+
+    /// Canonical `HomeSections` key for this shelf.
+    public var sectionKey: String {
+        HomeSections.key(title: title, moreBrowseId: moreBrowseId, moreParams: moreParams)
+    }
+
+    /// Whether this shelf is an artist- or album-specific spotlight shelf rather than a recurring Home category.
+    public var isArtistOrAlbumShelf: Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if HomeSections.retainLegacyLabel(key: sectionKey, title: trimmed) { return false }
+        if HomeSections.isSubjectBrowseId(subjectBrowseId) || HomeSections.isSubjectBrowseId(moreBrowseId) {
+            return true
+        }
+        if items.contains(where: { item in
+            if case .collection(let col) = item {
+                return col.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .caseInsensitiveCompare(trimmed) == .orderedSame
+                    && HomeSections.isSubjectBrowseId(col.browseId)
+            }
+            return false
+        }) {
+            return true
+        }
+        let songs = items.compactMap { item -> Song? in
+            if case .song(let s) = item { return s }
+            return nil
+        }
+        guard !songs.isEmpty, songs.count == items.count else { return false }
+        let allSameArtist = songs.allSatisfy { song in
+            song.artist
+                .components(separatedBy: CharacterSet(charactersIn: "•·"))
+                .contains { $0.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(trimmed) == .orderedSame }
+        }
+        let allSameAlbum = songs.allSatisfy { song in
+            song.albumName?.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        return allSameArtist || allSameAlbum
+    }
+
+    public var isRecurringHomeShelf: Bool {
+        if HomeSections.removed(title: title) || isArtistOrAlbumShelf { return false }
+        return HomeSections.retainLegacyLabel(key: sectionKey, title: title) || items.count > 1
     }
 }
 
@@ -286,5 +356,61 @@ public struct BrowsePage: Sendable, Equatable {
         self.title = title
         self.shelves = shelves
         self.continuationToken = continuationToken
+    }
+}
+
+/// One Mood or Genre button from YouTube Music's `FEmusic_moods_and_genres` page.
+public struct MoodGenreItem: Sendable, Hashable, Identifiable {
+    public var id: String { "\(browseId):\(params ?? title)" }
+    public let title: String
+    public let browseId: String
+    public let params: String?
+    public let stripeColorARGB: UInt32?
+
+    public init(
+        title: String,
+        browseId: String,
+        params: String? = nil,
+        stripeColorARGB: UInt32? = nil
+    ) {
+        self.title = title
+        self.browseId = browseId
+        self.params = params
+        self.stripeColorARGB = stripeColorARGB
+    }
+}
+
+/// A named group of Mood or Genre tiles (e.g. "Moods & moments", "Genres").
+public struct MoodGenreSection: Sendable, Hashable, Identifiable {
+    public var id: String { title }
+    public let title: String
+    public let items: [MoodGenreItem]
+
+    public init(title: String, items: [MoodGenreItem]) {
+        self.title = title
+        self.items = items
+    }
+}
+
+/// Arranges Home feed shelves using Android's `HomeSections.arrange` visibility and editorial ordering.
+public enum HomeFeedArranger {
+    public static func arrange(
+        shelves: [BrowseShelf],
+        overrides: [String: Bool],
+        hideVideos: Bool = false
+    ) -> [BrowseShelf] {
+        var seenKeys: Set<String> = []
+        let filtered = shelves.filter { shelf in
+            if hideVideos && shelf.title.localizedCaseInsensitiveContains("video") {
+                return false
+            }
+            guard shelf.isRecurringHomeShelf else { return false }
+            guard HomeSections.visible(shelf.sectionKey, overrides: overrides) else { return false }
+            let dedupeKey = "\(shelf.sectionKey)|\(shelf.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+            return seenKeys.insert(dedupeKey).inserted
+        }
+        return filtered.sorted { lhs, rhs in
+            HomeSections.editorialRank(for: lhs.sectionKey) < HomeSections.editorialRank(for: rhs.sectionKey)
+        }
     }
 }

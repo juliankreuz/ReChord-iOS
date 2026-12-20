@@ -381,32 +381,208 @@ struct ReChordNetworkTests {
         #expect(fallbackUA.contains("Version/18.5 Mobile/15E148 Safari/604.1"))
     }
 
-    @Test("InnerTubeClient stores and clears full YouTubeSessionCredentials including ytcfg metadata")
+    @Test("InnerTubeClient normalizes DATASYNC_ID, self-heals legacy Keychain metadata on relaunch, and clears cleanly")
     func innerTubeSessionCredentialsRoundTrip() async {
         let isolatedKeychain = KeychainStore(service: "com.music.rechord.ios.tests.\(UUID().uuidString)")
         let client = InnerTubeClient(keychain: isolatedKeychain)
 
-        let creds = YouTubeSessionCredentials(
+        // Android DataSyncId.kt parity: strip trailing "||", prefer suffix after "||" when delegated.
+        #expect(InnerTubeClient.normalizeDataSyncId("1234567890||") == "1234567890")
+        #expect(InnerTubeClient.normalizeDataSyncId("1234567890||9876543210") == "9876543210")
+        #expect(InnerTubeClient.normalizeDataSyncId("plain_sync_id") == "plain_sync_id")
+        #expect(InnerTubeClient.normalizeDataSyncId("||") == nil)
+        #expect(InnerTubeClient.normalizeDataSyncId("   ") == nil)
+
+        // When pageId is present, dataSyncId prefers pageId; otherwise normalized DATASYNC_ID.
+        let delegatedCreds = YouTubeSessionCredentials(
             cookie: "SAPISID=unit_sapisid_99; SID=abc123",
             dataSyncId: "1234567890||",
             pageId: "10987654321",
             authUser: "1",
             visitorData: "Cgt1bml0X3Zpc2l0b3I%3D",
-            clientVersion: "1.20260707.12.00"
+            clientVersion: "1.20260707.12.00",
+            loggedIn: true
         )
-        await client.setSession(creds)
+        await client.setSession(delegatedCreds)
         #expect(await client.isSignedIn)
 
         let stored = await client.currentSessionCredentials()
-        #expect(stored?.cookie == creds.cookie)
-        #expect(stored?.dataSyncId == creds.dataSyncId)
-        #expect(stored?.pageId == creds.pageId)
+        #expect(stored?.cookie == delegatedCreds.cookie)
+        #expect(stored?.dataSyncId == "10987654321")
+        #expect(stored?.pageId == "10987654321")
         #expect(stored?.authUser == "1")
-        #expect(stored?.visitorData == creds.visitorData)
-        #expect(stored?.clientVersion == creds.clientVersion)
+        #expect(stored?.visitorData == delegatedCreds.visitorData)
+        #expect(stored?.clientVersion == delegatedCreds.clientVersion)
 
-        await client.setSession(nil)
-        #expect(await !client.isSignedIn)
-        #expect(await client.currentSessionCredentials() == nil)
+        // Simulate legacy relaunch with raw un-normalized `"1234567890||"` in Keychain.
+        let legacyJSON = #"{"dataSyncId":"1234567890||","pageId":null,"authUser":"0","visitorData":"CgTest","clientVersion":"1.20260707.12.00"}"#
+        try? isolatedKeychain.setString(legacyJSON, forAccount: "rechord.ytm.sessionMetadata")
+        let relaunched = InnerTubeClient(keychain: isolatedKeychain)
+        let migrated = await relaunched.currentSessionCredentials()
+        #expect(migrated?.dataSyncId == "1234567890")
+
+        await relaunched.setSession(nil)
+        #expect(await !relaunched.isSignedIn)
+        #expect(await relaunched.currentSessionCredentials() == nil)
+    }
+
+    @Test("InnerTubeClient filters cookies strictly to music.youtube.com and parses live session shell")
+    func cookieScopingAndShellParsing() throws {
+        let googleCookie = try #require(HTTPCookie(properties: [
+            .domain: ".google.com",
+            .path: "/",
+            .name: "SAPISID",
+            .value: "wrong_google_sapisid",
+        ]))
+        let ytRootCookie = try #require(HTTPCookie(properties: [
+            .domain: ".youtube.com",
+            .path: "/",
+            .name: "SAPISID",
+            .value: "correct_yt_sapisid",
+        ]))
+        let musicOverrideCookie = try #require(HTTPCookie(properties: [
+            .domain: "music.youtube.com",
+            .path: "/",
+            .name: "PREF",
+            .value: "music_pref",
+        ]))
+        let ytPrefCookie = try #require(HTTPCookie(properties: [
+            .domain: ".youtube.com",
+            .path: "/",
+            .name: "PREF",
+            .value: "root_pref",
+        ]))
+
+        let header = InnerTubeClient.filterYouTubeMusicCookies([
+            googleCookie, ytPrefCookie, ytRootCookie, musicOverrideCookie,
+        ])
+        #expect(InnerTubeClient.extractSAPISID(fromCookie: header) == "correct_yt_sapisid")
+        #expect(!header.contains("wrong_google_sapisid"))
+        #expect(header.contains("PREF=music_pref"))
+        #expect(!header.contains("PREF=root_pref"))
+
+        let signedInHTML = #"""
+        ytcfg.set({"LOGGED_IN":true,"DATASYNC_ID":"100200300||","SESSION_INDEX":"0","VISITOR_DATA":"CgtSession123","INNERTUBE_CLIENT_VERSION":"1.20260801.01.00"});
+        """#
+        let shell = InnerTubeClient.parseSessionShell(html: signedInHTML)
+        #expect(shell.loggedIn)
+        #expect(shell.dataSyncId == "100200300")
+        #expect(shell.visitorData == "CgtSession123")
+        #expect(shell.clientVersion == "1.20260801.01.00")
+
+        let signedOutHTML = #"""
+        ytcfg.set({"LOGGED_IN":false,"DATASYNC_ID":"stale_anon||","INNERTUBE_CLIENT_VERSION":"1.20260801.01.00"});
+        """#
+        let anonShell = InnerTubeClient.parseSessionShell(html: signedOutHTML)
+        #expect(!anonShell.loggedIn)
+        #expect(anonShell.dataSyncId == nil)
+        #expect(anonShell.pageId == nil)
+        #expect(anonShell.clientVersion == "1.20260801.01.00")
+    }
+
+    @Test("InnerTubeParser parses Home continuations, Moods & Genres grids, and HomeFeedArranger orders shelves")
+    func homeContinuationMoodsAndOrdering() {
+        let moodPayload: [String: Any] = [
+            "contents": [
+                "singleColumnBrowseResultsRenderer": [
+                    "tabs": [[
+                        "tabRenderer": [
+                            "content": [
+                                "sectionListRenderer": [
+                                    "contents": [
+                                        [
+                                            "gridRenderer": [
+                                                "header": ["gridHeaderRenderer": ["title": ["runs": [["text": "For you"]]]]],
+                                                "items": [[
+                                                    "musicNavigationButtonRenderer": [
+                                                        "buttonText": ["runs": [["text": "Chill"]]],
+                                                        "clickCommand": ["browseEndpoint": ["browseId": "FEmusic_moods_and_genres_category", "params": "p_chill"]],
+                                                    ]
+                                                ]],
+                                            ]
+                                        ],
+                                        [
+                                            "gridRenderer": [
+                                                "header": ["gridHeaderRenderer": ["title": ["runs": [["text": "Moods & moments"]]]]],
+                                                "items": [
+                                                    [
+                                                        "musicNavigationButtonRenderer": [
+                                                            "buttonText": ["runs": [["text": "Chill"]]],
+                                                            "solid": ["leftStripeColor": 4281558697],
+                                                            "clickCommand": ["browseEndpoint": ["browseId": "FEmusic_moods_and_genres_category", "params": "p_chill"]],
+                                                        ]
+                                                    ],
+                                                    [
+                                                        "musicNavigationButtonRenderer": [
+                                                            "buttonText": ["runs": [["text": "Focus"]]],
+                                                            "clickCommand": ["browseEndpoint": ["browseId": "FEmusic_moods_and_genres_category", "params": "p_focus"]],
+                                                        ]
+                                                    ],
+                                                ],
+                                            ]
+                                        ],
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]]
+                ]
+            ]
+        ]
+
+        let sections = InnerTubeParser.parseMoodAndGenres(moodPayload)
+        #expect(sections.count == 1)
+        #expect(sections[0].title == "Moods & moments")
+        #expect(sections[0].items.map(\.title) == ["Chill", "Focus"])
+
+        let continuationPayload: [String: Any] = [
+            "continuationContents": [
+                "sectionListContinuation": [
+                    "contents": [[
+                        "musicCarouselShelfRenderer": [
+                            "header": ["musicCarouselShelfBasicHeaderRenderer": ["title": ["runs": [["text": "Mixed for you"]]]]],
+                            "contents": [
+                                [
+                                    "musicTwoRowItemRenderer": [
+                                        "title": ["runs": [["text": "My Supermix"]]],
+                                        "subtitle": ["runs": [["text": "Playlist"]]],
+                                        "navigationEndpoint": ["browseEndpoint": ["browseId": "VLRDCLAK5uy_mix1"]],
+                                    ]
+                                ],
+                                [
+                                    "musicTwoRowItemRenderer": [
+                                        "title": ["runs": [["text": "Discover Mix"]]],
+                                        "subtitle": ["runs": [["text": "Playlist"]]],
+                                        "navigationEndpoint": ["browseEndpoint": ["browseId": "VLRDCLAK5uy_mix2"]],
+                                    ]
+                                ],
+                            ],
+                        ]
+                    ]],
+                    "continuations": [[
+                        "nextContinuationData": ["continuation": "token_page_3"]
+                    ]],
+                ]
+            ]
+        ]
+        let contPage = InnerTubeParser.parseHomeContinuation(continuationPayload)
+        #expect(contPage.shelves.count == 1)
+        #expect(contPage.shelves[0].title == "Mixed for you")
+        #expect(contPage.continuationToken == "token_page_3")
+
+        let songItem = BrowseItem.song(Song(videoId: "v1", title: "Track", artist: "Artist"))
+        let songItem2 = BrowseItem.song(Song(videoId: "v2", title: "Track 2", artist: "Artist 2"))
+        let feed = [
+            BrowseShelf(title: "Trending", items: [songItem, songItem2]),
+            BrowseShelf(title: "Listen again", items: [songItem, songItem2], layout: .list),
+            BrowseShelf(title: "Quick picks", items: [songItem, songItem2], layout: .list),
+            BrowseShelf(title: "Recents", items: [songItem, songItem2], layout: .list),
+            BrowseShelf(title: "New music videos", items: [songItem, songItem2]),
+        ]
+        let defaultArranged = HomeFeedArranger.arrange(shelves: feed, overrides: [:])
+        #expect(defaultArranged.map(\.title) == ["Recents", "Quick picks", "Listen again"])
+
+        let withTrending = HomeFeedArranger.arrange(shelves: feed, overrides: [HomeSections.trending: true])
+        #expect(withTrending.map(\.title) == ["Recents", "Quick picks", "Listen again", "Trending"])
     }
 }

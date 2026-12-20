@@ -16,6 +16,53 @@ public enum InnerTubeParser {
         return BrowsePage(title: title, shelves: shelves, continuationToken: continuation)
     }
 
+    /// Parses a `FEmusic_home` continuation response (`continuationContents`) into shelves + next token.
+    public static func parseHomeContinuation(_ root: [String: Any]) -> BrowsePage {
+        var shelves: [BrowseShelf] = []
+        collectShelves(in: root, into: &shelves)
+        let continuation = findFirstContinuationToken(in: root)
+        return BrowsePage(title: nil, shelves: shelves, continuationToken: continuation)
+    }
+
+    /// Parses `FEmusic_history` listening history into unique newest-first songs (mirrors Android `fetchHistory`).
+    public static func parseHistorySongs(_ root: [String: Any], limit: Int = 20) -> [Song] {
+        let page = parseBrowsePage(root)
+        var seen: Set<String> = []
+        var songs: [Song] = []
+        for shelf in page.shelves {
+            for item in shelf.items {
+                if case .song(let song) = item, seen.insert(song.videoId).inserted {
+                    songs.append(song)
+                    if songs.count >= limit {
+                        return songs
+                    }
+                }
+            }
+        }
+        return songs
+    }
+
+    /// Parses `FEmusic_moods_and_genres` navigation button grids, dropping the duplicate "For you" shortcut section.
+    public static func parseMoodAndGenres(_ root: [String: Any]) -> [MoodGenreSection] {
+        var rawSections: [MoodGenreSection] = []
+        collectMoodGenreSections(in: root, into: &rawSections)
+
+        return rawSections.enumerated().compactMap { index, section in
+            let laterKeys: Set<String> = Set(
+                rawSections.dropFirst(index + 1).flatMap { later in
+                    later.items.map { "\($0.browseId)|\($0.params ?? "")" }
+                }
+            )
+            let isDuplicateShortcuts = section.items.contains {
+                laterKeys.contains("\($0.browseId)|\($0.params ?? "")")
+            }
+            if isDuplicateShortcuts || section.title.caseInsensitiveCompare("For you") == .orderedSame {
+                return nil
+            }
+            return section
+        }
+    }
+
     /// Parses `/music/get_search_suggestions` responses into plain query strings.
     public static func parseSearchSuggestions(_ root: [String: Any]) -> [String] {
         var results: [String] = []
@@ -36,21 +83,43 @@ public enum InnerTubeParser {
         }
 
         if let carousel = dict["musicCarouselShelfRenderer"] as? [String: Any] {
-            let title = extractShelfTitle(carousel["header"]) ?? "Recommended"
+            let header = carousel["header"] as? [String: Any]
+            let basicHeader = header?["musicCarouselShelfBasicHeaderRenderer"] as? [String: Any]
+            let title = extractShelfTitle(header) ?? "Recommended"
+            let subtitle = runsText(basicHeader?["strapline"]) ?? ""
+            let subjectBrowseId = extractSubjectBrowseId(from: basicHeader?["title"])
+            let moreEndpoint = extractMoreEndpoint(from: basicHeader)
             let contents = carousel["contents"] as? [Any] ?? []
             let items = contents.compactMap(parseBrowseItem)
+            let firstIsList = (contents.first as? [String: Any])?["musicResponsiveListItemRenderer"] != nil
+            let layout = inferShelfLayout(title: title, items: items, fromList: firstIsList)
             if !items.isEmpty {
-                shelves.append(BrowseShelf(title: title, items: items))
+                shelves.append(BrowseShelf(
+                    title: title,
+                    subtitle: subtitle,
+                    items: items,
+                    layout: layout,
+                    subjectBrowseId: subjectBrowseId ?? moreEndpoint?.browseId,
+                    moreBrowseId: moreEndpoint?.browseId,
+                    moreParams: moreEndpoint?.params
+                ))
             }
             return
         }
 
         if let listShelf = dict["musicShelfRenderer"] as? [String: Any] {
             let title = runsText(listShelf["title"]) ?? "Songs"
+            let subjectBrowseId = extractSubjectBrowseId(from: listShelf["title"])
             let contents = listShelf["contents"] as? [Any] ?? []
             let items = contents.compactMap(parseBrowseItem)
+            let layout = inferShelfLayout(title: title, items: items, fromList: true)
             if !items.isEmpty {
-                shelves.append(BrowseShelf(title: title, items: items))
+                shelves.append(BrowseShelf(
+                    title: title,
+                    items: items,
+                    layout: layout,
+                    subjectBrowseId: subjectBrowseId
+                ))
             }
             return
         }
@@ -59,7 +128,7 @@ public enum InnerTubeParser {
             let contents = playlistShelf["contents"] as? [Any] ?? []
             let items = contents.compactMap(parseBrowseItem)
             if !items.isEmpty {
-                shelves.append(BrowseShelf(title: "Tracks", items: items))
+                shelves.append(BrowseShelf(title: "Tracks", items: items, layout: .list))
             }
             return
         }
@@ -95,10 +164,11 @@ public enum InnerTubeParser {
                     shelves[shelves.count - 1] = BrowseShelf(
                         id: last.id,
                         title: last.title,
-                        items: last.items + directItems
+                        items: last.items + directItems,
+                        layout: last.layout
                     )
                 } else {
-                    shelves.append(BrowseShelf(title: "Results", items: directItems))
+                    shelves.append(BrowseShelf(title: "Results", items: directItems, layout: .list))
                 }
             }
             for nested in nestedElements {
@@ -120,6 +190,71 @@ public enum InnerTubeParser {
         for value in dict.values {
             collectShelves(in: value, into: &shelves)
         }
+    }
+
+    private static func collectMoodGenreSections(in node: Any, into sections: inout [MoodGenreSection]) {
+        guard let dict = node as? [String: Any] else {
+            if let array = node as? [Any] {
+                for element in array {
+                    collectMoodGenreSections(in: element, into: &sections)
+                }
+            }
+            return
+        }
+
+        if let grid = dict["gridRenderer"] as? [String: Any] {
+            let title = extractShelfTitle(grid["header"]) ?? ""
+            let rawItems = grid["items"] as? [Any] ?? []
+            let parsedItems: [MoodGenreItem] = rawItems.compactMap { raw in
+                guard let itemDict = raw as? [String: Any],
+                      let button = itemDict["musicNavigationButtonRenderer"] as? [String: Any] else {
+                    return nil
+                }
+                let clickEndpoint = (button["clickCommand"] as? [String: Any])?["browseEndpoint"] as? [String: Any]
+                let navEndpoint = (button["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any]
+                guard let endpoint = clickEndpoint ?? navEndpoint,
+                      let browseId = endpoint["browseId"] as? String, !browseId.isEmpty,
+                      let label = runsText(button["buttonText"]), !label.isEmpty else {
+                    return nil
+                }
+                let params = endpoint["params"] as? String
+                let solid = button["solid"] as? [String: Any]
+                let stripeColor: UInt32?
+                if let intVal = solid?["leftStripeColor"] as? Int64 {
+                    stripeColor = UInt32(truncatingIfNeeded: intVal)
+                } else if let strVal = solid?["leftStripeColor"] as? String, let parsed = UInt64(strVal) {
+                    stripeColor = UInt32(truncatingIfNeeded: parsed)
+                } else {
+                    stripeColor = nil
+                }
+                return MoodGenreItem(
+                    title: label,
+                    browseId: browseId,
+                    params: params,
+                    stripeColorARGB: stripeColor
+                )
+            }
+            if !title.isEmpty && !parsedItems.isEmpty {
+                sections.append(MoodGenreSection(title: title, items: parsedItems))
+            }
+            return
+        }
+
+        for value in dict.values {
+            collectMoodGenreSections(in: value, into: &sections)
+        }
+    }
+
+    private static func inferShelfLayout(title: String, items: [BrowseItem], fromList: Bool) -> BrowseShelfLayout {
+        let key = HomeSections.key(title: title)
+        if key == HomeSections.recents || key == HomeSections.quickPicks || key == "feed:listen again" {
+            return .list
+        }
+        let allSongs = !items.isEmpty && items.allSatisfy { item in
+            if case .song = item { return true }
+            return false
+        }
+        return (fromList && allSongs) ? .list : .carousel
     }
 
     private static func parseBrowseItem(_ element: Any) -> BrowseItem? {
@@ -271,6 +406,32 @@ public enum InnerTubeParser {
     }
 
     // MARK: - Helpers
+
+    private static func extractSubjectBrowseId(from titleNode: Any?) -> String? {
+        guard let dict = titleNode as? [String: Any],
+              let runs = dict["runs"] as? [[String: Any]] else {
+            return nil
+        }
+        for run in runs {
+            if let nav = run["navigationEndpoint"] as? [String: Any],
+               let browse = nav["browseEndpoint"] as? [String: Any],
+               let browseId = browse["browseId"] as? String, !browseId.isEmpty {
+                return browseId
+            }
+        }
+        return nil
+    }
+
+    private static func extractMoreEndpoint(from basicHeader: [String: Any]?) -> (browseId: String, params: String?)? {
+        guard let more = basicHeader?["moreContentButton"] as? [String: Any],
+              let btn = more["buttonRenderer"] as? [String: Any],
+              let nav = btn["navigationEndpoint"] as? [String: Any],
+              let browse = nav["browseEndpoint"] as? [String: Any],
+              let browseId = browse["browseId"] as? String, !browseId.isEmpty else {
+            return nil
+        }
+        return (browseId, browse["params"] as? String)
+    }
 
     private static func extractHeaderTitle(_ root: [String: Any]) -> String? {
         guard let header = root["header"] as? [String: Any] else { return nil }

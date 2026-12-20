@@ -1,6 +1,6 @@
 // ReChordUI — Native iOS WKWebView YouTube Music sign-in sheet (Android YtMusicLoginScreen.kt parity).
-// Uses authentic iOS/iPadOS Mobile Safari User-Agent, clears stale cookies, probes ytcfg metadata,
-// lets multi-channel / Brand accounts confirm before saving into Keychain, and includes a manual cookie fallback.
+// Uses authentic iOS/iPadOS Mobile Safari User-Agent, clears stale cookies, probes verified LOGGED_IN ytcfg metadata,
+// filters cookies strictly to music.youtube.com, normalizes DATASYNC_ID, and includes a manual cookie fallback.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import ReChordCore
@@ -76,8 +76,9 @@ public struct YouTubeSignInSheet: View {
                             isSaving = true
                             statusMessage = "Saving session securely in iOS Keychain..."
                             Task {
-                                await online.saveYouTubeSession(credentials)
+                                await online.applyYouTubeSession(credentials)
                                 dismiss()
+                                Task { await online.refreshAllFeedsAfterAuthChange() }
                             }
                         } label: {
                             HStack(spacing: 8) {
@@ -182,8 +183,9 @@ public struct YouTubeSignInSheet: View {
                         showManualCookieSheet = false
                         isSaving = true
                         Task {
-                            await online.saveYouTubeSession(YouTubeSessionCredentials(cookie: trimmed))
+                            await online.applyYouTubeSession(YouTubeSessionCredentials(cookie: trimmed))
                             dismiss()
+                            Task { await online.refreshAllFeedsAfterAuthChange() }
                         }
                     }
                     .fontWeight(.semibold)
@@ -204,12 +206,17 @@ private struct YouTubeWebView: UIViewRepresentable {
         try {
             var cfg = window.ytcfg;
             if (!cfg || typeof cfg.get !== 'function') return null;
+            var get = function(key) {
+                var value = cfg.get(key);
+                return (value === undefined || value === null || value === '') ? null : String(value);
+            };
             return JSON.stringify({
-                pageId: cfg.get('DELEGATED_SESSION_ID') || null,
-                dataSyncId: cfg.get('DATASYNC_ID') || null,
-                authUser: String(cfg.get('SESSION_INDEX') !== undefined && cfg.get('SESSION_INDEX') !== null ? cfg.get('SESSION_INDEX') : '0'),
-                visitorData: cfg.get('VISITOR_DATA') || null,
-                clientVersion: cfg.get('INNERTUBE_CLIENT_VERSION') || null
+                loggedIn: !!cfg.get('LOGGED_IN'),
+                pageId: get('DELEGATED_SESSION_ID'),
+                dataSyncId: get('DATASYNC_ID'),
+                authUser: get('SESSION_INDEX') || '0',
+                visitorData: get('VISITOR_DATA'),
+                clientVersion: get('INNERTUBE_CLIENT_VERSION')
             });
         } catch (e) {
             return null;
@@ -260,6 +267,7 @@ private struct YouTubeWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
     private struct YtCfgPayload: Decodable {
+        let loggedIn: Bool
         let pageId: String?
         let dataSyncId: String?
         let authUser: String?
@@ -299,11 +307,8 @@ private struct YouTubeWebView: UIViewRepresentable {
             Task { @MainActor [weak self, weak webView] in
                 guard let self, let webView else { return }
                 let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
-                let ytCookies = cookies.filter {
-                    let d = $0.domain.lowercased()
-                    return d.contains("youtube.com") || d.contains("google.com")
-                }
-                let header = ytCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                // Scope strictly to music.youtube.com / .youtube.com cookies (prevents .google.com SAPISID collisions).
+                let header = InnerTubeClient.filterYouTubeMusicCookies(cookies)
                 guard InnerTubeClient.extractSAPISID(fromCookie: header) != nil else {
                     return
                 }
@@ -313,13 +318,23 @@ private struct YouTubeWebView: UIViewRepresentable {
                    let data = raw.data(using: .utf8) {
                     meta = try? JSONDecoder().decode(YtCfgPayload.self, from: data)
                 }
+                // Match Android YtMusicLoginScreen.kt: require LOGGED_IN == true so anonymous DATASYNC_ID is never adopted.
+                guard let meta, meta.loggedIn else {
+                    return
+                }
+
+                let normalizedPageId = meta.pageId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanPageId = (normalizedPageId?.isEmpty == false) ? normalizedPageId : nil
+                let normalizedSyncId = cleanPageId ?? InnerTubeClient.normalizeDataSyncId(meta.dataSyncId)
+
                 let credentials = YouTubeSessionCredentials(
                     cookie: header,
-                    dataSyncId: meta?.dataSyncId,
-                    pageId: meta?.pageId,
-                    authUser: meta?.authUser ?? "0",
-                    visitorData: meta?.visitorData,
-                    clientVersion: meta?.clientVersion
+                    dataSyncId: normalizedSyncId,
+                    pageId: cleanPageId,
+                    authUser: meta.authUser ?? "0",
+                    visitorData: meta.visitorData,
+                    clientVersion: meta.clientVersion,
+                    loggedIn: true
                 )
                 let fingerprint = "\(credentials.cookie)|\(credentials.pageId ?? "")|\(credentials.dataSyncId ?? "")|\(credentials.authUser)"
                 guard fingerprint != self.lastReportedKey else { return }
