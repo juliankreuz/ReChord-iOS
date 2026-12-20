@@ -1,0 +1,51 @@
+# ReChord iOS Audio, Video & C++17 DSP Rules
+
+Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `AudioFidelity`, and `MusicVideoPlayerView`. Read alongside [AGENTS.md](../AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Ownership & Thread Boundaries
+- **Main / Control Thread (`@MainActor` / control callers):** `ReChordPlayerEngine`, `PlaybackClock`, `NowPlayingBridge`, `AudioSessionSupervisor` event delivery, queue mutations (`QueueEngine`), and EQ parameter updates (`rechord_eq_update` hands off atomically to the audio thread).
+- **Background / Async Actors:** `StreamResolver`, `TrackAnalyzer` (offline analysis), `AudioTrackDecoder`, network stream probing, and artwork extraction. Never block the main thread on URL probing, decoding, or file I/O.
+- **Real-Time Audio / DSP Thread (Hard):** All `*_process`, `*_read`, and `*_write` functions inside `ReChordLoopMixC` (`rechord_dsp_rt.h`), `AudioRingBuffer`, `RealtimeEqualizer`, and `AVAudioEngine` render callbacks must be strictly:
+  - **Lock-free** (no mutexes, `os_unfair_lock`, `DispatchQueue.sync`, or actor awaits).
+  - **Allocation-free** (no `malloc`/`new`, Swift array/string growth, or Objective-C messaging).
+  - **Non-blocking** (no disk I/O, network I/O, logging I/O, or sleeps).
+
+## Playback & Audio Session Discipline
+- **Dual-Deck Engine (`ReChordPlayerEngine`):** Keep gapless transitions, crossfade, AutoMix (`AutoMixPlanner` / `LoopMixRendererBridge`), and Seamless Quality Upgrade coordinated cleanly without retiring active audio prematurely or letting a spare/retired deck overwrite live playback metadata or `AudioOutputStatus`.
+- **Direct Source Stream vs. Seamless Quality Upgrade:** Keep these paths distinct. Local file playback must stay isolated from online quality-upgrade races and must never flash online quality badges before the active track's decoded format is confirmed.
+- **Queue, Repeat & Autoplay:** Preserve queue order, manual reorder, Shuffle/Play intent, and paused state through `QueueEngine`. Keep Repeat (`Off` / `All` / `One`) independent from Autoplay—never hide or suppress Autoplay solely because Repeat All is enabled.
+- **Audio Route & Interruption Safety (`AudioSessionSupervisor`):**
+  - Track route snapshots (`AudioRouteSnapshot`) and interruption/route-change events (`AudioSessionEvent`) deterministically.
+  - Honor play/pause intent across route changes; handle Bluetooth disconnect by pausing cleanly instead of blasting speaker audio.
+  - Keep `UIBackgroundModes: [audio]` intact in `App/Info.plist`.
+- **Now Playing & Remote Commands (`NowPlayingBridge`):** Keep lock-screen title, artist, album, duration, elapsed time, playback rate, artwork, and `RemoteCommandHandlers` synchronized with the active deck only.
+- **CoreAudio USB Rate Matching:** Prefix USB-specific controls and labels clearly (`"USB only"`, `"CoreAudio USB"`). Never show raw internal error codes in user-facing DAC/output messages.
+
+## Switch to Music Video (Hard Reliability Rule)
+- `ReChordPlayerEngine` MUST expose `@Observable`-backed `activeVideoPlayer` and `hasActiveVideoTrack` state so toggling Music Video immediately triggers SwiftUI updates and mounts `MusicVideoPlayerView` with live frames.
+- **HLS Reuse:** When streaming an HLS manifest (`application/vnd.apple.mpegurl`) that includes video renditions, `RemoteStreamPlayer` MUST reuse `audioPlayer` directly inside `AVPlayerLayer` (frame-locked audio and video, zero extra bandwidth or `403` failures).
+- **MP4 Fallback Probing:** When streaming adaptive audio-only MP4, `StreamResolver` MUST probe any candidate `video/mp4` URL (or fall back to the probed `hlsManifestUrl`) before exposing `videoURL`.
+
+## C++17 Targets & Math Flags (`Packages/ReChordKit/Package.swift`)
+- **`ReChordAnalyzerC` (`rechord_analyzer.h`):**
+  - Offline analysis (resampling, tempo/beat tracking, mel/vocal spectrogram, loudness, phrase boundaries).
+  - **MUST retain `-fno-fast-math`** for exact IEEE floating-point behavior. Never add `-ffast-math`.
+  - Free heap buffers returned by C functions via their matching bridge free function (e.g., `rechord_free_float_buffer` for `rechord_resample_mono`).
+  - Header changes must stay pure C (`extern "C"`) and preserve repo-root `native/` compatibility.
+- **`ReChordLoopMixC` (`rechord_dsp_rt.h`):**
+  - Real-time lock-free SPSC stereo `Float32` ring buffer (`ReChordRingBuffer`), 15-slot biquad EQ + `PeakLimiter` (`ReChordEqEngine`), LoopMix renderer, and DSD decimator (`Accelerate`).
+  - Always validate frame counts, buffer pointers, and non-zero sample rates before processing.
+  - Pair every `*_create` allocation with `*_destroy` in Swift `deinit`.
+
+## DSD & Audio Fidelity Scoring (`DsdEngine`, `AudioFidelity`)
+- Preserve exact `DsdFormat`, `DsdPcmDecimator`, `DsdFilter`, and `DoPFramer` container handling (`DSF` / `DFF`).
+- Follow ReChord's diagnostic fidelity policy (`../../docs/features/audio-fidelity-ui-optimization.md`):
+  - The 0–100 `AudioFidelity` score assesses known alteration of **decoded PCM** (diagnostic only, never changes audio routing).
+  - Separate verification verdict from score: resampling, DSD-to-PCM conversion, active DSP, Bluetooth re-encoding, and precision narrowing lower the score; missing metadata blocks `VERIFIED` without inventing arbitrary deductions.
+  - Always reflect the active output's confirmed format—never stale telemetry from a previous track or deck.
+
+## Audio Tests to Run
+When modifying `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, or `ReChordLoopMixC`, run:
+- `ReChordAudioTests`
+- `ReChordDSPTests` (includes `Phase4Tests`)
+- `ReChordCoreTests` (for `Equalizer`, `AudioFidelity`, `QueueEngine`)

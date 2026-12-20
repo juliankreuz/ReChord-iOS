@@ -1,0 +1,56 @@
+# ReChord iOS Agent Instructions
+
+Canonical rules for all work under `ios/` (Xcode workspace root). Repo-wide rules still apply via [../AGENTS.md](../AGENTS.md) and [../docs/RECHORD-STANDARDS.md](../docs/RECHORD-STANDARDS.md).
+
+## Architecture Map (`ReChordKit`)
+- **Language & Tools:** Swift 6 (`swift-tools-version: 6.2`, `.swiftLanguageMode(.v6)`), C++17 (`ReChordAnalyzerC`, `ReChordLoopMixC`), SwiftUI + `AVAudioEngine` + CoreAudio.
+- **App Shell:** `App/ReChordApp.swift`, `App/Info.plist`, `App/Localizable.xcstrings` (`1,672` keys × `20` locales), `App/PrivacyInfo.xcprivacy`, `App/Assets.xcassets`.
+- **SwiftPM Targets (`Packages/ReChordKit/Package.swift`):**
+  - `ReChordCore`: Domain models, `AppSettings`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LyricsModels`, `QueueEngine`, `ListeningStatsAndBackup` (zero UI/AVFoundation deps).
+  - `ReChordAnalyzerC`: C++17 offline audio analyzer (`rechord_analyzer.h`, IEEE-exact `-fno-fast-math`).
+  - `ReChordLoopMixC`: C++17 lock-free real-time DSP, SPSC ring buffer, 15-slot SVF EQ, LoopMix, DSD decimator (`rechord_dsp_rt.h`, `Accelerate`).
+  - `ReChordDSP`: Swift 6 wrappers (`RealtimeDsp`, `AutoMixEngine`, `DsdEngine`, `TrackAnalyzer`).
+  - `ReChordAudio`: `ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState`, `RemoteStreamPlayer`.
+  - `ReChordLibrary`: `LocalLibraryScanner`, `CueSheetParser`, `PlaylistParser`, `AudioTagEditor`, `ArtworkCache`.
+  - `ReChordNetwork`: `InnerTubeClient`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`, `StreamResolver`, `OnlineMusicCoordinator`, `LyricsService`, `DownloadManager`, `RemoteLibraryClient`, `SocialServices`.
+  - `ReChordUI`: SwiftUI views, Liquid Glass chrome, 4 Now Playing skins, theme, and shared components.
+- **Tests (`Packages/ReChordKit/Tests/`):** Swift Testing (`import Testing`) across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`.
+
+## Preferred Build & Verification Commands
+Inside Xcode, prefer `xcode-tools` MCP tools (`XcodeRead`, `XcodeWrite`, `XcodeGrep`, `XcodeGlob`, `XcodeRefreshCodeIssuesInFile`, `BuildProject`, `DocumentationSearch`, `RunSomeTests`, `RunAllTests`) before shell commands.
+- **Fast file diagnostics:** `XcodeRefreshCodeIssuesInFile`
+- **Full app build:** `BuildProject` (scheme `ReChord`)
+- **Latest Apple API lookup:** `DocumentationSearch` (always check before using Liquid Glass, `FoundationModels`, or new SwiftUI APIs)
+- **CLI SwiftPM tests:** `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path Packages/ReChordKit`
+- **Sideload IPA (unsigned Release):** `./scripts/build-sidestore-ipa.sh`
+- **TestFlight upload:** `./scripts/publish-testflight.sh <TEAM_ID> [BUNDLE_ID] [BUILD_NUMBER]`
+
+## Working Rules
+- **Ask vs. Act:** Questions are not approval. Stay read-only until the user approves `/plan` or explicitly asks to proceed.
+- **Evidence First:** Inspect actual files, diagnostics, build logs, or Simulator output before naming a root cause. Check top imports and existing helpers before adding symbols.
+- **Limit Scope:** Change only what was requested; do not refactor unrelated Swift files, Xcode settings, or Android modules.
+- **Code Style:** 4-space indentation, PascalCase types, camelCase properties/methods, `@State private var` for local SwiftUI state, `let` for constants, avoid force unwrapping (`!`), prefer `async`/`await` over Combine, and use Swift Testing (`@Test` / `#expect`).
+- **Pre-Commit Review Order:** After edits + tests, run the cross-model read-only diff review (see [TESTING-AND-RELEASE.md](docs/TESTING-AND-RELEASE.md)), fix confirmed defects, then compile/test and run Simulator 3-way verification.
+- **No Attribution & Clean Naming:** Never add AI author/co-author trailers to commits or PRs. Never mention the upstream fork name (any case) in Git branch names, commit messages, or PR titles; keep attribution in `README.md`, `NOTICE`, and `docs/UPSTREAM-SYNC-POLICY.md`.
+- **Plain Chat:** Keep user-facing chat concise and in plain English.
+
+## Hard Guardrails
+- **Large Files (Read in Targeted Ranges, Never Full Unless Required):**
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SettingsView.swift` (`~2,145` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Player/NowPlayingView.swift` (`~1,401` lines)
+  - `Packages/ReChordKit/Sources/ReChordAudio/ReChordPlayerEngine.swift` (`~839` lines)
+  - `Packages/ReChordKit/Sources/ReChordCore/LyricsModels.swift` (`~815` lines)
+- **Strict Real-Time Audio Safety:** Zero heap allocations, zero blocking locks, zero disk/network calls inside C++17 `*_process` / `*_read` / `*_write` callbacks or `AVAudioEngine` render blocks.
+- **Strict C++ Math Flags:** Keep `-fno-fast-math` on `ReChordAnalyzerC` (exact IEEE). Do not add `-ffast-math` to analysis or DSD code.
+- **Secrets & User Data:** Never hardcode credentials, tokens, or private base URLs. Store secrets only in `KeychainStore`. Never break `ReChordBackupCodec` v1 compatibility or discard user bookmarks/downloads/settings.
+- **Localization:** Whenever adding or renaming user-facing strings, update `App/Localizable.xcstrings` for all `20` locales (`de`, `en`, `es`, `fr`, `he`, `hi`, `id`, `it`, `ja`, `ko`, `pl`, `pt`, `ru`, `th`, `tr`, `vi`, `zh-HK`, `zh-Hans`, `zh-Hant`, `zh-TW`).
+- **Deployment Target Caution:** `ReChord.xcodeproj/project.pbxproj` currently has `IPHONEOS_DEPLOYMENT_TARGET = 18.0` (project-level) and `27.0` (app target-level), while `Package.swift` targets `.iOS(.v18)` / `.macOS(.v15)`. Verify target availability before editing deployment settings or adopting post-iOS 18 APIs.
+
+## Documentation Map
+Read the matching doc before editing files in its area:
+- **Quickstart & Build:** [README.md](README.md)
+- **Architecture & Concurrency:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Audio, Video & C++17 DSP:** [docs/AUDIO-DSP-RULES.md](docs/AUDIO-DSP-RULES.md)
+- **UI, Themes & Design Parity (Canonical):** [docs/UI-SWIFTUI-RULES.md](docs/UI-SWIFTUI-RULES.md)
+- **Data, Network, Library & Local Files:** [docs/DATA-NETWORK-LIBRARY.md](docs/DATA-NETWORK-LIBRARY.md)
+- **Testing, Simulator QA & Release:** [docs/TESTING-AND-RELEASE.md](docs/TESTING-AND-RELEASE.md)

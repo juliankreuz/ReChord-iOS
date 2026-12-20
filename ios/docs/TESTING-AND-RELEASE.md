@@ -1,0 +1,72 @@
+# ReChord iOS Testing, Review & Release Guide
+
+Standard verification order, review policy, Simulator checks, and distribution workflow for `ios/`. Read alongside [AGENTS.md](../AGENTS.md) and repo-root [../.agents/workflows/neon-review.md](../../.agents/workflows/neon-review.md).
+
+## Test Stack (`Packages/ReChordKit/Tests/`)
+All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, and free of flaky network dependencies.
+
+| Test Target | Covers |
+| | |
+| `ReChordCoreTests` | `AppSettings`, `QueueEngine`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LyricsParser`, `ReChordBackupCodec` |
+| `ReChordDSPTests` | `DsdEngine`, `RealtimeDsp`, `AutoMixEngine`, `TrackAnalyzer`, `Phase4Tests` |
+| `ReChordLibraryTests` | `CueSheetParser`, `PlaylistParser`, `LocalLibraryScanner`, `AudioTagEditor` (`TagEditorTests`), `ArtworkCache` |
+| `ReChordAudioTests` | `ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState` |
+| `ReChordNetworkTests` | `InnerTubeParser`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`, `LyricsService` (`LyricsEngineTests`), `WebDAVClient` (`WebDAVTests`), `SocialServices` (`Phase5Tests`) |
+
+*(There is currently no `XCUIAutomation` UI test target; UI behavior is verified via Simulator inspection.)*
+
+## Post-Coding Order (Avoid Duplicate Builds)
+1. **Cross-Model Pre-Commit Review:** After code edits and new/updated unit tests, run a read-only diff review using the **other** model (`--effort medium` in plan mode; see [../.agents/workflows/neon-review.md](../../.agents/workflows/neon-review.md)). Brief the reviewer on full user intent, invariants, affected screens/modules, and edge cases. Fix confirmed findings and re-review the updated diff until clean. If the CLI reviewer is unavailable, perform a structured self-audit against `ios/docs/` and state that no second model reviewed.
+2. **Optional 2nd-Pass Review (Approval-Gated):** For C++/DSP, concurrency, state machines, or multi-file refactors, recommend a 2nd-pass review and wait for user approval before running it.
+3. **Fast Diagnostics & Build:**
+   - Inside Xcode: run `XcodeRefreshCodeIssuesInFile` for edited Swift files, then `BuildProject` (`ReChord` scheme).
+   - Check latest Apple docs via `DocumentationSearch` if any Liquid Glass / SwiftUI API issue appears.
+4. **Unit Tests:**
+   - Inside Xcode: `RunSomeTests` (targeted) or `RunAllTests`.
+   - CLI: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path Packages/ReChordKit` (add `--filter <TargetName>` for fast iteration).
+5. **Localization Check:** When `App/Localizable.xcstrings` changes, verify valid JSON and parity across all `20` locales (`de`, `en`, `es`, `fr`, `he`, `hi`, `id`, `it`, `ja`, `ko`, `pl`, `pt`, `ru`, `th`, `tr`, `vi`, `zh-HK`, `zh-Hans`, `zh-Hant`, `zh-TW`).
+
+## 3-Way iOS Simulator Verification (Hard Gate for UI / Playback Changes)
+Complete all 3 checks before reporting user-facing work done:
+1. **Visual (Settled Screenshots):** Build and launch on an iOS Simulator. Wait until transitions, sheet presentations, artwork fades, spinners, and menus have **fully settled** (never capture mid-animation). Capture real PNGs and inspect critically for:
+   - Monochrome palette accuracy (zero invented purple/violet/indigo or unstyled stock blue tints) across Light, Dark, and AMOLED.
+   - Exact tab order (`Home · Library · Local · Search`, or `Local · Library · Search` in `Local Only`), no Settings bottom tab.
+   - Alignment, padding, overlap, Dynamic Type, safe-area / Dynamic Island / landscape clearance.
+   - Real local **and** remote album artwork loading across Home, Library, Local, Search, MiniPlayer, Queue, and all 4 Now Playing skins (**Default**, **Vinyl**, **Poster**, **Tape Deck**).
+   - Live **Music Video** frames when switching modes on video-capable streams.
+   - Settings hub + submenus + Equalizer + Audio Pipeline + `SongActionsMenu` ordering.
+2. **Logical:** Verify pure logic invariants via SwiftPM tests, plus live toggles (`Online & Local` ↔ `Local Only`, `reduceDynamicBlur`, `reduceAnimation`, Light/Dark/AMOLED, Repeat vs Autoplay, skin switching, offline/reconnect handling, background audio controls).
+3. **Logs:** Inspect Xcode console output (`GetConsoleOutput`) / Simulator logs for zero crashes, zero Swift concurrency/data-race warnings, zero `-6680` pixel buffer failures, zero uncaught decoding errors, and zero leaked secrets or URLs.
+
+State explicitly in the walkthrough what was **not** tested on physical hardware (e.g., external USB DACs, hardware CoreAudio rate switching, AirPlay speakers, cellular handoff, lock-screen backgrounding over extended sessions).
+
+## Distribution & Release Checklist
+
+### SideStore / AltStore Unsigned IPA
+Run:
+```bash
+./scripts/build-sidestore-ipa.sh
+```
+Verify before distributing `ios/build/ReChord-iOS.ipa`:
+- Built with `Release`, `arm64`, `CODE_SIGNING_ALLOWED=NO`, `ENABLE_DEBUG_DYLIB=NO`.
+- `plutil -lint` passes on `Info.plist` and `CFBundleIcons` exists.
+- No `debug.dylib` linked in `ReChord`.
+- No unintended `PlugIns/` extensions (preserves single-App-ID free sideloading).
+- `_CodeSignature` and `embedded.mobileprovision` are stripped cleanly.
+
+### TestFlight / App Store Connect
+Run:
+```bash
+./scripts/publish-testflight.sh <APPLE_TEAM_ID> [BUNDLE_ID] [BUILD_NUMBER]
+```
+Verify before uploading:
+- `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` are bumped appropriately.
+- Intended `IPHONEOS_DEPLOYMENT_TARGET` is confirmed (note current `18.0` project vs `27.0` target mismatch).
+- `App/PrivacyInfo.xcprivacy`, `App/Info.plist`, and `ITSAppUsesNonExemptEncryption` match the shipped features.
+- Release notes follow the plain-English, customer-first standard in repo-root [../docs/RECHORD-STANDARDS.md](../../docs/RECHORD-STANDARDS.md).
+
+## Git & Commit Hygiene
+- Check `git branch --show-current` and `git status --short`; do not switch branches or commit unrelated files without approval.
+- Never add AI author/co-author trailers to commits or PRs.
+- Never mention the upstream fork name (any case) in branch names, commit messages, or PR titles.
+- Use `[skip ci]` for docs-only commits when pushing.
