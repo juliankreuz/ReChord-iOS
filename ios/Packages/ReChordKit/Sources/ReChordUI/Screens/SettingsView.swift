@@ -65,9 +65,23 @@ public struct SettingsView: View {
         player.settings.appMode == .localOnly
     }
 
+    private var isSearching: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var inListenTogetherParty: Bool {
+        listenTogether.state == .connected && !listenTogether.party.roomCode.isEmpty
+    }
+
     private func matches(_ keywords: String...) -> Bool {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return true }
+        return keywords.contains { $0.localizedCaseInsensitiveContains(q) }
+    }
+
+    private func matchesSearchOnly(_ keywords: String...) -> Bool {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return false }
         return keywords.contains { $0.localizedCaseInsensitiveContains(q) }
     }
 
@@ -75,71 +89,26 @@ public struct SettingsView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    // Search bar matching Android SettingsSheet.kt
+                    // Search bar matching Android SettingsSheet.kt (20pt horizontal inset)
                     ReChordSettingsSearchField(query: $searchQuery, colors: colors)
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 20)
                         .padding(.top, 4)
-                        .padding(.bottom, 6)
+                        .padding(.bottom, 4)
 
-                    // Top Group 1: App Mode Segmented Card (Online & Local / Local Only)
-                    if matches("App Mode", "Online", "Local Only", "Offline", "Mode") {
+                    // Top Group 1: App Mode Card (Android SettingsSheet.kt exact structure:
+                    // icon + title + subtitle row + indented pill segmented control inside one card)
+                    if matches("App mode", "App Mode", "Online", "Local only", "Local Only", "Offline", "Mode", "Streaming") {
                         appModeCard
                     }
 
-                    // Top Group 2: Account & Integrations + Listen Together (Online & Local mode)
-                    if !isLocalOnly && matches("Account", "YouTube", "ListenBrainz", "Scrobbling", "Primary Artist", "Integrations", "Listen Together", "Party") {
-                        ReChordSettingsGroup(topSpacing: 16, colors: colors) {
-                            let showAccount = matches("Account", "YouTube", "ListenBrainz", "Scrobbling", "Primary Artist", "Integrations")
-                            let showParty = matches("Listen Together", "Party", "Sync", "Friends")
+                    // Top Group 2: Account & Integrations + Listen Together
+                    // Account stays visible in Local Only mode (Android SettingsSheet.kt parity)
+                    accountAndPartyGroup
 
-                            if showAccount {
-                                NavigationLink {
-                                    AccountAndIntegrationsSettingsView(
-                                        online: online,
-                                        settings: player.settings,
-                                        showSignIn: $showSignIn
-                                    )
-                                } label: {
-                                    ReChordSettingsRow(
-                                        icon: "person.crop.circle",
-                                        title: "Account & Integrations",
-                                        subtitle: online.isSignedInToYouTube
-                                            ? "Signed in · ListenBrainz"
-                                            : "Not signed in · ListenBrainz",
-                                        showChevron: true,
-                                        colors: colors
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            if showAccount && showParty {
-                                ReChordRowDivider(colors: colors)
-                            }
-
-                            if showParty {
-                                NavigationLink {
-                                    ListenTogetherView(store: listenTogether, player: player)
-                                } label: {
-                                    ReChordSettingsRow(
-                                        icon: "person.2",
-                                        title: "Listen Together",
-                                        subtitle: listenTogether.state == .connected && !listenTogether.party.roomCode.isEmpty
-                                            ? "In party · \(listenTogether.party.roomCode)"
-                                            : "Listen in sync with friends",
-                                        showChevron: true,
-                                        colors: colors
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    // Top Group 3: Audio Quality & Sources (exact Android SettingsSheet order)
+                    // Top Group 3: Audio quality / Source (exact Android SettingsSheet order & sub-rows)
                     audioQualityAndSourcesGroup
 
-                    // Group 4: All 12 Categories in EXACT Android SettingsCategory order
+                    // Group 4: All 12 Categories in exact Android SettingsCategory order (clean 1-line rows)
                     let rows = buildCategoryEntries()
                     if !rows.isEmpty {
                         ReChordSettingsGroup(colors: colors) {
@@ -152,21 +121,27 @@ public struct SettingsView: View {
                         }
                     }
 
-                    // Colophon footer (matching Android SettingsColophon — preserving 1.30.1 & GitHub link)
-                    if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        VStack(spacing: 4) {
-                            Text("ReChord Unofficial 1.30.1")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(colors.onSurfaceVariant)
-                            if let githubURL = URL(string: "https://github.com/juliankreuz/ReChord-iOS") {
-                                Link("github.com/juliankreuz/ReChord-iOS", destination: githubURL)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(colors.onSurfaceVariant.opacity(0.8))
+                    // Group 5: Support the developer (Android SupportDeveloperGroup parity)
+                    if matches("Support the developer", "Support", "Developer", "Coffee", "Buy me a coffee", "Donate", "Tip") {
+                        ReChordSettingsGroup(colors: colors) {
+                            if let supportURL = URL(string: "https://buymeacoffee.com/dabestakoh") {
+                                Link(destination: supportURL) {
+                                    ReChordSettingsRow(
+                                        icon: "heart",
+                                        title: "Support the developer",
+                                        subtitle: "Buy me a coffee",
+                                        showChevron: true,
+                                        colors: colors
+                                    )
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 26)
-                        .padding(.bottom, 32)
+                    }
+
+                    // Colophon footer (Android SettingsColophon single-line link style; preserving 1.30.1 & GitHub)
+                    if !isSearching {
+                        settingsColophon
                     }
                 }
                 .padding(.bottom, 24)
@@ -222,60 +197,128 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - Top Hub: App Mode Card
+    // MARK: - Top Hub: App Mode Card (Android SettingsSheet.kt parity)
 
     private var appModeCard: some View {
-        ReChordSettingsGroup(
-            header: "App Mode",
-            footer: isLocalOnly
-                ? "Local Only hides online shelves, downloads, and streaming settings."
-                : "Stream online catalogs alongside your local lossless & NAS libraries.",
-            topSpacing: 12,
-            colors: colors
-        ) {
-            HStack(spacing: 6) {
-                ForEach(AppMode.allCases) { mode in
-                    let selected = player.settings.appMode == mode
-                    Button {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            player.settings.appMode = mode
+        ReChordSettingsGroup(topSpacing: 16, colors: colors) {
+            VStack(spacing: 0) {
+                ReChordSettingsRow(
+                    icon: "slider.horizontal.3",
+                    title: "App mode",
+                    subtitle: "Choose between online streaming with local music, or local files only",
+                    colors: colors
+                )
+                HStack(spacing: 4) {
+                    ForEach(AppMode.allCases) { mode in
+                        let selected = player.settings.appMode == mode
+                        let labelText = mode == .localOnly ? "Local only" : "Online & Local"
+                        Button {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                player.settings.appMode = mode
+                            }
+                        } label: {
+                            Text(labelText)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(selected ? colors.onPrimary : colors.onSurfaceVariant)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(
+                                    Capsule()
+                                        .fill(selected ? colors.primary : Color.clear)
+                                )
+                                .contentShape(Capsule())
                         }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(
+                    Capsule()
+                        .fill(colors.isAmoled ? Color(white: 0.12) : colors.background.opacity(0.75))
+                )
+                .padding(.leading, 52)
+                .padding(.trailing, 16)
+                .padding(.bottom, 14)
+            }
+        }
+    }
+
+    // MARK: - Top Hub: Account & Integrations + Listen Together
+
+    @ViewBuilder
+    private var accountAndPartyGroup: some View {
+        let showAccount = matches("Account & Integrations", "Account", "YouTube", "ListenBrainz", "Scrobbling", "Discord", "Integrations")
+        let showParty = !isLocalOnly && matches("Listen Together", "Jam", "Party", "Sync", "Friends")
+
+        if showAccount || showParty {
+            ReChordSettingsGroup(colors: colors) {
+                if showAccount {
+                    NavigationLink {
+                        AccountAndIntegrationsSettingsView(
+                            online: online,
+                            settings: player.settings,
+                            showSignIn: $showSignIn
+                        )
                     } label: {
-                        Text(mode.displayName)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(selected ? colors.onPrimary : colors.onBackground)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(selected ? colors.primary : Color.clear)
-                            )
-                            .contentShape(Rectangle())
+                        ReChordSettingsRow(
+                            icon: "person.crop.circle",
+                            title: "Account & Integrations",
+                            subtitle: isLocalOnly
+                                ? "ListenBrainz"
+                                : (online.isSignedInToYouTube ? "Signed in" : "Not signed in"),
+                            showChevron: true,
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if showAccount && showParty {
+                    ReChordRowDivider(colors: colors)
+                }
+
+                if showParty {
+                    NavigationLink {
+                        ListenTogetherView(store: listenTogether, player: player)
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "person.2",
+                            title: "Listen Together",
+                            subtitle: inListenTogetherParty
+                                ? "In party · \(listenTogether.party.roomCode)"
+                                : "Share a code and play the same music, in time",
+                            badge: inListenTogetherParty && listenTogether.party.members.count > 1
+                                ? "\(listenTogether.party.members.count)"
+                                : nil,
+                            showChevron: true,
+                            colors: colors
+                        )
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(6)
         }
     }
 
-    // MARK: - Top Hub: Audio Quality & Sources
+    // MARK: - Top Hub: Audio Quality / Source (Android SettingsSheet.kt exact order)
 
     @ViewBuilder
     private var audioQualityAndSourcesGroup: some View {
-        let showSources = matches("Sources", "Add-ons", "Addons", "Bulk", "Import", "WebDAV", "SMB", "Lossless")
-        let showJioSaavn = !isLocalOnly && matches("JioSaavn", "Saavn", "Sources", "Catalog")
-        let showDirect = !isLocalOnly && matches("Direct Source", "Direct", "Stream", "Add-ons")
-        let showUpgrade = !isLocalOnly && matches("Seamless", "Quality Upgrade", "Upgrade", "Lossless")
-        let showWifi = !isLocalOnly && matches("Wi-Fi", "WiFi", "Audio Quality", "Streaming", "Bitrate")
-        let showMobile = !isLocalOnly && matches("Mobile", "Cellular", "Audio Quality", "Streaming", "Bitrate")
-        let showAtmos = !isLocalOnly && matches("Dolby", "Atmos", "Spatial")
-        let showPipelineRow = matches("Audio Pipeline", "Pipeline", "Fidelity", "Bit-Perfect", "DAC", "Score")
+        let groupHeader = isLocalOnly ? "Source" : "Audio quality"
+        let showSources = matches(groupHeader, "Sources", "Source", "Add-ons", "Addons", "Bulk", "Import", "WebDAV", "SMB", "Lossless")
+        let showDirect = !isLocalOnly && matches(groupHeader, "Direct Source Stream", "Addon", "Direct", "Prefetch", "Read-ahead")
+        let showUpgrade = !isLocalOnly && matches(groupHeader, "Seamless Quality Upgrade", "Quality", "Upgrade", "Crossfade", "Gapless")
+        let showWifi = !isLocalOnly && matches(groupHeader, "On Wi-Fi", "Wi-Fi", "Streaming quality")
+        let showMobile = !isLocalOnly && matches(groupHeader, "On mobile data", "Cellular", "Mobile", "Streaming quality")
+        let showAtmos = !isLocalOnly && matches(groupHeader, "Dolby Atmos", "Dolby", "Atmos", "Surround", "Spatial")
+        let showJioSaavn = !isLocalOnly && matchesSearchOnly("JioSaavn", "Saavn")
+        let showPipelineRow = matchesSearchOnly("Audio Pipeline", "Pipeline", "Fidelity", "Bit-Perfect", "DAC", "Score")
 
         let entries: [CategoryRowEntry] = {
             var list: [CategoryRowEntry] = []
             if showSources {
-                list.append(CategoryRowEntry(id: "sources", view: AnyView(
+                list.append(CategoryRowEntry(id: "sources", divided: true, view: AnyView(
                     NavigationLink {
                         SourcesSettingsView(
                             online: online,
@@ -287,8 +330,8 @@ public struct SettingsView: View {
                             icon: "puzzlepiece.extension",
                             title: "Sources",
                             subtitle: isLocalOnly
-                                ? "WebDAV & SMB (\(remoteLibraries.servers.count))"
-                                : "Add-ons (\(online.addons.count)) · Bulk import · WebDAV & SMB (\(remoteLibraries.servers.count))",
+                                ? "WebDAV · SMB"
+                                : "Where audio comes from and the order used",
                             showChevron: true,
                             colors: colors
                         )
@@ -296,40 +339,27 @@ public struct SettingsView: View {
                     .buttonStyle(.plain)
                 )))
             }
-            if showJioSaavn {
-                list.append(CategoryRowEntry(id: "jiosaavn", view: AnyView(
-                    ReChordSettingsToggleRow(
-                        icon: "music.quarternote.3",
-                        title: "JioSaavn",
-                        subtitle: "Show JioSaavn catalog in Search",
-                        isOn: Binding(
-                            get: { player.settings.jioSaavnEnabled },
-                            set: { player.settings.jioSaavnEnabled = $0 }
-                        ),
-                        colors: colors
-                    )
-                )))
-            }
             if showDirect {
-                list.append(CategoryRowEntry(id: "direct", view: AnyView(
-                    ReChordSettingsToggleRow(
-                        icon: "bolt.horizontal",
+                list.append(CategoryRowEntry(id: "direct", divided: false, view: AnyView(
+                    ReChordSettingsSubRow(
+                        icon: "cloud",
                         title: "Direct Source Stream",
-                        subtitle: "Prefer direct lossless add-on streams when matched",
+                        subtitle: inListenTogetherParty ? "Paused while in a Listen Together party" : nil,
                         isOn: Binding(
-                            get: { player.settings.directSourceStream },
+                            get: { player.settings.directSourceStream && !inListenTogetherParty },
                             set: { player.settings.directSourceStream = $0 }
                         ),
+                        disabled: inListenTogetherParty,
                         colors: colors
                     )
                 )))
             }
             if showUpgrade {
-                list.append(CategoryRowEntry(id: "upgrade", view: AnyView(
-                    ReChordSettingsToggleRow(
+                list.append(CategoryRowEntry(id: "upgrade", divided: false, view: AnyView(
+                    ReChordSettingsSubRow(
                         icon: "arrow.up.circle",
                         title: "Seamless Quality Upgrade",
-                        subtitle: "Upgrade online tracks when a higher-fidelity source resolves",
+                        subtitle: "Keep music playing while a better addon stream is prepared. Exclusive DAC output stays Bit-Perfect.",
                         isOn: Binding(
                             get: { player.settings.seamlessQualityUpgrade },
                             set: { player.settings.seamlessQualityUpgrade = $0 }
@@ -339,7 +369,7 @@ public struct SettingsView: View {
                 )))
             }
             if showWifi {
-                list.append(CategoryRowEntry(id: "wifi", view: AnyView(
+                list.append(CategoryRowEntry(id: "wifi", divided: true, view: AnyView(
                     NavigationLink {
                         AudioQualityPickerView(
                             title: "On Wi-Fi",
@@ -362,10 +392,10 @@ public struct SettingsView: View {
                 )))
             }
             if showMobile {
-                list.append(CategoryRowEntry(id: "mobile", view: AnyView(
+                list.append(CategoryRowEntry(id: "mobile", divided: true, view: AnyView(
                     NavigationLink {
                         AudioQualityPickerView(
-                            title: "On Mobile Data",
+                            title: "On mobile data",
                             selection: Binding(
                                 get: { player.settings.mobileAudioQuality },
                                 set: { player.settings.mobileAudioQuality = $0 }
@@ -373,8 +403,8 @@ public struct SettingsView: View {
                         )
                     } label: {
                         ReChordSettingsRow(
-                            icon: "antenna.radiowaves.left.and.right",
-                            title: "On Mobile Data",
+                            icon: "cellularbars",
+                            title: "On mobile data",
                             value: player.settings.mobileAudioQuality.shortLabel,
                             badge: activeNetworkKind == .cellular ? "In Use" : nil,
                             showChevron: true,
@@ -385,11 +415,11 @@ public struct SettingsView: View {
                 )))
             }
             if showAtmos {
-                list.append(CategoryRowEntry(id: "atmos", view: AnyView(
+                list.append(CategoryRowEntry(id: "atmos", divided: false, view: AnyView(
                     ReChordSettingsToggleRow(
                         icon: "dot.radiowaves.left.and.right",
-                        title: "Dolby Atmos / Spatial Audio",
-                        subtitle: "Allow spatial renditions when supported by source and headphones",
+                        title: "Dolby Atmos",
+                        subtitle: "Play the more immersive, surround version of a song when there is one.",
                         isOn: Binding(
                             get: { player.settings.dolbyAtmosSpatial },
                             set: { player.settings.dolbyAtmosSpatial = $0 }
@@ -398,8 +428,22 @@ public struct SettingsView: View {
                     )
                 )))
             }
+            if showJioSaavn {
+                list.append(CategoryRowEntry(id: "jiosaavn", divided: true, view: AnyView(
+                    ReChordSettingsToggleRow(
+                        icon: "waveform",
+                        title: "JioSaavn",
+                        subtitle: "May match the wrong version of a song. Enable at your own risk.",
+                        isOn: Binding(
+                            get: { player.settings.jioSaavnEnabled },
+                            set: { player.settings.jioSaavnEnabled = $0 }
+                        ),
+                        colors: colors
+                    )
+                )))
+            }
             if showPipelineRow {
-                list.append(CategoryRowEntry(id: "pipeline", view: AnyView(
+                list.append(CategoryRowEntry(id: "pipeline", divided: true, view: AnyView(
                     Button {
                         showPipeline = true
                     } label: {
@@ -419,10 +463,12 @@ public struct SettingsView: View {
         }()
 
         if !entries.isEmpty {
-            ReChordSettingsGroup(header: "Audio Quality & Sources", colors: colors) {
+            ReChordSettingsGroup(header: groupHeader, colors: colors) {
                 ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
-                    if idx > 0 {
+                    if idx > 0 && entry.divided {
                         ReChordRowDivider(colors: colors)
+                    } else if idx == 0 && !entry.divided {
+                        Spacer().frame(height: 6)
                     }
                     entry.view
                 }
@@ -432,10 +478,17 @@ public struct SettingsView: View {
 
     private struct CategoryRowEntry: Identifiable {
         let id: String
+        let divided: Bool
         let view: AnyView
+
+        init(id: String, divided: Bool = true, view: AnyView) {
+            self.id = id
+            self.divided = divided
+            self.view = view
+        }
     }
 
-    /// Exact 12 Android `SettingsCategory` rows in exact order:
+    /// Exact 12 Android `SettingsCategory` rows in exact order (clean glyph + title + chevron):
     /// 1. Downloads · 2. Playback · 3. Content Preferences · 4. Appearance · 5. Performance ·
     /// 6. Local Music · 7. Storage · 8. Your Data · 9. Miscellaneous · 10. Diagnostics ·
     /// 11. Language · 12. Credits
@@ -451,7 +504,6 @@ public struct SettingsView: View {
                     ReChordSettingsRow(
                         icon: "arrow.down.circle",
                         title: "Downloads",
-                        value: "\(online.downloads.records.count)",
                         showChevron: true,
                         colors: colors
                     )
@@ -473,7 +525,6 @@ public struct SettingsView: View {
                     ReChordSettingsRow(
                         icon: "play.circle",
                         title: "Playback",
-                        value: player.settings.purePathBitPerfect ? "Pure Path" : nil,
                         showChevron: true,
                         colors: colors
                     )
@@ -489,7 +540,7 @@ public struct SettingsView: View {
                     ContentPreferencesSettingsSubmenu(settings: player.settings)
                 } label: {
                     ReChordSettingsRow(
-                        icon: "line.3.horizontal.decrease.circle",
+                        icon: "film",
                         title: "Content Preferences",
                         showChevron: true,
                         colors: colors
@@ -508,7 +559,6 @@ public struct SettingsView: View {
                     ReChordSettingsRow(
                         icon: "circle.lefthalf.filled",
                         title: "Appearance",
-                        value: player.settings.nowPlayingSkin.displayName,
                         showChevron: true,
                         colors: colors
                     )
@@ -543,7 +593,6 @@ public struct SettingsView: View {
                     ReChordSettingsRow(
                         icon: "music.note.house",
                         title: "Local Music",
-                        value: library.map { "\($0.snapshot.songs.count)" },
                         showChevron: true,
                         colors: colors
                     )
@@ -627,9 +676,8 @@ public struct SettingsView: View {
                     LanguageSettingsSubmenu(settings: player.settings)
                 } label: {
                     ReChordSettingsRow(
-                        icon: "character.bubble",
+                        icon: "globe",
                         title: "Language",
-                        value: player.settings.appLanguageCode == "system" ? "System" : player.settings.appLanguageCode.uppercased(),
                         showChevron: true,
                         colors: colors
                     )
@@ -645,9 +693,8 @@ public struct SettingsView: View {
                     AboutAndCreditsSettingsSubmenu()
                 } label: {
                     ReChordSettingsRow(
-                        icon: "info.circle",
+                        icon: "person.2",
                         title: "Credits",
-                        value: "1.30.1",
                         showChevron: true,
                         colors: colors
                     )
@@ -657,6 +704,44 @@ public struct SettingsView: View {
         }
 
         return list
+    }
+
+    private var settingsColophon: some View {
+        HStack(spacing: 6) {
+            Text("ReChord Unofficial 1.30.1")
+                .foregroundStyle(colors.onSurfaceVariant)
+            Text("·")
+                .foregroundStyle(colors.onSurfaceVariant)
+            if let githubURL = URL(string: "https://github.com/juliankreuz/ReChord-iOS") {
+                Link("GitHub", destination: githubURL)
+                    .underline()
+                    .foregroundStyle(colors.primary)
+            }
+            Text("·")
+                .foregroundStyle(colors.onSurfaceVariant)
+            if let licenseURL = URL(string: "https://github.com/juliankreuz/ReChord-iOS/blob/main/LICENSE") {
+                Link("GPL-3.0", destination: licenseURL)
+                    .underline()
+                    .foregroundStyle(colors.primary)
+            }
+            Text("·")
+                .foregroundStyle(colors.onSurfaceVariant)
+            NavigationLink {
+                AboutAndCreditsSettingsSubmenu()
+            } label: {
+                Text("Credits")
+                    .underline()
+                    .foregroundStyle(colors.primary)
+            }
+            .buttonStyle(.plain)
+        }
+        .font(.system(size: 12))
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.top, 24)
+        .padding(.bottom, 16)
     }
 }
 
@@ -672,7 +757,7 @@ public struct ReChordSettingsGroup<Content: View>: View {
     public init(
         header: String? = nil,
         footer: String? = nil,
-        topSpacing: CGFloat = 22,
+        topSpacing: CGFloat = 26,
         colors: ReChordColors,
         @ViewBuilder content: @escaping () -> Content
     ) {
@@ -822,8 +907,80 @@ public struct ReChordSettingsRow: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .frame(minHeight: 48)
+        .frame(minHeight: 52)
         .contentShape(Rectangle())
+    }
+}
+
+/// Nested toggle row hanging directly beneath a parent setting with no divider and tighter top spacing
+/// (matches Android `SettingsPrimitives.kt` `SettingsSubRow`).
+public struct ReChordSettingsSubRow: View {
+    public let icon: String?
+    public let title: String
+    public let subtitle: String?
+    @Binding public var isOn: Bool
+    public let disabled: Bool
+    public let colors: ReChordColors
+
+    public init(
+        icon: String? = nil,
+        title: String,
+        subtitle: String? = nil,
+        isOn: Binding<Bool>,
+        disabled: Bool = false,
+        colors: ReChordColors
+    ) {
+        self.icon = icon
+        self.title = title
+        self.subtitle = subtitle
+        self._isOn = isOn
+        self.disabled = disabled
+        self.colors = colors
+    }
+
+    public var body: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 14) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(colors.onBackground)
+                        .frame(width: 22, height: 22, alignment: .center)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundStyle(colors.onBackground)
+                        .lineLimit(2)
+
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(5)
+                    }
+                }
+
+                Spacer(minLength: 10)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard !disabled else { return }
+                isOn.toggle()
+            }
+
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .tint(colors.isDark ? Color(white: 0.45) : .black)
+                .disabled(disabled)
+        }
+        .padding(.leading, icon != nil ? 16 : 52)
+        .padding(.trailing, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .frame(minHeight: 48)
+        .opacity(disabled ? 0.45 : 1.0)
     }
 }
 

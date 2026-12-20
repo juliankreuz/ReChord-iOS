@@ -76,10 +76,18 @@ public final class OnlineMusicStore {
         isSignedInToYouTube = await innerTube.isSignedIn
     }
 
-    public func saveYouTubeCookie(_ cookie: String?) async {
-        await innerTube.setSessionCookie(cookie)
+    public func saveYouTubeSession(_ credentials: YouTubeSessionCredentials?) async {
+        await innerTube.setSession(credentials)
         await refreshAuthState()
         await refreshHome()
+    }
+
+    public func saveYouTubeCookie(_ cookie: String?) async {
+        if let trimmed = cookie?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            await saveYouTubeSession(YouTubeSessionCredentials(cookie: trimmed))
+        } else {
+            await saveYouTubeSession(nil)
+        }
     }
 
     public func refreshHome() async {

@@ -135,6 +135,23 @@ public struct SourcesSettingsView: View {
                         }
                         .buttonStyle(.plain)
                     }
+
+                    // Built-in JioSaavn catalog toggle (matching Android SourcesScreen.kt)
+                    ReChordSettingsGroup(
+                        header: "Built-In Catalogs",
+                        colors: colors
+                    ) {
+                        ReChordSettingsToggleRow(
+                            icon: "waveform",
+                            title: "JioSaavn",
+                            subtitle: "May match the wrong version of a song. Enable at your own risk.",
+                            isOn: Binding(
+                                get: { player.settings.jioSaavnEnabled },
+                                set: { player.settings.jioSaavnEnabled = $0 }
+                            ),
+                            colors: colors
+                        )
+                    }
                 }
 
                 // Inline WebDAV section

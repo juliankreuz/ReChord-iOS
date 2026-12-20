@@ -362,4 +362,51 @@ struct ReChordNetworkTests {
         )
         #expect(jsonOut.contains("Found: Daft Punk"))
     }
+
+    @Test("InnerTubeClient generates authentic iOS/iPadOS Mobile Safari User-Agent without desktop Chrome spoofing")
+    func mobileSafariUserAgentFormat() {
+        let iphoneUA = InnerTubeClient.mobileSafariUserAgent(systemVersion: "18.5", isPad: false)
+        #expect(iphoneUA.contains("iPhone; CPU iPhone OS 18_5 like Mac OS X"))
+        #expect(iphoneUA.contains("Version/18.5 Mobile/15E148 Safari/604.1"))
+        #expect(!iphoneUA.contains("Windows"))
+        #expect(!iphoneUA.contains("Chrome/"))
+
+        let ipadUA = InnerTubeClient.mobileSafariUserAgent(systemVersion: "26.0.1", isPad: true)
+        #expect(ipadUA.contains("iPad; CPU OS 26_0 like Mac OS X"))
+        #expect(ipadUA.contains("Version/26.0 Mobile/15E148 Safari/604.1"))
+        #expect(!ipadUA.contains("Windows"))
+        #expect(!ipadUA.contains("Chrome/"))
+
+        let fallbackUA = InnerTubeClient.mobileSafariUserAgent(systemVersion: "", isPad: false)
+        #expect(fallbackUA.contains("Version/18.5 Mobile/15E148 Safari/604.1"))
+    }
+
+    @Test("InnerTubeClient stores and clears full YouTubeSessionCredentials including ytcfg metadata")
+    func innerTubeSessionCredentialsRoundTrip() async {
+        let isolatedKeychain = KeychainStore(service: "com.music.rechord.ios.tests.\(UUID().uuidString)")
+        let client = InnerTubeClient(keychain: isolatedKeychain)
+
+        let creds = YouTubeSessionCredentials(
+            cookie: "SAPISID=unit_sapisid_99; SID=abc123",
+            dataSyncId: "1234567890||",
+            pageId: "10987654321",
+            authUser: "1",
+            visitorData: "Cgt1bml0X3Zpc2l0b3I%3D",
+            clientVersion: "1.20260707.12.00"
+        )
+        await client.setSession(creds)
+        #expect(await client.isSignedIn)
+
+        let stored = await client.currentSessionCredentials()
+        #expect(stored?.cookie == creds.cookie)
+        #expect(stored?.dataSyncId == creds.dataSyncId)
+        #expect(stored?.pageId == creds.pageId)
+        #expect(stored?.authUser == "1")
+        #expect(stored?.visitorData == creds.visitorData)
+        #expect(stored?.clientVersion == creds.clientVersion)
+
+        await client.setSession(nil)
+        #expect(await !client.isSignedIn)
+        #expect(await client.currentSessionCredentials() == nil)
+    }
 }
