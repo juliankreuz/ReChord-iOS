@@ -15,6 +15,7 @@ import WebKit
 
 public struct YouTubeSignInSheet: View {
     public let online: OnlineMusicStore
+    public let mode: YouTubeSignInMode
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -26,8 +27,9 @@ public struct YouTubeSignInSheet: View {
     @State private var manualCookieInput = ""
     @State private var manualCookieError: String?
 
-    public init(online: OnlineMusicStore) {
+    public init(online: OnlineMusicStore, mode: YouTubeSignInMode = .replaceActive) {
         self.online = online
+        self.mode = mode
     }
 
     private var colors: ReChordColors {
@@ -76,7 +78,7 @@ public struct YouTubeSignInSheet: View {
                             isSaving = true
                             statusMessage = "Saving session securely in iOS Keychain..."
                             Task {
-                                await online.applyYouTubeSession(credentials)
+                                await online.applyYouTubeSession(credentials, mode: mode)
                                 dismiss()
                                 Task { await online.refreshAllFeedsAfterAuthChange() }
                             }
@@ -109,7 +111,7 @@ public struct YouTubeSignInSheet: View {
                 }
             }
             .animation(.snappy(duration: 0.22), value: detectedSession != nil)
-            .navigationTitle("YouTube Music")
+            .navigationTitle(mode == .addAccount ? "Add Account" : "YouTube Music")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -183,7 +185,7 @@ public struct YouTubeSignInSheet: View {
                         showManualCookieSheet = false
                         isSaving = true
                         Task {
-                            await online.applyYouTubeSession(YouTubeSessionCredentials(cookie: trimmed))
+                            await online.applyYouTubeSession(YouTubeSessionCredentials(cookie: trimmed), mode: mode)
                             dismiss()
                             Task { await online.refreshAllFeedsAfterAuthChange() }
                         }

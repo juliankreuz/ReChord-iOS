@@ -12,6 +12,7 @@ public struct ListeningEntry: Codable, Sendable, Equatable, Identifiable {
     public var title: String
     public var artist: String
     public var albumName: String?
+    public var thumbnailURL: URL?
     public var playCount: Int
     public var totalSeconds: Double
     public var lastPlayedAt: Date
@@ -21,6 +22,7 @@ public struct ListeningEntry: Codable, Sendable, Equatable, Identifiable {
         title: String,
         artist: String,
         albumName: String? = nil,
+        thumbnailURL: URL? = nil,
         playCount: Int = 1,
         totalSeconds: Double = 0,
         lastPlayedAt: Date = Date()
@@ -29,6 +31,7 @@ public struct ListeningEntry: Codable, Sendable, Equatable, Identifiable {
         self.title = title
         self.artist = artist
         self.albumName = albumName
+        self.thumbnailURL = thumbnailURL
         self.playCount = playCount
         self.totalSeconds = totalSeconds
         self.lastPlayedAt = lastPlayedAt
@@ -82,6 +85,82 @@ public struct ReplaySummary: Sendable, Equatable {
     public let monthCount: Int
     public let topTracks: [ListeningEntry]
     public let topArtists: [ArtistListenSummary]
+
+    public init(
+        totalPlays: Int,
+        totalMinutes: Int,
+        monthCount: Int,
+        topTracks: [ListeningEntry],
+        topArtists: [ArtistListenSummary]
+    ) {
+        self.totalPlays = totalPlays
+        self.totalMinutes = totalMinutes
+        self.monthCount = monthCount
+        self.topTracks = topTracks
+        self.topArtists = topArtists
+    }
+}
+
+/// Top track recorded for a single calendar month inside a Replay year story.
+public struct ReplayYearMonthTop: Sendable, Equatable, Identifiable {
+    public var id: String { monthKey }
+    /// `YYYY-MM` key.
+    public let monthKey: String
+    /// Calendar month number (`1...12`).
+    public let monthNumber: Int
+    public let topTrack: ListeningEntry
+
+    public init(monthKey: String, monthNumber: Int, topTrack: ListeningEntry) {
+        self.monthKey = monthKey
+        self.monthNumber = monthNumber
+        self.topTrack = topTrack
+    }
+}
+
+/// Annual Replay story snapshot matching Android `ReplayYearData` / `ReplayYear`.
+public struct ReplayYearSummary: Sendable, Equatable {
+    public let year: Int
+    public let summary: ReplaySummary
+    public let uniqueTrackCount: Int
+    public let uniqueArtistCount: Int
+    public let monthTops: [ReplayYearMonthTop]
+    public let leadArtworkURL: URL?
+
+    public var isEmpty: Bool {
+        summary.totalPlays == 0 && summary.topTracks.isEmpty
+    }
+
+    public init(
+        year: Int,
+        summary: ReplaySummary,
+        uniqueTrackCount: Int,
+        uniqueArtistCount: Int,
+        monthTops: [ReplayYearMonthTop],
+        leadArtworkURL: URL?
+    ) {
+        self.year = year
+        self.summary = summary
+        self.uniqueTrackCount = uniqueTrackCount
+        self.uniqueArtistCount = uniqueArtistCount
+        self.monthTops = monthTops
+        self.leadArtworkURL = leadArtworkURL
+    }
+}
+
+/// Calendar availability rule matching Android `ReplayYear.yearShown(today)`.
+public enum ReplayYearRule {
+    /// Returns `year` only during December (`1...31`), or `nil` in all other months.
+    public static func yearShown(on date: Date = Date(), calendar: Calendar = .current) -> Int? {
+        let comps = calendar.dateComponents([.year, .month], from: date)
+        guard comps.month == 12, let year = comps.year else { return nil }
+        return year
+    }
+
+    /// Short 2-digit Replay label matching Android `ReplayYearButton.kt` (`"REPLAY'26"`).
+    public static func pillLabel(for year: Int) -> String {
+        let twoDigits = String(format: "%02d", abs(year) % 100)
+        return "REPLAY'\(twoDigits)"
+    }
 }
 
 @MainActor
@@ -127,6 +206,9 @@ public final class ListeningStatsStore {
             existing.playCount += 1
             existing.totalSeconds += clampedSeconds
             existing.lastPlayedAt = date
+            if existing.thumbnailURL == nil {
+                existing.thumbnailURL = song.thumbnailURL
+            }
             buckets[idx].tracks[song.videoId] = existing
         } else {
             buckets[idx].tracks[song.videoId] = ListeningEntry(
@@ -134,6 +216,7 @@ public final class ListeningStatsStore {
                 title: song.title,
                 artist: song.artist,
                 albumName: song.albumName,
+                thumbnailURL: song.thumbnailURL,
                 playCount: 1,
                 totalSeconds: clampedSeconds,
                 lastPlayedAt: date
@@ -220,6 +303,146 @@ public final class ListeningStatsStore {
             monthCount: buckets.count,
             topTracks: Array(topTracks),
             topArtists: Array(topArtists)
+        )
+    }
+
+    /// Builds an annual Replay summary for `year` (matching Android `ListeningStats.year`).
+    /// When on-device `YYYY-*` buckets are empty (e.g. fresh install) and `fallbackSongs` are provided
+    /// from the user's YouTube Music history/home feed, synthesizes a graceful starter summary so
+    /// the December Replay badge and story remain interactive until local plays accumulate.
+    public func yearSummary(for year: Int, fallbackSongs: [Song] = []) -> ReplayYearSummary {
+        let prefix = String(format: "%04d-", year)
+        let yearBuckets = buckets
+            .filter { $0.monthKey.hasPrefix(prefix) }
+            .sorted { $0.monthKey < $1.monthKey }
+
+        var artworkByVideoId: [String: URL] = [:]
+        for recent in recentPlays {
+            if let url = recent.song.thumbnailURL, artworkByVideoId[recent.song.videoId] == nil {
+                artworkByVideoId[recent.song.videoId] = url
+            }
+        }
+        for song in fallbackSongs {
+            if let url = song.thumbnailURL, artworkByVideoId[song.videoId] == nil {
+                artworkByVideoId[song.videoId] = url
+            }
+        }
+
+        var totalPlays = 0
+        var totalSecs = 0.0
+        var trackMap: [String: ListeningEntry] = [:]
+        var artistPlays: [String: (plays: Int, secs: Double)] = [:]
+        var monthTops: [ReplayYearMonthTop] = []
+
+        for bucket in yearBuckets {
+            totalPlays += bucket.totalPlays
+            totalSecs += bucket.totalSeconds
+            var bestInMonth: ListeningEntry?
+            for (vid, rawEntry) in bucket.tracks {
+                var entry = rawEntry
+                if entry.thumbnailURL == nil {
+                    entry.thumbnailURL = artworkByVideoId[vid]
+                }
+                if let currentBest = bestInMonth {
+                    if entry.playCount > currentBest.playCount ||
+                        (entry.playCount == currentBest.playCount && entry.totalSeconds > currentBest.totalSeconds) {
+                        bestInMonth = entry
+                    }
+                } else {
+                    bestInMonth = entry
+                }
+
+                if var acc = trackMap[vid] {
+                    acc.playCount += entry.playCount
+                    acc.totalSeconds += entry.totalSeconds
+                    if entry.lastPlayedAt > acc.lastPlayedAt { acc.lastPlayedAt = entry.lastPlayedAt }
+                    if acc.thumbnailURL == nil { acc.thumbnailURL = entry.thumbnailURL }
+                    trackMap[vid] = acc
+                } else {
+                    trackMap[vid] = entry
+                }
+                let prev = artistPlays[entry.artist] ?? (0, 0)
+                artistPlays[entry.artist] = (prev.plays + entry.playCount, prev.secs + entry.totalSeconds)
+            }
+            if let bestInMonth,
+               let monthPart = bucket.monthKey.split(separator: "-").last,
+               let monthNum = Int(monthPart), (1...12).contains(monthNum) {
+                monthTops.append(ReplayYearMonthTop(monthKey: bucket.monthKey, monthNumber: monthNum, topTrack: bestInMonth))
+            }
+        }
+
+        if totalPlays == 0 && !fallbackSongs.isEmpty {
+            var seen = Set<String>()
+            var starterTracks: [ListeningEntry] = []
+            var starterArtists: [String: (plays: Int, secs: Double)] = [:]
+            for song in fallbackSongs where seen.insert(song.videoId).inserted {
+                let secs = max(song.durationSeconds ?? 180, 60)
+                starterTracks.append(ListeningEntry(
+                    videoId: song.videoId,
+                    title: song.title,
+                    artist: song.artist,
+                    albumName: song.albumName,
+                    thumbnailURL: song.thumbnailURL,
+                    playCount: 1,
+                    totalSeconds: secs
+                ))
+                let prev = starterArtists[song.artist] ?? (0, 0)
+                starterArtists[song.artist] = (prev.plays + 1, prev.secs + secs)
+            }
+            let topArtists = starterArtists
+                .map { ArtistListenSummary(artist: $0.key, playCount: $0.value.plays, totalSeconds: $0.value.secs) }
+                .sorted { a, b in
+                    if a.playCount != b.playCount { return a.playCount > b.playCount }
+                    return a.totalSeconds > b.totalSeconds
+                }
+                .prefix(10)
+            let totalFallbackSecs = starterTracks.reduce(0.0) { $0 + $1.totalSeconds }
+            let summary = ReplaySummary(
+                totalPlays: starterTracks.count,
+                totalMinutes: Int((totalFallbackSecs / 60.0).rounded()),
+                monthCount: 1,
+                topTracks: Array(starterTracks.prefix(10)),
+                topArtists: Array(topArtists)
+            )
+            return ReplayYearSummary(
+                year: year,
+                summary: summary,
+                uniqueTrackCount: starterTracks.count,
+                uniqueArtistCount: starterArtists.count,
+                monthTops: [],
+                leadArtworkURL: starterTracks.first?.thumbnailURL
+            )
+        }
+
+        let topTracks = trackMap.values
+            .sorted { a, b in
+                if a.playCount != b.playCount { return a.playCount > b.playCount }
+                return a.totalSeconds > b.totalSeconds
+            }
+            .prefix(10)
+
+        let topArtists = artistPlays
+            .map { ArtistListenSummary(artist: $0.key, playCount: $0.value.plays, totalSeconds: $0.value.secs) }
+            .sorted { a, b in
+                if a.playCount != b.playCount { return a.playCount > b.playCount }
+                return a.totalSeconds > b.totalSeconds
+            }
+            .prefix(10)
+
+        let summary = ReplaySummary(
+            totalPlays: totalPlays,
+            totalMinutes: Int((totalSecs / 60.0).rounded()),
+            monthCount: yearBuckets.count,
+            topTracks: Array(topTracks),
+            topArtists: Array(topArtists)
+        )
+        return ReplayYearSummary(
+            year: year,
+            summary: summary,
+            uniqueTrackCount: trackMap.count,
+            uniqueArtistCount: artistPlays.count,
+            monthTops: monthTops,
+            leadArtworkURL: topTracks.first?.thumbnailURL
         )
     }
 

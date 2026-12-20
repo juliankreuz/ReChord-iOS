@@ -15,6 +15,8 @@ public struct LibraryView: View {
     public let stats: ListeningStatsStore
     public let remoteLibraries: RemoteLibraryStore
     public let onOpenSettings: () -> Void
+    public let onOpenAccountMenu: (() -> Void)?
+    public let onSwipeProfile: ((Bool) -> Bool)?
     public let onSwitchToLocalTab: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -29,6 +31,8 @@ public struct LibraryView: View {
         stats: ListeningStatsStore,
         remoteLibraries: RemoteLibraryStore,
         onOpenSettings: @escaping () -> Void,
+        onOpenAccountMenu: (() -> Void)? = nil,
+        onSwipeProfile: ((Bool) -> Bool)? = nil,
         onSwitchToLocalTab: (() -> Void)? = nil
     ) {
         self.player = player
@@ -37,6 +41,8 @@ public struct LibraryView: View {
         self.stats = stats
         self.remoteLibraries = remoteLibraries
         self.onOpenSettings = onOpenSettings
+        self.onOpenAccountMenu = onOpenAccountMenu
+        self.onSwipeProfile = onSwipeProfile
         self.onSwitchToLocalTab = onSwitchToLocalTab
     }
 
@@ -259,8 +265,10 @@ public struct LibraryView: View {
 
                     TopBarSettingsButton(
                         isSignedIn: online.isSignedInToYouTube,
+                        avatarURL: online.activeAvatarURL,
                         colors: colors,
-                        action: onOpenSettings
+                        onSwipeProfile: onSwipeProfile,
+                        action: onOpenAccountMenu ?? onOpenSettings
                     )
                 }
             }

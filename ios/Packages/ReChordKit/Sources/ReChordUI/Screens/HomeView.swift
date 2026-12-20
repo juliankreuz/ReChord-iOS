@@ -13,12 +13,16 @@ public struct HomeView: View {
     public let player: ReChordPlayerEngine
     public let library: LocalLibraryStore
     public let online: OnlineMusicStore
+    public let stats: ListeningStatsStore?
     public let onOpenSettings: (() -> Void)?
+    public let onOpenAccountMenu: (() -> Void)?
+    public let onSwipeProfile: ((Bool) -> Bool)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
 
     @State private var showSignIn = false
+    @State private var showReplayYearStory = false
     @State private var selectedCollection: BrowseCollection?
     @State private var selectedMood: HomeMoodDestination?
     @State private var showExplorePage = false
@@ -30,12 +34,18 @@ public struct HomeView: View {
         player: ReChordPlayerEngine,
         library: LocalLibraryStore,
         online: OnlineMusicStore,
-        onOpenSettings: (() -> Void)? = nil
+        stats: ListeningStatsStore? = nil,
+        onOpenSettings: (() -> Void)? = nil,
+        onOpenAccountMenu: (() -> Void)? = nil,
+        onSwipeProfile: ((Bool) -> Bool)? = nil
     ) {
         self.player = player
         self.library = library
         self.online = online
+        self.stats = stats
         self.onOpenSettings = onOpenSettings
+        self.onOpenAccountMenu = onOpenAccountMenu
+        self.onSwipeProfile = onSwipeProfile
     }
 
     private var colors: ReChordColors {
@@ -101,6 +111,49 @@ public struct HomeView: View {
         HomeSections.visible(HomeSections.moods, overrides: overrides)
     }
 
+    private var replayYear: Int? {
+        ReplayYearRule.yearShown()
+    }
+
+    private var replayFallbackSongs: [Song] {
+        var songs: [Song] = []
+        if let recents = online.recentsShelf {
+            for item in recents.items {
+                if case .song(let song) = item {
+                    songs.append(song)
+                }
+            }
+        }
+        if songs.isEmpty {
+            for pick in featuredPicks {
+                songs.append(contentsOf: pick.songs)
+            }
+        }
+        return songs
+    }
+
+    private var replayYearSummary: ReplayYearSummary? {
+        guard let year = replayYear else { return nil }
+        if let stats {
+            return stats.yearSummary(for: year, fallbackSongs: replayFallbackSongs)
+        }
+        return ReplayYearSummary(
+            year: year,
+            summary: ReplaySummary(totalPlays: 0, totalMinutes: 0, monthCount: 0, topTracks: [], topArtists: []),
+            uniqueTrackCount: 0,
+            uniqueArtistCount: 0,
+            monthTops: [],
+            leadArtworkURL: featuredPicks.first?.thumbnailURL ?? online.recentsShelf?.items.first?.thumbnailURL
+        )
+    }
+
+    private var replayLeadArtworkURL: URL? {
+        replayYearSummary?.leadArtworkURL
+            ?? featuredPicks.first?.thumbnailURL
+            ?? online.recentsShelf?.items.first?.thumbnailURL
+            ?? arrangedShelves.first?.items.first?.thumbnailURL
+    }
+
     public var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -109,6 +162,21 @@ public struct HomeView: View {
                         Color.clear
                             .frame(height: 0)
                             .id("home-top")
+
+                        if let year = replayYear {
+                            HStack {
+                                ReplayYearButton(
+                                    year: year,
+                                    artworkURL: replayLeadArtworkURL,
+                                    reduceAnimation: player.settings.highPerformanceMode
+                                ) {
+                                    showReplayYearStory = true
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, -10)
+                        }
 
                         if !featuredPicks.isEmpty {
                             topPicksCarousel
@@ -212,11 +280,13 @@ public struct HomeView: View {
                 #endif
 
                 ToolbarItem(placement: .primaryAction) {
-                    if let onOpenSettings {
+                    if let action = onOpenAccountMenu ?? onOpenSettings {
                         TopBarSettingsButton(
                             isSignedIn: online.isSignedInToYouTube,
+                            avatarURL: online.activeAvatarURL,
                             colors: colors,
-                            action: onOpenSettings
+                            onSwipeProfile: onSwipeProfile,
+                            action: action
                         )
                     } else {
                         Button {
@@ -232,6 +302,23 @@ public struct HomeView: View {
             .sheet(isPresented: $showSignIn) {
                 YouTubeSignInSheet(online: online)
             }
+            #if os(iOS)
+            .fullScreenCover(isPresented: $showReplayYearStory) {
+                if let summary = replayYearSummary {
+                    ReplayYearStoryView(yearSummary: summary) {
+                        showReplayYearStory = false
+                    }
+                }
+            }
+            #else
+            .sheet(isPresented: $showReplayYearStory) {
+                if let summary = replayYearSummary {
+                    ReplayYearStoryView(yearSummary: summary) {
+                        showReplayYearStory = false
+                    }
+                }
+            }
+            #endif
             .sheet(item: $infoSong) { song in
                 SongInfoSheet(song: song)
             }

@@ -1,0 +1,307 @@
+// ReChordUI — Frosted Switch Account & Brand Channel overlay (Android AccountProfileSelector.kt parity).
+// Groups all saved Google accounts and their Personal/Brand YouTube profiles, plus Add account,
+// Manage accounts (sign out individual accounts), and Settings actions.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import ReChordCore
+import ReChordNetwork
+import SwiftUI
+
+/// Frosted overlay shown when tapping the top-right user profile avatar while signed in.
+public struct AccountProfileSelectorView: View {
+    public let online: OnlineMusicStore
+    public let onDismiss: () -> Void
+    public let onAddAccount: () -> Void
+    public let onOpenSettings: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+    @State private var isManaging: Bool = false
+
+    public init(
+        online: OnlineMusicStore,
+        onDismiss: @escaping () -> Void,
+        onAddAccount: @escaping () -> Void,
+        onOpenSettings: @escaping () -> Void
+    ) {
+        self.online = online
+        self.onDismiss = onDismiss
+        self.onAddAccount = onAddAccount
+        self.onOpenSettings = onOpenSettings
+    }
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    private var totalProfileRowCount: Int {
+        max(1, online.googleAccounts.reduce(0) { $0 + max(1, $1.profiles.count) })
+    }
+
+    public var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onDismiss()
+                }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("Dismiss Switch Account")
+
+            selectorCard
+                .padding(.top, 56)
+                .padding(.horizontal, 16)
+                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
+        }
+        .task {
+            await online.loadChannels()
+        }
+    }
+
+    private var profilesListContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if online.googleAccounts.isEmpty {
+                fallbackSingleAccountRow
+            } else {
+                ForEach(Array(online.googleAccounts.enumerated()), id: \.element.accountId) { index, account in
+                    if index > 0 {
+                        Divider()
+                            .overlay(colors.outline.opacity(0.65))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 6)
+                    }
+                    accountSection(account)
+                }
+            }
+        }
+    }
+
+    private var selectorCard: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Text("Switch Account")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(colors.onBackground)
+
+                Spacer()
+
+                if online.isLoadingChannels {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(colors.primary)
+                }
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .frame(width: 26, height: 26)
+                        .background(Circle().fill(colors.surfaceVariant.opacity(0.85)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            if totalProfileRowCount > 4 {
+                ScrollView {
+                    profilesListContent
+                }
+                .frame(height: 270)
+            } else {
+                profilesListContent
+            }
+
+            Divider()
+                .overlay(colors.outline.opacity(0.8))
+                .padding(.top, 8)
+
+            VStack(spacing: 0) {
+                actionRow(icon: "plus", title: "Add account") {
+                    onDismiss()
+                    onAddAccount()
+                }
+
+                Divider()
+                    .overlay(colors.outline.opacity(0.45))
+                    .padding(.leading, 50)
+
+                actionRow(
+                    icon: isManaging ? "checkmark" : "xmark.circle",
+                    title: isManaging ? "Done" : "Manage accounts"
+                ) {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isManaging.toggle()
+                    }
+                }
+
+                Divider()
+                    .overlay(colors.outline.opacity(0.45))
+                    .padding(.leading, 50)
+
+                actionRow(icon: "gearshape", title: "Settings") {
+                    onDismiss()
+                    onOpenSettings()
+                }
+            }
+            .padding(.bottom, 6)
+        }
+        .frame(maxWidth: 340)
+        .background(
+            cardShape.fill(colors.surface.opacity(colors.isDark ? 0.74 : 0.84))
+        )
+        .rechordGlassSurface(in: cardShape)
+        .shadow(color: .black.opacity(0.32), radius: 24, y: 12)
+    }
+
+    @ViewBuilder
+    private func accountSection(_ account: GoogleAccountSession) -> some View {
+        let sectionHeader = !account.email.isEmpty ? account.email : account.name
+        if !sectionHeader.isEmpty || isManaging {
+            HStack {
+                Text(sectionHeader.isEmpty ? "YouTube Music" : sectionHeader)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .lineLimit(1)
+                Spacer()
+                if isManaging {
+                    Button {
+                        Task {
+                            await online.removeAccount(accountId: account.accountId)
+                            if online.googleAccounts.isEmpty {
+                                onDismiss()
+                            }
+                        }
+                    } label: {
+                        Text("Sign out")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(ReChordPalette.accentRed)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule().fill(ReChordPalette.accentRed.opacity(0.14))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 6)
+            .padding(.bottom, 4)
+        }
+
+        let profiles = account.profiles.isEmpty
+            ? [YouTubeProfile(
+                profileId: account.activeProfileId ?? account.accountId,
+                name: account.name.isEmpty ? "YouTube Music" : account.name,
+                handle: account.email,
+                avatarURL: online.activeAccountId == account.accountId ? online.currentAccount?.avatarURL : nil
+            )]
+            : account.profiles
+
+        ForEach(profiles) { profile in
+            let isSelected = (account.accountId == online.activeAccountId)
+                && (profile.profileId == (online.activeProfileId ?? account.resolvedActiveProfile?.profileId))
+            let subtitle: String = {
+                if !profile.handle.isEmpty {
+                    return profile.handle
+                }
+                return profile.isBrandAccount ? "Brand account" : "Personal"
+            }()
+
+            Button {
+                guard !isManaging else { return }
+                onDismiss()
+                Task {
+                    await online.selectProfile(accountId: account.accountId, profileId: profile.profileId)
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    SongArtworkView(
+                        remoteURL: profile.avatarURL ?? (isSelected ? online.activeAvatarURL : nil),
+                        size: 38,
+                        cornerRadius: 19,
+                        placeholderSymbol: "person.fill"
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(profile.name.isEmpty ? "YouTube Music" : profile.name)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(colors.onBackground)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(colors.primary)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var fallbackSingleAccountRow: some View {
+        HStack(spacing: 12) {
+            SongArtworkView(
+                remoteURL: online.activeAvatarURL,
+                size: 38,
+                cornerRadius: 19,
+                placeholderSymbol: "person.fill"
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(online.activeAccountDisplayName ?? "YouTube Music")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(colors.onBackground)
+                    .lineLimit(1)
+                if let email = online.currentAccount?.email, !email.isEmpty {
+                    Text(email)
+                        .font(.system(size: 12))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            Image(systemName: "checkmark")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(colors.primary)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+    }
+
+    private func actionRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(colors.onBackground)
+                    .frame(width: 22, alignment: .center)
+
+                Text(title)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(colors.onBackground)
+
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}

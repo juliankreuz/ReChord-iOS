@@ -13,6 +13,8 @@ public struct SearchView: View {
     public let library: LocalLibraryStore
     public let online: OnlineMusicStore
     public let onOpenSettings: (() -> Void)?
+    public let onOpenAccountMenu: (() -> Void)?
+    public let onSwipeProfile: ((Bool) -> Bool)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -32,12 +34,16 @@ public struct SearchView: View {
         player: ReChordPlayerEngine,
         library: LocalLibraryStore,
         online: OnlineMusicStore,
-        onOpenSettings: (() -> Void)? = nil
+        onOpenSettings: (() -> Void)? = nil,
+        onOpenAccountMenu: (() -> Void)? = nil,
+        onSwipeProfile: ((Bool) -> Bool)? = nil
     ) {
         self.player = player
         self.library = library
         self.online = online
         self.onOpenSettings = onOpenSettings
+        self.onOpenAccountMenu = onOpenAccountMenu
+        self.onSwipeProfile = onSwipeProfile
     }
 
     private var colors: ReChordColors {
@@ -201,12 +207,14 @@ public struct SearchView: View {
             .navigationTitle("Search")
             .searchable(text: $query, prompt: "Songs, albums, artists")
             .toolbar {
-                if let onOpenSettings {
+                if let action = onOpenAccountMenu ?? onOpenSettings {
                     ToolbarItem(placement: .primaryAction) {
                         TopBarSettingsButton(
                             isSignedIn: online.isSignedInToYouTube,
+                            avatarURL: online.activeAvatarURL,
                             colors: colors,
-                            action: onOpenSettings
+                            onSwipeProfile: onSwipeProfile,
+                            action: action
                         )
                     }
                 }

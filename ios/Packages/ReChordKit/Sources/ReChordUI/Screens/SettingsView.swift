@@ -266,7 +266,7 @@ public struct SettingsView: View {
                             title: "Account & Integrations",
                             subtitle: isLocalOnly
                                 ? "ListenBrainz"
-                                : (online.isSignedInToYouTube ? "Signed in" : "Not signed in"),
+                                : (online.isSignedInToYouTube ? (online.activeAccountDisplayName ?? "Signed in") : "Not signed in"),
                             showChevron: true,
                             colors: colors
                         )

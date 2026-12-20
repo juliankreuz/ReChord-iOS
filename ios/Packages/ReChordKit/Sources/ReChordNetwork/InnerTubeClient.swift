@@ -340,23 +340,27 @@ public actor InnerTubeClient {
         )
     }
 
-    /// Extracts `SAPISID` or `__Secure-3PAPISID` value from a standard Cookie header string.
+    /// Extracts `SAPISID`, `__Secure-3PAPISID`, or `__Secure-1PAPISID` from a Cookie header string.
     public static func extractSAPISID(fromCookie cookie: String) -> String? {
         let pairs = cookie.split(separator: ";")
-        var fallback: String?
+        var thirdPartyFallback: String?
+        var firstPartyFallback: String?
         for pair in pairs {
             let trimmed = pair.trimmingCharacters(in: .whitespaces)
             guard let eq = trimmed.firstIndex(of: "=") else { continue }
-            let key = String(trimmed[..<eq])
-            let value = String(trimmed[trimmed.index(after: eq)...])
-            if key == "SAPISID" && !value.isEmpty {
+            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { continue }
+            if key == "SAPISID" {
                 return value
             }
-            if key == "__Secure-3PAPISID" && !value.isEmpty {
-                fallback = value
+            if key == "__Secure-3PAPISID" {
+                thirdPartyFallback = value
+            } else if key == "__Secure-1PAPISID" {
+                firstPartyFallback = value
             }
         }
-        return fallback
+        return thirdPartyFallback ?? firstPartyFallback
     }
 
     /// Computes Google's `SAPISIDHASH <unix>_<sha1(unix + " " + sapisid + " " + origin)>` Authorization header.
@@ -499,6 +503,62 @@ public actor InnerTubeClient {
         guard isSignedIn else { return [] }
         let json = try await postMusic(endpoint: "browse", bodyExtras: ["browseId": "FEmusic_history"])
         return InnerTubeParser.parseHistorySongs(json)
+    }
+
+    /// Fetches the active signed-in YouTube Music account profile (name, email/handle, avatar URL).
+    public func accountMenu() async throws -> YouTubeAccountInfo? {
+        guard isSignedIn else { return nil }
+        let json = try await postMusic(endpoint: "account/account_menu", bodyExtras: [:])
+        return InnerTubeParser.parseAccount(json)
+    }
+
+    /// Lists Personal + Brand YouTube channels available under the current Google cookie via InnerTube.
+    public func accountsList() async throws -> [YouTubeAccountChannel] {
+        guard isSignedIn else { return [] }
+        let json = try await postMusic(endpoint: "account/accounts_list", bodyExtras: [:])
+        return InnerTubeParser.parseAccountChannels(json)
+    }
+
+    /// Fallback channel switcher endpoint (`www.youtube.com/getAccountSwitcherEndpoint`) returning XSSI-prefixed JSON.
+    public func accountSwitcher() async throws -> [YouTubeAccountChannel] {
+        guard isSignedIn, let cookie, !cookie.isEmpty else { return [] }
+        await ensureSessionScope()
+        guard let url = URL(string: "\(PlayerClientProfile.youtubeOrigin)/getAccountSwitcherEndpoint") else {
+            throw InnerTubeError.invalidURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(PlayerClientProfile.webUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.acceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
+        request.setValue(PlayerClientProfile.youtubeOrigin, forHTTPHeaderField: "X-Origin")
+        request.setValue("\(PlayerClientProfile.youtubeOrigin)/", forHTTPHeaderField: "Referer")
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        request.setValue(authUser, forHTTPHeaderField: "X-Goog-AuthUser")
+        if let sapisid = Self.extractSAPISID(fromCookie: cookie) {
+            request.setValue(
+                Self.sapisidHash(sapisid: sapisid, origin: PlayerClientProfile.youtubeOrigin),
+                forHTTPHeaderField: "Authorization"
+            )
+        }
+
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw InnerTubeError.httpStatus(http.statusCode)
+        }
+        let cleanedData = Self.stripXSSIPrefix(data)
+        guard let json = try JSONSerialization.jsonObject(with: cleanedData) as? [String: Any] else {
+            throw InnerTubeError.invalidJSON
+        }
+        return InnerTubeParser.parseAccountChannels(json)
+    }
+
+    /// Strips Google's XSSI protection prefix (`)]}'` + optional newline/whitespace) before JSON decoding.
+    public static func stripXSSIPrefix(_ data: Data) -> Data {
+        guard let raw = String(data: data, encoding: .utf8) else { return data }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(")]}'") else { return data }
+        let stripped = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return Data(stripped.utf8)
     }
 
     public func browseExplore() async throws -> BrowsePage {

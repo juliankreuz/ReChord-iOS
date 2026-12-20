@@ -28,6 +28,8 @@ public struct ReChordRootView: View {
     @State private var selectedTab: ReChordTab = .home
     @State private var showNowPlaying = false
     @State private var showSettings = false
+    @State private var showAccountSelector = false
+    @State private var showAddAccountSheet = false
     @State private var statsStore = ListeningStatsStore()
     @State private var remoteLibraries = RemoteLibraryStore()
     @State private var listenTogether = ListenTogetherStore()
@@ -36,6 +38,20 @@ public struct ReChordRootView: View {
         self.player = player
         self.library = library
         self.online = online
+    }
+
+    private func handleTopBarAccountTap() {
+        if online.isSignedInToYouTube {
+            withAnimation(.snappy(duration: 0.22)) {
+                showAccountSelector = true
+            }
+        } else {
+            showSettings = true
+        }
+    }
+
+    private func handleTopBarProfileSwipe(_ forward: Bool) -> Bool {
+        online.stepProfile(forward: forward)
     }
 
     private var colors: ReChordColors {
@@ -51,7 +67,27 @@ public struct ReChordRootView: View {
     }
 
     public var body: some View {
-        rootTabShell
+        ZStack {
+            rootTabShell
+
+            if showAccountSelector {
+                AccountProfileSelectorView(
+                    online: online,
+                    onDismiss: {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            showAccountSelector = false
+                        }
+                    },
+                    onAddAccount: {
+                        showAddAccountSheet = true
+                    },
+                    onOpenSettings: {
+                        showSettings = true
+                    }
+                )
+                .zIndex(50)
+            }
+        }
             .tint(colors.primary)
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
@@ -90,6 +126,12 @@ public struct ReChordRootView: View {
                 .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
                 .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             }
+            .sheet(isPresented: $showAddAccountSheet) {
+                YouTubeSignInSheet(online: online, mode: .addAccount)
+                    .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                    .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
+                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            }
             #if os(iOS)
             .fullScreenCover(isPresented: $showNowPlaying) {
                 NowPlayingView(player: player, online: online)
@@ -127,7 +169,10 @@ public struct ReChordRootView: View {
                             player: player,
                             library: library,
                             online: online,
-                            onOpenSettings: { showSettings = true }
+                            stats: statsStore,
+                            onOpenSettings: { showSettings = true },
+                            onOpenAccountMenu: handleTopBarAccountTap,
+                            onSwipeProfile: handleTopBarProfileSwipe
                         )
                     }
 
@@ -139,6 +184,8 @@ public struct ReChordRootView: View {
                             stats: statsStore,
                             remoteLibraries: remoteLibraries,
                             onOpenSettings: { showSettings = true },
+                            onOpenAccountMenu: handleTopBarAccountTap,
+                            onSwipeProfile: handleTopBarProfileSwipe,
                             onSwitchToLocalTab: { selectedTab = .local }
                         )
                     }
@@ -148,7 +195,9 @@ public struct ReChordRootView: View {
                             library: library,
                             player: player,
                             online: online,
-                            onOpenSettings: { showSettings = true }
+                            onOpenSettings: { showSettings = true },
+                            onOpenAccountMenu: handleTopBarAccountTap,
+                            onSwipeProfile: handleTopBarProfileSwipe
                         )
                     }
                 } else {
@@ -158,7 +207,9 @@ public struct ReChordRootView: View {
                             library: library,
                             player: player,
                             online: online,
-                            onOpenSettings: { showSettings = true }
+                            onOpenSettings: { showSettings = true },
+                            onOpenAccountMenu: handleTopBarAccountTap,
+                            onSwipeProfile: handleTopBarProfileSwipe
                         )
                     }
 
@@ -170,6 +221,8 @@ public struct ReChordRootView: View {
                             stats: statsStore,
                             remoteLibraries: remoteLibraries,
                             onOpenSettings: { showSettings = true },
+                            onOpenAccountMenu: handleTopBarAccountTap,
+                            onSwipeProfile: handleTopBarProfileSwipe,
                             onSwitchToLocalTab: { selectedTab = .local }
                         )
                     }
@@ -180,7 +233,9 @@ public struct ReChordRootView: View {
                         player: player,
                         library: library,
                         online: online,
-                        onOpenSettings: { showSettings = true }
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe
                     )
                 }
             }
@@ -202,7 +257,10 @@ public struct ReChordRootView: View {
                                 player: player,
                                 library: library,
                                 online: online,
-                                onOpenSettings: { showSettings = true }
+                                stats: statsStore,
+                                onOpenSettings: { showSettings = true },
+                                onOpenAccountMenu: handleTopBarAccountTap,
+                                onSwipeProfile: handleTopBarProfileSwipe
                             )
                         )
                     }
@@ -216,6 +274,8 @@ public struct ReChordRootView: View {
                                 stats: statsStore,
                                 remoteLibraries: remoteLibraries,
                                 onOpenSettings: { showSettings = true },
+                                onOpenAccountMenu: handleTopBarAccountTap,
+                                onSwipeProfile: handleTopBarProfileSwipe,
                                 onSwitchToLocalTab: { selectedTab = .local }
                             )
                         )
@@ -227,7 +287,9 @@ public struct ReChordRootView: View {
                                 library: library,
                                 player: player,
                                 online: online,
-                                onOpenSettings: { showSettings = true }
+                                onOpenSettings: { showSettings = true },
+                                onOpenAccountMenu: handleTopBarAccountTap,
+                                onSwipeProfile: handleTopBarProfileSwipe
                             )
                         )
                     }
@@ -238,7 +300,9 @@ public struct ReChordRootView: View {
                                 library: library,
                                 player: player,
                                 online: online,
-                                onOpenSettings: { showSettings = true }
+                                onOpenSettings: { showSettings = true },
+                                onOpenAccountMenu: handleTopBarAccountTap,
+                                onSwipeProfile: handleTopBarProfileSwipe
                             )
                         )
                     }
@@ -252,6 +316,8 @@ public struct ReChordRootView: View {
                                 stats: statsStore,
                                 remoteLibraries: remoteLibraries,
                                 onOpenSettings: { showSettings = true },
+                                onOpenAccountMenu: handleTopBarAccountTap,
+                                onSwipeProfile: handleTopBarProfileSwipe,
                                 onSwitchToLocalTab: { selectedTab = .local }
                             )
                         )
@@ -264,7 +330,9 @@ public struct ReChordRootView: View {
                             player: player,
                             library: library,
                             online: online,
-                            onOpenSettings: { showSettings = true }
+                            onOpenSettings: { showSettings = true },
+                            onOpenAccountMenu: handleTopBarAccountTap,
+                            onSwipeProfile: handleTopBarProfileSwipe
                         )
                     )
                 }

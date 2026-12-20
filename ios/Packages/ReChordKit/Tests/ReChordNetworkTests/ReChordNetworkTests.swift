@@ -585,4 +585,119 @@ struct ReChordNetworkTests {
         let withTrending = HomeFeedArranger.arrange(shelves: feed, overrides: [HomeSections.trending: true])
         #expect(withTrending.map(\.title) == ["Recents", "Quick picks", "Listen again", "Trending"])
     }
+
+    @Test("InnerTubeParser parses account_menu, accounts_list / switcher channels, XSSI prefix, and SAPISID precedence")
+    func accountMenuAndChannelSwitcherParsing() {
+        let menuPayload: [String: Any] = [
+            "actions": [[
+                "openPopupAction": [
+                    "popup": [
+                        "multiPageMenuRenderer": [
+                            "header": [
+                                "activeAccountHeaderRenderer": [
+                                    "accountName": ["runs": [["text": "Alex Rivera"]]],
+                                    "email": ["runs": [["text": "alex@example.com"]]],
+                                    "accountPhoto": [
+                                        "thumbnails": [
+                                            ["url": "https://yt3.ggpht.com/small=s48", "width": 48, "height": 48],
+                                            ["url": "https://yt3.ggpht.com/large=s176", "width": 176, "height": 176],
+                                        ]
+                                    ],
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]]
+        ]
+
+        let account = InnerTubeParser.parseAccount(menuPayload)
+        #expect(account?.name == "Alex Rivera")
+        #expect(account?.email == "alex@example.com")
+        #expect(account?.avatarURL?.absoluteString == "https://yt3.ggpht.com/large=s176")
+
+        let channelsPayload: [String: Any] = [
+            "actions": [[
+                "getMultiPageMenuAction": [
+                    "menu": [
+                        "multiPageMenuRenderer": [
+                            "sections": [[
+                                "accountSectionListRenderer": [
+                                    "contents": [[
+                                        "accountItemSectionRenderer": [
+                                            "contents": [
+                                                [
+                                                    "accountItem": [
+                                                        "accountName": ["simpleText": "Alex Personal"],
+                                                        "channelHandle": ["simpleText": "@alexpersonal"],
+                                                        "accountPhoto": ["thumbnails": [["url": "https://yt3.ggpht.com/p=s88", "width": 88, "height": 88]]],
+                                                        "isSelected": true,
+                                                        "serviceEndpoint": [
+                                                            "selectActiveIdentityEndpoint": [
+                                                                "supportedTokens": [[
+                                                                    "datasyncIdToken": ["datasyncIdToken": "1001||"]
+                                                                ]]
+                                                            ]
+                                                        ],
+                                                    ]
+                                                ],
+                                                [
+                                                    "accountItem": [
+                                                        "accountName": ["simpleText": "Studio Brand"],
+                                                        "accountByline": ["runs": [["text": "1.2K subscribers"]]],
+                                                        "accountPhoto": ["thumbnails": [["url": "https://yt3.ggpht.com/b=s88", "width": 88, "height": 88]]],
+                                                        "isSelected": false,
+                                                        "serviceEndpoint": [
+                                                            "selectActiveIdentityEndpoint": [
+                                                                "supportedTokens": [
+                                                                    ["pageIdToken": ["pageId": "11442233"]],
+                                                                    ["datasyncIdToken": ["datasyncIdToken": "1001||11442233"]],
+                                                                ]
+                                                            ]
+                                                        ],
+                                                    ]
+                                                ],
+                                                // Duplicate Brand entry must be deduplicated
+                                                [
+                                                    "accountItem": [
+                                                        "accountName": ["simpleText": "Studio Brand Dup"],
+                                                        "serviceEndpoint": [
+                                                            "selectActiveIdentityEndpoint": [
+                                                                "supportedTokens": [
+                                                                    ["pageIdToken": ["pageId": "11442233"]]
+                                                                ]
+                                                            ]
+                                                        ],
+                                                    ]
+                                                ],
+                                            ]
+                                        ]
+                                    ]]
+                                ]
+                            ]]
+                        ]
+                    ]
+                ]
+            ]]
+        ]
+
+        let channels = InnerTubeParser.parseAccountChannels(channelsPayload)
+        #expect(channels.count == 2)
+        #expect(channels[0].name == "Alex Personal")
+        #expect(channels[0].pageId == nil)
+        #expect(channels[0].dataSyncId == "1001")
+        #expect(channels[0].activeOnWeb == true)
+        #expect(channels[1].name == "Studio Brand")
+        #expect(channels[1].pageId == "11442233")
+        #expect(channels[1].dataSyncId == "11442233")
+        #expect(channels[1].activeOnWeb == false)
+
+        let xssiRaw = Data(")]}'\n{\"ok\":true}".utf8)
+        let cleaned = InnerTubeClient.stripXSSIPrefix(xssiRaw)
+        #expect(String(data: cleaned, encoding: .utf8) == "{\"ok\":true}")
+
+        #expect(InnerTubeClient.extractSAPISID(fromCookie: "__Secure-1PAPISID=one; __Secure-3PAPISID=three; SAPISID=plain") == "plain")
+        #expect(InnerTubeClient.extractSAPISID(fromCookie: "__Secure-1PAPISID=one; __Secure-3PAPISID=three") == "three")
+        #expect(InnerTubeClient.extractSAPISID(fromCookie: "__Secure-1PAPISID=one") == "one")
+    }
 }

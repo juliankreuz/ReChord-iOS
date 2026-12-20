@@ -15,6 +15,8 @@ public struct LocalMusicView: View {
     public let player: ReChordPlayerEngine
     public let online: OnlineMusicStore?
     public let onOpenSettings: (() -> Void)?
+    public let onOpenAccountMenu: (() -> Void)?
+    public let onSwipeProfile: ((Bool) -> Bool)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -35,12 +37,16 @@ public struct LocalMusicView: View {
         library: LocalLibraryStore,
         player: ReChordPlayerEngine,
         online: OnlineMusicStore? = nil,
-        onOpenSettings: (() -> Void)? = nil
+        onOpenSettings: (() -> Void)? = nil,
+        onOpenAccountMenu: (() -> Void)? = nil,
+        onSwipeProfile: ((Bool) -> Bool)? = nil
     ) {
         self.library = library
         self.player = player
         self.online = online
         self.onOpenSettings = onOpenSettings
+        self.onOpenAccountMenu = onOpenAccountMenu
+        self.onSwipeProfile = onSwipeProfile
     }
 
     private var colors: ReChordColors {
@@ -235,11 +241,13 @@ public struct LocalMusicView: View {
                     }
                     .accessibilityLabel("Link Music Folder")
 
-                    if let onOpenSettings {
+                    if let action = onOpenAccountMenu ?? onOpenSettings {
                         TopBarSettingsButton(
                             isSignedIn: online?.isSignedInToYouTube ?? false,
+                            avatarURL: online?.activeAvatarURL,
                             colors: colors,
-                            action: onOpenSettings
+                            onSwipeProfile: onSwipeProfile,
+                            action: action
                         )
                     }
                 }

@@ -611,4 +611,121 @@ public enum InnerTubeParser {
             }
         }
     }
+
+    // MARK: - Account & Channel Switcher Parsing (Android InnertubeParser.kt Parity)
+
+    /// Parses `youtubei/v1/account/account_menu` (`activeAccountHeaderRenderer`).
+    public static func parseAccount(_ json: [String: Any]) -> YouTubeAccountInfo? {
+        guard let header = findFirstDictionary(forKey: "activeAccountHeaderRenderer", in: json) else {
+            return nil
+        }
+        let name = runsText(header["accountName"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let email = (
+            runsText(header["email"]) ??
+            runsText(header["channelHandle"]) ??
+            ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let avatarURL = extractBestThumbnailURL(header["accountPhoto"])
+        guard !name.isEmpty || !email.isEmpty || avatarURL != nil else { return nil }
+        return YouTubeAccountInfo(
+            name: name.isEmpty ? email : name,
+            email: email,
+            avatarURL: avatarURL
+        )
+    }
+
+    /// Parses `youtubei/v1/account/accounts_list` and `www.youtube.com/getAccountSwitcherEndpoint`
+    /// (`accountItem` entries with `pageId` / `datasyncIdToken`), deduplicating by `pageId ?? dataSyncId`.
+    public static func parseAccountChannels(_ json: [String: Any]) -> [YouTubeAccountChannel] {
+        var out: [YouTubeAccountChannel] = []
+        var seen: Set<String> = []
+        collectAccountItems(in: json, seen: &seen, out: &out)
+        return out
+    }
+
+    private static func findFirstDictionary(forKey key: String, in node: Any) -> [String: Any]? {
+        if let dict = node as? [String: Any] {
+            if let match = dict[key] as? [String: Any] {
+                return match
+            }
+            for value in dict.values {
+                if let match = findFirstDictionary(forKey: key, in: value) {
+                    return match
+                }
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                if let match = findFirstDictionary(forKey: key, in: element) {
+                    return match
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func findFirstString(forKey key: String, in node: Any) -> String? {
+        if let dict = node as? [String: Any] {
+            if let raw = dict[key] as? String {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            for value in dict.values {
+                if let match = findFirstString(forKey: key, in: value) {
+                    return match
+                }
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                if let match = findFirstString(forKey: key, in: element) {
+                    return match
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func collectAccountItems(
+        in node: Any,
+        seen: inout Set<String>,
+        out: inout [YouTubeAccountChannel]
+    ) {
+        if let dict = node as? [String: Any] {
+            if let item = dict["accountItem"] as? [String: Any] {
+                let name = runsText(item["accountName"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let pageId = findFirstString(forKey: "pageId", in: item)
+                let rawSyncId = findFirstString(forKey: "datasyncIdToken", in: item)
+                    ?? findFirstString(forKey: "dataSyncId", in: item)
+                let dataSyncId = InnerTubeClient.normalizeDataSyncId(rawSyncId)
+
+                let dedupeKey = pageId ?? dataSyncId
+                if !name.isEmpty, let key = dedupeKey, seen.insert(key).inserted {
+                    let subtitle = (
+                        runsText(item["channelHandle"]) ??
+                        runsText(item["accountByline"]) ??
+                        ""
+                    ).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let avatarURL = extractBestThumbnailURL(item["accountPhoto"])
+                    let activeOnWeb = (item["isSelected"] as? Bool) == true
+                    out.append(
+                        YouTubeAccountChannel(
+                            key: key,
+                            name: name,
+                            subtitle: subtitle,
+                            avatarURL: avatarURL,
+                            pageId: pageId,
+                            dataSyncId: dataSyncId,
+                            activeOnWeb: activeOnWeb
+                        )
+                    )
+                }
+            }
+            for value in dict.values {
+                collectAccountItems(in: value, seen: &seen, out: &out)
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                collectAccountItems(in: element, seen: &seen, out: &out)
+            }
+        }
+    }
 }

@@ -13,28 +13,79 @@ import UIKit
 
 // MARK: - Top Bar Account / Settings Button (Android AppChromeBars.kt TopBarAccountButton parity)
 
-/// Top-right monochrome Settings / Account button shown across root tabs (Settings is NEVER a bottom tab).
+/// Top-right Account / Settings button shown across root tabs (Settings is NEVER a bottom tab).
+/// Shows the signed-in Google account's circular avatar photo (matching Android `TopBarAccountButton`),
+/// supports vertical swipe to step between saved accounts/channels, and falls back to monochrome icon when signed out.
 public struct TopBarSettingsButton: View {
     public let isSignedIn: Bool
+    public let avatarURL: URL?
     public let colors: ReChordColors
+    public let onSwipeProfile: ((Bool) -> Bool)?
     public let action: () -> Void
 
-    public init(isSignedIn: Bool = false, colors: ReChordColors, action: @escaping () -> Void) {
+    @State private var swipeBounceOffset: CGFloat = 0
+
+    public init(
+        isSignedIn: Bool = false,
+        avatarURL: URL? = nil,
+        colors: ReChordColors,
+        onSwipeProfile: ((Bool) -> Bool)? = nil,
+        action: @escaping () -> Void
+    ) {
         self.isSignedIn = isSignedIn
+        self.avatarURL = avatarURL
         self.colors = colors
+        self.onSwipeProfile = onSwipeProfile
         self.action = action
     }
 
     public var body: some View {
         Button(action: action) {
-            Image(systemName: isSignedIn ? "person.crop.circle.fill" : "gearshape")
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(colors.onBackground)
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle())
+            Group {
+                if isSignedIn, let avatarURL {
+                    SongArtworkView(
+                        remoteURL: avatarURL,
+                        size: 30,
+                        cornerRadius: 15,
+                        placeholderSymbol: "person.crop.circle.fill",
+                        showBorder: false
+                    )
+                    .overlay(
+                        Circle()
+                            .stroke(colors.outline.opacity(0.65), lineWidth: 0.75)
+                    )
+                } else {
+                    Image(systemName: isSignedIn ? "person.crop.circle.fill" : "gearshape")
+                        .font(.system(size: isSignedIn ? 22 : 18, weight: .medium))
+                        .foregroundStyle(colors.onBackground)
+                }
+            }
+            .frame(width: 32, height: 32)
+            .offset(y: swipeBounceOffset)
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Settings")
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 14)
+                .onEnded { value in
+                    guard isSignedIn, let onSwipeProfile else { return }
+                    let dy = value.translation.height
+                    guard abs(dy) > abs(value.translation.width), abs(dy) >= 18 else { return }
+                    let forward = dy > 0
+                    let stepped = onSwipeProfile(forward)
+                    let nudge: CGFloat = forward ? (stepped ? 4 : 6) : (stepped ? -4 : -6)
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.55)) {
+                        swipeBounceOffset = nudge
+                    }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(140))
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                            swipeBounceOffset = 0
+                        }
+                    }
+                }
+        )
+        .accessibilityLabel(isSignedIn ? "Account" : "Settings")
     }
 }
 

@@ -439,4 +439,76 @@ struct ReChordCoreTests {
         #expect(!reloaded.isHomeSectionVisible(HomeSections.radio))
         #expect(!reloaded.showHomeRadio)
     }
+
+    @Test("ReplayYearRule shows Replay pill only in December and ListeningStatsStore builds annual summary")
+    @MainActor
+    func replayYearRuleAndSummary() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+
+        let decDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 15))!
+        let novDate = cal.date(from: DateComponents(year: 2026, month: 11, day: 30))!
+        let janDate = cal.date(from: DateComponents(year: 2027, month: 1, day: 1))!
+
+        #expect(ReplayYearRule.yearShown(on: decDate, calendar: cal) == 2026)
+        #expect(ReplayYearRule.yearShown(on: novDate, calendar: cal) == nil)
+        #expect(ReplayYearRule.yearShown(on: janDate, calendar: cal) == nil)
+        #expect(ReplayYearRule.pillLabel(for: 2026) == "REPLAY'26")
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("replay_stats_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let store = ListeningStatsStore(storageURL: tempFile)
+        let artURL = URL(string: "https://lh3.googleusercontent.com/cover1")!
+        let songA = Song(videoId: "vidA", title: "Midnight City", artist: "M83", thumbnailURL: artURL, durationSeconds: 243)
+        let songB = Song(videoId: "vidB", title: "Intro", artist: "The xx", durationSeconds: 127)
+
+        // Fallback starter summary when local plays are empty
+        let fallbackSummary = store.yearSummary(for: 2026, fallbackSongs: [songA, songB])
+        #expect(!fallbackSummary.isEmpty)
+        #expect(fallbackSummary.uniqueTrackCount == 2)
+        #expect(fallbackSummary.leadArtworkURL == artURL)
+
+        // Real plays in 2026 override fallback
+        store.recordPlay(song: songA, listenedSeconds: 243, at: decDate)
+        store.recordPlay(song: songA, listenedSeconds: 243, at: decDate)
+        store.recordPlay(song: songB, listenedSeconds: 127, at: novDate)
+
+        let annual = store.yearSummary(for: 2026)
+        #expect(annual.year == 2026)
+        #expect(annual.summary.totalPlays == 3)
+        #expect(annual.uniqueTrackCount == 2)
+        #expect(annual.uniqueArtistCount == 2)
+        #expect(annual.summary.topTracks.first?.videoId == "vidA")
+        #expect(annual.summary.topTracks.first?.playCount == 2)
+        #expect(annual.leadArtworkURL == artURL)
+        #expect(annual.monthTops.count == 2)
+        #expect(annual.monthTops.first?.monthNumber == 11)
+        #expect(annual.monthTops.last?.monthNumber == 12)
+    }
+
+    @Test("AccountSessionsHelper orders profiles and steps across personal, brand, and multi-account sessions")
+    func accountSessionsOrderingAndStepping() throws {
+        let personal = YouTubeProfile(profileId: "sync1", name: "Personal", handle: "@me", dataSyncId: "sync1", isBrandAccount: false)
+        let brand = YouTubeProfile(profileId: "page1", name: "Studio", handle: "@studio", pageId: "page1", dataSyncId: "page1", isBrandAccount: true)
+        let second = YouTubeProfile(profileId: "sync2", name: "Work", handle: "@work", dataSyncId: "sync2", isBrandAccount: false)
+
+        let acc1 = GoogleAccountSession(accountId: "a1", cookie: "SAPISID=1", name: "Me", email: "me@example.com", profiles: [personal, brand], activeProfileId: personal.profileId)
+        let acc2 = GoogleAccountSession(accountId: "a2", cookie: "SAPISID=2", name: "Work", email: "work@example.com", profiles: [second], activeProfileId: second.profileId)
+        let accounts = [acc1, acc2]
+
+        let flat = AccountSessionsHelper.flattenedProfiles(accounts)
+        #expect(flat.count == 3)
+        #expect(AccountSessionsHelper.adjacentProfile(in: accounts, accountId: "a1", profileId: "sync1", forward: false) == nil)
+        #expect(AccountSessionsHelper.adjacentProfile(in: accounts, accountId: "a1", profileId: "sync1", forward: true) == .init(accountId: "a1", profileId: "page1"))
+        #expect(AccountSessionsHelper.adjacentProfile(in: accounts, accountId: "a1", profileId: "page1", forward: true) == .init(accountId: "a2", profileId: "sync2"))
+        #expect(AccountSessionsHelper.adjacentProfile(in: accounts, accountId: "a2", profileId: "sync2", forward: true) == nil)
+        #expect(AccountSessionsHelper.adjacentProfile(in: accounts, accountId: "a2", profileId: "sync2", forward: false) == .init(accountId: "a1", profileId: "page1"))
+
+        let snapshot = SavedAccountSessionsSnapshot(accounts: accounts, activeAccountId: "a1", activeProfileId: "page1")
+        let encoded = try JSONEncoder().encode(snapshot)
+        let decoded = try JSONDecoder().decode(SavedAccountSessionsSnapshot.self, from: encoded)
+        #expect(decoded == snapshot)
+    }
 }

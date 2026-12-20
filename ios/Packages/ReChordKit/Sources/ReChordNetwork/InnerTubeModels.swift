@@ -414,3 +414,46 @@ public enum HomeFeedArranger {
         }
     }
 }
+
+/// Active signed-in YouTube Music account summary from `youtubei/v1/account/account_menu`.
+public struct YouTubeAccountInfo: Sendable, Equatable, Hashable {
+    public let name: String
+    public let email: String
+    public let avatarURL: URL?
+
+    public init(name: String, email: String, avatarURL: URL? = nil) {
+        self.name = name
+        self.email = email
+        self.avatarURL = avatarURL
+    }
+}
+
+/// Personal or Brand YouTube channel selectable under a Google login (`accounts_list` / `getAccountSwitcherEndpoint`).
+public struct YouTubeAccountChannel: Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { key }
+    public let key: String
+    public let name: String
+    public let subtitle: String
+    public let avatarURL: URL?
+    public let pageId: String?
+    public let dataSyncId: String?
+    public let activeOnWeb: Bool
+
+    public init(
+        key: String,
+        name: String,
+        subtitle: String = "",
+        avatarURL: URL? = nil,
+        pageId: String? = nil,
+        dataSyncId: String? = nil,
+        activeOnWeb: Bool = false
+    ) {
+        self.key = key
+        self.name = name
+        self.subtitle = subtitle
+        self.avatarURL = avatarURL
+        self.pageId = pageId
+        self.dataSyncId = dataSyncId
+        self.activeOnWeb = activeOnWeb
+    }
+}
