@@ -1,0 +1,257 @@
+// ReChordCore — Honest CoreAudio-aware Audio Fidelity scoring (adapted from ReChord / Auris).
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import Foundation
+
+/// Diagnostic estimate of modifications between decoded PCM and the audio output on iOS.
+///
+/// Mirrors ReChord Android's Auris-inspired 0–100 scoring rules while remaining honest
+/// about Apple's CoreAudio architecture: iOS natively switches USB DAC hardware rates via
+/// CoreAudio UAC2, but does not expose a hardware-level bit-perfect attestation API.
+public enum AudioFidelity {
+
+    public enum Verification: String, Sendable, Equatable {
+        /// CoreAudio USB DAC matched native sample rate, full bit depth, DSP bypassed, unity volume.
+        case nativeRateMatch
+        /// No known alterations in app path, but downstream mixer behavior cannot be proven.
+        case unverified
+        /// Known sample alterations (resampling, Bluetooth re-encoding, DSP, or software attenuation).
+        case modified
+    }
+
+    public struct Deduction: Sendable, Equatable, Identifiable {
+        public var id: String { label }
+        public let label: String
+        public let points: Int
+
+        public init(label: String, points: Int) {
+            self.label = label
+            self.points = points
+        }
+    }
+
+    public struct Inputs: Sendable, Equatable {
+        public let routeKind: AudioRouteKind
+        public let outputPortName: String
+        public let sourceSampleRateHz: Int?
+        public let outputSampleRateHz: Int?
+        public let sourceBitDepth: Int?
+        public let outputBitDepth: Int?
+        public let dspBypassed: Bool
+        public let equalizerActive: Bool
+        public let replayGainActive: Bool
+        public let crossfadeOrAutomixActive: Bool
+        public let playbackRateModified: Bool
+        public let isDSD: Bool
+        public let isDoPActive: Bool
+        /// System output volume (0...1). On USB DACs without hardware volume, < 1.0 attenuates in software.
+        public let systemOutputVolume: Float
+        /// True when Pure Path / Bit-Perfect Mode is enabled by the listener.
+        public let purePathRequested: Bool
+
+        public init(
+            routeKind: AudioRouteKind,
+            outputPortName: String = "",
+            sourceSampleRateHz: Int? = nil,
+            outputSampleRateHz: Int? = nil,
+            sourceBitDepth: Int? = nil,
+            outputBitDepth: Int? = nil,
+            dspBypassed: Bool = false,
+            equalizerActive: Bool = false,
+            replayGainActive: Bool = false,
+            crossfadeOrAutomixActive: Bool = false,
+            playbackRateModified: Bool = false,
+            isDSD: Bool = false,
+            isDoPActive: Bool = false,
+            systemOutputVolume: Float = 1.0,
+            purePathRequested: Bool = false
+        ) {
+            self.routeKind = routeKind
+            self.outputPortName = outputPortName
+            self.sourceSampleRateHz = sourceSampleRateHz
+            self.outputSampleRateHz = outputSampleRateHz
+            self.sourceBitDepth = sourceBitDepth
+            self.outputBitDepth = outputBitDepth
+            self.dspBypassed = dspBypassed
+            self.equalizerActive = equalizerActive
+            self.replayGainActive = replayGainActive
+            self.crossfadeOrAutomixActive = crossfadeOrAutomixActive
+            self.playbackRateModified = playbackRateModified
+            self.isDSD = isDSD
+            self.isDoPActive = isDoPActive
+            self.systemOutputVolume = systemOutputVolume
+            self.purePathRequested = purePathRequested
+        }
+    }
+
+    public struct Assessment: Sendable, Equatable {
+        public let score: Int
+        public let grade: String
+        public let activeEffects: [String]
+        public let effectsBypassed: Bool
+        public let deductions: [Deduction]
+        public let verification: Verification
+        public let verificationDetail: String
+        public let outputLabel: String
+        public let isBitPerfectCandidate: Bool
+    }
+
+    private static let bluetoothCodecPoints = 12
+    private static let narrowEncodingPoints = 12
+    private static let resamplePoints = 8
+    private static let dsdConversionPoints = 6
+    private static let loudnessPoints = 4
+    private static let equalizerPoints = 8
+    private static let automixPoints = 6
+    private static let speedPoints = 10
+    private static let volumeAttenuationPoints = 4
+
+    public static func assess(_ inputs: Inputs) -> Assessment {
+        var deductions: [Deduction] = []
+
+        if inputs.routeKind == .bluetooth {
+            deductions.append(Deduction(label: "Bluetooth wireless codec re-encoding", points: bluetoothCodecPoints))
+        }
+
+        if let srcBits = inputs.sourceBitDepth, srcBits > 0,
+           let outBits = inputs.outputBitDepth, outBits > 0,
+           outBits < srcBits {
+            deductions.append(Deduction(
+                label: "Output precision narrowed (\(srcBits)-bit → \(outBits)-bit)",
+                points: narrowEncodingPoints
+            ))
+        }
+
+        if inputs.isDSD && !inputs.isDoPActive {
+            deductions.append(Deduction(label: "DSD decimated to PCM", points: dsdConversionPoints))
+        }
+
+        if let srcRate = inputs.sourceSampleRateHz, srcRate > 0,
+           let outRate = inputs.outputSampleRateHz, outRate > 0,
+           srcRate != outRate {
+            deductions.append(Deduction(
+                label: "Resampled \(formatRate(srcRate)) → \(formatRate(outRate))",
+                points: resamplePoints
+            ))
+        }
+
+        var activeEffects: [String] = []
+        if !inputs.dspBypassed {
+            if inputs.replayGainActive {
+                activeEffects.append("ReplayGain / Loudness")
+                deductions.append(Deduction(label: "ReplayGain / Loudness", points: loudnessPoints))
+            }
+            if inputs.equalizerActive {
+                activeEffects.append("12-Band Equalizer")
+                deductions.append(Deduction(label: "12-Band Equalizer", points: equalizerPoints))
+            }
+            if inputs.crossfadeOrAutomixActive {
+                activeEffects.append("Crossfade / AutoMix")
+                deductions.append(Deduction(label: "Crossfade / AutoMix", points: automixPoints))
+            }
+            if inputs.playbackRateModified {
+                activeEffects.append("Playback Speed")
+                deductions.append(Deduction(label: "Playback Speed", points: speedPoints))
+            }
+        }
+
+        if inputs.routeKind == .usbDAC && inputs.purePathRequested && inputs.systemOutputVolume < 0.995 {
+            if inputs.systemOutputVolume <= 0.001 {
+                deductions.append(Deduction(label: "System output muted", points: 100))
+            } else {
+                deductions.append(Deduction(
+                    label: "iOS software volume below 100% (\(Int((inputs.systemOutputVolume * 100).rounded()))%)",
+                    points: volumeAttenuationPoints
+                ))
+            }
+        }
+
+        let totalPenalty = deductions.reduce(0) { $0 + $1.points }
+        let score = max(0, min(100, 100 - totalPenalty))
+
+        let ratesKnownAndMatched: Bool = {
+            guard let src = inputs.sourceSampleRateHz, src > 0,
+                  let out = inputs.outputSampleRateHz, out > 0 else {
+                return false
+            }
+            return src == out
+        }()
+
+        let isUSBBitPerfectCandidate = inputs.routeKind == .usbDAC
+            && ratesKnownAndMatched
+            && deductions.isEmpty
+            && (inputs.dspBypassed || activeEffects.isEmpty)
+
+        let verification: Verification
+        if !deductions.isEmpty {
+            verification = .modified
+        } else if isUSBBitPerfectCandidate {
+            verification = .nativeRateMatch
+        } else {
+            verification = .unverified
+        }
+
+        let verificationDetail: String
+        switch verification {
+        case .nativeRateMatch:
+            verificationDetail = inputs.isDoPActive
+                ? "DoP DSD stream matched to CoreAudio USB DAC at unity gain"
+                : "Native rate matched via CoreAudio USB UAC2 · DSP bypassed"
+        case .unverified:
+            verificationDetail = "Original quality · Handled by iOS CoreAudio"
+        case .modified:
+            verificationDetail = "Audio adjusted in playback path"
+        }
+
+        let outputLabel: String
+        if deductions.count == 1 && inputs.routeKind == .bluetooth {
+            outputLabel = "Bluetooth Wireless"
+        } else if !deductions.isEmpty {
+            outputLabel = "Modified · \(inputs.routeKind.displayName)"
+        } else if isUSBBitPerfectCandidate {
+            outputLabel = inputs.isDoPActive ? "CoreAudio USB (DoP)" : "CoreAudio USB (Bit-Exact)"
+        } else {
+            outputLabel = inputs.routeKind.displayName
+        }
+
+        let grade: String
+        if isUSBBitPerfectCandidate {
+            grade = "Bit-Perfect (CoreAudio)"
+        } else if deductions.isEmpty && ratesKnownAndMatched {
+            grade = "Original Quality"
+        } else if score == 100 {
+            grade = "Original Quality"
+        } else {
+            grade = gradeForScore(score)
+        }
+
+        return Assessment(
+            score: score,
+            grade: grade,
+            activeEffects: activeEffects,
+            effectsBypassed: inputs.dspBypassed,
+            deductions: deductions,
+            verification: verification,
+            verificationDetail: verificationDetail,
+            outputLabel: outputLabel,
+            isBitPerfectCandidate: isUSBBitPerfectCandidate
+        )
+    }
+
+    private static func gradeForScore(_ score: Int) -> String {
+        switch score {
+        case 90...: return "Reference"
+        case 72...: return "High Fidelity"
+        case 55...: return "Mixed Path"
+        case 35...: return "Processed"
+        default: return "Heavily Processed"
+        }
+    }
+
+    public static func formatRate(_ hz: Int) -> String {
+        if hz % 1000 == 0 {
+            return "\(hz / 1000) kHz"
+        }
+        return String(format: "%.1f kHz", Double(hz) / 1000.0)
+    }
+}

@@ -1,0 +1,490 @@
+// ReChordCore — Local Replay Listening Stats, Listening History & cross-platform ReChord BackupFile v1 JSON codec.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import Foundation
+import Observation
+
+// MARK: - Listening Stats, History & Replay
+
+public struct ListeningEntry: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { videoId }
+    public let videoId: String
+    public var title: String
+    public var artist: String
+    public var albumName: String?
+    public var playCount: Int
+    public var totalSeconds: Double
+    public var lastPlayedAt: Date
+
+    public init(
+        videoId: String,
+        title: String,
+        artist: String,
+        albumName: String? = nil,
+        playCount: Int = 1,
+        totalSeconds: Double = 0,
+        lastPlayedAt: Date = Date()
+    ) {
+        self.videoId = videoId
+        self.title = title
+        self.artist = artist
+        self.albumName = albumName
+        self.playCount = playCount
+        self.totalSeconds = totalSeconds
+        self.lastPlayedAt = lastPlayedAt
+    }
+}
+
+/// Chronological history record shown on the Android-parity History screen.
+public struct RecentPlayItem: Codable, Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let song: Song
+    public let playedAt: Date
+
+    public init(id: UUID = UUID(), song: Song, playedAt: Date = Date()) {
+        self.id = id
+        self.song = song
+        self.playedAt = playedAt
+    }
+}
+
+public struct ListeningMonthBucket: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { monthKey }
+    /// `YYYY-MM` UTC month key.
+    public let monthKey: String
+    public var totalPlays: Int
+    public var totalSeconds: Double
+    public var tracks: [String: ListeningEntry]
+
+    public init(
+        monthKey: String,
+        totalPlays: Int = 0,
+        totalSeconds: Double = 0,
+        tracks: [String: ListeningEntry] = [:]
+    ) {
+        self.monthKey = monthKey
+        self.totalPlays = totalPlays
+        self.totalSeconds = totalSeconds
+        self.tracks = tracks
+    }
+}
+
+public struct ArtistListenSummary: Identifiable, Sendable, Equatable {
+    public var id: String { artist }
+    public let artist: String
+    public let playCount: Int
+    public let totalSeconds: Double
+}
+
+public struct ReplaySummary: Sendable, Equatable {
+    public let totalPlays: Int
+    public let totalMinutes: Int
+    public let monthCount: Int
+    public let topTracks: [ListeningEntry]
+    public let topArtists: [ArtistListenSummary]
+}
+
+@MainActor
+@Observable
+public final class ListeningStatsStore {
+    public private(set) var buckets: [ListeningMonthBucket] = []
+    public private(set) var recentPlays: [RecentPlayItem] = []
+
+    private let storageURL: URL
+    private let historyURL: URL
+    private static let maxRecentPlays = 200
+
+    public init(storageURL: URL? = nil) {
+        if let storageURL {
+            self.storageURL = storageURL
+            self.historyURL = storageURL.deletingLastPathComponent().appendingPathComponent("listening_history_v1.json")
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            let dir = appSupport.appendingPathComponent("ReChord/Stats", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            self.storageURL = dir.appendingPathComponent("listening_stats_v1.json")
+            self.historyURL = dir.appendingPathComponent("listening_history_v1.json")
+        }
+        load()
+    }
+
+    public func recordPlay(song: Song, listenedSeconds: Double, at date: Date = Date()) {
+        let clampedSeconds = max(0, listenedSeconds)
+        let key = Self.monthKey(for: date)
+        let idx: Int
+        if let existing = buckets.firstIndex(where: { $0.monthKey == key }) {
+            idx = existing
+        } else {
+            buckets.append(ListeningMonthBucket(monthKey: key))
+            idx = buckets.count - 1
+        }
+
+        buckets[idx].totalPlays += 1
+        buckets[idx].totalSeconds += clampedSeconds
+
+        if var existing = buckets[idx].tracks[song.videoId] {
+            existing.playCount += 1
+            existing.totalSeconds += clampedSeconds
+            existing.lastPlayedAt = date
+            buckets[idx].tracks[song.videoId] = existing
+        } else {
+            buckets[idx].tracks[song.videoId] = ListeningEntry(
+                videoId: song.videoId,
+                title: song.title,
+                artist: song.artist,
+                albumName: song.albumName,
+                playCount: 1,
+                totalSeconds: clampedSeconds,
+                lastPlayedAt: date
+            )
+        }
+        buckets.sort { $0.monthKey > $1.monthKey }
+
+        // Avoid consecutive duplicate entries when resuming or re-tapping the same track within seconds.
+        if recentPlays.first?.song.videoId == song.videoId,
+           let lastDate = recentPlays.first?.playedAt,
+           abs(date.timeIntervalSince(lastDate)) < 15 {
+            recentPlays[0] = RecentPlayItem(song: song, playedAt: date)
+        } else {
+            recentPlays.insert(RecentPlayItem(song: song, playedAt: date), at: 0)
+            if recentPlays.count > Self.maxRecentPlays {
+                recentPlays.removeLast(recentPlays.count - Self.maxRecentPlays)
+            }
+        }
+        save()
+    }
+
+    public func removeRecentPlay(id: UUID) {
+        recentPlays.removeAll { $0.id == id }
+        saveHistory()
+    }
+
+    public func clearHistory() {
+        recentPlays = []
+        saveHistory()
+    }
+
+    public func replaceAll(with imported: [ListeningMonthBucket]) {
+        buckets = imported.sorted { $0.monthKey > $1.monthKey }
+        save()
+    }
+
+    public func clearAll() {
+        buckets = []
+        recentPlays = []
+        save()
+    }
+
+    public var summary: ReplaySummary {
+        var totalPlays = 0
+        var totalSecs = 0.0
+        var trackMap: [String: ListeningEntry] = [:]
+        var artistPlays: [String: (plays: Int, secs: Double)] = [:]
+
+        for bucket in buckets {
+            totalPlays += bucket.totalPlays
+            totalSecs += bucket.totalSeconds
+            for (vid, entry) in bucket.tracks {
+                if var acc = trackMap[vid] {
+                    acc.playCount += entry.playCount
+                    acc.totalSeconds += entry.totalSeconds
+                    if entry.lastPlayedAt > acc.lastPlayedAt { acc.lastPlayedAt = entry.lastPlayedAt }
+                    trackMap[vid] = acc
+                } else {
+                    trackMap[vid] = entry
+                }
+                let prev = artistPlays[entry.artist] ?? (0, 0)
+                artistPlays[entry.artist] = (prev.plays + entry.playCount, prev.secs + entry.totalSeconds)
+            }
+        }
+
+        let topTracks = trackMap.values
+            .sorted { a, b in
+                if a.playCount != b.playCount { return a.playCount > b.playCount }
+                return a.totalSeconds > b.totalSeconds
+            }
+            .prefix(10)
+
+        let topArtists = artistPlays
+            .map { ArtistListenSummary(artist: $0.key, playCount: $0.value.plays, totalSeconds: $0.value.secs) }
+            .sorted { a, b in
+                if a.playCount != b.playCount { return a.playCount > b.playCount }
+                return a.totalSeconds > b.totalSeconds
+            }
+            .prefix(10)
+
+        return ReplaySummary(
+            totalPlays: totalPlays,
+            totalMinutes: Int((totalSecs / 60.0).rounded()),
+            monthCount: buckets.count,
+            topTracks: Array(topTracks),
+            topArtists: Array(topArtists)
+        )
+    }
+
+    public static func monthKey(for date: Date) -> String {
+        let cal = Calendar(identifier: .gregorian)
+        let comps = cal.dateComponents(in: TimeZone(secondsFromGMT: 0) ?? .current, from: date)
+        let year = comps.year ?? 2026
+        let month = comps.month ?? 1
+        return String(format: "%04d-%02d", year, month)
+    }
+
+    private func load() {
+        if let data = try? Data(contentsOf: storageURL),
+           let decoded = try? JSONDecoder().decode([ListeningMonthBucket].self, from: data) {
+            buckets = decoded.sorted { $0.monthKey > $1.monthKey }
+        }
+        if let hData = try? Data(contentsOf: historyURL),
+           let decodedHistory = try? JSONDecoder().decode([RecentPlayItem].self, from: hData) {
+            recentPlays = decodedHistory
+        }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(buckets) {
+            try? data.write(to: storageURL, options: .atomic)
+        }
+        saveHistory()
+    }
+
+    private func saveHistory() {
+        if let data = try? JSONEncoder().encode(recentPlays) {
+            try? data.write(to: historyURL, options: .atomic)
+        }
+    }
+}
+
+// MARK: - Cross-Platform ReChord BackupFile v1
+
+public struct BackupPrefValue: Codable, Sendable, Equatable {
+    public let type: String
+    public let value: String?
+    public let values: [String]?
+
+    public init(type: String, value: String? = nil, values: [String]? = nil) {
+        self.type = type
+        self.value = value
+        self.values = values
+    }
+
+    public static func bool(_ v: Bool) -> BackupPrefValue { BackupPrefValue(type: "bool", value: v ? "true" : "false") }
+    public static func int(_ v: Int) -> BackupPrefValue { BackupPrefValue(type: "int", value: String(v)) }
+    public static func float(_ v: Float) -> BackupPrefValue { BackupPrefValue(type: "float", value: String(v)) }
+    public static func string(_ v: String) -> BackupPrefValue { BackupPrefValue(type: "string", value: v) }
+    public static func stringSet(_ v: [String]) -> BackupPrefValue { BackupPrefValue(type: "stringSet", values: v) }
+
+    public var boolValue: Bool? {
+        guard type == "bool", let v = value?.lowercased() else { return nil }
+        if v == "true" { return true }
+        if v == "false" { return false }
+        return nil
+    }
+    public var intValue: Int? { type == "int" ? value.flatMap(Int.init) : nil }
+    public var floatValue: Float? { type == "float" ? value.flatMap(Float.init) : nil }
+    public var stringValue: String? { type == "string" ? value : nil }
+}
+
+public struct ReChordBackupFile: Codable, Sendable, Equatable {
+    public static let schemaVersion = 1
+    public static let appTag = "rechord"
+
+    public let app: String
+    public let version: Int
+    public let versionName: String
+    public let exportedAt: String
+    public let settings: [String: BackupPrefValue]
+    public let listening: [ListeningMonthBucket]
+
+    public init(
+        app: String = ReChordBackupFile.appTag,
+        version: Int = ReChordBackupFile.schemaVersion,
+        versionName: String = "1.30.1-ios",
+        exportedAt: String = ISO8601DateFormatter().string(from: Date()),
+        settings: [String: BackupPrefValue] = [:],
+        listening: [ListeningMonthBucket] = []
+    ) {
+        self.app = app
+        self.version = version
+        self.versionName = versionName
+        self.exportedAt = exportedAt
+        self.settings = settings
+        self.listening = listening
+    }
+}
+
+public enum BackupError: Error, Sendable, Equatable {
+    case invalidFormat
+    case unsupportedSchemaVersion(Int)
+    case foreignBackup
+}
+
+public struct BackupImportSummary: Sendable, Equatable {
+    public let months: Int
+    public let settingsCount: Int
+    public let versionName: String
+    public let exportedAt: String
+}
+
+public enum ReChordBackupCodec {
+    public static func suggestedFilename(date: Date = Date()) -> String {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.dateFormat = "yyyy-MM-dd"
+        return "rechord-backup-\(fmt.string(from: date)).json"
+    }
+
+    public static func encode(_ file: ReChordBackupFile) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(file)
+    }
+
+    public static func decode(_ data: Data) throws -> ReChordBackupFile {
+        guard let file = try? JSONDecoder().decode(ReChordBackupFile.self, from: data) else {
+            throw BackupError.invalidFormat
+        }
+        let lowerApp = file.app.lowercased()
+        let recognized = lowerApp == "rechord" || lowerApp == "bitchord"
+        let hasPayload = !file.settings.isEmpty || !file.listening.isEmpty
+        guard recognized || hasPayload else {
+            throw BackupError.foreignBackup
+        }
+        guard (1...ReChordBackupFile.schemaVersion).contains(file.version) else {
+            throw BackupError.unsupportedSchemaVersion(file.version)
+        }
+        return file
+    }
+
+    @MainActor
+    public static func exportSnapshot(settings: AppSettings, stats: ListeningStatsStore) -> ReChordBackupFile {
+        var map: [String: BackupPrefValue] = [:]
+        map["appMode"] = .string(settings.appMode.rawValue)
+        map["directSourceStream"] = .bool(settings.directSourceStream)
+        map["seamlessQualityUpgrade"] = .bool(settings.seamlessQualityUpgrade)
+        map["wifiAudioQuality"] = .string(settings.wifiAudioQuality.rawValue)
+        map["mobileAudioQuality"] = .string(settings.mobileAudioQuality.rawValue)
+        map["dolbyAtmosSpatial"] = .bool(settings.dolbyAtmosSpatial)
+        map["downloadWifiOnly"] = .bool(settings.downloadWifiOnly)
+        map["autoDownloadLiked"] = .bool(settings.autoDownloadLiked)
+        map["purePathBitPerfect"] = .bool(settings.purePathBitPerfect)
+        map["nativeSampleRateMatching"] = .bool(settings.nativeSampleRateMatching)
+        map["enableDoP"] = .bool(settings.enableDoP)
+        map["replayGainEnabled"] = .bool(settings.replayGainEnabled)
+        map["replayGainMode"] = .string(settings.replayGainMode.rawValue)
+        map["crossfadeSeconds"] = .float(Float(settings.crossfadeSeconds))
+        map["gaplessPlayback"] = .bool(settings.gaplessPlayback)
+        map["skipSilence"] = .bool(settings.skipSilence)
+        map["audioNormalization"] = .bool(settings.audioNormalization)
+        map["eqEnabled"] = .bool(settings.eqEnabled)
+        map["eqUseTonePad"] = .bool(settings.eqUseTonePad)
+        map["eqPreampDb"] = .float(settings.eqPreampDb)
+        map["eqAutoPreamp"] = .bool(settings.eqAutoPreamp)
+        map["eqToneX"] = .int(settings.eqToneX)
+        map["eqToneY"] = .int(settings.eqToneY)
+        map["eqToneFocused"] = .bool(settings.eqToneFocused)
+        map["eqLimiterEnabled"] = .bool(settings.eqLimiterEnabled)
+        map["eqBalance"] = .float(settings.eqBalance)
+        map["contentLanguage"] = .string(settings.contentLanguage)
+        map["contentRegion"] = .string(settings.contentRegion)
+        map["hideExplicitContent"] = .bool(settings.hideExplicitContent)
+        map["preferAudioOnly"] = .bool(settings.preferAudioOnly)
+        map["nowPlayingSkin"] = .string(settings.nowPlayingSkin.rawValue)
+        map["vinylFinish"] = .string(settings.vinylFinish.rawValue)
+        map["tapeDeckFinish"] = .string(settings.tapeDeckFinish.rawValue)
+        map["lyricsStyle"] = .string(settings.lyricsStyle.rawValue)
+        map["preferredTheme"] = .string(settings.preferredTheme.rawValue)
+        map["hideVolumeBar"] = .bool(settings.hideVolumeBar)
+        map["showTotalDuration"] = .bool(settings.showTotalDuration)
+        map["hideStatusBarInPlayer"] = .bool(settings.hideStatusBarInPlayer)
+        map["posterVisualizer"] = .bool(settings.posterVisualizer)
+        map["tapeDeckWholeReels"] = .bool(settings.tapeDeckWholeReels)
+        map["dynamicArtworkTint"] = .bool(settings.dynamicArtworkTint)
+        map["highPerformanceMode"] = .bool(settings.highPerformanceMode)
+        map["reduceDynamicBlur"] = .bool(settings.reduceDynamicBlur)
+        map["reduceAnimation"] = .bool(settings.reduceAnimation)
+        map["preloadNextTrack"] = .bool(settings.preloadNextTrack)
+        map["localMusicLayout"] = .string(settings.localMusicLayout.rawValue)
+        map["localIgnoreArticles"] = .string(settings.localIgnoreArticles.rawValue)
+        map["localMinDurationSeconds"] = .int(settings.localMinDurationSeconds)
+        map["autoScanLocalOnLaunch"] = .bool(settings.autoScanLocalOnLaunch)
+        map["maxArtworkCacheMb"] = .int(settings.maxArtworkCacheMb)
+        map["cacheStreamedAudio"] = .bool(settings.cacheStreamedAudio)
+        map["keepScreenOnMode"] = .string(settings.keepScreenOnMode.rawValue)
+        map["showNerdStats"] = .bool(settings.showNerdStats)
+        map["hapticFeedback"] = .bool(settings.hapticFeedback)
+        map["appLanguageCode"] = .string(settings.appLanguageCode)
+        return ReChordBackupFile(settings: map, listening: stats.buckets)
+    }
+
+    @MainActor
+    public static func apply(_ file: ReChordBackupFile, to settings: AppSettings, stats: ListeningStatsStore) -> BackupImportSummary {
+        let s = file.settings
+        if let v = s["appMode"]?.stringValue.flatMap(AppMode.init) { settings.appMode = v }
+        if let v = s["directSourceStream"]?.boolValue { settings.directSourceStream = v }
+        if let v = s["seamlessQualityUpgrade"]?.boolValue { settings.seamlessQualityUpgrade = v }
+        if let v = s["wifiAudioQuality"]?.stringValue.flatMap(StreamingAudioQuality.init) { settings.wifiAudioQuality = v }
+        if let v = s["mobileAudioQuality"]?.stringValue.flatMap(StreamingAudioQuality.init) { settings.mobileAudioQuality = v }
+        if let v = s["dolbyAtmosSpatial"]?.boolValue { settings.dolbyAtmosSpatial = v }
+        if let v = s["downloadWifiOnly"]?.boolValue { settings.downloadWifiOnly = v }
+        if let v = s["autoDownloadLiked"]?.boolValue { settings.autoDownloadLiked = v }
+        if let v = s["purePathBitPerfect"]?.boolValue { settings.purePathBitPerfect = v }
+        if let v = s["nativeSampleRateMatching"]?.boolValue { settings.nativeSampleRateMatching = v }
+        if let v = s["enableDoP"]?.boolValue { settings.enableDoP = v }
+        if let v = s["replayGainEnabled"]?.boolValue { settings.replayGainEnabled = v }
+        if let v = s["replayGainMode"]?.stringValue.flatMap(ReplayGainMode.init) { settings.replayGainMode = v }
+        if let v = s["crossfadeSeconds"]?.floatValue { settings.crossfadeSeconds = Double(v) }
+        if let v = s["gaplessPlayback"]?.boolValue { settings.gaplessPlayback = v }
+        if let v = s["skipSilence"]?.boolValue { settings.skipSilence = v }
+        if let v = s["audioNormalization"]?.boolValue { settings.audioNormalization = v }
+        if let v = s["eqEnabled"]?.boolValue { settings.eqEnabled = v }
+        if let v = s["eqUseTonePad"]?.boolValue { settings.eqUseTonePad = v }
+        if let v = s["eqPreampDb"]?.floatValue { settings.eqPreampDb = v }
+        if let v = s["eqAutoPreamp"]?.boolValue { settings.eqAutoPreamp = v }
+        if let v = s["eqToneX"]?.intValue { settings.eqToneX = v }
+        if let v = s["eqToneY"]?.intValue { settings.eqToneY = v }
+        if let v = s["eqToneFocused"]?.boolValue { settings.eqToneFocused = v }
+        if let v = s["eqLimiterEnabled"]?.boolValue { settings.eqLimiterEnabled = v }
+        if let v = s["eqBalance"]?.floatValue { settings.eqBalance = v }
+        if let v = s["contentLanguage"]?.stringValue { settings.contentLanguage = v }
+        if let v = s["contentRegion"]?.stringValue { settings.contentRegion = v }
+        if let v = s["hideExplicitContent"]?.boolValue { settings.hideExplicitContent = v }
+        if let v = s["preferAudioOnly"]?.boolValue { settings.preferAudioOnly = v }
+        if let v = s["nowPlayingSkin"]?.stringValue.flatMap(NowPlayingSkin.init) { settings.nowPlayingSkin = v }
+        if let v = s["vinylFinish"]?.stringValue.flatMap(VinylFinish.init) { settings.vinylFinish = v }
+        if let v = s["tapeDeckFinish"]?.stringValue.flatMap(TapeDeckFinish.init) { settings.tapeDeckFinish = v }
+        if let v = s["lyricsStyle"]?.stringValue.flatMap(LyricsStyle.init) { settings.lyricsStyle = v }
+        if let v = s["preferredTheme"]?.stringValue.flatMap(AppThemePreference.init) { settings.preferredTheme = v }
+        if let v = s["hideVolumeBar"]?.boolValue { settings.hideVolumeBar = v }
+        if let v = s["showTotalDuration"]?.boolValue { settings.showTotalDuration = v }
+        if let v = s["hideStatusBarInPlayer"]?.boolValue { settings.hideStatusBarInPlayer = v }
+        if let v = s["posterVisualizer"]?.boolValue { settings.posterVisualizer = v }
+        if let v = s["tapeDeckWholeReels"]?.boolValue { settings.tapeDeckWholeReels = v }
+        if let v = s["dynamicArtworkTint"]?.boolValue { settings.dynamicArtworkTint = v }
+        if let v = s["highPerformanceMode"]?.boolValue { settings.highPerformanceMode = v }
+        if let v = s["reduceDynamicBlur"]?.boolValue { settings.reduceDynamicBlur = v }
+        if let v = s["reduceAnimation"]?.boolValue { settings.reduceAnimation = v }
+        if let v = s["preloadNextTrack"]?.boolValue { settings.preloadNextTrack = v }
+        if let v = s["localMusicLayout"]?.stringValue.flatMap(LocalMusicLayout.init) { settings.localMusicLayout = v }
+        if let v = s["localIgnoreArticles"]?.stringValue.flatMap(LocalIgnoreArticlesMode.init) { settings.localIgnoreArticles = v }
+        if let v = s["localMinDurationSeconds"]?.intValue { settings.localMinDurationSeconds = v }
+        if let v = s["autoScanLocalOnLaunch"]?.boolValue { settings.autoScanLocalOnLaunch = v }
+        if let v = s["maxArtworkCacheMb"]?.intValue { settings.maxArtworkCacheMb = v }
+        if let v = s["cacheStreamedAudio"]?.boolValue { settings.cacheStreamedAudio = v }
+        if let v = s["keepScreenOnMode"]?.stringValue.flatMap(KeepScreenOnMode.init) { settings.keepScreenOnMode = v }
+        if let v = s["showNerdStats"]?.boolValue { settings.showNerdStats = v }
+        if let v = s["hapticFeedback"]?.boolValue { settings.hapticFeedback = v }
+        if let v = s["appLanguageCode"]?.stringValue { settings.appLanguageCode = v }
+
+        if !file.listening.isEmpty {
+            stats.replaceAll(with: file.listening)
+        }
+        return BackupImportSummary(
+            months: file.listening.count,
+            settingsCount: file.settings.count,
+            versionName: file.versionName,
+            exportedAt: file.exportedAt
+        )
+    }
+}

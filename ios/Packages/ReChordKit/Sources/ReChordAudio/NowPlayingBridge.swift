@@ -1,0 +1,119 @@
+// ReChordAudio — Lock Screen, Control Center, and AirPods integration via MediaPlayer.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import Foundation
+import MediaPlayer
+import ReChordCore
+#if canImport(UIKit)
+import UIKit
+#endif
+
+public struct RemoteCommandHandlers: Sendable {
+    public let play: @MainActor () -> Void
+    public let pause: @MainActor () -> Void
+    public let togglePlayPause: @MainActor () -> Void
+    public let next: @MainActor () -> Void
+    public let previous: @MainActor () -> Void
+    public let seek: @MainActor (Double) -> Void
+
+    public init(
+        play: @escaping @MainActor () -> Void,
+        pause: @escaping @MainActor () -> Void,
+        togglePlayPause: @escaping @MainActor () -> Void,
+        next: @escaping @MainActor () -> Void,
+        previous: @escaping @MainActor () -> Void,
+        seek: @escaping @MainActor (Double) -> Void
+    ) {
+        self.play = play
+        self.pause = pause
+        self.togglePlayPause = togglePlayPause
+        self.next = next
+        self.previous = previous
+        self.seek = seek
+    }
+}
+
+/// Bridges playback state and remote hardware controls to iOS Lock Screen & Control Center.
+@MainActor
+public final class NowPlayingBridge {
+    private var isConfigured = false
+
+    public init() {}
+
+    public func configureRemoteCommands(_ handlers: RemoteCommandHandlers) {
+        guard !isConfigured else { return }
+        isConfigured = true
+        let center = MPRemoteCommandCenter.shared()
+
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget { _ in
+            Task { @MainActor in handlers.play() }
+            return .success
+        }
+
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget { _ in
+            Task { @MainActor in handlers.pause() }
+            return .success
+        }
+
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { _ in
+            Task { @MainActor in handlers.togglePlayPause() }
+            return .success
+        }
+
+        center.nextTrackCommand.isEnabled = true
+        center.nextTrackCommand.addTarget { _ in
+            Task { @MainActor in handlers.next() }
+            return .success
+        }
+
+        center.previousTrackCommand.isEnabled = true
+        center.previousTrackCommand.addTarget { _ in
+            Task { @MainActor in handlers.previous() }
+            return .success
+        }
+
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackPositionCommand.addTarget { event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            let target = posEvent.positionTime
+            Task { @MainActor in handlers.seek(target) }
+            return .success
+        }
+    }
+
+    public func updateNowPlaying(
+        song: Song?,
+        elapsedSeconds: Double,
+        durationSeconds: Double,
+        isPlaying: Bool,
+        artworkData: Data? = nil
+    ) {
+        let infoCenter = MPNowPlayingInfoCenter.default()
+        guard let song else {
+            infoCenter.nowPlayingInfo = nil
+            return
+        }
+
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: song.title,
+            MPMediaItemPropertyArtist: song.artist,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, elapsedSeconds),
+            MPMediaItemPropertyPlaybackDuration: max(0, durationSeconds),
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+        ]
+        if let album = song.albumName, !album.isEmpty {
+            info[MPMediaItemPropertyAlbumTitle] = album
+        }
+        #if canImport(UIKit)
+        if let artworkData, let image = UIImage(data: artworkData) {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
+        #endif
+        infoCenter.nowPlayingInfo = info
+    }
+}

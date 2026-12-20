@@ -95,10 +95,7 @@ Every song row across Home, Library, Local, Search, Queue, and Now Playing `⋯`
 ## Visual Verification Gate (Hard)
 Before reporting iOS UI work done, follow the 3-way Simulator verification in [TESTING-AND-RELEASE.md](TESTING-AND-RELEASE.md): capture **settled** PNG screenshots (never mid-transition) of affected screens, skins, themes, orientations, and toggles; inspect critically for optical alignment, padding waste, overlap, contrast, and real artwork; and confirm clean console logs.
 
-## Known Code Gaps to Align Later (Tracked Backlog — Docs Only)
-Current SwiftUI files audited against Android (no Swift code edited in the docs-alignment pass):
-- `ReChordTheme.swift`: Dark `surfaceContainerHigh` is `#242426` (Android uses `#1C1C1E`); AMOLED `surfaceContainerHigh` is `#141416` (Android uses `#000000`); `rechordGlassSurface` / `rechordGlassCircle` need a crisp solid fallback when `reduceDynamicBlur` is enabled.
-- `SyncedLyricsView.swift`: Lines 34–40 currently show `ProgressView()` + `"Fetching synced lyrics…"` instead of the unified `AnimatedLyricsDots` pulsing cue.
-- `SongActionsMenu.swift`: Uses `"Copy Log"` instead of `"Copy Diagnostic Log"`; `SleepTimerSheet` lacks `Custom` duration + `Fade out` toggle; menu lacks Android's `Select Songs`, `Upgrade Quality` / `Revert to Original`, `Convert to Video` / `Convert to Audio`, `Add/Remove Playlist`, `Upload to WebDAV`, `Remove from Cache`, `Change Artwork`, `Remove from Library`, `Delete from Device`, `Open Folder`, and `AutoMix Overview` (wire only once backing handlers exist).
-- `HomeView.swift`: No toggleable **Radio** section under Explore yet.
-- `LibraryView.swift` / `LocalMusicView.swift`: No dynamic data-driven **Sort** menus yet (using `Name` instead of `"Title"` on Artists/Album Artists/Subscriptions/Genres/Folders).
+## Known Code Gaps to Align Later (Tracked Backlog)
+Remaining items not yet wired (previous theme tokens, solid blur fallback, `AnimatedLyricsDots`, `Copy Diagnostic Log`, `SleepTimerSheet` `Fade Out` + `Custom`, Home `Radio` section, and dynamic `Sort` menus are complete):
+- `SongActionsMenu.swift`: Still lacks Android's `Select Songs`, `Upgrade Quality` / `Revert to Original`, `Convert to Video` / `Convert to Audio`, `Add/Remove Playlist`, `Upload to WebDAV`, `Remove from Cache`, `Change Artwork`, `Remove from Library`, `Delete from Device`, `Open Folder`, and `AutoMix Overview` (wire only once backing handlers exist).
+- Responsive / Landscape polish: Side-by-side landscape `FloatingBottomBar` + `MiniPlayer`, untinted `32 pt` A–Z quick-jump rail on long alphabetical lists, and 2-column landscape pickers/editors.

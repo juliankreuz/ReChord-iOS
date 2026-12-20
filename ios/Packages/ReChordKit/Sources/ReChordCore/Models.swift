@@ -1,0 +1,533 @@
+// ReChordCore — Core domain models shared across audio, library, network, and UI layers.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import Foundation
+
+/// Tier of an item in the playback queue, matching ReChord's 4-tier queue model.
+public enum QueueTier: String, Codable, Sendable, Hashable, CaseIterable {
+    /// Explicitly queued by the listener to play next ("Play Next").
+    case userQueue
+    /// Part of the active Album, Playlist, Folder, or Artist context.
+    case context
+    /// Explicitly appended to the end of the current context ("Add to Queue"), before AutoPlay.
+    case appendQueue
+    /// Dynamically generated radio recommendations appended when context and manual queues end.
+    case autoplay
+
+    public var isManualQueue: Bool {
+        self == .userQueue || self == .appendQueue
+    }
+}
+
+/// Identity of one occurrence in a live queue, independent of timeline index.
+public struct QueueEntryIdentity: Codable, Sendable, Hashable {
+    public let mediaId: String
+    public let queueEntryId: String?
+    public let occurrence: Int
+
+    public init(mediaId: String, queueEntryId: String?, occurrence: Int) {
+        self.mediaId = mediaId
+        self.queueEntryId = queueEntryId
+        self.occurrence = occurrence
+    }
+}
+
+/// One credited artist on a track.
+public struct ArtistRef: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { browseId ?? name }
+    public let name: String
+    public let browseId: String?
+
+    public init(name: String, browseId: String? = nil) {
+        self.name = name
+        self.browseId = browseId
+    }
+}
+
+/// Where a track originates from.
+public enum TrackSourceKind: String, Codable, Sendable, Hashable {
+    case local
+    case youtube
+    case jiosaavn
+    case addon
+    case smb
+    case webdav
+    case download
+}
+
+/// A playable track across Local Hi-Res, Downloads, SMB/WebDAV, and Online sources.
+public struct Song: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { queueEntryId ?? videoId }
+
+    public let videoId: String
+    public let title: String
+    public let artist: String
+    public let thumbnailURL: URL?
+    public let durationSeconds: Double?
+    public let artistId: String?
+    public let artists: [ArtistRef]
+    public let albumId: String?
+    public let albumName: String?
+    public let trackNumber: Int?
+    public let discNumber: Int?
+    public let year: Int?
+    public let isVideo: Bool
+    public let isVideoOrigin: Bool
+    public let setVideoId: String?
+    public var queueTier: QueueTier
+    public var queueEntryId: String?
+    public let radioName: String?
+
+    // Local / Offline fields
+    public let localURL: URL?
+    public let sourceKind: TrackSourceKind
+    public let codecName: String?
+    public let sampleRateHz: Int?
+    public let bitDepth: Int?
+    public let channelCount: Int?
+    public let bitrateKbps: Int?
+    public let replayGainTrackDb: Float?
+    public let replayGainAlbumDb: Float?
+    public let cueStartSeconds: Double?
+    public let cueEndSeconds: Double?
+    public let dateAdded: Date?
+
+    public init(
+        videoId: String,
+        title: String,
+        artist: String,
+        thumbnailURL: URL? = nil,
+        durationSeconds: Double? = nil,
+        artistId: String? = nil,
+        artists: [ArtistRef] = [],
+        albumId: String? = nil,
+        albumName: String? = nil,
+        trackNumber: Int? = nil,
+        discNumber: Int? = nil,
+        year: Int? = nil,
+        isVideo: Bool = false,
+        isVideoOrigin: Bool? = nil,
+        setVideoId: String? = nil,
+        queueTier: QueueTier = .context,
+        queueEntryId: String? = nil,
+        radioName: String? = nil,
+        localURL: URL? = nil,
+        sourceKind: TrackSourceKind = .local,
+        codecName: String? = nil,
+        sampleRateHz: Int? = nil,
+        bitDepth: Int? = nil,
+        channelCount: Int? = nil,
+        bitrateKbps: Int? = nil,
+        replayGainTrackDb: Float? = nil,
+        replayGainAlbumDb: Float? = nil,
+        cueStartSeconds: Double? = nil,
+        cueEndSeconds: Double? = nil,
+        dateAdded: Date? = nil
+    ) {
+        self.videoId = videoId
+        self.title = title
+        self.artist = artist
+        self.thumbnailURL = thumbnailURL
+        self.durationSeconds = durationSeconds
+        self.artistId = artistId
+        self.artists = artists
+        self.albumId = albumId
+        self.albumName = albumName
+        self.trackNumber = trackNumber
+        self.discNumber = discNumber
+        self.year = year
+        self.isVideo = isVideo
+        self.isVideoOrigin = isVideoOrigin ?? isVideo
+        self.setVideoId = setVideoId
+        self.queueTier = queueTier
+        self.queueEntryId = queueEntryId
+        self.radioName = radioName
+        self.localURL = localURL
+        self.sourceKind = sourceKind
+        self.codecName = codecName
+        self.sampleRateHz = sampleRateHz
+        self.bitDepth = bitDepth
+        self.channelCount = channelCount
+        self.bitrateKbps = bitrateKbps
+        self.replayGainTrackDb = replayGainTrackDb
+        self.replayGainAlbumDb = replayGainAlbumDb
+        self.cueStartSeconds = cueStartSeconds
+        self.cueEndSeconds = cueEndSeconds
+        self.dateAdded = dateAdded
+    }
+
+    public var isLossless: Bool {
+        guard let codec = codecName?.lowercased() else { return false }
+        return ["flac", "alac", "wav", "aiff", "pcm", "dsd", "dsf", "dff", "ape", "wavpack"].contains {
+            codec.contains($0)
+        }
+    }
+
+    public var isHiRes: Bool {
+        guard isLossless else { return false }
+        let rate = sampleRateHz ?? 0
+        let bits = bitDepth ?? 0
+        return rate > 48_000 || bits > 16
+    }
+
+    public var formattedDuration: String {
+        guard let durationSeconds, durationSeconds.isFinite, durationSeconds >= 0 else {
+            return "--:--"
+        }
+        let total = Int(durationSeconds.rounded())
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+
+    public var technicalBadgeText: String? {
+        guard let codec = codecName, !codec.isEmpty else { return nil }
+        var parts = [codec.uppercased()]
+        if let bitDepth, bitDepth > 0 {
+            parts.append("\(bitDepth)-bit")
+        }
+        if let sampleRateHz, sampleRateHz > 0 {
+            let khz = Double(sampleRateHz) / 1000.0
+            if sampleRateHz % 1000 == 0 {
+                parts.append("\(sampleRateHz / 1000) kHz")
+            } else {
+                parts.append(String(format: "%.1f kHz", khz))
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Playback repeat modes.
+public enum RepeatMode: String, Codable, Sendable, CaseIterable {
+    case off
+    case all
+    case one
+
+    public var next: RepeatMode {
+        switch self {
+        case .off: return .all
+        case .all: return .one
+        case .one: return .off
+        }
+    }
+}
+
+/// The 4 Now Playing skins supported across ReChord.
+public enum NowPlayingSkin: String, Codable, Sendable, CaseIterable, Identifiable {
+    case `default`
+    case vinyl
+    case poster
+    case tapeDeck
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .default: return "Default"
+        case .vinyl: return "Vinyl"
+        case .poster: return "Poster"
+        case .tapeDeck: return "Tape Deck"
+        }
+    }
+}
+
+/// Vinyl Studio finishes (16 finishes matching ReChord Android).
+public enum VinylFinish: String, Codable, Sendable, CaseIterable, Identifiable {
+    case classicBlack
+    case obsidianGold
+    case pearlWhite
+    case crimsonRuby
+    case cobaltBlue
+    case emeraldJade
+    case amberHoney
+    case smokedClear
+    case frostedIce
+    case roseQuartz
+    case violetHaze
+    case midnightSplatter
+    case goldMetallic
+    case silverChrome
+    case copperBronze
+    case artworkMatched
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .classicBlack: return "Classic Black"
+        case .obsidianGold: return "Obsidian Gold"
+        case .pearlWhite: return "Pearl White"
+        case .crimsonRuby: return "Crimson Ruby"
+        case .cobaltBlue: return "Cobalt Blue"
+        case .emeraldJade: return "Emerald Jade"
+        case .amberHoney: return "Amber Honey"
+        case .smokedClear: return "Smoked Clear"
+        case .frostedIce: return "Frosted Ice"
+        case .roseQuartz: return "Rose Quartz"
+        case .violetHaze: return "Violet Haze"
+        case .midnightSplatter: return "Midnight Splatter"
+        case .goldMetallic: return "Gold Metallic"
+        case .silverChrome: return "Silver Chrome"
+        case .copperBronze: return "Copper Bronze"
+        case .artworkMatched: return "Artwork Matched"
+        }
+    }
+}
+
+/// Tape Deck Studio metallic finishes (5 finishes matching ReChord Android).
+public enum TapeDeckFinish: String, Codable, Sendable, CaseIterable, Identifiable {
+    case brushedSilver
+    case matteGraphite
+    case champagneGold
+    case midnightAnodized
+    case rawTitanium
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .brushedSilver: return "Brushed Silver"
+        case .matteGraphite: return "Matte Graphite"
+        case .champagneGold: return "Champagne Gold"
+        case .midnightAnodized: return "Midnight Anodized"
+        case .rawTitanium: return "Raw Titanium"
+        }
+    }
+}
+
+/// Expressive synced lyrics animation styles.
+public enum LyricsStyle: String, Codable, Sendable, CaseIterable, Identifiable {
+    case `default`
+    case motion
+    case wave
+    case lift
+    case plain
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .default: return "Default"
+        case .motion: return "Motion"
+        case .wave: return "Wave"
+        case .lift: return "Lift"
+        case .plain: return "Plain"
+        }
+    }
+}
+
+/// Active iOS audio route category.
+public enum AudioRouteKind: String, Codable, Sendable, Hashable {
+    case speaker
+    case wiredHeadphones
+    case usbDAC
+    case bluetooth
+    case airPlay
+    case hdmi
+    case carAudio
+    case unknown
+
+    public var displayName: String {
+        switch self {
+        case .speaker: return "Built-In Speaker"
+        case .wiredHeadphones: return "Wired Headphones"
+        case .usbDAC: return "USB Audio DAC"
+        case .bluetooth: return "Bluetooth Wireless"
+        case .airPlay: return "AirPlay"
+        case .hdmi: return "HDMI"
+        case .carAudio: return "Car Audio"
+        case .unknown: return "Audio Output"
+        }
+    }
+}
+
+/// Snapshot of the currently negotiated audio pipeline format.
+public struct PlaybackAudioFormat: Sendable, Equatable {
+    public let codecName: String?
+    public let sourceSampleRateHz: Int?
+    public let outputSampleRateHz: Int?
+    public let sourceBitDepth: Int?
+    public let outputBitDepth: Int?
+    public let channelCount: Int
+    public let routeKind: AudioRouteKind
+    public let outputPortName: String
+    public let systemOutputVolume: Float
+    public let isDSD: Bool
+    public let isDoPActive: Bool
+
+    public init(
+        codecName: String? = nil,
+        sourceSampleRateHz: Int? = nil,
+        outputSampleRateHz: Int? = nil,
+        sourceBitDepth: Int? = nil,
+        outputBitDepth: Int? = nil,
+        channelCount: Int = 2,
+        routeKind: AudioRouteKind = .speaker,
+        outputPortName: String = "iPhone Speaker",
+        systemOutputVolume: Float = 1.0,
+        isDSD: Bool = false,
+        isDoPActive: Bool = false
+    ) {
+        self.codecName = codecName
+        self.sourceSampleRateHz = sourceSampleRateHz
+        self.outputSampleRateHz = outputSampleRateHz
+        self.sourceBitDepth = sourceBitDepth
+        self.outputBitDepth = outputBitDepth
+        self.channelCount = channelCount
+        self.routeKind = routeKind
+        self.outputPortName = outputPortName
+        self.systemOutputVolume = systemOutputVolume
+        self.isDSD = isDSD
+        self.isDoPActive = isDoPActive
+    }
+}
+
+/// App appearance theme.
+public enum AppThemePreference: String, Codable, Sendable, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+    case amoled
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        case .amoled: return "AMOLED Black"
+        }
+    }
+}
+
+/// ReChord operating mode matching Android `AppMode` (`ONLINE_AND_LOCAL` / `LOCAL_ONLY`).
+public enum AppMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case onlineAndLocal
+    case localOnly
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .onlineAndLocal: return "Online & Local"
+        case .localOnly: return "Local Only"
+        }
+    }
+}
+
+/// Streaming audio quality ceiling (matching Android Wi-Fi / Mobile quality pickers).
+public enum StreamingAudioQuality: String, Codable, Sendable, CaseIterable, Identifiable {
+    case auto
+    case high
+    case medium
+    case low
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto"
+        case .high: return "High (Lossless / 256+ kbps)"
+        case .medium: return "Normal (128 kbps)"
+        case .low: return "Data Saver (64 kbps)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .auto: return "Auto"
+        case .high: return "High"
+        case .medium: return "Normal"
+        case .low: return "Low"
+        }
+    }
+
+    public var maxKbps: Int {
+        switch self {
+        case .auto, .high: return Int.max
+        case .medium: return 160
+        case .low: return 72
+        }
+    }
+}
+
+/// ReplayGain loudness mode matching Android `ReplayGainMode`.
+public enum ReplayGainMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case off
+    case track
+    case album
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .track: return "Track Gain"
+        case .album: return "Album Gain"
+        }
+    }
+}
+
+/// Keep screen awake policy matching Android `KeepScreenOnMode`.
+public enum KeepScreenOnMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case off
+    case nowPlaying
+    case always
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .nowPlaying: return "In Now Playing"
+        case .always: return "Always On"
+        }
+    }
+}
+
+/// Local Music browser layout style matching Android `LocalMusicLayout`.
+public enum LocalMusicLayout: String, Codable, Sendable, CaseIterable, Identifiable {
+    case hub
+    case tabs
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .hub: return "Hub"
+        case .tabs: return "Tabs"
+        }
+    }
+}
+
+/// Article ignoring policy when sorting local titles/artists.
+public enum LocalIgnoreArticlesMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case none
+    case the
+    case common
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .none: return "Off"
+        case .the: return "Ignore \"The\""
+        case .common: return "Ignore \"The\", \"A\", \"An\""
+        }
+    }
+}
+
+/// Sleep timer selection preset matching Android `SongActionsMenu` `SleepTimerPicker`.
+public enum SleepTimerPreset: Equatable, Sendable {
+    case off
+    case endOfTrack
+    case minutes(Int)
+
+    public static let minuteOptions: [Int] = [5, 10, 15, 30, 45, 60]
+}

@@ -1,0 +1,404 @@
+import Foundation
+import Testing
+@testable import ReChordCore
+
+@Suite("ReChordCore Domain & Math")
+struct ReChordCoreTests {
+
+    private func sampleSong(_ id: String, title: String? = nil) -> Song {
+        Song(
+            videoId: id,
+            title: title ?? "Track \(id)",
+            artist: "Test Artist",
+            durationSeconds: 180,
+            codecName: "FLAC",
+            sampleRateHz: 96_000,
+            bitDepth: 24
+        )
+    }
+
+    // MARK: - Audio Fidelity Tests
+
+    @Test("USB DAC with native rate match, bypassed DSP, unity volume scores 100 Bit-Perfect")
+    func usbDacNativeBitPerfect() {
+        let assessment = AudioFidelity.assess(AudioFidelity.Inputs(
+            routeKind: .usbDAC,
+            outputPortName: "FiiO KA17",
+            sourceSampleRateHz: 192_000,
+            outputSampleRateHz: 192_000,
+            sourceBitDepth: 24,
+            outputBitDepth: 32,
+            dspBypassed: true,
+            equalizerActive: true,
+            replayGainActive: true,
+            systemOutputVolume: 1.0,
+            purePathRequested: true
+        ))
+
+        #expect(assessment.score == 100)
+        #expect(assessment.verification == .nativeRateMatch)
+        #expect(assessment.isBitPerfectCandidate)
+        #expect(assessment.deductions.isEmpty)
+        #expect(assessment.activeEffects.isEmpty)
+        #expect(assessment.outputLabel == "CoreAudio USB (Bit-Exact)")
+    }
+
+    @Test("USB DAC with DoP active reports DoP without DSD decimation penalty")
+    func usbDacDoPActive() {
+        let assessment = AudioFidelity.assess(AudioFidelity.Inputs(
+            routeKind: .usbDAC,
+            outputPortName: "Chord Mojo 2",
+            sourceSampleRateHz: 176_400,
+            outputSampleRateHz: 176_400,
+            sourceBitDepth: 24,
+            outputBitDepth: 32,
+            dspBypassed: true,
+            isDSD: true,
+            isDoPActive: true,
+            systemOutputVolume: 1.0,
+            purePathRequested: true
+        ))
+
+        #expect(assessment.score == 100)
+        #expect(assessment.verification == .nativeRateMatch)
+        #expect(assessment.outputLabel == "CoreAudio USB (DoP)")
+    }
+
+    @Test("USB DAC in Pure Path with volume below 100% deducts software attenuation points")
+    func usbDacVolumeAttenuation() {
+        let assessment = AudioFidelity.assess(AudioFidelity.Inputs(
+            routeKind: .usbDAC,
+            outputPortName: "FiiO KA17",
+            sourceSampleRateHz: 96_000,
+            outputSampleRateHz: 96_000,
+            sourceBitDepth: 24,
+            outputBitDepth: 32,
+            dspBypassed: true,
+            systemOutputVolume: 0.75,
+            purePathRequested: true
+        ))
+
+        #expect(assessment.score == 96)
+        #expect(assessment.verification == .modified)
+        #expect(!assessment.isBitPerfectCandidate)
+    }
+
+    @Test("Bluetooth wireless + resampling + active EQ applies cumulative deductions")
+    func bluetoothResampledWithEq() {
+        let assessment = AudioFidelity.assess(AudioFidelity.Inputs(
+            routeKind: .bluetooth,
+            sourceSampleRateHz: 96_000,
+            outputSampleRateHz: 48_000,
+            sourceBitDepth: 24,
+            outputBitDepth: 24,
+            dspBypassed: false,
+            equalizerActive: true,
+            isDSD: true,
+            isDoPActive: false
+        ))
+
+        // 100 - 12 (BT) - 6 (DSD->PCM) - 8 (resample) - 8 (EQ) = 66
+        #expect(assessment.score == 66)
+        #expect(assessment.verification == .modified)
+        #expect(assessment.deductions.count == 4)
+    }
+
+    // MARK: - Equalizer Curve & Preset Parity Tests
+
+    @Test("12-band EQ manual curve computes negative auto-preamp when boosting")
+    func equalizerAutoPreamp() {
+        let boosted = EqCurve.manual(bandsDb: EqualizerPreset.bassBoost.bandsDb, autoPreamp: true)
+        #expect(boosted.gainsDb.count == EqLayout.slotCount)
+        #expect(boosted.qs.count == EqLayout.slotCount)
+        #expect(boosted.preampDb < -1.0)
+        #expect(EqualizerPreset.matching(bandsDb: EqualizerPreset.bassBoost.bandsDb) == .bassBoost)
+    }
+
+    @Test("Legacy 7-band EQ migrates cleanly onto 12 bands with 0.5 dB snapping")
+    func legacy7To12Migration() {
+        let legacy: [Float] = [6, 4, 2, 0, -2, -4, -6]
+        let migrated = EqCurve.migrateBands(legacy)
+        #expect(migrated.count == EqLayout.manualCount)
+        #expect(migrated.first == 6.0)
+        #expect(migrated.last == -6.0)
+        for value in migrated {
+            #expect(abs((value * 2).rounded() - value * 2) < 1e-4)
+        }
+    }
+
+    @Test("Tone Pad maps X tilt and Y contour into slots 12...14")
+    func tonePadCurve() {
+        let brightScooped = EqCurve.tone(x: 3, y: -2, focused: true)
+        #expect(abs(brightScooped.gainsDb[EqLayout.toneLow] - (-3.6)) < 1e-4)
+        #expect(abs(brightScooped.gainsDb[EqLayout.toneHigh] - 3.6) < 1e-4)
+        #expect(abs(brightScooped.gainsDb[EqLayout.toneMid] - (-2.4)) < 1e-4)
+        #expect(abs(brightScooped.qs[EqLayout.toneMid] - 2.2) < 1e-4)
+    }
+
+    // MARK: - 4-Tier Queue Engine Tests
+
+    @Test("4-tier queue preserves Play Next before Context and Add to Queue before Autoplay")
+    func fourTierQueueOrdering() {
+        let songs = (1...3).map { sampleSong("ctx-\($0)") }
+        var state = QueueEngine.startContext(songs: songs, startIndex: 0)
+        state = QueueEngine.playNext(sampleSong("next-1"), in: state)
+        state = QueueEngine.playNext(sampleSong("next-2"), in: state)
+        state = QueueEngine.addToQueue(sampleSong("append-1"), in: state)
+
+        let ids = state.items.map(\.videoId)
+        #expect(ids == ["ctx-1", "next-1", "next-2", "ctx-2", "ctx-3", "append-1"])
+        #expect(state.items[1].queueTier == .userQueue)
+        #expect(state.items[2].queueTier == .userQueue)
+        #expect(state.items[5].queueTier == .appendQueue)
+    }
+
+    @Test("Toggle shuffle off restores original unshuffled context order while keeping current track")
+    func shuffleRoundTripRestoresOrder() {
+        let songs = (1...12).map { sampleSong("s-\($0)") }
+        let initial = QueueEngine.startContext(songs: songs, startIndex: 3)
+        let currentId = initial.currentSong?.videoId
+        let shuffled = QueueEngine.toggleShuffle(in: initial)
+        #expect(shuffled.isShuffled)
+        #expect(shuffled.currentSong?.videoId == currentId)
+
+        let restored = QueueEngine.toggleShuffle(in: shuffled)
+        #expect(!restored.isShuffled)
+        #expect(restored.currentSong?.videoId == currentId)
+        #expect(restored.items.map(\.videoId) == songs.map(\.videoId))
+    }
+
+    @Test("Removing and moving queue items keeps currentIndex pointing to active track")
+    func removeAndMovePreserveCurrentTrack() {
+        let songs = (1...5).map { sampleSong("m-\($0)") }
+        var state = QueueEngine.startContext(songs: songs, startIndex: 2) // m-3
+        #expect(state.currentSong?.videoId == "m-3")
+
+        state = QueueEngine.remove(at: 0, in: state) // removes m-1
+        #expect(state.currentSong?.videoId == "m-3")
+        #expect(state.currentIndex == 1)
+
+        state = QueueEngine.move(from: 1, to: 3, in: state)
+        #expect(state.currentSong?.videoId == "m-3")
+        #expect(state.currentIndex == 3)
+    }
+
+    // MARK: - AppSettings Parity, Custom EQ Presets, Likes & Backup Tests
+
+    @Test("AppSettings persists expanded Android-parity settings, custom EQ presets, and likes/dislikes")
+    @MainActor
+    func appSettingsParityAndLikes() {
+        let suiteName = "rechord.settings.parity.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        settings.appMode = .localOnly
+        settings.wifiAudioQuality = .high
+        settings.mobileAudioQuality = .medium
+        settings.replayGainMode = .album
+        settings.hideVolumeBar = true
+        settings.showTotalDuration = true
+        settings.localMusicLayout = .tabs
+        settings.keepScreenOnMode = .always
+        settings.eqLimiterEnabled = false
+        settings.eqBalance = 0.25
+        settings.scrobblePrimaryArtistOnly = true
+        settings.jioSaavnEnabled = false
+        settings.replayGainPreampDb = 3.5
+        settings.replayGainPreventClipping = false
+        settings.playResetsShuffle = true
+        settings.continueNextAlbum = true
+        settings.playbackFade = false
+        settings.sleepTimerFadeOut = false
+        settings.hideHomeVideos = true
+        settings.squareVideoThumbnails = true
+        settings.vinylFullDisc = true
+        settings.syncedLyricsEnabled = false
+        settings.hideLyricsPreview = true
+        settings.blurUnfocusedLyrics = false
+        settings.posterInteractiveLyrics = false
+        settings.playNextOnSwipe = false
+        settings.dontRepeatSongs = true
+        settings.showQueueHistory = false
+        settings.hideSongStatus = true
+
+        settings.applyPreset(.vocal)
+        let saved = settings.saveCustomPreset(name: "Studio Vocal")
+        #expect(saved != nil)
+        #expect(settings.customEqPresets.count == 1)
+
+        let track = sampleSong("like-1", title: "Fav Track")
+        settings.toggleLike(track)
+        #expect(settings.isLiked(track))
+        #expect(!settings.isDisliked(track))
+
+        settings.toggleDislike(track)
+        #expect(!settings.isLiked(track))
+        #expect(settings.isDisliked(track))
+
+        // Reload from same UserDefaults suite and confirm persistence
+        let reloaded = AppSettings(defaults: defaults)
+        #expect(reloaded.appMode == .localOnly)
+        #expect(reloaded.wifiAudioQuality == .high)
+        #expect(reloaded.mobileAudioQuality == .medium)
+        #expect(reloaded.replayGainMode == .album)
+        #expect(reloaded.hideVolumeBar)
+        #expect(reloaded.showTotalDuration)
+        #expect(reloaded.localMusicLayout == .tabs)
+        #expect(reloaded.keepScreenOnMode == .always)
+        #expect(!reloaded.eqLimiterEnabled)
+        #expect(abs(reloaded.eqBalance - 0.25) < 1e-4)
+        #expect(reloaded.scrobblePrimaryArtistOnly)
+        #expect(!reloaded.jioSaavnEnabled)
+        #expect(abs(reloaded.replayGainPreampDb - 3.5) < 1e-4)
+        #expect(!reloaded.replayGainPreventClipping)
+        #expect(reloaded.playResetsShuffle)
+        #expect(reloaded.continueNextAlbum)
+        #expect(!reloaded.playbackFade)
+        #expect(!reloaded.sleepTimerFadeOut)
+        #expect(reloaded.hideHomeVideos)
+        #expect(reloaded.squareVideoThumbnails)
+        #expect(reloaded.vinylFullDisc)
+        #expect(!reloaded.syncedLyricsEnabled)
+        #expect(reloaded.hideLyricsPreview)
+        #expect(!reloaded.blurUnfocusedLyrics)
+        #expect(!reloaded.posterInteractiveLyrics)
+        #expect(!reloaded.playNextOnSwipe)
+        #expect(reloaded.dontRepeatSongs)
+        #expect(!reloaded.showQueueHistory)
+        #expect(reloaded.hideSongStatus)
+        #expect(reloaded.customEqPresets.count == 1)
+        #expect(reloaded.isDisliked(track))
+
+        if let preset = reloaded.customEqPresets.first {
+            reloaded.deleteCustomPreset(id: preset.id)
+        }
+        #expect(reloaded.customEqPresets.isEmpty)
+    }
+
+    @Test("ListeningStatsStore tracks chronological recentPlays and ReChordBackupCodec round-trips expanded settings")
+    @MainActor
+    func listeningHistoryAndBackupRoundTrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("rechord_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let statsURL = tempDir.appendingPathComponent("stats.json")
+        let stats = ListeningStatsStore(storageURL: statsURL)
+        let now = Date()
+        let songA = sampleSong("hist-a", title: "Alpha")
+        let songB = sampleSong("hist-b", title: "Beta")
+
+        stats.recordPlay(song: songA, listenedSeconds: 120, at: now.addingTimeInterval(-60))
+        stats.recordPlay(song: songB, listenedSeconds: 180, at: now)
+        #expect(stats.recentPlays.count == 2)
+        #expect(stats.recentPlays.first?.song.videoId == "hist-b")
+
+        if let firstId = stats.recentPlays.first?.id {
+            stats.removeRecentPlay(id: firstId)
+        }
+        #expect(stats.recentPlays.count == 1)
+        #expect(stats.recentPlays.first?.song.videoId == "hist-a")
+
+        stats.clearHistory()
+        #expect(stats.recentPlays.isEmpty)
+
+        // Backup codec round-trip
+        let suiteA = "rechord.backup.a.\(UUID().uuidString)"
+        let suiteB = "rechord.backup.b.\(UUID().uuidString)"
+        let defaultsA = UserDefaults(suiteName: suiteA) ?? .standard
+        let defaultsB = UserDefaults(suiteName: suiteB) ?? .standard
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            defaultsB.removePersistentDomain(forName: suiteB)
+        }
+
+        let srcSettings = AppSettings(defaults: defaultsA)
+        srcSettings.appMode = .localOnly
+        srcSettings.wifiAudioQuality = .low
+        srcSettings.replayGainMode = .album
+        srcSettings.hideVolumeBar = true
+        srcSettings.keepScreenOnMode = .nowPlaying
+        srcSettings.showNerdStats = true
+        srcSettings.localMinDurationSeconds = 30
+
+        let exported = ReChordBackupCodec.exportSnapshot(settings: srcSettings, stats: stats)
+        let encoded = try ReChordBackupCodec.encode(exported)
+        let decoded = try ReChordBackupCodec.decode(encoded)
+
+        let dstSettings = AppSettings(defaults: defaultsB)
+        let dstStats = ListeningStatsStore(storageURL: tempDir.appendingPathComponent("dst_stats.json"))
+        let summary = ReChordBackupCodec.apply(decoded, to: dstSettings, stats: dstStats)
+
+        #expect(summary.settingsCount >= 30)
+        #expect(dstSettings.appMode == .localOnly)
+        #expect(dstSettings.wifiAudioQuality == .low)
+        #expect(dstSettings.replayGainMode == .album)
+        #expect(dstSettings.hideVolumeBar)
+        #expect(dstSettings.keepScreenOnMode == .nowPlaying)
+        #expect(dstSettings.showNerdStats)
+        #expect(dstSettings.localMinDurationSeconds == 30)
+    }
+
+    // MARK: - Dynamic Data-Driven Sort & Home Radio Settings Tests
+
+    @Test("LibrarySortEngine omits non-varying fields, preserves saved active field, and uses Name on name-based scopes")
+    func dynamicSortDiscoveryAndNaming() {
+        let uniformSongs = [
+            Song(videoId: "s1", title: "The Zephyr", artist: "Same Artist", durationSeconds: 200),
+            Song(videoId: "s2", title: "A Day", artist: "Same Artist", durationSeconds: 200),
+        ]
+
+        // Only title varies; artist/album/duration/dateAdded/year should be omitted, while saved activeField (.year) is preserved
+        let fields = LibrarySortEngine.availableSongFields(for: uniformSongs, activeField: .year)
+        #expect(fields.contains(.year))
+        #expect(fields.contains(.title))
+        #expect(!fields.contains(.artist))
+        #expect(!fields.contains(.duration))
+        #expect(!fields.contains(.album))
+
+        // Name-based scopes MUST label .title as "Name"; song/album scopes MUST use "Title"
+        #expect(LibrarySortField.title.displayName(for: .artists) == "Name")
+        #expect(LibrarySortField.title.displayName(for: .albumArtists) == "Name")
+        #expect(LibrarySortField.title.displayName(for: .subscriptions) == "Name")
+        #expect(LibrarySortField.title.displayName(for: .genres) == "Name")
+        #expect(LibrarySortField.title.displayName(for: .folders) == "Name")
+        #expect(LibrarySortField.title.displayName(for: .songs) == "Title")
+        #expect(LibrarySortField.title.displayName(for: .albums) == "Title")
+
+        // Ignore articles sorting ("A Day" -> "Day", "The Zephyr" -> "Zephyr")
+        let sortedCommon = LibrarySortEngine.sortSongs(
+            uniformSongs,
+            by: LibrarySortOption(field: .title, direction: .ascending),
+            ignoreArticles: .common
+        )
+        #expect(sortedCommon.map(\.videoId) == ["s2", "s1"])
+    }
+
+    @Test("AppSettings persists showHomeRadio and all Library/Local sort preferences")
+    @MainActor
+    func sortAndHomeRadioPersistence() {
+        let suiteName = "rechord.sort.radio.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.showHomeRadio)
+        settings.showHomeRadio = false
+        settings.likedSongsSort = LibrarySortOption(field: .artist, direction: .ascending)
+        settings.downloadsSort = LibrarySortOption(field: .duration, direction: .descending)
+        settings.localSongsSort = LibrarySortOption(field: .year, direction: .descending)
+        settings.localAlbumsSort = LibrarySortOption(field: .trackCount, direction: .descending)
+        settings.localArtistsSort = LibrarySortOption(field: .trackCount, direction: .descending)
+        settings.localFoldersSort = LibrarySortOption(field: .title, direction: .descending)
+
+        let reloaded = AppSettings(defaults: defaults)
+        #expect(!reloaded.showHomeRadio)
+        #expect(reloaded.likedSongsSort == LibrarySortOption(field: .artist, direction: .ascending))
+        #expect(reloaded.downloadsSort == LibrarySortOption(field: .duration, direction: .descending))
+        #expect(reloaded.localSongsSort == LibrarySortOption(field: .year, direction: .descending))
+        #expect(reloaded.localAlbumsSort == LibrarySortOption(field: .trackCount, direction: .descending))
+        #expect(reloaded.localArtistsSort == LibrarySortOption(field: .trackCount, direction: .descending))
+        #expect(reloaded.localFoldersSort == LibrarySortOption(field: .title, direction: .descending))
+    }
+}

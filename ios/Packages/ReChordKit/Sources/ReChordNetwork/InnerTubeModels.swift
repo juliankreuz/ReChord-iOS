@@ -1,0 +1,290 @@
+// ReChordNetwork — Domain models for YouTube Music InnerTube, PlayerClient profiles, and resolved streams.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import Foundation
+import ReChordCore
+
+/// Identity of an InnerTube client used to mint and fetch googlevideo media URLs.
+public struct PlayerClientProfile: Sendable, Equatable {
+    public let clientName: String
+    public let clientVersion: String
+    public let clientId: String
+    public let userAgent: String
+    public let origin: String?
+    public let osName: String?
+    public let osVersion: String?
+    public let deviceModel: String?
+
+    public var referer: String? { origin.map { "\($0)/" } }
+
+    public init(
+        clientName: String,
+        clientVersion: String,
+        clientId: String,
+        userAgent: String,
+        origin: String? = nil,
+        osName: String? = nil,
+        osVersion: String? = nil,
+        deviceModel: String? = nil
+    ) {
+        self.clientName = clientName
+        self.clientVersion = clientVersion
+        self.clientId = clientId
+        self.userAgent = userAgent
+        self.origin = origin
+        self.osName = osName
+        self.osVersion = osVersion
+        self.deviceModel = deviceModel
+    }
+
+    /// HTTP headers the media request must send so googlevideo does not throttle or reject with 403.
+    public func mediaHeaders() -> [String: String] {
+        var headers: [String: String] = ["User-Agent": userAgent]
+        if let origin { headers["Origin"] = origin }
+        if let referer { headers["Referer"] = referer }
+        return headers
+    }
+
+    public static let musicOrigin = "https://music.youtube.com"
+    public static let youtubeOrigin = "https://www.youtube.com"
+
+    public static let webUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+
+    public static let visionOS = PlayerClientProfile(
+        clientName: "VISIONOS",
+        clientVersion: "0.1",
+        clientId: "101",
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        osName: "visionOS",
+        osVersion: "1.0"
+    )
+
+    public static let ios = PlayerClientProfile(
+        clientName: "IOS",
+        clientVersion: "21.26.4",
+        clientId: "5",
+        userAgent: "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        osName: "iPhone",
+        osVersion: "18.3.2.22D82",
+        deviceModel: "iPhone16,2"
+    )
+
+    public static let iosRecent = PlayerClientProfile(
+        clientName: "IOS",
+        clientVersion: "21.29.1",
+        clientId: "5",
+        userAgent: "com.google.ios.youtube/21.29.1 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X;)",
+        osName: "iPhone",
+        osVersion: "18.5.22F76",
+        deviceModel: "iPhone16,2"
+    )
+
+    public static let androidVR = PlayerClientProfile(
+        clientName: "ANDROID_VR",
+        clientVersion: "1.65.10",
+        clientId: "28",
+        userAgent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        osName: "Android",
+        osVersion: "12L",
+        deviceModel: "Quest 3"
+    )
+
+    public static let androidMusic = PlayerClientProfile(
+        clientName: "ANDROID_MUSIC",
+        clientVersion: "8.39.42",
+        clientId: "21",
+        userAgent: "com.google.android.apps.youtube.music/8.39.42 (Linux; U; Android 15; en_US; Pixel 9 Pro; Build/AP4A.250205.002) gzip",
+        osName: "Android",
+        osVersion: "15",
+        deviceModel: "Pixel 9 Pro"
+    )
+
+    public static let webRemix = PlayerClientProfile(
+        clientName: "WEB_REMIX",
+        clientVersion: "1.20260707.12.00",
+        clientId: "67",
+        userAgent: webUserAgent,
+        origin: musicOrigin
+    )
+
+    public static let web = PlayerClientProfile(
+        clientName: "WEB",
+        clientVersion: "2.20260708.00.00",
+        clientId: "1",
+        userAgent: webUserAgent,
+        origin: youtubeOrigin
+    )
+
+    public static let tvHtml5 = PlayerClientProfile(
+        clientName: "TVHTML5",
+        clientVersion: "7.20260707.07.00",
+        clientId: "7",
+        userAgent: "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
+        origin: youtubeOrigin
+    )
+
+    /// Infers the minting client from a googlevideo stream URL's `c` and `cver` query parameters.
+    public static func forStreamURL(_ url: URL) -> PlayerClientProfile {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let name = components.queryItems?.first(where: { $0.name == "c" })?.value?.uppercased() else {
+            return .ios
+        }
+        let version = components.queryItems?.first(where: { $0.name == "cver" })?.value
+        if name == "VISIONOS" { return .visionOS }
+        if name.hasPrefix("IOS") {
+            return version == iosRecent.clientVersion ? .iosRecent : .ios
+        }
+        if name == "ANDROID_VR" { return .androidVR }
+        if name == "ANDROID_MUSIC" { return .androidMusic }
+        if name.hasPrefix("TVHTML5") { return .tvHtml5 }
+        if name == "WEB_REMIX" { return .webRemix }
+        if name.hasPrefix("WEB") || name == "MWEB" { return .web }
+        return .ios
+    }
+
+    /// Recommended maximum HTTP Range chunk size for a googlevideo URL.
+    public static func rangeBytesFor(_ url: URL) -> Int64 {
+        guard let host = url.host?.lowercased(), host.hasSuffix("googlevideo.com") else {
+            return Int64.max
+        }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let name = components?.queryItems?.first(where: { $0.name == "c" })?.value?.uppercased()
+        if name == "ANDROID_VR" || name?.hasPrefix("TVHTML5_SIMPLY") == true {
+            return 512 * 1024
+        }
+        return 1024 * 1024
+    }
+}
+
+/// Resolved playable stream returned by YouTube Music, JioSaavn, or an Open Add-on.
+public struct ResolvedStream: Sendable, Equatable {
+    public let url: URL
+    public let headers: [String: String]
+    public let mimeType: String
+    public let codecName: String
+    public let bitrateKbps: Int
+    public let sampleRateHz: Int?
+    public let contentLength: Int64?
+    public let expiresAt: Date
+    public let sourceKind: TrackSourceKind
+    public let videoURL: URL?
+    public let videoHeaders: [String: String]?
+
+    public init(
+        url: URL,
+        headers: [String: String] = [:],
+        mimeType: String = "audio/mp4",
+        codecName: String = "AAC",
+        bitrateKbps: Int = 128,
+        sampleRateHz: Int? = nil,
+        contentLength: Int64? = nil,
+        expiresAt: Date = Date().addingTimeInterval(3600),
+        sourceKind: TrackSourceKind = .youtube,
+        videoURL: URL? = nil,
+        videoHeaders: [String: String]? = nil
+    ) {
+        self.url = url
+        self.headers = headers
+        self.mimeType = mimeType
+        self.codecName = codecName
+        self.bitrateKbps = bitrateKbps
+        self.sampleRateHz = sampleRateHz
+        self.contentLength = contentLength
+        self.expiresAt = expiresAt
+        self.sourceKind = sourceKind
+        self.videoURL = videoURL
+        self.videoHeaders = videoHeaders
+    }
+
+    public var isExpired: Bool {
+        Date() >= expiresAt
+    }
+}
+
+/// Item displayed on Home, Explore, Library, and Detail shelves.
+public enum BrowseItem: Sendable, Hashable, Identifiable {
+    case song(Song)
+    case collection(BrowseCollection)
+
+    public var id: String {
+        switch self {
+        case .song(let song): return "song:\(song.id)"
+        case .collection(let col): return "col:\(col.browseId)"
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .song(let s): return s.title
+        case .collection(let c): return c.title
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .song(let s): return s.artist
+        case .collection(let c): return c.subtitle
+        }
+    }
+
+    public var thumbnailURL: URL? {
+        switch self {
+        case .song(let s): return s.thumbnailURL
+        case .collection(let c): return c.thumbnailURL
+        }
+    }
+}
+
+public enum BrowseCollectionKind: String, Sendable, Hashable {
+    case album
+    case playlist
+    case artist
+}
+
+public struct BrowseCollection: Sendable, Hashable, Identifiable {
+    public var id: String { browseId }
+    public let browseId: String
+    public let title: String
+    public let subtitle: String
+    public let thumbnailURL: URL?
+    public let kind: BrowseCollectionKind
+
+    public init(
+        browseId: String,
+        title: String,
+        subtitle: String,
+        thumbnailURL: URL?,
+        kind: BrowseCollectionKind
+    ) {
+        self.browseId = browseId
+        self.title = title
+        self.subtitle = subtitle
+        self.thumbnailURL = thumbnailURL
+        self.kind = kind
+    }
+}
+
+public struct BrowseShelf: Sendable, Hashable, Identifiable {
+    public let id: String
+    public let title: String
+    public let items: [BrowseItem]
+
+    public init(id: String = UUID().uuidString, title: String, items: [BrowseItem]) {
+        self.id = id
+        self.title = title
+        self.items = items
+    }
+}
+
+public struct BrowsePage: Sendable, Equatable {
+    public let title: String?
+    public let shelves: [BrowseShelf]
+    public let continuationToken: String?
+
+    public init(title: String? = nil, shelves: [BrowseShelf] = [], continuationToken: String? = nil) {
+        self.title = title
+        self.shelves = shelves
+        self.continuationToken = continuationToken
+    }
+}

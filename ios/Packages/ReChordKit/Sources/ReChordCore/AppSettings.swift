@@ -1,0 +1,612 @@
+// ReChordCore — Observable settings store (single source of truth for iOS preferences).
+// Mirrors Android ReChord's complete 12-category Settings hierarchy.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import Foundation
+import Observation
+
+/// Observable user settings persisted atomically to UserDefaults.
+@MainActor
+@Observable
+public final class AppSettings {
+    private let defaults: UserDefaults
+
+    // MARK: - App Mode (Online & Local vs Local Only)
+    public var appMode: AppMode {
+        didSet { defaults.set(appMode.rawValue, forKey: Keys.appMode) }
+    }
+
+    // MARK: - Account & Scrobbling
+    public var scrobblePrimaryArtistOnly: Bool {
+        didSet { defaults.set(scrobblePrimaryArtistOnly, forKey: Keys.scrobblePrimaryArtistOnly) }
+    }
+
+    // MARK: - Audio Quality & Sources
+    public var directSourceStream: Bool {
+        didSet { defaults.set(directSourceStream, forKey: Keys.directSourceStream) }
+    }
+    public var seamlessQualityUpgrade: Bool {
+        didSet { defaults.set(seamlessQualityUpgrade, forKey: Keys.seamlessQualityUpgrade) }
+    }
+    public var wifiAudioQuality: StreamingAudioQuality {
+        didSet { defaults.set(wifiAudioQuality.rawValue, forKey: Keys.wifiAudioQuality) }
+    }
+    public var mobileAudioQuality: StreamingAudioQuality {
+        didSet { defaults.set(mobileAudioQuality.rawValue, forKey: Keys.mobileAudioQuality) }
+    }
+    public var dolbyAtmosSpatial: Bool {
+        didSet { defaults.set(dolbyAtmosSpatial, forKey: Keys.dolbyAtmosSpatial) }
+    }
+    public var jioSaavnEnabled: Bool {
+        didSet { defaults.set(jioSaavnEnabled, forKey: Keys.jioSaavnEnabled) }
+    }
+
+    // MARK: - Downloads
+    public var downloadWifiOnly: Bool {
+        didSet { defaults.set(downloadWifiOnly, forKey: Keys.downloadWifiOnly) }
+    }
+    public var autoDownloadLiked: Bool {
+        didSet { defaults.set(autoDownloadLiked, forKey: Keys.autoDownloadLiked) }
+    }
+
+    // MARK: - Audio & CoreAudio Pure Path (Playback)
+    public var purePathBitPerfect: Bool {
+        didSet { defaults.set(purePathBitPerfect, forKey: Keys.purePathBitPerfect) }
+    }
+    public var nativeSampleRateMatching: Bool {
+        didSet { defaults.set(nativeSampleRateMatching, forKey: Keys.nativeSampleRateMatching) }
+    }
+    public var enableDoP: Bool {
+        didSet { defaults.set(enableDoP, forKey: Keys.enableDoP) }
+    }
+    public var replayGainEnabled: Bool {
+        didSet {
+            defaults.set(replayGainEnabled, forKey: Keys.replayGainEnabled)
+            if replayGainEnabled && replayGainMode == .off {
+                replayGainMode = .track
+            } else if !replayGainEnabled && replayGainMode != .off {
+                replayGainMode = .off
+            }
+        }
+    }
+    public var replayGainMode: ReplayGainMode {
+        didSet {
+            defaults.set(replayGainMode.rawValue, forKey: Keys.replayGainMode)
+            let shouldEnable = replayGainMode != .off
+            if replayGainEnabled != shouldEnable {
+                replayGainEnabled = shouldEnable
+            }
+        }
+    }
+    public var replayGainPreampDb: Float {
+        didSet { defaults.set(replayGainPreampDb, forKey: Keys.replayGainPreampDb) }
+    }
+    public var replayGainPreventClipping: Bool {
+        didSet { defaults.set(replayGainPreventClipping, forKey: Keys.replayGainPreventClipping) }
+    }
+    public var crossfadeSeconds: Double {
+        didSet { defaults.set(crossfadeSeconds, forKey: Keys.crossfadeSeconds) }
+    }
+    public var gaplessPlayback: Bool {
+        didSet { defaults.set(gaplessPlayback, forKey: Keys.gaplessPlayback) }
+    }
+    public var skipSilence: Bool {
+        didSet { defaults.set(skipSilence, forKey: Keys.skipSilence) }
+    }
+    public var audioNormalization: Bool {
+        didSet { defaults.set(audioNormalization, forKey: Keys.audioNormalization) }
+    }
+    public var playResetsShuffle: Bool {
+        didSet { defaults.set(playResetsShuffle, forKey: Keys.playResetsShuffle) }
+    }
+    public var continueNextAlbum: Bool {
+        didSet { defaults.set(continueNextAlbum, forKey: Keys.continueNextAlbum) }
+    }
+    public var playbackFade: Bool {
+        didSet { defaults.set(playbackFade, forKey: Keys.playbackFade) }
+    }
+    public var sleepTimerFadeOut: Bool {
+        didSet { defaults.set(sleepTimerFadeOut, forKey: Keys.sleepTimerFadeOut) }
+    }
+
+    // MARK: - 12-Band Equalizer & Tone Pad
+    public var eqEnabled: Bool {
+        didSet { defaults.set(eqEnabled, forKey: Keys.eqEnabled) }
+    }
+    public var eqUseTonePad: Bool {
+        didSet { defaults.set(eqUseTonePad, forKey: Keys.eqUseTonePad) }
+    }
+    public var eqBandsDb: [Float] {
+        didSet { saveCodable(eqBandsDb, forKey: Keys.eqBandsDb) }
+    }
+    public var eqPreampDb: Float {
+        didSet { defaults.set(eqPreampDb, forKey: Keys.eqPreampDb) }
+    }
+    public var eqAutoPreamp: Bool {
+        didSet { defaults.set(eqAutoPreamp, forKey: Keys.eqAutoPreamp) }
+    }
+    public var eqToneX: Int {
+        didSet { defaults.set(eqToneX, forKey: Keys.eqToneX) }
+    }
+    public var eqToneY: Int {
+        didSet { defaults.set(eqToneY, forKey: Keys.eqToneY) }
+    }
+    public var eqToneFocused: Bool {
+        didSet { defaults.set(eqToneFocused, forKey: Keys.eqToneFocused) }
+    }
+    public var eqLimiterEnabled: Bool {
+        didSet { defaults.set(eqLimiterEnabled, forKey: Keys.eqLimiterEnabled) }
+    }
+    public var eqBalance: Float {
+        didSet { defaults.set(eqBalance, forKey: Keys.eqBalance) }
+    }
+    public var customEqPresets: [CustomEqualizerPreset] {
+        didSet { saveCodable(customEqPresets, forKey: Keys.customEqPresets) }
+    }
+
+    // MARK: - Content Preferences
+    public var contentLanguage: String {
+        didSet { defaults.set(contentLanguage, forKey: Keys.contentLanguage) }
+    }
+    public var contentRegion: String {
+        didSet { defaults.set(contentRegion, forKey: Keys.contentRegion) }
+    }
+    public var hideExplicitContent: Bool {
+        didSet { defaults.set(hideExplicitContent, forKey: Keys.hideExplicitContent) }
+    }
+    public var preferAudioOnly: Bool {
+        didSet { defaults.set(preferAudioOnly, forKey: Keys.preferAudioOnly) }
+    }
+    public var hideHomeVideos: Bool {
+        didSet { defaults.set(hideHomeVideos, forKey: Keys.hideHomeVideos) }
+    }
+    public var showHomeRadio: Bool {
+        didSet { defaults.set(showHomeRadio, forKey: Keys.showHomeRadio) }
+    }
+    public var squareVideoThumbnails: Bool {
+        didSet { defaults.set(squareVideoThumbnails, forKey: Keys.squareVideoThumbnails) }
+    }
+
+    // MARK: - Now Playing Appearance
+    public var nowPlayingSkin: NowPlayingSkin {
+        didSet { defaults.set(nowPlayingSkin.rawValue, forKey: Keys.nowPlayingSkin) }
+    }
+    public var vinylFinish: VinylFinish {
+        didSet { defaults.set(vinylFinish.rawValue, forKey: Keys.vinylFinish) }
+    }
+    public var vinylFullDisc: Bool {
+        didSet { defaults.set(vinylFullDisc, forKey: Keys.vinylFullDisc) }
+    }
+    public var tapeDeckFinish: TapeDeckFinish {
+        didSet { defaults.set(tapeDeckFinish.rawValue, forKey: Keys.tapeDeckFinish) }
+    }
+    public var lyricsStyle: LyricsStyle {
+        didSet { defaults.set(lyricsStyle.rawValue, forKey: Keys.lyricsStyle) }
+    }
+    public var syncedLyricsEnabled: Bool {
+        didSet { defaults.set(syncedLyricsEnabled, forKey: Keys.syncedLyricsEnabled) }
+    }
+    public var hideLyricsPreview: Bool {
+        didSet { defaults.set(hideLyricsPreview, forKey: Keys.hideLyricsPreview) }
+    }
+    public var blurUnfocusedLyrics: Bool {
+        didSet { defaults.set(blurUnfocusedLyrics, forKey: Keys.blurUnfocusedLyrics) }
+    }
+    public var posterInteractiveLyrics: Bool {
+        didSet { defaults.set(posterInteractiveLyrics, forKey: Keys.posterInteractiveLyrics) }
+    }
+    public var preferredTheme: AppThemePreference {
+        didSet { defaults.set(preferredTheme.rawValue, forKey: Keys.preferredTheme) }
+    }
+    public var hideVolumeBar: Bool {
+        didSet { defaults.set(hideVolumeBar, forKey: Keys.hideVolumeBar) }
+    }
+    public var showTotalDuration: Bool {
+        didSet { defaults.set(showTotalDuration, forKey: Keys.showTotalDuration) }
+    }
+    public var hideStatusBarInPlayer: Bool {
+        didSet { defaults.set(hideStatusBarInPlayer, forKey: Keys.hideStatusBarInPlayer) }
+    }
+    public var posterVisualizer: Bool {
+        didSet { defaults.set(posterVisualizer, forKey: Keys.posterVisualizer) }
+    }
+    public var tapeDeckWholeReels: Bool {
+        didSet { defaults.set(tapeDeckWholeReels, forKey: Keys.tapeDeckWholeReels) }
+    }
+    public var dynamicArtworkTint: Bool {
+        didSet { defaults.set(dynamicArtworkTint, forKey: Keys.dynamicArtworkTint) }
+    }
+
+    // MARK: - Performance
+    public var highPerformanceMode: Bool {
+        didSet { defaults.set(highPerformanceMode, forKey: Keys.highPerformanceMode) }
+    }
+    public var reduceDynamicBlur: Bool {
+        didSet { defaults.set(reduceDynamicBlur, forKey: Keys.reduceDynamicBlur) }
+    }
+    public var reduceAnimation: Bool {
+        didSet { defaults.set(reduceAnimation, forKey: Keys.reduceAnimation) }
+    }
+    public var preloadNextTrack: Bool {
+        didSet { defaults.set(preloadNextTrack, forKey: Keys.preloadNextTrack) }
+    }
+
+    // MARK: - Local Music
+    public var localMusicLayout: LocalMusicLayout {
+        didSet { defaults.set(localMusicLayout.rawValue, forKey: Keys.localMusicLayout) }
+    }
+    public var localIgnoreArticles: LocalIgnoreArticlesMode {
+        didSet { defaults.set(localIgnoreArticles.rawValue, forKey: Keys.localIgnoreArticles) }
+    }
+    public var localMinDurationSeconds: Int {
+        didSet { defaults.set(localMinDurationSeconds, forKey: Keys.localMinDurationSeconds) }
+    }
+    public var autoScanLocalOnLaunch: Bool {
+        didSet { defaults.set(autoScanLocalOnLaunch, forKey: Keys.autoScanLocalOnLaunch) }
+    }
+
+    // MARK: - Storage
+    public var maxArtworkCacheMb: Int {
+        didSet { defaults.set(maxArtworkCacheMb, forKey: Keys.maxArtworkCacheMb) }
+    }
+    public var cacheStreamedAudio: Bool {
+        didSet { defaults.set(cacheStreamedAudio, forKey: Keys.cacheStreamedAudio) }
+    }
+
+    // MARK: - Miscellaneous & Language
+    public var keepScreenOnMode: KeepScreenOnMode {
+        didSet { defaults.set(keepScreenOnMode.rawValue, forKey: Keys.keepScreenOnMode) }
+    }
+    public var playNextOnSwipe: Bool {
+        didSet { defaults.set(playNextOnSwipe, forKey: Keys.playNextOnSwipe) }
+    }
+    public var dontRepeatSongs: Bool {
+        didSet { defaults.set(dontRepeatSongs, forKey: Keys.dontRepeatSongs) }
+    }
+    public var showQueueHistory: Bool {
+        didSet { defaults.set(showQueueHistory, forKey: Keys.showQueueHistory) }
+    }
+    public var hideSongStatus: Bool {
+        didSet { defaults.set(hideSongStatus, forKey: Keys.hideSongStatus) }
+    }
+    public var showNerdStats: Bool {
+        didSet { defaults.set(showNerdStats, forKey: Keys.showNerdStats) }
+    }
+    public var hapticFeedback: Bool {
+        didSet { defaults.set(hapticFeedback, forKey: Keys.hapticFeedback) }
+    }
+    public var appLanguageCode: String {
+        didSet { defaults.set(appLanguageCode, forKey: Keys.appLanguageCode) }
+    }
+
+    // MARK: - Library & Local Sort Preferences
+    public var likedSongsSort: LibrarySortOption {
+        didSet { saveCodable(likedSongsSort, forKey: Keys.likedSongsSort) }
+    }
+    public var downloadsSort: LibrarySortOption {
+        didSet { saveCodable(downloadsSort, forKey: Keys.downloadsSort) }
+    }
+    public var localSongsSort: LibrarySortOption {
+        didSet { saveCodable(localSongsSort, forKey: Keys.localSongsSort) }
+    }
+    public var localAlbumsSort: LibrarySortOption {
+        didSet { saveCodable(localAlbumsSort, forKey: Keys.localAlbumsSort) }
+    }
+    public var localArtistsSort: LibrarySortOption {
+        didSet { saveCodable(localArtistsSort, forKey: Keys.localArtistsSort) }
+    }
+    public var localFoldersSort: LibrarySortOption {
+        didSet { saveCodable(localFoldersSort, forKey: Keys.localFoldersSort) }
+    }
+
+    // MARK: - Liked & Disliked Library State
+    public private(set) var likedSongs: [Song] {
+        didSet { saveCodable(likedSongs, forKey: Keys.likedSongs) }
+    }
+    public private(set) var dislikedSongIds: Set<String> {
+        didSet { saveCodable(Array(dislikedSongIds), forKey: Keys.dislikedSongIds) }
+    }
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+
+        self.appMode = defaults.string(forKey: Keys.appMode).flatMap(AppMode.init) ?? .onlineAndLocal
+        self.scrobblePrimaryArtistOnly = defaults.object(forKey: Keys.scrobblePrimaryArtistOnly) as? Bool ?? false
+
+        self.directSourceStream = defaults.object(forKey: Keys.directSourceStream) as? Bool ?? true
+        self.seamlessQualityUpgrade = defaults.object(forKey: Keys.seamlessQualityUpgrade) as? Bool ?? true
+        self.wifiAudioQuality = defaults.string(forKey: Keys.wifiAudioQuality).flatMap(StreamingAudioQuality.init) ?? .high
+        self.mobileAudioQuality = defaults.string(forKey: Keys.mobileAudioQuality).flatMap(StreamingAudioQuality.init) ?? .medium
+        self.dolbyAtmosSpatial = defaults.object(forKey: Keys.dolbyAtmosSpatial) as? Bool ?? false
+        self.jioSaavnEnabled = defaults.object(forKey: Keys.jioSaavnEnabled) as? Bool ?? true
+
+        self.downloadWifiOnly = defaults.object(forKey: Keys.downloadWifiOnly) as? Bool ?? true
+        self.autoDownloadLiked = defaults.object(forKey: Keys.autoDownloadLiked) as? Bool ?? false
+
+        self.purePathBitPerfect = defaults.object(forKey: Keys.purePathBitPerfect) as? Bool ?? false
+        self.nativeSampleRateMatching = defaults.object(forKey: Keys.nativeSampleRateMatching) as? Bool ?? true
+        self.enableDoP = defaults.object(forKey: Keys.enableDoP) as? Bool ?? false
+        let loadedRGEnabled = defaults.object(forKey: Keys.replayGainEnabled) as? Bool ?? false
+        let loadedRGMode = defaults.string(forKey: Keys.replayGainMode).flatMap(ReplayGainMode.init)
+            ?? (loadedRGEnabled ? .track : .off)
+        self.replayGainEnabled = loadedRGEnabled || loadedRGMode != .off
+        self.replayGainMode = loadedRGMode
+        self.replayGainPreampDb = defaults.object(forKey: Keys.replayGainPreampDb) as? Float ?? 0.0
+        self.replayGainPreventClipping = defaults.object(forKey: Keys.replayGainPreventClipping) as? Bool ?? true
+        self.crossfadeSeconds = defaults.object(forKey: Keys.crossfadeSeconds) as? Double ?? 0.0
+        self.gaplessPlayback = defaults.object(forKey: Keys.gaplessPlayback) as? Bool ?? true
+        self.skipSilence = defaults.object(forKey: Keys.skipSilence) as? Bool ?? false
+        self.audioNormalization = defaults.object(forKey: Keys.audioNormalization) as? Bool ?? false
+        self.playResetsShuffle = defaults.object(forKey: Keys.playResetsShuffle) as? Bool ?? false
+        self.continueNextAlbum = defaults.object(forKey: Keys.continueNextAlbum) as? Bool ?? false
+        self.playbackFade = defaults.object(forKey: Keys.playbackFade) as? Bool ?? true
+        self.sleepTimerFadeOut = defaults.object(forKey: Keys.sleepTimerFadeOut) as? Bool ?? true
+
+        self.eqEnabled = defaults.object(forKey: Keys.eqEnabled) as? Bool ?? false
+        self.eqUseTonePad = defaults.object(forKey: Keys.eqUseTonePad) as? Bool ?? false
+        let loadedBands: [Float] = Self.loadCodable(defaults, forKey: Keys.eqBandsDb) ?? EqualizerPreset.flat.bandsDb
+        self.eqBandsDb = EqCurve.migrateBands(loadedBands)
+        self.eqPreampDb = defaults.object(forKey: Keys.eqPreampDb) as? Float ?? 0.0
+        self.eqAutoPreamp = defaults.object(forKey: Keys.eqAutoPreamp) as? Bool ?? true
+        self.eqToneX = defaults.object(forKey: Keys.eqToneX) as? Int ?? 0
+        self.eqToneY = defaults.object(forKey: Keys.eqToneY) as? Int ?? 0
+        self.eqToneFocused = defaults.object(forKey: Keys.eqToneFocused) as? Bool ?? false
+        self.eqLimiterEnabled = defaults.object(forKey: Keys.eqLimiterEnabled) as? Bool ?? true
+        self.eqBalance = defaults.object(forKey: Keys.eqBalance) as? Float ?? 0.0
+        self.customEqPresets = Self.loadCodable(defaults, forKey: Keys.customEqPresets) ?? []
+
+        self.contentLanguage = defaults.string(forKey: Keys.contentLanguage) ?? "System"
+        self.contentRegion = defaults.string(forKey: Keys.contentRegion) ?? "Auto"
+        self.hideExplicitContent = defaults.object(forKey: Keys.hideExplicitContent) as? Bool ?? false
+        self.preferAudioOnly = defaults.object(forKey: Keys.preferAudioOnly) as? Bool ?? false
+        self.hideHomeVideos = defaults.object(forKey: Keys.hideHomeVideos) as? Bool ?? false
+        self.showHomeRadio = defaults.object(forKey: Keys.showHomeRadio) as? Bool ?? true
+        self.squareVideoThumbnails = defaults.object(forKey: Keys.squareVideoThumbnails) as? Bool ?? false
+
+        self.nowPlayingSkin = defaults.string(forKey: Keys.nowPlayingSkin).flatMap(NowPlayingSkin.init) ?? .default
+        self.vinylFinish = defaults.string(forKey: Keys.vinylFinish).flatMap(VinylFinish.init) ?? .classicBlack
+        self.vinylFullDisc = defaults.object(forKey: Keys.vinylFullDisc) as? Bool ?? false
+        self.tapeDeckFinish = defaults.string(forKey: Keys.tapeDeckFinish).flatMap(TapeDeckFinish.init) ?? .brushedSilver
+        self.lyricsStyle = defaults.string(forKey: Keys.lyricsStyle).flatMap(LyricsStyle.init) ?? .default
+        self.syncedLyricsEnabled = defaults.object(forKey: Keys.syncedLyricsEnabled) as? Bool ?? true
+        self.hideLyricsPreview = defaults.object(forKey: Keys.hideLyricsPreview) as? Bool ?? false
+        self.blurUnfocusedLyrics = defaults.object(forKey: Keys.blurUnfocusedLyrics) as? Bool ?? true
+        self.posterInteractiveLyrics = defaults.object(forKey: Keys.posterInteractiveLyrics) as? Bool ?? true
+        self.preferredTheme = defaults.string(forKey: Keys.preferredTheme).flatMap(AppThemePreference.init) ?? .system
+        self.hideVolumeBar = defaults.object(forKey: Keys.hideVolumeBar) as? Bool ?? false
+        self.showTotalDuration = defaults.object(forKey: Keys.showTotalDuration) as? Bool ?? false
+        self.hideStatusBarInPlayer = defaults.object(forKey: Keys.hideStatusBarInPlayer) as? Bool ?? false
+        self.posterVisualizer = defaults.object(forKey: Keys.posterVisualizer) as? Bool ?? true
+        self.tapeDeckWholeReels = defaults.object(forKey: Keys.tapeDeckWholeReels) as? Bool ?? false
+        self.dynamicArtworkTint = defaults.object(forKey: Keys.dynamicArtworkTint) as? Bool ?? true
+
+        self.highPerformanceMode = defaults.object(forKey: Keys.highPerformanceMode) as? Bool ?? false
+        self.reduceDynamicBlur = defaults.object(forKey: Keys.reduceDynamicBlur) as? Bool ?? false
+        self.reduceAnimation = defaults.object(forKey: Keys.reduceAnimation) as? Bool ?? false
+        self.preloadNextTrack = defaults.object(forKey: Keys.preloadNextTrack) as? Bool ?? true
+
+        self.localMusicLayout = defaults.string(forKey: Keys.localMusicLayout).flatMap(LocalMusicLayout.init) ?? .hub
+        self.localIgnoreArticles = defaults.string(forKey: Keys.localIgnoreArticles).flatMap(LocalIgnoreArticlesMode.init) ?? .the
+        self.localMinDurationSeconds = defaults.object(forKey: Keys.localMinDurationSeconds) as? Int ?? 15
+        self.autoScanLocalOnLaunch = defaults.object(forKey: Keys.autoScanLocalOnLaunch) as? Bool ?? true
+
+        self.maxArtworkCacheMb = defaults.object(forKey: Keys.maxArtworkCacheMb) as? Int ?? 128
+        self.cacheStreamedAudio = defaults.object(forKey: Keys.cacheStreamedAudio) as? Bool ?? false
+
+        self.keepScreenOnMode = defaults.string(forKey: Keys.keepScreenOnMode).flatMap(KeepScreenOnMode.init) ?? .off
+        self.playNextOnSwipe = defaults.object(forKey: Keys.playNextOnSwipe) as? Bool ?? true
+        self.dontRepeatSongs = defaults.object(forKey: Keys.dontRepeatSongs) as? Bool ?? false
+        self.showQueueHistory = defaults.object(forKey: Keys.showQueueHistory) as? Bool ?? true
+        self.hideSongStatus = defaults.object(forKey: Keys.hideSongStatus) as? Bool ?? false
+        self.showNerdStats = defaults.object(forKey: Keys.showNerdStats) as? Bool ?? false
+        self.hapticFeedback = defaults.object(forKey: Keys.hapticFeedback) as? Bool ?? true
+        self.appLanguageCode = defaults.string(forKey: Keys.appLanguageCode) ?? "system"
+
+        self.likedSongsSort = Self.loadCodable(defaults, forKey: Keys.likedSongsSort)
+            ?? LibrarySortOption(field: .dateAdded, direction: .descending)
+        self.downloadsSort = Self.loadCodable(defaults, forKey: Keys.downloadsSort)
+            ?? LibrarySortOption(field: .dateAdded, direction: .descending)
+        self.localSongsSort = Self.loadCodable(defaults, forKey: Keys.localSongsSort)
+            ?? LibrarySortOption(field: .title, direction: .ascending)
+        self.localAlbumsSort = Self.loadCodable(defaults, forKey: Keys.localAlbumsSort)
+            ?? LibrarySortOption(field: .title, direction: .ascending)
+        self.localArtistsSort = Self.loadCodable(defaults, forKey: Keys.localArtistsSort)
+            ?? LibrarySortOption(field: .title, direction: .ascending)
+        self.localFoldersSort = Self.loadCodable(defaults, forKey: Keys.localFoldersSort)
+            ?? LibrarySortOption(field: .title, direction: .ascending)
+
+        self.likedSongs = Self.loadCodable(defaults, forKey: Keys.likedSongs) ?? []
+        let loadedDisliked: [String] = Self.loadCodable(defaults, forKey: Keys.dislikedSongIds) ?? []
+        self.dislikedSongIds = Set(loadedDisliked)
+    }
+
+    /// Computes the active `EqCurve` based on current manual/tone-pad settings.
+    public var activeEqCurve: EqCurve {
+        guard eqEnabled && !purePathBitPerfect else { return .flat }
+        if eqUseTonePad {
+            return EqCurve.tone(x: eqToneX, y: eqToneY, focused: eqToneFocused)
+        }
+        return EqCurve.manual(bandsDb: eqBandsDb, manualPreampDb: eqPreampDb, autoPreamp: eqAutoPreamp)
+    }
+
+    public var activeEqualizerLabel: String {
+        if purePathBitPerfect { return "Bypassed" }
+        if !eqEnabled { return "Off" }
+        if eqUseTonePad { return "Tone Pad" }
+        let matched = EqualizerPreset.matching(bandsDb: eqBandsDb)
+        return matched.displayName
+    }
+
+    public func applyPreset(_ preset: EqualizerPreset) {
+        guard preset != .custom else { return }
+        eqUseTonePad = false
+        eqBandsDb = preset.bandsDb
+        if !eqEnabled { eqEnabled = true }
+    }
+
+    @discardableResult
+    public func saveCustomPreset(name: String) -> CustomEqualizerPreset? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let entry = CustomEqualizerPreset(
+            name: trimmed,
+            bandsDb: eqBandsDb,
+            preampDb: eqPreampDb
+        )
+        customEqPresets.removeAll { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
+        customEqPresets.append(entry)
+        return entry
+    }
+
+    public func applyCustomPreset(_ preset: CustomEqualizerPreset) {
+        eqUseTonePad = false
+        eqBandsDb = EqCurve.migrateBands(preset.bandsDb)
+        eqPreampDb = preset.preampDb
+        if !eqEnabled { eqEnabled = true }
+    }
+
+    public func deleteCustomPreset(id: String) {
+        customEqPresets.removeAll { $0.id == id }
+    }
+
+    // MARK: - Like / Dislike Helpers
+
+    public func isLiked(_ song: Song?) -> Bool {
+        guard let song else { return false }
+        return likedSongs.contains { $0.videoId == song.videoId }
+    }
+
+    public func isDisliked(_ song: Song?) -> Bool {
+        guard let song else { return false }
+        return dislikedSongIds.contains(song.videoId)
+    }
+
+    public func toggleLike(_ song: Song) {
+        if let idx = likedSongs.firstIndex(where: { $0.videoId == song.videoId }) {
+            likedSongs.remove(at: idx)
+        } else {
+            likedSongs.insert(song, at: 0)
+            dislikedSongIds.remove(song.videoId)
+        }
+    }
+
+    public func toggleDislike(_ song: Song) {
+        if dislikedSongIds.contains(song.videoId) {
+            dislikedSongIds.remove(song.videoId)
+        } else {
+            dislikedSongIds.insert(song.videoId)
+            likedSongs.removeAll { $0.videoId == song.videoId }
+        }
+    }
+
+    private func saveCodable<T: Encodable>(_ value: T, forKey key: String) {
+        if let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: key)
+        }
+    }
+
+    private static func loadCodable<T: Decodable>(_ defaults: UserDefaults, forKey key: String) -> T? {
+        guard let data = defaults.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    private enum Keys {
+        static let appMode = "rechord.app.mode"
+        static let scrobblePrimaryArtistOnly = "rechord.scrobble.primaryArtistOnly"
+
+        static let directSourceStream = "rechord.sources.directSourceStream"
+        static let seamlessQualityUpgrade = "rechord.sources.seamlessQualityUpgrade"
+        static let wifiAudioQuality = "rechord.audio.wifiQuality"
+        static let mobileAudioQuality = "rechord.audio.mobileQuality"
+        static let dolbyAtmosSpatial = "rechord.audio.dolbyAtmosSpatial"
+        static let jioSaavnEnabled = "rechord.sources.jioSaavnEnabled"
+
+        static let downloadWifiOnly = "rechord.downloads.wifiOnly"
+        static let autoDownloadLiked = "rechord.downloads.autoDownloadLiked"
+
+        static let purePathBitPerfect = "rechord.audio.purePathBitPerfect"
+        static let nativeSampleRateMatching = "rechord.audio.nativeSampleRateMatching"
+        static let enableDoP = "rechord.audio.enableDoP"
+        static let replayGainEnabled = "rechord.audio.replayGainEnabled"
+        static let replayGainMode = "rechord.audio.replayGainMode"
+        static let replayGainPreampDb = "rechord.audio.replayGainPreampDb"
+        static let replayGainPreventClipping = "rechord.audio.replayGainPreventClipping"
+        static let crossfadeSeconds = "rechord.audio.crossfadeSeconds"
+        static let gaplessPlayback = "rechord.audio.gaplessPlayback"
+        static let skipSilence = "rechord.audio.skipSilence"
+        static let audioNormalization = "rechord.audio.normalization"
+        static let playResetsShuffle = "rechord.audio.playResetsShuffle"
+        static let continueNextAlbum = "rechord.audio.continueNextAlbum"
+        static let playbackFade = "rechord.audio.playbackFade"
+        static let sleepTimerFadeOut = "rechord.audio.sleepTimerFadeOut"
+
+        static let eqEnabled = "rechord.eq.enabled"
+        static let eqUseTonePad = "rechord.eq.useTonePad"
+        static let eqBandsDb = "rechord.eq.bandsDb"
+        static let eqPreampDb = "rechord.eq.preampDb"
+        static let eqAutoPreamp = "rechord.eq.autoPreamp"
+        static let eqToneX = "rechord.eq.toneX"
+        static let eqToneY = "rechord.eq.toneY"
+        static let eqToneFocused = "rechord.eq.toneFocused"
+        static let eqLimiterEnabled = "rechord.eq.limiterEnabled"
+        static let eqBalance = "rechord.eq.balance"
+        static let customEqPresets = "rechord.eq.customPresets"
+
+        static let contentLanguage = "rechord.content.language"
+        static let contentRegion = "rechord.content.region"
+        static let hideExplicitContent = "rechord.content.hideExplicit"
+        static let preferAudioOnly = "rechord.content.preferAudioOnly"
+        static let hideHomeVideos = "rechord.content.hideHomeVideos"
+        static let showHomeRadio = "rechord.content.showHomeRadio"
+        static let squareVideoThumbnails = "rechord.content.squareVideoThumbnails"
+
+        static let nowPlayingSkin = "rechord.ui.nowPlayingSkin"
+        static let vinylFinish = "rechord.ui.vinylFinish"
+        static let vinylFullDisc = "rechord.ui.vinylFullDisc"
+        static let tapeDeckFinish = "rechord.ui.tapeDeckFinish"
+        static let lyricsStyle = "rechord.ui.lyricsStyle"
+        static let syncedLyricsEnabled = "rechord.ui.syncedLyricsEnabled"
+        static let hideLyricsPreview = "rechord.ui.hideLyricsPreview"
+        static let blurUnfocusedLyrics = "rechord.ui.blurUnfocusedLyrics"
+        static let posterInteractiveLyrics = "rechord.ui.posterInteractiveLyrics"
+        static let preferredTheme = "rechord.ui.preferredTheme"
+        static let hideVolumeBar = "rechord.ui.hideVolumeBar"
+        static let showTotalDuration = "rechord.ui.showTotalDuration"
+        static let hideStatusBarInPlayer = "rechord.ui.hideStatusBarInPlayer"
+        static let posterVisualizer = "rechord.ui.posterVisualizer"
+        static let tapeDeckWholeReels = "rechord.ui.tapeDeckWholeReels"
+        static let dynamicArtworkTint = "rechord.ui.dynamicArtworkTint"
+
+        static let highPerformanceMode = "rechord.ui.highPerformanceMode"
+        static let reduceDynamicBlur = "rechord.ui.reduceDynamicBlur"
+        static let reduceAnimation = "rechord.ui.reduceAnimation"
+        static let preloadNextTrack = "rechord.perf.preloadNextTrack"
+
+        static let localMusicLayout = "rechord.local.layout"
+        static let localIgnoreArticles = "rechord.local.ignoreArticles"
+        static let localMinDurationSeconds = "rechord.local.minDurationSeconds"
+        static let autoScanLocalOnLaunch = "rechord.local.autoScanOnLaunch"
+
+        static let maxArtworkCacheMb = "rechord.storage.maxArtworkCacheMb"
+        static let cacheStreamedAudio = "rechord.storage.cacheStreamedAudio"
+
+        static let keepScreenOnMode = "rechord.misc.keepScreenOnMode"
+        static let playNextOnSwipe = "rechord.misc.playNextOnSwipe"
+        static let dontRepeatSongs = "rechord.misc.dontRepeatSongs"
+        static let showQueueHistory = "rechord.misc.showQueueHistory"
+        static let hideSongStatus = "rechord.misc.hideSongStatus"
+        static let showNerdStats = "rechord.misc.showNerdStats"
+        static let hapticFeedback = "rechord.misc.hapticFeedback"
+        static let appLanguageCode = "rechord.lang.code"
+
+        static let likedSongsSort = "rechord.sort.likedSongs"
+        static let downloadsSort = "rechord.sort.downloads"
+        static let localSongsSort = "rechord.sort.localSongs"
+        static let localAlbumsSort = "rechord.sort.localAlbums"
+        static let localArtistsSort = "rechord.sort.localArtists"
+        static let localFoldersSort = "rechord.sort.localFolders"
+
+        static let likedSongs = "rechord.library.likedSongs"
+        static let dislikedSongIds = "rechord.library.dislikedSongIds"
+    }
+}

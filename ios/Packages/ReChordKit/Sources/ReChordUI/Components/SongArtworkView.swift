@@ -1,0 +1,130 @@
+// ReChordUI — Downsampled async artwork view backed by bounded ArtworkCache.
+// Loads BOTH embedded local metadata AND remote URLs cleanly with zero stale flicker.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import CoreGraphics
+import ReChordCore
+import ReChordLibrary
+import SwiftUI
+
+public struct SongArtworkView: View {
+    public let song: Song?
+    public let remoteURL: URL?
+    public let size: CGFloat?
+    public let cornerRadius: CGFloat
+    public let placeholderSymbol: String
+    public let showBorder: Bool
+    public let onImageLoaded: ((CGImage?) -> Void)?
+
+    @State private var image: CGImage?
+    @State private var loadedKey: String = ""
+
+    public init(
+        song: Song?,
+        size: CGFloat? = 48,
+        cornerRadius: CGFloat = 8,
+        placeholderSymbol: String = "music.note",
+        showBorder: Bool = true,
+        onImageLoaded: ((CGImage?) -> Void)? = nil
+    ) {
+        self.song = song
+        self.remoteURL = song?.thumbnailURL
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self.placeholderSymbol = placeholderSymbol
+        self.showBorder = showBorder
+        self.onImageLoaded = onImageLoaded
+    }
+
+    public init(
+        remoteURL: URL?,
+        size: CGFloat? = 48,
+        cornerRadius: CGFloat = 8,
+        placeholderSymbol: String = "music.note",
+        showBorder: Bool = true,
+        onImageLoaded: ((CGImage?) -> Void)? = nil
+    ) {
+        self.song = nil
+        self.remoteURL = remoteURL
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self.placeholderSymbol = placeholderSymbol
+        self.showBorder = showBorder
+        self.onImageLoaded = onImageLoaded
+    }
+
+    private var effectiveRemoteURL: URL? {
+        remoteURL ?? song?.thumbnailURL
+    }
+
+    private var targetPixels: Int {
+        let base = size ?? 360
+        return max(96, min(1024, Int((base * 2.5).rounded())))
+    }
+
+    private var requestKey: String {
+        "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(effectiveRemoteURL?.absoluteString ?? "")|\(targetPixels)"
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        ZStack {
+            Rectangle()
+                .fill(Color.secondary.opacity(0.14))
+
+            if let image {
+                Image(decorative: image, scale: 1.0)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+            } else {
+                Image(systemName: placeholderSymbol)
+                    .font(.system(size: max(14, (size ?? 120) * 0.32), weight: .medium))
+                    .foregroundStyle(.secondary.opacity(0.75))
+            }
+        }
+        .modifier(OptionalSquareFrame(size: size))
+        .clipShape(shape)
+        .overlay {
+            if showBorder && cornerRadius > 0 {
+                shape.stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+            }
+        }
+        .task(id: requestKey) {
+            let key = requestKey
+            if loadedKey != key {
+                image = nil
+            }
+            let localURL = song?.localURL
+            let remote = effectiveRemoteURL
+            guard localURL != nil || remote != nil else {
+                image = nil
+                loadedKey = key
+                onImageLoaded?(nil)
+                return
+            }
+            let loaded = await ArtworkCache.shared.thumbnail(
+                forAudioURL: localURL,
+                remoteURL: remote,
+                maxPixelSize: targetPixels
+            )
+            guard !Task.isCancelled else { return }
+            image = loaded
+            loadedKey = key
+            onImageLoaded?(loaded)
+        }
+    }
+}
+
+private struct OptionalSquareFrame: ViewModifier {
+    let size: CGFloat?
+
+    func body(content: Content) -> some View {
+        if let size {
+            content.frame(width: size, height: size)
+        } else {
+            content
+        }
+    }
+}

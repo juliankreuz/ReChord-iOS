@@ -7,7 +7,7 @@ All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Te
 
 | Test Target | Covers |
 | | |
-| `ReChordCoreTests` | `AppSettings`, `QueueEngine`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LyricsParser`, `ReChordBackupCodec` |
+| `ReChordCoreTests` | `AppSettings`, `QueueEngine`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySortEngine`, `LyricsParser`, `ReChordBackupCodec` |
 | `ReChordDSPTests` | `DsdEngine`, `RealtimeDsp`, `AutoMixEngine`, `TrackAnalyzer`, `Phase4Tests` |
 | `ReChordLibraryTests` | `CueSheetParser`, `PlaylistParser`, `LocalLibraryScanner`, `AudioTagEditor` (`TagEditorTests`), `ArtworkCache` |
 | `ReChordAudioTests` | `ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState` |
@@ -61,7 +61,7 @@ Run:
 ```
 Verify before uploading:
 - `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` are bumped appropriately.
-- Intended `IPHONEOS_DEPLOYMENT_TARGET` is confirmed (note current `18.0` project vs `27.0` target mismatch).
+- Intended `IPHONEOS_DEPLOYMENT_TARGET` (`18.0`) is confirmed across project and app targets.
 - `App/PrivacyInfo.xcprivacy`, `App/Info.plist`, and `ITSAppUsesNonExemptEncryption` match the shipped features.
 - Release notes follow the plain-English, customer-first standard in repo-root [../docs/RECHORD-STANDARDS.md](../../docs/RECHORD-STANDARDS.md).
 

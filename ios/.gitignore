@@ -1,0 +1,10 @@
+# Swift Package Manager & Xcode build artifacts
+.build/
+.swiftpm/xcode/xcuserdata/
+xcuserdata/
+DerivedData/
+*.xcscmblueprint
+*.xccheckout
+.DS_Store
+build/
+*.ipa

@@ -4,9 +4,9 @@ Canonical rules for all work under `ios/` (Xcode workspace root). Repo-wide rule
 
 ## Architecture Map (`ReChordKit`)
 - **Language & Tools:** Swift 6 (`swift-tools-version: 6.2`, `.swiftLanguageMode(.v6)`), C++17 (`ReChordAnalyzerC`, `ReChordLoopMixC`), SwiftUI + `AVAudioEngine` + CoreAudio.
-- **App Shell:** `App/ReChordApp.swift`, `App/Info.plist`, `App/Localizable.xcstrings` (`1,672` keys × `20` locales), `App/PrivacyInfo.xcprivacy`, `App/Assets.xcassets`.
+- **App Shell:** `App/ReChordApp.swift`, `App/Info.plist`, `App/Localizable.xcstrings` (`1,678` keys × `20` locales), `App/PrivacyInfo.xcprivacy`, `App/Assets.xcassets`.
 - **SwiftPM Targets (`Packages/ReChordKit/Package.swift`):**
-  - `ReChordCore`: Domain models, `AppSettings`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LyricsModels`, `QueueEngine`, `ListeningStatsAndBackup` (zero UI/AVFoundation deps).
+  - `ReChordCore`: Domain models, `AppSettings`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySort`, `LyricsModels`, `QueueEngine`, `ListeningStatsAndBackup` (zero UI/AVFoundation deps).
   - `ReChordAnalyzerC`: C++17 offline audio analyzer (`rechord_analyzer.h`, IEEE-exact `-fno-fast-math`).
   - `ReChordLoopMixC`: C++17 lock-free real-time DSP, SPSC ring buffer, 15-slot SVF EQ, LoopMix, DSD decimator (`rechord_dsp_rt.h`, `Accelerate`).
   - `ReChordDSP`: Swift 6 wrappers (`RealtimeDsp`, `AutoMixEngine`, `DsdEngine`, `TrackAnalyzer`).
@@ -44,7 +44,7 @@ Inside Xcode, prefer `xcode-tools` MCP tools (`XcodeRead`, `XcodeWrite`, `XcodeG
 - **Strict C++ Math Flags:** Keep `-fno-fast-math` on `ReChordAnalyzerC` (exact IEEE). Do not add `-ffast-math` to analysis or DSD code.
 - **Secrets & User Data:** Never hardcode credentials, tokens, or private base URLs. Store secrets only in `KeychainStore`. Never break `ReChordBackupCodec` v1 compatibility or discard user bookmarks/downloads/settings.
 - **Localization:** Whenever adding or renaming user-facing strings, update `App/Localizable.xcstrings` for all `20` locales (`de`, `en`, `es`, `fr`, `he`, `hi`, `id`, `it`, `ja`, `ko`, `pl`, `pt`, `ru`, `th`, `tr`, `vi`, `zh-HK`, `zh-Hans`, `zh-Hant`, `zh-TW`).
-- **Deployment Target Caution:** `ReChord.xcodeproj/project.pbxproj` currently has `IPHONEOS_DEPLOYMENT_TARGET = 18.0` (project-level) and `27.0` (app target-level), while `Package.swift` targets `.iOS(.v18)` / `.macOS(.v15)`. Verify target availability before editing deployment settings or adopting post-iOS 18 APIs.
+- **Deployment Target:** `ReChord.xcodeproj/project.pbxproj` (project + app target Debug/Release) and `Package.swift` are aligned on **iOS 18.0** (`.iOS(.v18)` / `.macOS(.v15)`). Guard any post-iOS 18 APIs with `#available` / `@available` checks.
 
 ## Documentation Map
 Read the matching doc before editing files in its area:

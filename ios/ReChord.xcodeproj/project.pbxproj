@@ -1,0 +1,340 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000010000000000000001 /* ReChordApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* ReChordApp.swift */; };
+		A10000020000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A20000020000000000000001 /* Assets.xcassets */; };
+		A10000030000000000000001 /* ReChordCore in Frameworks */ = {isa = PBXBuildFile; productRef = A80000010000000000000001 /* ReChordCore */; };
+		A10000040000000000000001 /* ReChordDSP in Frameworks */ = {isa = PBXBuildFile; productRef = A80000020000000000000001 /* ReChordDSP */; };
+		A10000050000000000000001 /* ReChordAudio in Frameworks */ = {isa = PBXBuildFile; productRef = A80000030000000000000001 /* ReChordAudio */; };
+		A10000060000000000000001 /* ReChordLibrary in Frameworks */ = {isa = PBXBuildFile; productRef = A80000040000000000000001 /* ReChordLibrary */; };
+		A10000070000000000000001 /* ReChordUI in Frameworks */ = {isa = PBXBuildFile; productRef = A80000050000000000000001 /* ReChordUI */; };
+		A10000080000000000000001 /* ReChordNetwork in Frameworks */ = {isa = PBXBuildFile; productRef = A80000060000000000000001 /* ReChordNetwork */; };
+		A10000090000000000000001 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A20000050000000000000001 /* Localizable.xcstrings */; };
+		A100000A0000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A20000060000000000000001 /* PrivacyInfo.xcprivacy */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A20000010000000000000001 /* ReChordApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReChordApp.swift; sourceTree = "<group>"; };
+		A20000020000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A20000030000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A20000040000000000000001 /* ReChord.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ReChord.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000050000000000000001 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		A20000060000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A30000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000030000000000000001 /* ReChordCore in Frameworks */,
+				A10000040000000000000001 /* ReChordDSP in Frameworks */,
+				A10000050000000000000001 /* ReChordAudio in Frameworks */,
+				A10000060000000000000001 /* ReChordLibrary in Frameworks */,
+				A10000070000000000000001 /* ReChordUI in Frameworks */,
+				A10000080000000000000001 /* ReChordNetwork in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A40000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A40000020000000000000001 /* App */,
+				A40000030000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A40000020000000000000001 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				A20000010000000000000001 /* ReChordApp.swift */,
+				A20000020000000000000001 /* Assets.xcassets */,
+				A20000030000000000000001 /* Info.plist */,
+				A20000050000000000000001 /* Localizable.xcstrings */,
+				A20000060000000000000001 /* PrivacyInfo.xcprivacy */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		A40000030000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A20000040000000000000001 /* ReChord.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A50000010000000000000001 /* ReChord */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A60000020000000000000001 /* Build configuration list for PBXNativeTarget "ReChord" */;
+			buildPhases = (
+				A30000020000000000000001 /* Sources */,
+				A30000010000000000000001 /* Frameworks */,
+				A30000030000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ReChord;
+			packageProductDependencies = (
+				A80000010000000000000001 /* ReChordCore */,
+				A80000020000000000000001 /* ReChordDSP */,
+				A80000030000000000000001 /* ReChordAudio */,
+				A80000040000000000000001 /* ReChordLibrary */,
+				A80000050000000000000001 /* ReChordUI */,
+				A80000060000000000000001 /* ReChordNetwork */,
+			);
+			productName = ReChord;
+			productReference = A20000040000000000000001 /* ReChord.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A90000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2600;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					A50000010000000000000001 = {
+						CreatedOnToolsVersion = 26.0;
+					};
+				};
+			};
+			buildConfigurationList = A60000010000000000000001 /* Build configuration list for PBXProject "ReChord" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+				de,
+				es,
+				fr,
+				he,
+				hi,
+				id,
+				it,
+				ja,
+				ko,
+				pl,
+				pt,
+				ru,
+				th,
+				tr,
+				vi,
+				"zh-Hans",
+				"zh-Hant",
+				"zh-HK",
+				"zh-TW",
+			);
+			mainGroup = A40000010000000000000001;
+			packageReferences = (
+				A70000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ReChordKit" */,
+			);
+			productRefGroup = A40000030000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A50000010000000000000001 /* ReChord */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A30000030000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000020000000000000001 /* Assets.xcassets in Resources */,
+				A10000090000000000000001 /* Localizable.xcstrings in Resources */,
+				A100000A0000000000000001 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A30000020000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000001 /* ReChordApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A60000110000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.30.1;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		A60000120000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.30.1;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		A60000210000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.rechord.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A60000220000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.rechord.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A60000010000000000000001 /* Build configuration list for PBXProject "ReChord" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A60000110000000000000001 /* Debug */,
+				A60000120000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A60000020000000000000001 /* Build configuration list for PBXNativeTarget "ReChord" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A60000210000000000000001 /* Debug */,
+				A60000220000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A70000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ReChordKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/ReChordKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A80000010000000000000001 /* ReChordCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A70000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ReChordKit" */;
+			productName = ReChordCore;
+		};
+		A80000020000000000000001 /* ReChordDSP */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A70000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ReChordKit" */;
+			productName = ReChordDSP;
+		};
+		A80000030000000000000001 /* ReChordAudio */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A70000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ReChordKit" */;
+			productName = ReChordAudio;
+		};
+		A80000040000000000000001 /* ReChordLibrary */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A70000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ReChordKit" */;
+			productName = ReChordLibrary;
+		};
+		A80000050000000000000001 /* ReChordUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A70000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ReChordKit" */;
+			productName = ReChordUI;
+		};
+		A80000060000000000000001 /* ReChordNetwork */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A70000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ReChordKit" */;
+			productName = ReChordNetwork;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A90000010000000000000001 /* Project object */;
+}

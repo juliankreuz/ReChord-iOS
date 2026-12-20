@@ -1,0 +1,325 @@
+// ReChordNetwork — WebDAV (PROPFIND XML + HTTP Basic Auth) & iOS SMBv3 remote library clients.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import Foundation
+import Observation
+import ReChordCore
+
+public enum RemoteServerProtocol: String, CaseIterable, Identifiable, Codable, Sendable {
+    case webdav
+    case smb
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .webdav: return "WebDAV (HTTP/HTTPS)"
+        case .smb: return "SMB Share (iOS Files)"
+        }
+    }
+}
+
+public struct RemoteServerConfig: Identifiable, Codable, Sendable, Hashable {
+    public let id: String
+    public var name: String
+    public var kind: RemoteServerProtocol
+    public var baseURL: String
+    public var username: String
+    public var enabled: Bool
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        kind: RemoteServerProtocol,
+        baseURL: String,
+        username: String = "",
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.baseURL = baseURL
+        self.username = username
+        self.enabled = enabled
+    }
+
+    public var keychainAccount: String { "rechord.remote.password.\(id)" }
+}
+
+public struct WebDAVEntry: Identifiable, Sendable, Hashable {
+    public var id: String { url.absoluteString }
+    public let name: String
+    public let url: URL
+    public let isDirectory: Bool
+    public let contentLength: Int64?
+    public let contentType: String?
+
+    public init(name: String, url: URL, isDirectory: Bool, contentLength: Int64? = nil, contentType: String? = nil) {
+        self.name = name
+        self.url = url
+        self.isDirectory = isDirectory
+        self.contentLength = contentLength
+        self.contentType = contentType
+    }
+
+    public var isSupportedAudio: Bool {
+        guard !isDirectory else { return false }
+        let ext = url.pathExtension.lowercased()
+        return Self.supportedExtensions.contains(ext)
+    }
+
+    public static let supportedExtensions: Set<String> = [
+        "flac", "alac", "wav", "aiff", "aif", "m4a", "mp3", "aac", "ogg", "opus", "dsf", "dff", "wv", "ape",
+    ]
+}
+
+public enum WebDAVError: Error, Sendable {
+    case invalidURL
+    case httpStatus(Int)
+    case parseFailed
+}
+
+/// Standards-compliant WebDAV client (RFC 4918 `PROPFIND Depth: 1` + Basic Auth).
+public actor WebDAVClient {
+    public static let shared = WebDAVClient()
+
+    private let session: URLSession
+
+    public init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.default
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 30
+            self.session = URLSession(configuration: config)
+        }
+    }
+
+    public static func basicAuthHeader(username: String, password: String) -> String? {
+        guard !username.isEmpty || !password.isEmpty else { return nil }
+        let raw = "\(username):\(password)"
+        guard let data = raw.data(using: .utf8) else { return nil }
+        return "Basic \(data.base64EncodedString())"
+    }
+
+    public func listDirectory(
+        at url: URL,
+        username: String = "",
+        password: String = ""
+    ) async throws -> [WebDAVEntry] {
+        var req = URLRequest(url: url)
+        req.httpMethod = "PROPFIND"
+        req.setValue("1", forHTTPHeaderField: "Depth")
+        req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if let auth = Self.basicAuthHeader(username: username, password: password) {
+            req.setValue(auth, forHTTPHeaderField: "Authorization")
+        }
+        let body = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <d:propfind xmlns:d="DAV:">
+          <d:prop>
+            <d:resourcetype/>
+            <d:displayname/>
+            <d:getcontentlength/>
+            <d:getcontenttype/>
+          </d:prop>
+        </d:propfind>
+        """
+        req.httpBody = Data(body.utf8)
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw WebDAVError.httpStatus(0)
+        }
+        guard (200...299).contains(http.statusCode) || http.statusCode == 207 else {
+            throw WebDAVError.httpStatus(http.statusCode)
+        }
+        return Self.parsePropfindXML(data, baseURL: url)
+    }
+
+    /// Parses RFC 4918 WebDAV `multistatus` XML into sorted directories and audio files.
+    public static func parsePropfindXML(_ data: Data, baseURL: URL) -> [WebDAVEntry] {
+        let delegate = WebDAVXMLDelegate(baseURL: baseURL)
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = false
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = delegate
+        guard parser.parse() else { return [] }
+
+        let basePathNormalized = normalizePath(baseURL.path)
+        return delegate.entries
+            .filter { normalizePath($0.url.path) != basePathNormalized }
+            .sorted { a, b in
+                if a.isDirectory != b.isDirectory { return a.isDirectory && !b.isDirectory }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+    }
+
+    private static func normalizePath(_ path: String) -> String {
+        var trimmed = path
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed.removingPercentEncoding ?? trimmed
+    }
+
+    public static func song(from entry: WebDAVEntry, server: RemoteServerConfig) -> Song {
+        let stem = entry.url.deletingPathExtension().lastPathComponent
+        let ext = entry.url.pathExtension.uppercased()
+        return Song(
+            videoId: "webdav:\(entry.url.absoluteString)",
+            title: stem.isEmpty ? entry.name : stem,
+            artist: server.name,
+            albumName: entry.url.deletingLastPathComponent().lastPathComponent,
+            sourceKind: .webdav,
+            codecName: ext.isEmpty ? "AUDIO" : ext
+        )
+    }
+}
+
+private final class WebDAVXMLDelegate: NSObject, XMLParserDelegate {
+    let baseURL: URL
+    var entries: [WebDAVEntry] = []
+
+    private var inResponse = false
+    private var currentElement = ""
+    private var buffer = ""
+    private var href: String = ""
+    private var displayName: String = ""
+    private var isCollection = false
+    private var contentLength: Int64?
+    private var contentType: String?
+
+    init(baseURL: URL) {
+        self.baseURL = baseURL
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String]
+    ) {
+        let local = elementName.split(separator: ":").last.map(String.init)?.lowercased() ?? elementName.lowercased()
+        currentElement = local
+        buffer = ""
+
+        if local == "response" {
+            inResponse = true
+            href = ""
+            displayName = ""
+            isCollection = false
+            contentLength = nil
+            contentType = nil
+        } else if inResponse && local == "collection" {
+            isCollection = true
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        guard inResponse else { return }
+        buffer += string
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let local = elementName.split(separator: ":").last.map(String.init)?.lowercased() ?? elementName.lowercased()
+        guard inResponse else { return }
+        let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch local {
+        case "href":
+            href = trimmed
+        case "displayname":
+            displayName = trimmed
+        case "getcontentlength":
+            contentLength = Int64(trimmed)
+        case "getcontenttype":
+            contentType = trimmed.isEmpty ? nil : trimmed
+        case "response":
+            inResponse = false
+            if let resolved = URL(string: href, relativeTo: baseURL)?.absoluteURL {
+                let fallbackName = resolved.lastPathComponent.removingPercentEncoding ?? resolved.lastPathComponent
+                let name = displayName.isEmpty ? fallbackName : displayName
+                entries.append(
+                    WebDAVEntry(
+                        name: name,
+                        url: resolved,
+                        isDirectory: isCollection || href.hasSuffix("/"),
+                        contentLength: contentLength,
+                        contentType: contentType
+                    )
+                )
+            }
+        default:
+            break
+        }
+        currentElement = ""
+        buffer = ""
+    }
+}
+
+/// MainActor observable store for configured WebDAV and SMB servers (secrets in iOS Keychain).
+@MainActor
+@Observable
+public final class RemoteLibraryStore {
+    private static let serversKey = "rechord.remote.servers.v1"
+
+    public private(set) var servers: [RemoteServerConfig] = []
+    private let keychain = KeychainStore()
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.serversKey),
+           let decoded = try? JSONDecoder().decode([RemoteServerConfig].self, from: data) {
+            self.servers = decoded
+        }
+    }
+
+    public func saveServer(_ config: RemoteServerConfig, password: String) {
+        if let idx = servers.firstIndex(where: { $0.id == config.id }) {
+            servers[idx] = config
+        } else {
+            servers.append(config)
+        }
+        if password.isEmpty {
+            try? keychain.remove(account: config.keychainAccount)
+        } else {
+            try? keychain.setString(password, forAccount: config.keychainAccount)
+        }
+        persist()
+    }
+
+    public func removeServer(id: String) {
+        if let existing = servers.first(where: { $0.id == id }) {
+            try? keychain.remove(account: existing.keychainAccount)
+        }
+        servers.removeAll { $0.id == id }
+        persist()
+    }
+
+    public func password(for server: RemoteServerConfig) -> String {
+        (try? keychain.string(forAccount: server.keychainAccount)) ?? ""
+    }
+
+    public func streamHeaders(for server: RemoteServerConfig) -> [String: String] {
+        let pass = password(for: server)
+        if let auth = WebDAVClient.basicAuthHeader(username: server.username, password: pass) {
+            return ["Authorization": auth]
+        }
+        return [:]
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(servers) {
+            defaults.set(data, forKey: Self.serversKey)
+        }
+    }
+}

@@ -7,14 +7,14 @@ Native SwiftUI, `AVAudioEngine`, CoreAudio, and C++17 DSP port of ReChord. Licen
 - macOS 15+ (for running SwiftPM unit tests locally) and iOS 18+ SDK.
 - Optional: Apple Developer Program account for TestFlight uploads (free Apple ID sideloading works via SideStore/AltStore).
 
-> **Deployment target note:** `ReChord.xcodeproj/project.pbxproj` currently sets `IPHONEOS_DEPLOYMENT_TARGET = 18.0` at project level and overrides the app target to `27.0`, while `ReChordKit/Package.swift` targets `.iOS(.v18)` and `.macOS(.v15)`. Confirm the intended minimum iOS version before changing target settings or shipping builds.
+> **Deployment target:** `ReChord.xcodeproj/project.pbxproj` (project + app target Debug/Release) and `ReChordKit/Package.swift` are aligned on **iOS 18.0** (`.iOS(.v18)` / `.macOS(.v15)`).
 
 ## Project Layout
 
 | Path | Responsibility |
 | | |
 | `App/` | SwiftUI app entry (`ReChordApp.swift`), `Info.plist`, `Localizable.xcstrings`, `PrivacyInfo.xcprivacy`, `Assets.xcassets` |
-| `Packages/ReChordKit/Sources/ReChordCore/` | Pure domain models, `AppSettings`, EQ curves, fidelity scoring, lyrics parser, queue engine, Keychain, backups |
+| `Packages/ReChordKit/Sources/ReChordCore/` | Pure domain models, `AppSettings`, EQ curves, fidelity scoring, `LibrarySort`, lyrics parser, queue engine, Keychain, backups |
 | `Packages/ReChordKit/Sources/ReChordAnalyzerC/` | C++17 offline audio analyzer (`-fno-fast-math`, exact IEEE) |
 | `Packages/ReChordKit/Sources/ReChordLoopMixC/` | C++17 lock-free real-time DSP, ring buffer, 15-slot EQ, LoopMix, DSD decimator (`Accelerate`) |
 | `Packages/ReChordKit/Sources/ReChordDSP/` | Swift 6 bridges over `ReChordAnalyzerC` and `ReChordLoopMixC` |

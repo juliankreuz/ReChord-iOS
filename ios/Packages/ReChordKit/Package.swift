@@ -1,0 +1,178 @@
+// swift-tools-version: 6.2
+// ReChord iOS modular package — native Swift 6 + C++17 DSP + AVAudioEngine + Liquid Glass UI.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE in repository root).
+
+import Foundation
+import PackageDescription
+
+private let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+private let repoRoot = packageDir
+    .deletingLastPathComponent() // Packages
+    .deletingLastPathComponent() // ios
+    .deletingLastPathComponent() // repo root
+private let nativeDir = repoRoot.appendingPathComponent("native").path
+private let thirdPartyDir = repoRoot.appendingPathComponent("native/third_party").path
+
+let package = Package(
+    name: "ReChordKit",
+    defaultLocalization: "en",
+    platforms: [
+        .iOS(.v18),
+        .macOS(.v15),
+    ],
+    products: [
+        .library(name: "ReChordCore", targets: ["ReChordCore"]),
+        .library(name: "ReChordDSP", targets: ["ReChordDSP"]),
+        .library(name: "ReChordAudio", targets: ["ReChordAudio"]),
+        .library(name: "ReChordLibrary", targets: ["ReChordLibrary"]),
+        .library(name: "ReChordNetwork", targets: ["ReChordNetwork"]),
+        .library(name: "ReChordUI", targets: ["ReChordUI"]),
+    ],
+    targets: [
+        // MARK: - Domain & Settings (zero UI/AVFoundation dependencies)
+        .target(
+            name: "ReChordCore",
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+
+        // MARK: - C++17 Offline Audio Analyzer (IEEE-exact: NO -ffast-math)
+        .target(
+            name: "ReChordAnalyzerC",
+            publicHeadersPath: "include",
+            cxxSettings: [
+                .unsafeFlags([
+                    "-O3",
+                    "-fno-fast-math",
+                    "-I\(nativeDir)",
+                ]),
+            ]
+        ),
+
+        // MARK: - C++17 Real-Time DSP & LoopMix (lock-free SPSC ring, 15-slot SVF EQ, Signalsmith Stretch)
+        .target(
+            name: "ReChordLoopMixC",
+            publicHeadersPath: "include",
+            cxxSettings: [
+                .unsafeFlags([
+                    "-O3",
+                    "-Wno-unused-parameter",
+                    "-I\(nativeDir)",
+                    "-I\(thirdPartyDir)",
+                ]),
+            ],
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
+            ]
+        ),
+
+        // MARK: - Swift 6 DSP Wrapper
+        .target(
+            name: "ReChordDSP",
+            dependencies: [
+                "ReChordCore",
+                "ReChordAnalyzerC",
+                "ReChordLoopMixC",
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ],
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
+            ]
+        ),
+
+        // MARK: - AVAudioEngine Dual-Deck Playback, CoreAudio USB Rate Matching, Remote Streaming, Now Playing
+        .target(
+            name: "ReChordAudio",
+            dependencies: [
+                "ReChordCore",
+                "ReChordDSP",
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ],
+            linkerSettings: [
+                .linkedFramework("AVFAudio"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("MediaPlayer"),
+                .linkedFramework("Accelerate"),
+            ]
+        ),
+
+        // MARK: - Local Hi-Res Library, Security-Scoped Bookmarks, .cue / .m3u8 / .pls, Fast Metadata
+        .target(
+            name: "ReChordLibrary",
+            dependencies: [
+                "ReChordCore",
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ],
+            linkerSettings: [
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("AudioToolbox"),
+            ]
+        ),
+
+        // MARK: - Online Streaming: YouTube Music InnerTube, JioSaavn, Open Add-ons (HTTP + JavaScriptCore), Downloads
+        .target(
+            name: "ReChordNetwork",
+            dependencies: [
+                "ReChordCore",
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ],
+            linkerSettings: [
+                .linkedFramework("JavaScriptCore"),
+                .linkedFramework("CryptoKit"),
+            ]
+        ),
+
+        // MARK: - iOS 26 Native Liquid Glass SwiftUI Interface & 4 Now Playing Skins
+        .target(
+            name: "ReChordUI",
+            dependencies: [
+                "ReChordCore",
+                "ReChordDSP",
+                "ReChordAudio",
+                "ReChordLibrary",
+                "ReChordNetwork",
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+
+        // MARK: - Swift Testing Suites
+        .testTarget(
+            name: "ReChordCoreTests",
+            dependencies: ["ReChordCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "ReChordDSPTests",
+            dependencies: ["ReChordDSP", "ReChordCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "ReChordLibraryTests",
+            dependencies: ["ReChordLibrary", "ReChordCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "ReChordAudioTests",
+            dependencies: ["ReChordAudio", "ReChordCore", "ReChordDSP"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "ReChordNetworkTests",
+            dependencies: ["ReChordNetwork", "ReChordCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+    ],
+    cxxLanguageStandard: .cxx17
+)

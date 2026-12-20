@@ -1,0 +1,453 @@
+// ReChordNetwork — Resilient recursive JSON parser for YouTube Music InnerTube responses.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import Foundation
+import ReChordCore
+
+public enum InnerTubeParser {
+
+    /// Parses a `browse` or `search` JSON payload into normalized shelves and items.
+    public static func parseBrowsePage(_ root: [String: Any]) -> BrowsePage {
+        var shelves: [BrowseShelf] = []
+        collectShelves(in: root, into: &shelves)
+
+        let title = extractHeaderTitle(root)
+        let continuation = findFirstContinuationToken(in: root)
+        return BrowsePage(title: title, shelves: shelves, continuationToken: continuation)
+    }
+
+    /// Parses `/music/get_search_suggestions` responses into plain query strings.
+    public static func parseSearchSuggestions(_ root: [String: Any]) -> [String] {
+        var results: [String] = []
+        collectSuggestions(in: root, into: &results)
+        return results
+    }
+
+    // MARK: - Shelf Extraction
+
+    private static func collectShelves(in node: Any, into shelves: inout [BrowseShelf]) {
+        guard let dict = node as? [String: Any] else {
+            if let array = node as? [Any] {
+                for element in array {
+                    collectShelves(in: element, into: &shelves)
+                }
+            }
+            return
+        }
+
+        if let carousel = dict["musicCarouselShelfRenderer"] as? [String: Any] {
+            let title = extractShelfTitle(carousel["header"]) ?? "Recommended"
+            let contents = carousel["contents"] as? [Any] ?? []
+            let items = contents.compactMap(parseBrowseItem)
+            if !items.isEmpty {
+                shelves.append(BrowseShelf(title: title, items: items))
+            }
+            return
+        }
+
+        if let listShelf = dict["musicShelfRenderer"] as? [String: Any] {
+            let title = runsText(listShelf["title"]) ?? "Songs"
+            let contents = listShelf["contents"] as? [Any] ?? []
+            let items = contents.compactMap(parseBrowseItem)
+            if !items.isEmpty {
+                shelves.append(BrowseShelf(title: title, items: items))
+            }
+            return
+        }
+
+        if let playlistShelf = dict["musicPlaylistShelfRenderer"] as? [String: Any] {
+            let contents = playlistShelf["contents"] as? [Any] ?? []
+            let items = contents.compactMap(parseBrowseItem)
+            if !items.isEmpty {
+                shelves.append(BrowseShelf(title: "Tracks", items: items))
+            }
+            return
+        }
+
+        if let cardShelf = dict["musicCardShelfRenderer"] as? [String: Any] {
+            let header = cardShelf["header"] as? [String: Any]
+            let title = extractShelfTitle(header) ?? "Top Result"
+            var items: [BrowseItem] = []
+            if let topItem = parseCardShelfTopItem(cardShelf) {
+                items.append(topItem)
+            }
+            let contents = cardShelf["contents"] as? [Any] ?? []
+            items.append(contentsOf: contents.compactMap(parseBrowseItem))
+            if !items.isEmpty {
+                shelves.append(BrowseShelf(title: title, items: items))
+            }
+            return
+        }
+
+        if let itemSection = dict["itemSectionRenderer"] as? [String: Any] {
+            let contents = itemSection["contents"] as? [Any] ?? []
+            var directItems: [BrowseItem] = []
+            var nestedElements: [Any] = []
+            for element in contents {
+                if let item = parseBrowseItem(element) {
+                    directItems.append(item)
+                } else {
+                    nestedElements.append(element)
+                }
+            }
+            if !directItems.isEmpty {
+                if let last = shelves.last, last.title == "Results" {
+                    shelves[shelves.count - 1] = BrowseShelf(
+                        id: last.id,
+                        title: last.title,
+                        items: last.items + directItems
+                    )
+                } else {
+                    shelves.append(BrowseShelf(title: "Results", items: directItems))
+                }
+            }
+            for nested in nestedElements {
+                collectShelves(in: nested, into: &shelves)
+            }
+            return
+        }
+
+        if let grid = dict["gridRenderer"] as? [String: Any] {
+            let title = extractShelfTitle(grid["header"]) ?? "Library"
+            let contents = grid["items"] as? [Any] ?? []
+            let items = contents.compactMap(parseBrowseItem)
+            if !items.isEmpty {
+                shelves.append(BrowseShelf(title: title, items: items))
+            }
+            return
+        }
+
+        for value in dict.values {
+            collectShelves(in: value, into: &shelves)
+        }
+    }
+
+    private static func parseBrowseItem(_ element: Any) -> BrowseItem? {
+        guard let dict = element as? [String: Any] else { return nil }
+        if let listItem = dict["musicResponsiveListItemRenderer"] as? [String: Any] {
+            return parseResponsiveListItem(listItem)
+        }
+        if let twoRow = dict["musicTwoRowItemRenderer"] as? [String: Any] {
+            return parseTwoRowItem(twoRow)
+        }
+        return nil
+    }
+
+    private static func parseResponsiveListItem(_ item: [String: Any]) -> BrowseItem? {
+        let flexColumns = item["flexColumns"] as? [[String: Any]] ?? []
+        let title = flexColumnText(flexColumns, index: 0) ?? ""
+        guard !title.isEmpty else { return nil }
+
+        let subtitleRaw = flexColumnText(flexColumns, index: 1) ?? ""
+        let subtitleParts = subtitleRaw.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
+        let thumbURL = extractBestThumbnailURL(item["thumbnail"])
+
+        // Check for direct playable videoId
+        if let videoId = extractVideoId(from: item) {
+            let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
+            let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts)
+            let song = Song(
+                videoId: videoId,
+                title: title,
+                artist: artist,
+                thumbnailURL: thumbURL,
+                durationSeconds: duration,
+                albumName: albumName,
+                sourceKind: .youtube,
+                codecName: "AAC"
+            )
+            return .song(song)
+        }
+
+        if let browseId = extractBrowseId(from: item) {
+            let kind = inferCollectionKind(browseId: browseId, subtitle: subtitleRaw)
+            return .collection(BrowseCollection(
+                browseId: browseId,
+                title: title,
+                subtitle: subtitleRaw,
+                thumbnailURL: thumbURL,
+                kind: kind
+            ))
+        }
+
+        return nil
+    }
+
+    private static func parseTwoRowItem(_ item: [String: Any]) -> BrowseItem? {
+        guard let title = runsText(item["title"]), !title.isEmpty else { return nil }
+        let subtitle = runsText(item["subtitle"]) ?? ""
+        let thumbURL = extractBestThumbnailURL(item["thumbnailRenderer"])
+
+        if let videoId = extractVideoId(from: item) {
+            let parts = subtitle.components(separatedBy: " • ")
+            let artist = extractArtistFromParts(parts)
+            return .song(Song(
+                videoId: videoId,
+                title: title,
+                artist: artist,
+                thumbnailURL: thumbURL,
+                sourceKind: .youtube,
+                codecName: "AAC"
+            ))
+        }
+
+        if let browseId = extractBrowseId(from: item) {
+            let kind = inferCollectionKind(browseId: browseId, subtitle: subtitle)
+            return .collection(BrowseCollection(
+                browseId: browseId,
+                title: title,
+                subtitle: subtitle,
+                thumbnailURL: thumbURL,
+                kind: kind
+            ))
+        }
+        return nil
+    }
+
+    private static func parseCardShelfTopItem(_ card: [String: Any]) -> BrowseItem? {
+        guard let title = runsText(card["title"]), !title.isEmpty else { return nil }
+        let subtitle = runsText(card["subtitle"]) ?? ""
+        let parts = subtitle.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
+        let thumbURL = extractBestThumbnailURL(card["thumbnail"])
+
+        if let videoId = extractCardVideoId(from: card) {
+            let duration = parseDurationText(parts.last)
+            let (artist, albumName) = extractArtistAndAlbumFromParts(parts)
+            return .song(Song(
+                videoId: videoId,
+                title: title,
+                artist: artist,
+                thumbnailURL: thumbURL,
+                durationSeconds: duration,
+                albumName: albumName,
+                sourceKind: .youtube,
+                codecName: "AAC"
+            ))
+        }
+
+        if let onTap = card["onTap"] as? [String: Any],
+           let browse = onTap["browseEndpoint"] as? [String: Any],
+           let browseId = browse["browseId"] as? String, !browseId.isEmpty {
+            let kind = inferCollectionKind(browseId: browseId, subtitle: subtitle)
+            return .collection(BrowseCollection(
+                browseId: browseId,
+                title: title,
+                subtitle: subtitle,
+                thumbnailURL: thumbURL,
+                kind: kind
+            ))
+        }
+
+        return nil
+    }
+
+    private static func extractCardVideoId(from card: [String: Any]) -> String? {
+        if let onTap = card["onTap"] as? [String: Any],
+           let watch = onTap["watchEndpoint"] as? [String: Any],
+           let vid = watch["videoId"] as? String, !vid.isEmpty {
+            return vid
+        }
+        if let titleDict = card["title"] as? [String: Any],
+           let runs = titleDict["runs"] as? [[String: Any]] {
+            for run in runs {
+                if let nav = run["navigationEndpoint"] as? [String: Any],
+                   let watch = nav["watchEndpoint"] as? [String: Any],
+                   let vid = watch["videoId"] as? String, !vid.isEmpty {
+                    return vid
+                }
+            }
+        }
+        if let buttons = card["buttons"] as? [[String: Any]] {
+            for button in buttons {
+                if let renderer = button["buttonRenderer"] as? [String: Any],
+                   let command = renderer["command"] as? [String: Any],
+                   let watch = command["watchEndpoint"] as? [String: Any],
+                   let vid = watch["videoId"] as? String, !vid.isEmpty {
+                    return vid
+                }
+            }
+        }
+        return extractVideoId(from: card)
+    }
+
+    // MARK: - Helpers
+
+    private static func extractHeaderTitle(_ root: [String: Any]) -> String? {
+        guard let header = root["header"] as? [String: Any] else { return nil }
+        for renderer in header.values {
+            if let dict = renderer as? [String: Any], let title = runsText(dict["title"]), !title.isEmpty {
+                return title
+            }
+        }
+        return nil
+    }
+
+    private static func extractShelfTitle(_ header: Any?) -> String? {
+        guard let dict = header as? [String: Any] else { return nil }
+        if let basic = dict["musicCarouselShelfBasicHeaderRenderer"] as? [String: Any] {
+            return runsText(basic["title"])
+        }
+        if let cardHeader = dict["musicCardShelfHeaderBasicRenderer"] as? [String: Any] {
+            return runsText(cardHeader["title"])
+        }
+        if let gridHeader = dict["gridHeaderRenderer"] as? [String: Any] {
+            return runsText(gridHeader["title"])
+        }
+        return runsText(dict["title"])
+    }
+
+    private static func flexColumnText(_ columns: [[String: Any]], index: Int) -> String? {
+        guard columns.indices.contains(index),
+              let renderer = columns[index]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any] else {
+            return nil
+        }
+        return runsText(renderer["text"])
+    }
+
+    private static func fixedColumnText(_ item: [String: Any]) -> String? {
+        guard let fixed = item["fixedColumns"] as? [[String: Any]],
+              let first = fixed.first?["musicResponsiveListItemFixedColumnRenderer"] as? [String: Any] else {
+            return nil
+        }
+        return runsText(first["text"])
+    }
+
+    private static func runsText(_ obj: Any?) -> String? {
+        guard let dict = obj as? [String: Any] else { return nil }
+        if let simple = dict["simpleText"] as? String { return simple }
+        guard let runs = dict["runs"] as? [[String: Any]] else { return nil }
+        let joined = runs.compactMap { $0["text"] as? String }.joined()
+        return joined.isEmpty ? nil : joined
+    }
+
+    private static func extractVideoId(from item: [String: Any]) -> String? {
+        if let playlistData = item["playlistItemData"] as? [String: Any],
+           let vid = playlistData["videoId"] as? String, !vid.isEmpty {
+            return vid
+        }
+        if let nav = item["navigationEndpoint"] as? [String: Any],
+           let watch = nav["watchEndpoint"] as? [String: Any],
+           let vid = watch["videoId"] as? String, !vid.isEmpty {
+            return vid
+        }
+        if let overlay = item["overlay"] as? [String: Any],
+           let renderer = overlay["musicItemThumbnailOverlayRenderer"] as? [String: Any],
+           let content = renderer["content"] as? [String: Any],
+           let playBtn = content["musicPlayButtonRenderer"] as? [String: Any],
+           let nav = playBtn["playNavigationEndpoint"] as? [String: Any],
+           let watch = nav["watchEndpoint"] as? [String: Any],
+           let vid = watch["videoId"] as? String, !vid.isEmpty {
+            return vid
+        }
+        if let flexColumns = item["flexColumns"] as? [[String: Any]],
+           let first = flexColumns.first?["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any],
+           let text = first["text"] as? [String: Any],
+           let runs = text["runs"] as? [[String: Any]] {
+            for run in runs {
+                if let nav = run["navigationEndpoint"] as? [String: Any],
+                   let watch = nav["watchEndpoint"] as? [String: Any],
+                   let vid = watch["videoId"] as? String, !vid.isEmpty {
+                    return vid
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractBrowseId(from item: [String: Any]) -> String? {
+        if let nav = item["navigationEndpoint"] as? [String: Any],
+           let browse = nav["browseEndpoint"] as? [String: Any],
+           let id = browse["browseId"] as? String, !id.isEmpty {
+            return id
+        }
+        return nil
+    }
+
+    private static func extractBestThumbnailURL(_ node: Any?) -> URL? {
+        guard let dict = node as? [String: Any] else { return nil }
+        if let thumbs = dict["thumbnails"] as? [[String: Any]] {
+            let sorted = thumbs.sorted { ($0["width"] as? Int ?? 0) < ($1["width"] as? Int ?? 0) }
+            if let raw = sorted.last?["url"] as? String {
+                let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
+                return URL(string: normalized)
+            }
+        }
+        for value in dict.values {
+            if let url = extractBestThumbnailURL(value) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private static func inferCollectionKind(browseId: String, subtitle: String) -> BrowseCollectionKind {
+        if browseId.hasPrefix("MPRE") || subtitle.localizedCaseInsensitiveContains("album") {
+            return .album
+        }
+        if browseId.hasPrefix("UC") || subtitle.localizedCaseInsensitiveContains("artist") {
+            return .artist
+        }
+        return .playlist
+    }
+
+    private static func extractArtistFromParts(_ parts: [String]) -> String {
+        extractArtistAndAlbumFromParts(parts).artist
+    }
+
+    private static func extractArtistAndAlbumFromParts(_ parts: [String]) -> (artist: String, album: String?) {
+        let filtered = parts.filter { part in
+            let lower = part.lowercased()
+            if ["song", "video", "single", "ep", "album"].contains(lower) { return false }
+            if parseDurationText(part) != nil { return false }
+            if lower.contains("plays") || lower.contains("views") || lower.contains("listeners") { return false }
+            return !part.isEmpty
+        }
+        let artist = filtered.first ?? "Unknown Artist"
+        let album = filtered.count >= 2 ? filtered[1] : nil
+        return (artist, album)
+    }
+
+    public static func parseDurationText(_ text: String?) -> Double? {
+        guard let text else { return nil }
+        let parts = text.trimmingCharacters(in: .whitespaces).split(separator: ":").compactMap { Double($0) }
+        switch parts.count {
+        case 2: return parts[0] * 60 + parts[1]
+        case 3: return parts[0] * 3600 + parts[1] * 60 + parts[2]
+        default: return nil
+        }
+    }
+
+    private static func findFirstContinuationToken(in node: Any) -> String? {
+        if let dict = node as? [String: Any] {
+            if let next = dict["nextContinuationData"] as? [String: Any],
+               let token = next["continuation"] as? String, !token.isEmpty {
+                return token
+            }
+            for value in dict.values {
+                if let token = findFirstContinuationToken(in: value) { return token }
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                if let token = findFirstContinuationToken(in: element) { return token }
+            }
+        }
+        return nil
+    }
+
+    private static func collectSuggestions(in node: Any, into out: inout [String]) {
+        if let dict = node as? [String: Any] {
+            if let renderer = dict["searchSuggestionRenderer"] as? [String: Any],
+               let text = runsText(renderer["suggestion"]), !text.isEmpty {
+                out.append(text)
+                return
+            }
+            for value in dict.values {
+                collectSuggestions(in: value, into: &out)
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                collectSuggestions(in: element, into: &out)
+            }
+        }
+    }
+}

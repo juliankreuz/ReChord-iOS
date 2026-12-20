@@ -23,14 +23,14 @@ Keep dependencies strictly acyclic:
 
 | Target | Key Types | Role |
 | | | |
-| `ReChordCore` | `AppSettings`, `QueueEngine`, `QueueState`, `AudioFidelity`, `EqLayout`, `EqCurve`, `EqualizerPreset`, `KeychainStore`, `LyricsParser`, `LyricLine`, `ListeningStatsStore`, `ReChordBackupCodec`, `ReChordBackupFile` | Domain models, enums (`AppMode`, `NowPlayingSkin`, `VinylFinish`, `TapeDeckFinish`, `StreamingAudioQuality`), persistence schemas |
+| `ReChordCore` | `AppSettings`, `QueueEngine`, `QueueState`, `AudioFidelity`, `EqLayout`, `EqCurve`, `EqualizerPreset`, `KeychainStore`, `LibrarySortEngine`, `LibrarySortOption`, `LyricsParser`, `LyricLine`, `ListeningStatsStore`, `ReChordBackupCodec`, `ReChordBackupFile` | Domain models, enums (`AppMode`, `NowPlayingSkin`, `VinylFinish`, `TapeDeckFinish`, `StreamingAudioQuality`), persistence schemas |
 | `ReChordAnalyzerC` | `ReChordAnalysisResultC`, `rechord_resample_mono` | Offline C++17 audio analysis (tempo, beats, phrases, mel/vocal spectrogram, loudness) |
 | `ReChordLoopMixC` | `ReChordRingBuffer`, `ReChordEqEngine`, `ReChordEqSlotC` | Real-time lock-free SPSC ring buffer, 15-slot SVF EQ + PeakLimiter, LoopMix renderer, DSD decimator |
 | `ReChordDSP` | `RealtimeEqualizer`, `AudioRingBuffer`, `SpectrumAnalyzer`, `AtomicTransportCounters`, `DsdFormat`, `DsdPcmDecimator`, `DoPFramer`, `TrackAnalyzer`, `AutoMixPlanner`, `LoopMixRendererBridge` | Safe Swift 6 wrappers over C++17 DSP |
 | `ReChordAudio` | `ReChordPlayerEngine`, `PlaybackClock`, `AudioSessionSupervisor`, `AudioRouteSnapshot`, `NowPlayingBridge`, `RemoteCommandHandlers`, `PlaybackRenderState`, `AudioTrackDecoder`, `RemoteStreamPlayer` | Dual-deck playback, route/interruption monitoring, lock-screen controls, HLS/MP4 streaming |
 | `ReChordLibrary` | `LocalLibraryScanner`, `LocalLibraryStore`, `BookmarkedFolder`, `LocalAlbumGroup`, `LocalLibrarySnapshot`, `CueSheetParser`, `PlaylistParser`, `AudioTagEditor`, `ArtworkCache` | Folder scanning, security-scoped bookmarks, `.cue`/`.m3u8`/`.pls`, metadata editing, artwork cache |
 | `ReChordNetwork` | `InnerTubeClient`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`, `StreamResolver`, `OnlineMusicStore`, `LyricsService`, `LyricsStore`, `DownloadStore`, `WebDAVClient`, `RemoteLibraryStore`, `ListenBrainzClient`, `ListenTogetherStore` | Online streaming, open add-ons sandbox, lyrics fetching, downloads, WebDAV, scrobbling, Listen Together |
-| `ReChordUI` | `ReChordRootView`, `HomeView`, `LibraryView`, `LocalMusicView`, `SearchView`, `NowPlayingView`, `VinylSkinView`, `PosterSkinView`, `TapeDeckSkinView`, `MusicVideoPlayerView`, `SyncedLyricsView`, `SettingsView`, `SettingsSubmenus`, `EqualizerSheet`, `AudioPipelineSheet`, `QueueSheet`, `SongActionsMenu`, `SongArtworkView`, `ReChordTheme` | Monochrome + Liquid Glass SwiftUI presentation layer |
+| `ReChordUI` | `ReChordRootView`, `HomeView`, `LibraryView`, `LocalMusicView`, `SearchView`, `NowPlayingView`, `VinylSkinView`, `PosterSkinView`, `TapeDeckSkinView`, `MusicVideoPlayerView`, `SyncedLyricsView`, `SettingsView`, `SettingsSubmenus`, `EqualizerSheet`, `AudioPipelineSheet`, `QueueSheet`, `SongActionsMenu`, `LibrarySortMenuButton`, `SongArtworkView`, `ReChordTheme` | Monochrome + Liquid Glass SwiftUI presentation layer |
 
 ## Android → iOS Concept Mapping
 
@@ -41,7 +41,7 @@ Keep dependencies strictly acyclic:
 | `PlaybackService` + dual ExoPlayers | `ReChordPlayerEngine` + `RemoteStreamPlayer` + `AudioSessionSupervisor` |
 | `MediaSession` / notification controls | `NowPlayingBridge` (`MPNowPlayingInfoCenter` / `MPRemoteCommandCenter`) |
 | `EncryptedSharedPreferences` | `KeychainStore` |
-| `strings.xml` (20 catalogs) | `App/Localizable.xcstrings` (`1,672` keys × `20` locales) |
+| `strings.xml` (20 catalogs) | `App/Localizable.xcstrings` (`1,678` keys × `20` locales) |
 | `BackupFile` v1 (`Backup.kt`) | `ReChordBackupFile` + `ReChordBackupCodec` |
 | `Theme.kt` | `ReChordTheme.swift` |
 | `Haze` blur / Liquid Glass | Native SwiftUI materials / Liquid Glass (honoring `reduceDynamicBlur` & `reduceAnimation`) |
@@ -83,6 +83,6 @@ Matches repo-root [`docs/UPSTREAM-SYNC-POLICY.md`](../../docs/UPSTREAM-SYNC-POLI
 - **Bundled / Offline-Safe Behavior:** Avoid reintroducing brittle external downloads for core audio analysis features.
 
 ## Known Project Constraints (Verify Before Changing)
-- **Deployment Target Mismatch:** `ReChord.xcodeproj/project.pbxproj` sets `IPHONEOS_DEPLOYMENT_TARGET = 18.0` at project level and `27.0` on the app target, while `Package.swift` declares `.iOS(.v18)` / `.macOS(.v15)`. Reconcile only when explicitly authorized.
+- **Deployment Target:** `ReChord.xcodeproj/project.pbxproj` (project + app target Debug/Release) and `Package.swift` (`.iOS(.v18)` / `.macOS(.v15)`) are aligned on **iOS 18.0**.
 - **Single App ID Sideloading:** Keep the app free of unnecessary App Extensions / PlugIns so free Apple ID sideloading (SideStore/AltStore) continues to consume only 1 App ID.
 - **No UI Test Target Yet:** All 5 SwiftPM test targets are unit/integration tests; add an `XCUIAutomation` target only when requested.
