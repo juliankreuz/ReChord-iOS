@@ -6,24 +6,35 @@ import SwiftUI
 
 #if os(iOS)
 public struct AirPlayRoutePicker: UIViewRepresentable {
-    public init() {}
+    public let tintColor: Color
+
+    public init(tintColor: Color = .primary) {
+        self.tintColor = tintColor
+    }
 
     public func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = false
-        picker.tintColor = .label
-        picker.activeTintColor = UIColor(ReChordPalette.accent)
+        picker.tintColor = UIColor(tintColor)
+        picker.activeTintColor = UIColor.white
         return picker
     }
 
-    public func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+    public func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = UIColor(tintColor)
+    }
 }
 #else
 public struct AirPlayRoutePicker: View {
-    public init() {}
+    public let tintColor: Color
+
+    public init(tintColor: Color = .primary) {
+        self.tintColor = tintColor
+    }
 
     public var body: some View {
         Image(systemName: "airplayaudio")
+            .foregroundStyle(tintColor)
     }
 }
 #endif

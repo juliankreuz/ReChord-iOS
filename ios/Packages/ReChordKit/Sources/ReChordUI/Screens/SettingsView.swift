@@ -1407,6 +1407,7 @@ private struct AppearanceSettingsSubmenu: View {
     let player: ReChordPlayerEngine
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @State private var showLayoutPicker = false
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
@@ -1439,52 +1440,35 @@ private struct AppearanceSettingsSubmenu: View {
                     }
                 }
 
-                // Visual Now Playing Layout Selector (Default / Vinyl / Poster / Tape Deck)
-                ReChordSettingsGroup(header: "Now Playing Layout", colors: colors) {
-                    ForEach(Array(NowPlayingSkin.allCases.enumerated()), id: \.element.id) { idx, skin in
-                        if idx > 0 {
-                            ReChordRowDivider(colors: colors)
-                        }
-                        Button {
-                            player.settings.nowPlayingSkin = skin
-                        } label: {
-                            HStack(spacing: 14) {
-                                Image(systemName: skinIcon(skin))
-                                    .font(.system(size: 18))
-                                    .foregroundStyle(colors.onBackground)
-                                    .frame(width: 22, height: 22)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(skin.displayName)
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(colors.onBackground)
-                                    Text(skinSubtitle(skin))
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(colors.onSurfaceVariant)
-                                }
-                                Spacer()
-                                if player.settings.nowPlayingSkin == skin {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(colors.primary)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                // Visual Now Playing Layout Picker (Default / Vinyl / Poster / Tape deck)
+                ReChordSettingsGroup(header: ReChordL10n.string("now_playing_layout", fallback: "Now Playing layout"), colors: colors) {
+                    Button {
+                        showLayoutPicker = true
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: skinIcon(player.settings.nowPlayingSkin),
+                            title: ReChordL10n.string("now_playing_layout", fallback: "Now Playing layout"),
+                            subtitle: skinSubtitle(player.settings.nowPlayingSkin),
+                            value: player.settings.nowPlayingSkin.displayName,
+                            showChevron: true,
+                            colors: colors
+                        )
                     }
+                    .buttonStyle(.plain)
                 }
 
                 // Vinyl, Poster & Tape Deck Customization
                 ReChordSettingsGroup(header: "Skin Finishes", colors: colors) {
                     NavigationLink {
-                        VinylFinishPickerView(player: player)
+                        VinylAppearanceEditorView(
+                            settings: player.settings,
+                            song: player.currentSong
+                        )
                     } label: {
                         ReChordSettingsRow(
                             icon: "opticaldisc",
-                            title: "Vinyl Appearance",
-                            value: player.settings.vinylFinish.displayName,
+                            title: ReChordL10n.string("vinyl_appearance", fallback: "Vinyl appearance"),
+                            value: player.settings.vinylCustomColorHex != nil ? "Custom" : player.settings.vinylFinish.displayName,
                             showChevron: true,
                             colors: colors
                         )
@@ -1492,12 +1476,15 @@ private struct AppearanceSettingsSubmenu: View {
                     .buttonStyle(.plain)
                     ReChordRowDivider(colors: colors)
                     NavigationLink {
-                        TapeDeckFinishPickerView(player: player)
+                        TapeDeckAppearanceEditorView(
+                            settings: player.settings,
+                            song: player.currentSong
+                        )
                     } label: {
                         ReChordSettingsRow(
                             icon: "recordingtape",
-                            title: "Tape Deck Appearance",
-                            value: player.settings.tapeDeckFinish.displayName,
+                            title: ReChordL10n.string("tape_deck_appearance", fallback: "Tape deck appearance"),
+                            value: player.settings.tapeDeckCustomColorHex != nil ? "Custom" : player.settings.tapeDeckFinish.displayName,
                             showChevron: true,
                             colors: colors
                         )
@@ -1627,6 +1614,16 @@ private struct AppearanceSettingsSubmenu: View {
         }
         .background(colors.background.ignoresSafeArea())
         .navigationTitle("Appearance")
+        .sheet(isPresented: $showLayoutPicker) {
+            NowPlayingLayoutPickerView(
+                player: player,
+                openedFromSettings: true
+            ) { chosen in
+                player.settings.nowPlayingSkin = chosen
+            }
+            .environment(\.rechordThemePreference, player.settings.preferredTheme)
+            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+        }
     }
 
     private func skinIcon(_ skin: NowPlayingSkin) -> String {
@@ -1645,159 +1642,6 @@ private struct AppearanceSettingsSubmenu: View {
         case .poster: return "Full-bleed curved cover with rim visualizer"
         case .tapeDeck: return "Open reel-to-reel deck with magnetic tape transport"
         }
-    }
-}
-
-private struct VinylFinishPickerView: View {
-    let player: ReChordPlayerEngine
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.rechordThemePreference) private var themePreference
-
-    var body: some View {
-        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
-        ScrollView {
-            VStack(spacing: 0) {
-                VinylSkinView(
-                    song: player.currentSong,
-                    isPlaying: true,
-                    finish: player.settings.vinylFinish,
-                    reduceAnimation: player.settings.reduceAnimation,
-                    wholeDisc: player.settings.vinylFullDisc
-                )
-                .frame(height: 220)
-                .background(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .fill(Color(white: 0.08))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(.white.opacity(0.08), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-
-                ReChordSettingsGroup(header: "Platter Framing", colors: colors) {
-                    ReChordSettingsToggleRow(
-                        icon: "circle.dashed",
-                        title: "Show Whole Disc",
-                        subtitle: "Fit the complete vinyl platter on screen instead of edge-cropped",
-                        isOn: Binding(
-                            get: { player.settings.vinylFullDisc },
-                            set: { player.settings.vinylFullDisc = $0 }
-                        ),
-                        colors: colors
-                    )
-                }
-
-                ReChordSettingsGroup(header: "Pressing Finish", colors: colors) {
-                    ForEach(Array(VinylFinish.allCases.enumerated()), id: \.element.id) { idx, finish in
-                        if idx > 0 {
-                            ReChordRowDivider(startInset: 16, colors: colors)
-                        }
-                        Button {
-                            player.settings.vinylFinish = finish
-                        } label: {
-                            HStack {
-                                Text(finish.displayName)
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(colors.onBackground)
-                                Spacer()
-                                if player.settings.vinylFinish == finish {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(colors.primary)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .padding(.bottom, 24)
-        }
-        .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Vinyl Appearance")
-    }
-}
-
-private struct TapeDeckFinishPickerView: View {
-    let player: ReChordPlayerEngine
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.rechordThemePreference) private var themePreference
-
-    var body: some View {
-        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
-        ScrollView {
-            VStack(spacing: 0) {
-                TapeDeckSkinView(
-                    song: player.currentSong,
-                    isPlaying: true,
-                    finish: player.settings.tapeDeckFinish,
-                    reduceAnimation: player.settings.reduceAnimation,
-                    clock: player.clock,
-                    wholeReels: player.settings.tapeDeckWholeReels
-                )
-                .frame(height: 210)
-                .background(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .fill(Color(white: 0.08))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(.white.opacity(0.08), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-
-                ReChordSettingsGroup(header: "Deck Framing", colors: colors) {
-                    ReChordSettingsToggleRow(
-                        icon: "arrow.up.left.and.arrow.down.right",
-                        title: "Show Whole Reels",
-                        subtitle: "Fit both magnetic reels completely inside the deck stage",
-                        isOn: Binding(
-                            get: { player.settings.tapeDeckWholeReels },
-                            set: { player.settings.tapeDeckWholeReels = $0 }
-                        ),
-                        colors: colors
-                    )
-                }
-
-                ReChordSettingsGroup(header: "Reel Finish", colors: colors) {
-                    ForEach(Array(TapeDeckFinish.allCases.enumerated()), id: \.element.id) { idx, finish in
-                        if idx > 0 {
-                            ReChordRowDivider(startInset: 16, colors: colors)
-                        }
-                        Button {
-                            player.settings.tapeDeckFinish = finish
-                        } label: {
-                            HStack {
-                                Text(finish.displayName)
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(colors.onBackground)
-                                Spacer()
-                                if player.settings.tapeDeckFinish == finish {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(colors.primary)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .padding(.bottom, 24)
-        }
-        .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Tape Deck Appearance")
     }
 }
 

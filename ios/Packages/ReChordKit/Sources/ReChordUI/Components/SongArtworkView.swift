@@ -14,6 +14,7 @@ public struct SongArtworkView: View {
     public let cornerRadius: CGFloat
     public let placeholderSymbol: String
     public let showBorder: Bool
+    public let preservePreviousDuringLoad: Bool
     public let onImageLoaded: ((CGImage?) -> Void)?
 
     @State private var image: CGImage?
@@ -25,6 +26,7 @@ public struct SongArtworkView: View {
         cornerRadius: CGFloat = 8,
         placeholderSymbol: String = "music.note",
         showBorder: Bool = true,
+        preservePreviousDuringLoad: Bool = false,
         onImageLoaded: ((CGImage?) -> Void)? = nil
     ) {
         self.song = song
@@ -33,6 +35,7 @@ public struct SongArtworkView: View {
         self.cornerRadius = cornerRadius
         self.placeholderSymbol = placeholderSymbol
         self.showBorder = showBorder
+        self.preservePreviousDuringLoad = preservePreviousDuringLoad
         self.onImageLoaded = onImageLoaded
     }
 
@@ -42,6 +45,7 @@ public struct SongArtworkView: View {
         cornerRadius: CGFloat = 8,
         placeholderSymbol: String = "music.note",
         showBorder: Bool = true,
+        preservePreviousDuringLoad: Bool = false,
         onImageLoaded: ((CGImage?) -> Void)? = nil
     ) {
         self.song = nil
@@ -50,6 +54,7 @@ public struct SongArtworkView: View {
         self.cornerRadius = cornerRadius
         self.placeholderSymbol = placeholderSymbol
         self.showBorder = showBorder
+        self.preservePreviousDuringLoad = preservePreviousDuringLoad
         self.onImageLoaded = onImageLoaded
     }
 
@@ -78,12 +83,15 @@ public struct SongArtworkView: View {
                     .scaledToFill()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
+                    .id(loadedKey)
+                    .transition(.opacity)
             } else {
                 Image(systemName: placeholderSymbol)
                     .font(.system(size: max(14, (size ?? 120) * 0.32), weight: .medium))
                     .foregroundStyle(.secondary.opacity(0.75))
             }
         }
+        .animation(preservePreviousDuringLoad ? .easeInOut(duration: 0.24) : nil, value: loadedKey)
         .modifier(OptionalSquareFrame(size: size))
         .clipShape(shape)
         .overlay {
@@ -93,7 +101,7 @@ public struct SongArtworkView: View {
         }
         .task(id: requestKey) {
             let key = requestKey
-            if loadedKey != key {
+            if loadedKey != key && !preservePreviousDuringLoad {
                 image = nil
             }
             let localURL = song?.localURL

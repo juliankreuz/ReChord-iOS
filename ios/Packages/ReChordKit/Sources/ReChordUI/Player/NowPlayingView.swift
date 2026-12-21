@@ -1,7 +1,8 @@
-// ReChordUI — Now Playing screen (Android NowPlayingScreen.kt, PlayerControls.kt & AlternateNowPlaying.kt parity).
-// Supports all 4 authentic ReChord skins (Default, Vinyl, Poster, Tape Deck), Synced Lyrics,
-// live Music Video playback, universal SongActionsMenu, Sleep Timer, Song Info, and Nerd Stats.
-// Uses isolated PlaybackClock so scrub ticks never invalidate artwork or chrome.
+// ReChordUI — Now Playing screen (Android NowPlayingScreen.kt, PlayerControls.kt,
+// AlternateNowPlaying.kt, SongActionsMenu.kt & NowPlayingLayoutPicker.kt parity).
+// Supports Default, Vinyl, Poster, Tape Deck (portrait & landscape), inline Queue pane with
+// animated 3-mode Shuffle/Repeat/Autoplay capsule, Synced Lyrics, Music Video, floating glass
+// context menu, and visual Now Playing layout picker.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import AVFoundation
@@ -16,11 +17,24 @@ import ReChordLibrary
 import ReChordNetwork
 import SwiftUI
 
+private struct RelatedBrowseRequest: Identifiable {
+    let id = UUID()
+    let title: String
+    let query: String
+}
+
+private struct SharePayload: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
 public struct NowPlayingView: View {
     public let player: ReChordPlayerEngine
     public let online: OnlineMusicStore?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.rechordReduceDynamicBlur) private var envReduceDynamicBlur
+
     @State private var showAudioPipeline = false
     @State private var showEqualizer = false
     @State private var showQueue = false
@@ -31,9 +45,21 @@ public struct NowPlayingView: View {
     @State private var showSleepTimer = false
     @State private var showSongInfo = false
     @State private var showLyricsOffsetSheet = false
+    @State private var showLayoutPicker = false
+    @State private var showContextMenu = false
+    @State private var showAutoMixOverview = false
+    @State private var showTagEditor = false
+    @State private var relatedBrowse: RelatedBrowseRequest?
+    @State private var sharePayload: SharePayload?
+    @State private var infoSongOverride: Song?
+
     @State private var lyricsStore = LyricsStore()
     @State private var tintSample: ArtworkTintSample = .neutral
     @State private var dragDismissOffset: CGFloat = 0
+    @State private var defaultSwipeState = TrackSwipeState()
+    @State private var prevNudge: CGFloat = 0
+    @State private var nextNudge: CGFloat = 0
+    @State private var heartPopScale: CGFloat = 1.0
 
     public init(player: ReChordPlayerEngine, online: OnlineMusicStore? = nil) {
         self.player = player
@@ -48,8 +74,20 @@ public struct NowPlayingView: View {
         player.settings.reduceAnimation || player.settings.highPerformanceMode
     }
 
+    private var reduceBlur: Bool {
+        envReduceDynamicBlur || player.settings.reduceDynamicBlur || player.settings.highPerformanceMode
+    }
+
     private var isLiked: Bool {
         player.settings.isLiked(player.currentSong)
+    }
+
+    private var hapticsEnabled: Bool {
+        player.settings.hapticFeedback
+    }
+
+    private var shouldRunSpectrum: Bool {
+        skin == .poster && player.settings.posterVisualizer && !showLyrics && !showMusicVideo && !showQueue
     }
 
     private var playbackOriginText: String? {
@@ -83,6 +121,9 @@ public struct NowPlayingView: View {
             if showLyrics {
                 lyricsModeLayout
                     .transition(.opacity)
+            } else if showQueue {
+                inlineQueueModeLayout
+                    .transition(.opacity)
             } else if showMusicVideo {
                 musicVideoLayout
                     .transition(.opacity)
@@ -92,22 +133,40 @@ public struct NowPlayingView: View {
                 alternateSkinLayout
             }
 
-            // Minimal ReChord top drag handle (32 × 3.5 pt capsule clearing Dynamic Island / safe area)
+            // ReChord top drag handle (36 × 4.5 pt continuous capsule matching Android PlayerChrome.kt)
             topDragHandle
+
+            // Floating 256pt IosMenu glass context menu (exact Android SongActionsMenu.kt order)
+            if showContextMenu {
+                NowPlayingContextMenuOverlay(
+                    song: player.currentSong,
+                    player: player,
+                    online: online,
+                    isVideoModeActive: showMusicVideo,
+                    lyricsOffsetMs: lyricsStore.offsetMs,
+                    reduceMotion: reduceMotion,
+                    reduceDynamicBlur: reduceBlur,
+                    callbacks: menuCallbacks,
+                    onDismiss: { showContextMenu = false }
+                )
+                .zIndex(100)
+            }
         }
         .offset(y: max(0, dragDismissOffset))
         .gesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { value in
-                    if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.4 {
-                        dragDismissOffset = value.translation.height * 0.6
+                    guard !showContextMenu else { return }
+                    if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.45 {
+                        dragDismissOffset = value.translation.height * 0.62
                     }
                 }
                 .onEnded { value in
+                    guard !showContextMenu else { return }
                     if value.translation.height > 110 {
                         dismiss()
                     } else {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
                             dragDismissOffset = 0
                         }
                     }
@@ -117,8 +176,9 @@ public struct NowPlayingView: View {
         #if os(iOS)
         .statusBarHidden(player.settings.hideStatusBarInPlayer)
         #endif
-        .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: showLyrics)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: showMusicVideo)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showLyrics)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showQueue)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showMusicVideo)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: tintSample)
         .task(id: player.currentSong?.id) {
             if player.settings.syncedLyricsEnabled {
@@ -128,8 +188,12 @@ public struct NowPlayingView: View {
                 showMusicVideo = false
                 isVideoReady = false
             }
-            player.setVideoDisplayActive(showMusicVideo && !showLyrics)
+            player.setVideoDisplayActive(showMusicVideo && !showLyrics && !showQueue)
+            player.setSpectrumActive(shouldRunSpectrum)
             await updateBackdropTint(for: player.currentSong)
+        }
+        .onChange(of: shouldRunSpectrum) { _, active in
+            player.setSpectrumActive(active)
         }
         .onChange(of: player.settings.syncedLyricsEnabled) { _, enabled in
             if enabled {
@@ -143,17 +207,36 @@ public struct NowPlayingView: View {
             }
         }
         .onChange(of: showMusicVideo) { _, visible in
-            if !visible {
-                isVideoReady = false
-            }
-            player.setVideoDisplayActive(visible && !showLyrics)
+            if !visible { isVideoReady = false }
+            player.setVideoDisplayActive(visible && !showLyrics && !showQueue)
         }
-        .onChange(of: showLyrics) { _, lyricsOpen in
-            player.setVideoDisplayActive(showMusicVideo && !lyricsOpen)
+        .onChange(of: showLyrics) { _, open in
+            if open { showQueue = false }
+            player.setVideoDisplayActive(showMusicVideo && !open && !showQueue)
+        }
+        .onChange(of: showQueue) { _, open in
+            if open { showLyrics = false }
+            player.setVideoDisplayActive(showMusicVideo && !showLyrics && !open)
         }
         .onDisappear {
             player.setVideoDisplayActive(false)
             player.setSpectrumActive(false)
+        }
+        .sheet(isPresented: $showLayoutPicker) {
+            NowPlayingLayoutPickerView(
+                player: player,
+                tintSample: tintSample,
+                openedFromSettings: false
+            ) { chosen in
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.26)) {
+                    player.settings.nowPlayingSkin = chosen
+                    showLyrics = false
+                    showQueue = false
+                    showMusicVideo = false
+                }
+            }
+            .environment(\.rechordThemePreference, player.settings.preferredTheme)
+            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
         .sheet(isPresented: $showAudioPipeline) {
             AudioPipelineSheet(player: player)
@@ -161,20 +244,77 @@ public struct NowPlayingView: View {
         .sheet(isPresented: $showEqualizer) {
             EqualizerSheet(player: player)
         }
-        .sheet(isPresented: $showQueue) {
-            QueueSheet(player: player, online: online)
-        }
         .sheet(isPresented: $showSleepTimer) {
             SleepTimerSheet(player: player)
         }
         .sheet(isPresented: $showSongInfo) {
-            if let song = player.currentSong {
+            if let song = infoSongOverride ?? player.currentSong {
                 SongInfoSheet(song: song, activeFormat: player.activeFormat)
             }
         }
         .sheet(isPresented: $showLyricsOffsetSheet) {
             LyricsOffsetSheet(store: lyricsStore)
         }
+        .sheet(isPresented: $showAutoMixOverview) {
+            AutoMixOverviewSheet(player: player)
+        }
+        .sheet(isPresented: $showTagEditor) {
+            if let song = player.currentSong, song.localURL != nil {
+                TagEditorSheet(song: song)
+            }
+        }
+        .sheet(item: $relatedBrowse) { request in
+            NowPlayingRelatedTracksSheet(
+                title: request.title,
+                query: request.query,
+                player: player,
+                online: online
+            )
+        }
+        #if os(iOS)
+        .sheet(item: $sharePayload) { payload in
+            ActivityShareSheet(text: payload.text)
+                .presentationDetents([.medium, .large])
+        }
+        #endif
+    }
+
+    private var menuCallbacks: NowPlayingMenuCallbacks {
+        let song = player.currentSong
+        return NowPlayingMenuCallbacks(
+            onOpenLayoutPicker: { showLayoutPicker = true },
+            onToggleVideoMode: {
+                showLyrics = false
+                showQueue = false
+                showMusicVideo.toggle()
+            },
+            onOpenEqualizer: { showEqualizer = true },
+            onEditTags: song?.localURL != nil ? { showTagEditor = true } : nil,
+            onOpenAlbum: {
+                guard let album = song?.albumName, !album.isEmpty else { return nil }
+                return {
+                    relatedBrowse = RelatedBrowseRequest(title: album, query: "\(song?.artist ?? "") \(album)")
+                }
+            }(),
+            onOpenArtist: {
+                guard let artist = song?.artist, !artist.isEmpty else { return nil }
+                return {
+                    relatedBrowse = RelatedBrowseRequest(title: artist, query: artist)
+                }
+            }(),
+            onOpenSongInfo: {
+                infoSongOverride = nil
+                showSongInfo = true
+            },
+            onOpenAutoMixOverview: { showAutoMixOverview = true },
+            onOpenLyricsOffset: { showLyricsOffsetSheet = true },
+            onCopyLog: { copyPlaybackDiagnosticLog(player: player) },
+            onShare: { text in
+                #if os(iOS)
+                sharePayload = SharePayload(text: text)
+                #endif
+            }
+        )
     }
 
     // MARK: - Dynamic Artwork-Driven Backdrop (Zero Hardcoded Purple)
@@ -182,19 +322,11 @@ public struct NowPlayingView: View {
     @ViewBuilder
     private var backdropLayer: some View {
         let effectiveTint = player.settings.dynamicArtworkTint ? tintSample : .neutral
-        let primary = Color(
-            red: effectiveTint.primaryRed,
-            green: effectiveTint.primaryGreen,
-            blue: effectiveTint.primaryBlue
-        )
-        let secondary = Color(
-            red: effectiveTint.secondaryRed,
-            green: effectiveTint.secondaryGreen,
-            blue: effectiveTint.secondaryBlue
-        )
+        let primary = effectiveTint.primary
+        let secondary = effectiveTint.secondary
         let deepBase = Color(white: 0.045)
 
-        if player.settings.highPerformanceMode || player.settings.reduceDynamicBlur {
+        if reduceBlur {
             LinearGradient(
                 colors: [secondary, deepBase],
                 startPoint: .top,
@@ -241,15 +373,15 @@ public struct NowPlayingView: View {
         }
     }
 
-    // MARK: - Minimal Top Handle (Android AlternateNowPlaying.kt 32 × 3.5 pt Pill)
+    // MARK: - Top Handle (Android PlayerChrome.kt 36 × 4.5 pt Pill)
 
     private var topDragHandle: some View {
         Button {
             dismiss()
         } label: {
             Capsule(style: .continuous)
-                .fill(.white.opacity(0.26))
-                .frame(width: 32, height: 3.5)
+                .fill(.white.opacity(0.28))
+                .frame(width: 36, height: 4.5)
                 .padding(.top, 10)
                 .padding(.bottom, 12)
                 .padding(.horizontal, 48)
@@ -259,136 +391,257 @@ public struct NowPlayingView: View {
         .accessibilityLabel("Close Now Playing")
     }
 
-    // MARK: - 1. Default Skin (Android NowPlayingScreen.kt + PlayerControls.kt Layout Grammar)
+    // MARK: - 1. Default Skin (Portrait + Landscape Parity)
 
     private var defaultSkinLayout: some View {
         GeometryReader { geo in
-            let artSide = min(geo.size.width - 48, min(geo.size.height * 0.42, 356))
+            let isLandscape = geo.size.width > geo.size.height * 1.15
+            if isLandscape {
+                defaultLandscapeLayout(size: geo.size)
+            } else {
+                defaultPortraitLayout(size: geo.size)
+            }
+        }
+    }
 
-            VStack(spacing: 0) {
-                Spacer(minLength: 28)
+    private func defaultPortraitLayout(size: CGSize) -> some View {
+        let artSide = max(180, min(size.width - 48, min(size.height * 0.42, 360)))
 
-                // Generous centered square album art with gentle pause scale-down
+        return VStack(spacing: 0) {
+            Spacer(minLength: 28)
+
+            // Centered square album art with smooth crossfade, pause scale-down, and swipe-to-skip
+            SongArtworkView(
+                song: player.currentSong,
+                size: artSide,
+                cornerRadius: 12,
+                showBorder: true,
+                preservePreviousDuringLoad: true
+            )
+            .shadow(color: .black.opacity(player.isPlaying ? 0.48 : 0.30), radius: player.isPlaying ? 26 : 14, y: player.isPlaying ? 14 : 8)
+            .scaleEffect(player.isPlaying ? 1.0 : 0.88)
+            .offset(x: defaultSwipeState.offsetX * 0.65)
+            .animation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.78), value: player.isPlaying)
+            .alternateTrackSwipe(
+                enabled: !showContextMenu,
+                reduceMotion: reduceMotion,
+                hapticEnabled: hapticsEnabled,
+                state: $defaultSwipeState,
+                onSkipNext: { player.skipNext(manual: true) },
+                onSkipPrevious: { player.skipPrevious() }
+            )
+
+            if player.settings.showNerdStats {
+                nerdStatsStrip
+                    .padding(.top, 10)
+            }
+
+            Spacer(minLength: 14)
+
+            defaultCreditsRow
+                .padding(.bottom, 6)
+
+            // Fixed-height inline live lyric preview (never causes vertical layout jumps)
+            defaultInlineLyricsSlot
+
+            // Ultra-thin borderless progress scrubber with 44pt touch height, shimmer & quality/sleep badge
+            ThinScrubberRow(
+                player: player,
+                showQualityLabel: true,
+                showTotalDuration: player.settings.showTotalDuration,
+                reduceMotion: reduceMotion,
+                hapticEnabled: hapticsEnabled,
+                onTapQuality: { showAudioPipeline = true },
+                onTapSleepTimer: { showSleepTimer = true },
+                onToggleDurationMode: {
+                    ReChordHaptics.tick(enabled: hapticsEnabled)
+                    player.settings.showTotalDuration.toggle()
+                }
+            )
+
+            if player.settings.hideVolumeBar {
+                Spacer(minLength: 8)
+                defaultTransportRow(compact: false)
+                Spacer(minLength: 8)
+            } else {
+                defaultTransportRow(compact: false)
+                    .padding(.top, 12)
+                    .padding(.bottom, 12)
+
+                ThinVolumeRow(hapticEnabled: hapticsEnabled)
+                    .padding(.bottom, 8)
+            }
+
+            playerActionRow
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+    }
+
+    private func defaultLandscapeLayout(size: CGSize) -> some View {
+        let artSide = max(160, min(size.height - 56, size.width * 0.40))
+        return HStack(spacing: 28) {
+            VStack(spacing: 8) {
                 SongArtworkView(
                     song: player.currentSong,
-                    size: max(180, artSide),
-                    cornerRadius: 12,
-                    showBorder: true
+                    size: artSide,
+                    cornerRadius: 14,
+                    showBorder: true,
+                    preservePreviousDuringLoad: true
                 )
-                .shadow(color: .black.opacity(player.isPlaying ? 0.48 : 0.30), radius: player.isPlaying ? 26 : 14, y: player.isPlaying ? 14 : 8)
-                .scaleEffect(player.isPlaying ? 1.0 : 0.88)
-                .animation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.78), value: player.isPlaying)
+                .shadow(color: .black.opacity(player.isPlaying ? 0.48 : 0.30), radius: 22, y: 10)
+                .scaleEffect(player.isPlaying ? 1.0 : 0.90)
+                .offset(x: defaultSwipeState.offsetX * 0.6)
+                .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.78), value: player.isPlaying)
+                .alternateTrackSwipe(
+                    enabled: !showContextMenu,
+                    reduceMotion: reduceMotion,
+                    hapticEnabled: hapticsEnabled,
+                    state: $defaultSwipeState,
+                    onSkipNext: { player.skipNext(manual: true) },
+                    onSkipPrevious: { player.skipPrevious() }
+                )
 
                 if player.settings.showNerdStats {
                     nerdStatsStrip
-                        .padding(.top, 10)
                 }
+            }
+            .frame(maxHeight: .infinity)
 
-                Spacer(minLength: 16)
-
-                // Title + Artist + Origin on left; circular frosted Favorite + More on right
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(player.currentSong?.title ?? "Not Playing")
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(player.currentSong?.artist ?? "—")
-                            .font(.system(size: 16, weight: .regular))
-                            .foregroundStyle(.white.opacity(0.68))
-                            .lineLimit(1)
-                        if let origin = playbackOriginText {
-                            Text(origin)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.46))
-                                .lineLimit(1)
-                                .padding(.top, 1)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    circularControlButton(
-                        systemImage: isLiked ? "heart.fill" : "heart",
-                        tint: isLiked ? ReChordPalette.accentRed : .white,
-                        accessibilityLabel: isLiked ? "Remove from Liked" : "Like"
-                    ) {
-                        if let song = player.currentSong {
-                            player.settings.toggleLike(song)
-                        }
-                    }
-                    moreOptionsMenu {
-                        Circle()
-                            .fill(.white.opacity(0.14))
-                            .frame(width: 34, height: 34)
-                            .overlay(
-                                Image(systemName: "ellipsis")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(.white)
-                            )
-                    }
-                }
-                .padding(.bottom, 10)
-
-                // Single-line live lyric preview strip between Credits and Scrubber
-                if player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
-                    if let result = lyricsStore.result, result.isSynced {
-                        Button {
-                            showMusicVideo = false
-                            showLyrics = true
-                        } label: {
-                            InlineLiveLyricLine(
-                                clock: player.clock,
-                                lyrics: result,
-                                offsetMs: lyricsStore.offsetMs,
-                                fontSize: 13.5,
-                                lineLimit: 1
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .frame(height: 24, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.bottom, 6)
-                    } else if lyricsStore.isLoading {
-                        AnimatedLyricsDots(
-                            dotSize: 5.5,
-                            spacing: 5,
-                            tint: .white.opacity(0.75),
-                            reduceAnimation: reduceMotion
-                        )
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .frame(height: 24, alignment: .leading)
-                        .padding(.bottom, 6)
-                    }
-                }
-
-                // Ultra-thin borderless Apple Music / ReChord progress scrubber + understated quality label
+            VStack(spacing: 0) {
+                Spacer(minLength: 8)
+                defaultCreditsRow
+                    .padding(.bottom, 4)
+                defaultInlineLyricsSlot
                 ThinScrubberRow(
                     player: player,
                     showQualityLabel: true,
-                    showTotalDuration: player.settings.showTotalDuration
-                ) {
-                    showAudioPipeline = true
+                    showTotalDuration: player.settings.showTotalDuration,
+                    reduceMotion: reduceMotion,
+                    hapticEnabled: hapticsEnabled,
+                    onTapQuality: { showAudioPipeline = true },
+                    onTapSleepTimer: { showSleepTimer = true },
+                    onToggleDurationMode: {
+                        ReChordHaptics.tick(enabled: hapticsEnabled)
+                        player.settings.showTotalDuration.toggle()
+                    }
+                )
+                defaultTransportRow(compact: true)
+                    .padding(.vertical, 6)
+                if !player.settings.hideVolumeBar {
+                    ThinVolumeRow(hapticEnabled: hapticsEnabled)
+                        .padding(.bottom, 4)
                 }
-
-                // Exact Android hideVolumeBar vertical centering so artwork & title never jump
-                if player.settings.hideVolumeBar {
-                    Spacer(minLength: 10)
-                    defaultTransportRow
-                    Spacer(minLength: 10)
-                } else {
-                    defaultTransportRow
-                        .padding(.top, 18)
-                        .padding(.bottom, 18)
-
-                    ThinVolumeRow()
-                        .padding(.bottom, 14)
-                }
-
-                // Optical 3-slot ReChord bottom action row (Lyrics · Output · Queue)
                 playerActionRow
+                Spacer(minLength: 4)
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 10)
-            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 16)
+    }
+
+    private var defaultCreditsRow: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                MarqueeText(
+                    player.currentSong?.title ?? "Not Playing",
+                    font: .system(size: 20, weight: .bold),
+                    color: .white,
+                    reduceMotion: reduceMotion
+                )
+
+                Button {
+                    if let artist = player.currentSong?.artist, !artist.isEmpty {
+                        relatedBrowse = RelatedBrowseRequest(title: artist, query: artist)
+                    }
+                } label: {
+                    MarqueeText(
+                        player.currentSong?.artist ?? "—",
+                        font: .system(size: 16, weight: .regular),
+                        color: .white.opacity(0.68),
+                        reduceMotion: reduceMotion
+                    )
+                }
+                .buttonStyle(.plain)
+
+                if let origin = playbackOriginText {
+                    Button {
+                        if let album = player.currentSong?.albumName, !album.isEmpty {
+                            relatedBrowse = RelatedBrowseRequest(title: album, query: "\(player.currentSong?.artist ?? "") \(album)")
+                        }
+                    } label: {
+                        Text(origin)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.46))
+                            .lineLimit(1)
+                            .padding(.top, 1)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            // 44×44 pt touch target wrapping 36 pt circular frosted button
+            circularControlButton(
+                systemImage: isLiked ? "heart.fill" : "heart",
+                tint: isLiked ? ReChordPalette.accentRed : .white,
+                accessibilityLabel: isLiked ? "Remove from Liked" : "Like",
+                extraScale: heartPopScale
+            ) {
+                ReChordHaptics.tap(enabled: hapticsEnabled)
+                triggerHeartPop()
+                if let song = player.currentSong {
+                    player.settings.toggleLike(song)
+                }
+            }
+
+            circularControlButton(
+                systemImage: "ellipsis",
+                tint: .white,
+                accessibilityLabel: "More Options"
+            ) {
+                ReChordHaptics.tap(enabled: hapticsEnabled)
+                showContextMenu = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var defaultInlineLyricsSlot: some View {
+        if player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
+            ZStack(alignment: .leading) {
+                if let result = lyricsStore.result, result.isSynced {
+                    Button {
+                        showMusicVideo = false
+                        showQueue = false
+                        showLyrics = true
+                    } label: {
+                        InlineLiveLyricLine(
+                            clock: player.clock,
+                            lyrics: result,
+                            offsetMs: lyricsStore.offsetMs,
+                            fontSize: 13.5,
+                            lineLimit: 1,
+                            reduceMotion: reduceMotion
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                } else if lyricsStore.isLoading {
+                    AnimatedLyricsDots(
+                        dotSize: 5.5,
+                        spacing: 5,
+                        tint: .white.opacity(0.75),
+                        reduceAnimation: reduceMotion
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 24)
+            .padding(.bottom, 4)
         }
     }
 
@@ -406,19 +659,27 @@ public struct NowPlayingView: View {
             .background(Color.white.opacity(0.10), in: Capsule())
     }
 
-    /// Full-width SpaceAround transport row matching Android `PlayerControls.kt` `TransportRow`
-    /// with larger ReChord glyphs (`32 pt` skip, `46 pt` play/pause) and soft `60 pt` press circle.
-    private var defaultTransportRow: some View {
-        HStack(spacing: 0) {
+    /// Full-width transport row matching Android `PlayerControls.kt` `TransportRow`:
+    /// loading spinner during buffering, large Play/Pause glyph (`64 pt` / `52 pt` compact in `90 pt` hit box),
+    /// directional skip motion (`PlayerSkipMotion`), and haptics.
+    private func defaultTransportRow(compact: Bool) -> some View {
+        let playFontSize: CGFloat = compact ? 50 : 60
+        let skipFontSize: CGFloat = compact ? 28 : 34
+        let playTarget: CGFloat = compact ? 76 : 90
+
+        return HStack(spacing: 0) {
             Spacer(minLength: 0)
 
             Button {
+                ReChordHaptics.tap(enabled: hapticsEnabled)
+                triggerSkipNudge(isNext: false)
                 player.skipPrevious()
             } label: {
                 Image(systemName: "backward.fill")
-                    .font(.system(size: 32, weight: .semibold))
+                    .font(.system(size: skipFontSize, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 56, height: 56)
+                    .offset(x: prevNudge)
+                    .frame(width: 60, height: 60)
             }
             .buttonStyle(TransportPressButtonStyle())
             .accessibilityLabel("Previous")
@@ -426,26 +687,38 @@ public struct NowPlayingView: View {
             Spacer(minLength: 0)
 
             Button {
+                ReChordHaptics.medium(enabled: hapticsEnabled)
                 player.togglePlayPause()
             } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 46, weight: .bold))
-                    .foregroundStyle(.white)
-                    .contentTransition(.symbolEffect(.replace))
-                    .frame(width: 76, height: 76)
+                ZStack {
+                    if player.isBuffering {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(1.35)
+                    } else {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: playFontSize, weight: .bold))
+                            .foregroundStyle(.white)
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                }
+                .frame(width: playTarget, height: playTarget)
             }
-            .buttonStyle(TransportPressButtonStyle(circleSize: 70))
+            .buttonStyle(TransportPressButtonStyle(circleSize: playTarget - 8))
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
 
             Spacer(minLength: 0)
 
             Button {
+                ReChordHaptics.tap(enabled: hapticsEnabled)
+                triggerSkipNudge(isNext: true)
                 player.skipNext(manual: true)
             } label: {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 32, weight: .semibold))
+                    .font(.system(size: skipFontSize, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 56, height: 56)
+                    .offset(x: nextNudge)
+                    .frame(width: 60, height: 60)
             }
             .buttonStyle(TransportPressButtonStyle())
             .accessibilityLabel("Next")
@@ -455,233 +728,322 @@ public struct NowPlayingView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - 2. Alternate Skins Layout: Vinyl, Poster, Tape Deck (Android AlternateNowPlaying.kt Parity)
+    // MARK: - 2. Alternate Skins Layout: Vinyl, Poster, Tape Deck (Portrait + Landscape Parity)
 
     private var alternateSkinLayout: some View {
         GeometryReader { geo in
-            let stageHeight = skin == .poster ? geo.size.height * 0.52 : geo.size.height * 0.55
+            let isLandscape = geo.size.width > geo.size.height * 1.15
+            if isLandscape {
+                alternateLandscapeLayout(size: geo.size)
+            } else {
+                alternatePortraitLayout(size: geo.size)
+            }
+        }
+    }
 
-            VStack(spacing: 0) {
-                // Full-bleed upper stage (Vinyl platter / Poster curved cover / Tape Deck open reels)
-                Group {
-                    switch skin {
-                    case .vinyl:
-                        VinylSkinView(
-                            song: player.currentSong,
-                            isPlaying: player.isPlaying,
-                            finish: player.settings.vinylFinish,
-                            reduceAnimation: reduceMotion,
-                            wholeDisc: player.settings.vinylFullDisc,
-                            tintSample: tintSample,
-                            clock: player.clock,
-                            onSeek: { player.seek(to: $0) }
-                        )
-                    case .poster:
-                        PosterSkinView(
-                            song: player.currentSong,
-                            isPlaying: player.isPlaying,
-                            spectrum: player.spectrumAnalyzer,
-                            reduceAnimation: reduceMotion,
-                            showVisualizer: player.settings.posterVisualizer,
-                            showTotalDuration: player.settings.showTotalDuration,
-                            clock: player.clock,
-                            lyrics: lyricsStore.result,
-                            lyricsOffsetMs: lyricsStore.offsetMs,
-                            onSeek: { player.seek(to: $0) },
-                            onSpectrumActiveChange: { active in
-                                player.setSpectrumActive(active)
-                            }
-                        )
-                    case .tapeDeck:
-                        TapeDeckSkinView(
-                            song: player.currentSong,
-                            isPlaying: player.isPlaying,
-                            finish: player.settings.tapeDeckFinish,
-                            reduceAnimation: reduceMotion,
-                            clock: player.clock,
-                            wholeReels: player.settings.tapeDeckWholeReels,
-                            onSeek: { player.seek(to: $0) }
-                        )
-                    case .default:
-                        EmptyView()
+    private func alternatePortraitLayout(size: CGSize) -> some View {
+        let stageHeight = skin == .poster ? size.height * 0.50 : size.height * 0.53
+
+        return VStack(spacing: 0) {
+            if skin == .poster {
+                alternateSkinStage(landscape: false)
+                    .frame(width: size.width, height: stageHeight)
+                    .ignoresSafeArea(edges: .top)
+            } else {
+                // Keep Vinyl tonearm gimbal and Tape Deck upper reel cleanly below the status bar and sheet handle
+                alternateSkinStage(landscape: false)
+                    .frame(width: size.width, height: stageHeight)
+                    .padding(.top, 26)
+            }
+
+            // Poster expressive lyrics directly beneath the curved rim
+            if skin == .poster,
+               player.settings.syncedLyricsEnabled,
+               !player.settings.hideLyricsPreview {
+                posterLyricsSlot
+                    .padding(.horizontal, 22)
+                    .padding(.top, 4)
+            }
+
+            Spacer(minLength: 8)
+
+            // Credits (Title + Artist + Origin + optional inline lyric for Vinyl/Tape)
+            VStack(alignment: .leading, spacing: 3) {
+                MarqueeText(
+                    player.currentSong?.title ?? "Not Playing",
+                    font: .system(size: 23, weight: .bold),
+                    color: .white,
+                    reduceMotion: reduceMotion
+                )
+
+                Button {
+                    if let artist = player.currentSong?.artist, !artist.isEmpty {
+                        relatedBrowse = RelatedBrowseRequest(title: artist, query: artist)
                     }
+                } label: {
+                    MarqueeText(
+                        player.currentSong?.artist ?? "—",
+                        font: .system(size: 15.5, weight: .regular),
+                        color: .white.opacity(0.74),
+                        reduceMotion: reduceMotion
+                    )
                 }
-                .frame(width: geo.size.width, height: stageHeight)
-                .ignoresSafeArea(edges: .top)
+                .buttonStyle(.plain)
 
-                // Two-column deck: Left credits (+ mid-stage Poster lyrics or below-artist Vinyl/Tape lyric) & Right 5-pill rail
-                ZStack(alignment: .bottomTrailing) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        // Poster mid-stage interactive lyrics directly under curved rim (clears right 5-pill rail)
-                        if skin == .poster,
-                           player.settings.syncedLyricsEnabled,
-                           player.settings.posterInteractiveLyrics,
-                           !player.settings.hideLyricsPreview {
-                            if let result = lyricsStore.result, result.isSynced {
-                                Button {
-                                    showMusicVideo = false
-                                    showLyrics = true
-                                } label: {
-                                    PosterMidStageLyrics(
-                                        clock: player.clock,
-                                        lyrics: result,
-                                        offsetMs: lyricsStore.offsetMs
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.top, 4)
-                                .padding(.trailing, 62)
-                            } else if lyricsStore.isLoading {
-                                AnimatedLyricsDots(
-                                    dotSize: 6.5,
-                                    spacing: 6,
-                                    tint: .white.opacity(0.75),
-                                    reduceAnimation: reduceMotion
-                                )
-                                .padding(.top, 12)
-                                .padding(.trailing, 62)
-                            }
-                        }
-
-                        Spacer(minLength: 8)
-
-                        // Exact Android order: Title (24 pt bold) → Artist (15 pt) → Origin → Live Lyric Line (below Artist!)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(player.currentSong?.title ?? "Not Playing")
-                                .font(.system(size: 24, weight: .bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(2)
-
-                            Text(player.currentSong?.artist ?? "—")
-                                .font(.system(size: 15, weight: .regular))
-                                .foregroundStyle(.white.opacity(0.74))
-                                .lineLimit(1)
-
-                            if let origin = playbackOriginText {
-                                Text(origin)
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.46))
-                                    .lineLimit(1)
-                                    .padding(.top, 1)
-                            }
-
-                            if skin != .poster,
-                               player.settings.syncedLyricsEnabled,
-                               !player.settings.hideLyricsPreview {
-                                if let result = lyricsStore.result, result.isSynced {
-                                    Button {
-                                        showMusicVideo = false
-                                        showLyrics = true
-                                    } label: {
-                                        InlineLiveLyricLine(
-                                            clock: player.clock,
-                                            lyrics: result,
-                                            offsetMs: lyricsStore.offsetMs,
-                                            fontSize: 14,
-                                            lineLimit: 2
-                                        )
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .frame(minHeight: 32, alignment: .topLeading)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .padding(.top, 6)
-                                } else if lyricsStore.isLoading {
-                                    AnimatedLyricsDots(
-                                        dotSize: 5.5,
-                                        spacing: 5,
-                                        tint: .white.opacity(0.75),
-                                        reduceAnimation: reduceMotion
-                                    )
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .frame(minHeight: 32, alignment: .leading)
-                                    .padding(.top, 6)
-                                }
-                            }
-                        }
-                        .padding(.trailing, 64)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                    .padding(.leading, 20)
-                    .padding(.trailing, 14)
-
-                    // Vertical 5-pill transport rail matching Android AlternateNowPlaying.kt PlaybackPillFrame
-                    VStack(spacing: 4) {
-                        moreOptionsMenu {
-                            playbackPillBody(systemImage: "ellipsis", tint: .white)
-                        }
-
-                        playbackPillButton(
-                            systemImage: isLiked ? "heart.fill" : "heart",
-                            tint: isLiked ? ReChordPalette.accentRed : .white,
-                            accessibilityLabel: isLiked ? "Remove from Liked" : "Like"
-                        ) {
-                            if let song = player.currentSong {
-                                player.settings.toggleLike(song)
-                            }
-                        }
-
-                        playbackPillButton(
-                            systemImage: "backward.fill",
-                            tint: .white,
-                            accessibilityLabel: "Previous"
-                        ) {
-                            player.skipPrevious()
-                        }
-
-                        playbackPillButton(
-                            systemImage: player.isPlaying ? "pause.fill" : "play.fill",
-                            tint: .white,
-                            accessibilityLabel: player.isPlaying ? "Pause" : "Play"
-                        ) {
-                            player.togglePlayPause()
-                        }
-
-                        playbackPillButton(
-                            systemImage: "forward.fill",
-                            tint: .white,
-                            accessibilityLabel: "Next"
-                        ) {
-                            player.skipNext(manual: true)
-                        }
-                    }
-                    .padding(.trailing, 14)
+                if let origin = playbackOriginText {
+                    Text(origin)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.46))
+                        .lineLimit(1)
+                        .padding(.top, 1)
                 }
-                .padding(.bottom, 10)
-                .frame(maxHeight: .infinity, alignment: .bottom)
 
-                // Footer: Optional Nerd Stats + Optional Volume Bar + Understated Quality Label + 3-slot PlayerActionRow
-                VStack(spacing: 8) {
-                    if player.settings.showNerdStats {
-                        nerdStatsStrip
-                    }
-
-                    if !player.settings.hideVolumeBar {
-                        ThinVolumeRow()
-                            .padding(.horizontal, 4)
-                    }
-
-                    HStack(spacing: 8) {
-                        playbackQualityLabel
-                        if let timerLabel = player.sleepTimerStatusLabel {
+                if skin != .poster,
+                   player.settings.syncedLyricsEnabled,
+                   !player.settings.hideLyricsPreview {
+                    ZStack(alignment: .leading) {
+                        if let result = lyricsStore.result, result.isSynced {
                             Button {
-                                showSleepTimer = true
+                                showMusicVideo = false
+                                showQueue = false
+                                showLyrics = true
                             } label: {
-                                Label(timerLabel, systemImage: "moon.zzz.fill")
-                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(.white.opacity(0.80))
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 3)
-                                    .background(Color.white.opacity(0.12), in: Capsule())
+                                InlineLiveLyricLine(
+                                    clock: player.clock,
+                                    lyrics: result,
+                                    offsetMs: lyricsStore.offsetMs,
+                                    fontSize: 13.5,
+                                    lineLimit: 2,
+                                    reduceMotion: reduceMotion
+                                )
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .buttonStyle(.plain)
+                        } else if lyricsStore.isLoading {
+                            AnimatedLyricsDots(
+                                dotSize: 5.5,
+                                spacing: 5,
+                                tint: .white.opacity(0.75),
+                                reduceAnimation: reduceMotion
+                            )
                         }
                     }
-
-                    playerActionRow
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(minHeight: 24)
+                    .padding(.top, 4)
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 12)
             }
+            .padding(.horizontal, 22)
+            .padding(.bottom, 10)
+
+            // Adaptive 5-pill frosted playback row (exact Android AlternateNowPlaying.kt AdaptivePlaybackPillRow)
+            AdaptivePlaybackPillBar(
+                isLiked: isLiked,
+                isPlaying: player.isPlaying,
+                isBuffering: player.isBuffering,
+                reduceMotion: reduceMotion,
+                hapticEnabled: hapticsEnabled,
+                onToggleLike: {
+                    if let song = player.currentSong {
+                        player.settings.toggleLike(song)
+                    }
+                },
+                onSkipPrevious: { player.skipPrevious() },
+                onTogglePlayPause: { player.togglePlayPause() },
+                onSkipNext: { player.skipNext(manual: true) }
+            ) {
+                Button {
+                    ReChordHaptics.tap(enabled: hapticsEnabled)
+                    showContextMenu = true
+                } label: {
+                    FrostedPlaybackPill(systemImage: "ellipsis", tint: .white)
+                }
+                .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+                .accessibilityLabel("More Options")
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 8)
+
+            // Footer: Nerd Stats + Volume + Quality/Sleep Timer + 3-slot Action Row
+            VStack(spacing: 6) {
+                if player.settings.showNerdStats {
+                    nerdStatsStrip
+                }
+
+                if !player.settings.hideVolumeBar {
+                    ThinVolumeRow(hapticEnabled: hapticsEnabled)
+                        .padding(.horizontal, 2)
+                }
+
+                HStack(spacing: 8) {
+                    playbackQualityLabel
+                    sleepTimerPill
+                }
+
+                playerActionRow
+            }
+            .padding(.horizontal, 22)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private func alternateLandscapeLayout(size: CGSize) -> some View {
+        HStack(spacing: 0) {
+            // Left half: Full-height stage (Vinyl full/cropped, Poster sideways curve, Tape Deck cropped/staggered/level)
+            alternateSkinStage(landscape: true)
+                .frame(width: size.width * 0.54, height: size.height)
+                .ignoresSafeArea(edges: [.top, .bottom, .leading])
+
+            // Right half: Expressive lyrics / Credits / Adaptive 5-pill row / Volume / Action Row
+            VStack(alignment: .leading, spacing: 8) {
+                Spacer(minLength: 10)
+
+                if skin == .poster,
+                   player.settings.syncedLyricsEnabled,
+                   !player.settings.hideLyricsPreview {
+                    posterLyricsSlot
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    MarqueeText(
+                        player.currentSong?.title ?? "Not Playing",
+                        font: .system(size: 22, weight: .bold),
+                        color: .white,
+                        reduceMotion: reduceMotion
+                    )
+                    MarqueeText(
+                        player.currentSong?.artist ?? "—",
+                        font: .system(size: 15, weight: .regular),
+                        color: .white.opacity(0.74),
+                        reduceMotion: reduceMotion
+                    )
+                }
+
+                AdaptivePlaybackPillBar(
+                    isLiked: isLiked,
+                    isPlaying: player.isPlaying,
+                    isBuffering: player.isBuffering,
+                    reduceMotion: reduceMotion,
+                    hapticEnabled: hapticsEnabled,
+                    onToggleLike: {
+                        if let song = player.currentSong {
+                            player.settings.toggleLike(song)
+                        }
+                    },
+                    onSkipPrevious: { player.skipPrevious() },
+                    onTogglePlayPause: { player.togglePlayPause() },
+                    onSkipNext: { player.skipNext(manual: true) }
+                ) {
+                    Button {
+                        ReChordHaptics.tap(enabled: hapticsEnabled)
+                        showContextMenu = true
+                    } label: {
+                        FrostedPlaybackPill(systemImage: "ellipsis", tint: .white)
+                    }
+                    .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+                    .accessibilityLabel("More Options")
+                }
+
+                if !player.settings.hideVolumeBar {
+                    ThinVolumeRow(hapticEnabled: hapticsEnabled)
+                }
+
+                HStack(spacing: 8) {
+                    playbackQualityLabel
+                    sleepTimerPill
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+
+                playerActionRow
+                Spacer(minLength: 6)
+            }
+            .padding(.horizontal, 22)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func alternateSkinStage(landscape: Bool) -> some View {
+        switch skin {
+        case .vinyl:
+            VinylSkinView(
+                song: player.currentSong,
+                isPlaying: player.isPlaying,
+                finish: player.settings.vinylFinish,
+                reduceAnimation: reduceMotion,
+                wholeDisc: player.settings.vinylFullDisc,
+                customColorHex: player.settings.vinylCustomColorHex,
+                landscape: landscape,
+                tintSample: tintSample,
+                clock: player.clock,
+                hapticEnabled: hapticsEnabled,
+                onSeek: { player.seek(to: $0) },
+                onSkipNext: { player.skipNext(manual: true) },
+                onSkipPrevious: { player.skipPrevious() }
+            )
+        case .poster:
+            PosterSkinView(
+                song: player.currentSong,
+                isPlaying: player.isPlaying,
+                isUsingRemoteTransport: player.isUsingRemoteTransport,
+                showVisualizer: player.settings.posterVisualizer,
+                reduceAnimation: reduceMotion,
+                sideways: landscape,
+                clock: player.clock,
+                spectrumAnalyzer: player.spectrumAnalyzer,
+                hapticEnabled: hapticsEnabled,
+                onSeek: { player.seek(to: $0) },
+                onSkipNext: { player.skipNext(manual: true) },
+                onSkipPrevious: { player.skipPrevious() }
+            )
+        case .tapeDeck:
+            TapeDeckSkinView(
+                song: player.currentSong,
+                isPlaying: player.isPlaying,
+                finish: player.settings.tapeDeckFinish,
+                customColorHex: player.settings.tapeDeckCustomColorHex,
+                reduceAnimation: reduceMotion,
+                wholeReels: player.settings.tapeDeckWholeReels,
+                reelsLevel: player.settings.tapeDeckReelsLevel,
+                landscape: landscape,
+                clock: player.clock,
+                hapticEnabled: hapticsEnabled,
+                onSeek: { player.seek(to: $0) },
+                onSkipNext: { player.skipNext(manual: true) },
+                onSkipPrevious: { player.skipPrevious() }
+            )
+        case .default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var posterLyricsSlot: some View {
+        if let result = lyricsStore.result, result.isSynced {
+            PosterExpressiveLyricsView(
+                clock: player.clock,
+                lyrics: result,
+                offsetMs: lyricsStore.offsetMs,
+                interactive: player.settings.posterInteractiveLyrics,
+                blurUnfocused: player.settings.blurUnfocusedLyrics,
+                reduceMotion: reduceMotion,
+                hapticEnabled: hapticsEnabled,
+                onSeek: { player.seek(to: $0) },
+                onOpenLyrics: {
+                    showMusicVideo = false
+                    showQueue = false
+                    showLyrics = true
+                }
+            )
+        } else if lyricsStore.isLoading {
+            AnimatedLyricsDots(
+                dotSize: 6.5,
+                spacing: 6,
+                tint: .white.opacity(0.75),
+                reduceAnimation: reduceMotion
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 8)
         }
     }
 
@@ -689,49 +1051,74 @@ public struct NowPlayingView: View {
 
     private var lyricsModeLayout: some View {
         VStack(spacing: 12) {
-            // Compact mini track header matching Android PlayerPane.Lyrics
-            HStack(spacing: 12) {
-                SongArtworkView(song: player.currentSong, size: 42, cornerRadius: 8)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(player.currentSong?.title ?? "Not Playing")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text(player.currentSong?.artist ?? "—")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.68))
-                        .lineLimit(1)
-                }
-                Spacer()
-                moreOptionsMenu {
-                    Circle()
-                        .fill(.white.opacity(0.14))
-                        .frame(width: 34, height: 34)
-                        .overlay(
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white)
-                        )
-                }
-            }
-            .padding(.top, 30)
-
+            compactPaneHeader
             SyncedLyricsView(player: player, store: lyricsStore)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-
             ThinScrubberRow(
                 player: player,
                 showQualityLabel: false,
-                showTotalDuration: player.settings.showTotalDuration
-            ) {}
-            defaultTransportRow
+                showTotalDuration: player.settings.showTotalDuration,
+                reduceMotion: reduceMotion,
+                hapticEnabled: hapticsEnabled,
+                onTapQuality: {},
+                onTapSleepTimer: { showSleepTimer = true },
+                onToggleDurationMode: { player.settings.showTotalDuration.toggle() }
+            )
+            defaultTransportRow(compact: true)
             playerActionRow
         }
         .padding(.horizontal, 24)
         .padding(.bottom, 12)
     }
 
-    // MARK: - 4. Music Video Layout (Crisp 16:9 Stage + Default-Aligned Controls)
+    // MARK: - 4. Inline Queue Pane Layout (Android PlayerPane.Queue Parity)
+
+    private var inlineQueueModeLayout: some View {
+        VStack(spacing: 10) {
+            compactPaneHeader
+            InlineQueuePaneView(player: player, online: online) { song in
+                infoSongOverride = song
+                showSongInfo = true
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            playerActionRow
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 12)
+    }
+
+    private var compactPaneHeader: some View {
+        HStack(spacing: 12) {
+            SongArtworkView(
+                song: player.currentSong,
+                size: 42,
+                cornerRadius: 8,
+                preservePreviousDuringLoad: true
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(player.currentSong?.title ?? "Not Playing")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(player.currentSong?.artist ?? "—")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineLimit(1)
+            }
+            Spacer()
+            circularControlButton(
+                systemImage: "ellipsis",
+                tint: .white,
+                accessibilityLabel: "More Options"
+            ) {
+                ReChordHaptics.tap(enabled: hapticsEnabled)
+                showContextMenu = true
+            }
+        }
+        .padding(.top, 28)
+    }
+
+    // MARK: - 5. Music Video Layout
 
     private var musicVideoLayout: some View {
         VStack(spacing: 0) {
@@ -773,7 +1160,6 @@ public struct NowPlayingView: View {
                         }
                     }
 
-                    // Compact Video mode overlay controls (Aspect Fit/Fill + Switch to Audio)
                     HStack(spacing: 8) {
                         Button {
                             withAnimation(.snappy(duration: 0.2)) {
@@ -821,100 +1207,32 @@ public struct NowPlayingView: View {
                     .padding(.top, 10)
             }
 
-            Spacer(minLength: 16)
+            Spacer(minLength: 14)
 
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(player.currentSong?.title ?? "Not Playing")
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(player.currentSong?.artist ?? "—")
-                            .font(.system(size: 16))
-                            .foregroundStyle(.white.opacity(0.68))
-                            .lineLimit(1)
-                        if let origin = playbackOriginText {
-                            Text(origin)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.46))
-                                .lineLimit(1)
-                                .padding(.top, 1)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    circularControlButton(
-                        systemImage: isLiked ? "heart.fill" : "heart",
-                        tint: isLiked ? ReChordPalette.accentRed : .white,
-                        accessibilityLabel: isLiked ? "Remove from Liked" : "Like"
-                    ) {
-                        if let song = player.currentSong {
-                            player.settings.toggleLike(song)
-                        }
-                    }
-                    moreOptionsMenu {
-                        Circle()
-                            .fill(.white.opacity(0.14))
-                            .frame(width: 34, height: 34)
-                            .overlay(
-                                Image(systemName: "ellipsis")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(.white)
-                            )
-                    }
-                }
-                .padding(.bottom, 10)
-
-                if player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
-                    if let result = lyricsStore.result, result.isSynced {
-                        Button {
-                            showMusicVideo = false
-                            showLyrics = true
-                        } label: {
-                            InlineLiveLyricLine(
-                                clock: player.clock,
-                                lyrics: result,
-                                offsetMs: lyricsStore.offsetMs,
-                                fontSize: 13.5,
-                                lineLimit: 1
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .frame(height: 24, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.bottom, 6)
-                    } else if lyricsStore.isLoading {
-                        AnimatedLyricsDots(
-                            dotSize: 5.5,
-                            spacing: 5,
-                            tint: .white.opacity(0.75),
-                            reduceAnimation: reduceMotion
-                        )
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .frame(height: 24, alignment: .leading)
-                        .padding(.bottom, 6)
-                    }
-                }
-
+                defaultCreditsRow
+                    .padding(.bottom, 6)
+                defaultInlineLyricsSlot
                 ThinScrubberRow(
                     player: player,
                     showQualityLabel: true,
-                    showTotalDuration: player.settings.showTotalDuration
-                ) {
-                    showAudioPipeline = true
-                }
+                    showTotalDuration: player.settings.showTotalDuration,
+                    reduceMotion: reduceMotion,
+                    hapticEnabled: hapticsEnabled,
+                    onTapQuality: { showAudioPipeline = true },
+                    onTapSleepTimer: { showSleepTimer = true },
+                    onToggleDurationMode: { player.settings.showTotalDuration.toggle() }
+                )
 
                 if player.settings.hideVolumeBar {
                     Spacer(minLength: 10)
-                    defaultTransportRow
+                    defaultTransportRow(compact: false)
                     Spacer(minLength: 10)
                 } else {
-                    defaultTransportRow
-                        .padding(.top, 16)
-                        .padding(.bottom, 16)
-
-                    ThinVolumeRow()
-                        .padding(.bottom, 14)
+                    defaultTransportRow(compact: false)
+                        .padding(.vertical, 12)
+                    ThinVolumeRow(hapticEnabled: hapticsEnabled)
+                        .padding(.bottom, 8)
                 }
 
                 playerActionRow
@@ -926,39 +1244,66 @@ public struct NowPlayingView: View {
 
     // MARK: - Shared Controls (Android PlayerControls.kt Parity)
 
-    /// Unified understated audio quality label (matches Android `PlaybackQualityLabel`: clean 11.5 pt typography, no bulky pill box).
     private var playbackQualityLabel: some View {
-        let badge = player.activeFormat.technicalBadgeText
+        let fmt = player.activeFormat
+        let badge = fmt.technicalBadgeText
             ?? player.currentSong?.technicalBadgeText
             ?? "Audio Pipeline"
+        let isHiRes = fmt.isHiRes
+        let isLossless = fmt.isLossless
+
         return Button {
+            ReChordHaptics.tap(enabled: hapticsEnabled)
             showAudioPipeline = true
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 10, weight: .medium))
+                Image(systemName: isLossless ? "waveform.circle.fill" : "waveform")
+                    .font(.system(size: 10, weight: .semibold))
                 Text(badge)
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
             }
-            .foregroundStyle(.white.opacity(0.72))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
+            .foregroundStyle(isHiRes ? ReChordPalette.hiResGold : .white.opacity(0.76))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                (isHiRes ? ReChordPalette.hiResGold.opacity(0.14) : Color.white.opacity(0.08)),
+                in: Capsule()
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Audio quality: \(badge)")
     }
 
-    /// Balanced inward optical 3-slot triad matching Android `PlayerControls.kt` `PlayerActionRow`:
-    /// `compactInset = max(0, (width - 88 - 128) / 4)` with `44 pt` targets & `35 × 35 pt` (7 pt radius) active tile.
+    @ViewBuilder
+    private var sleepTimerPill: some View {
+        if let timerLabel = player.sleepTimerStatusLabel {
+            Button {
+                showSleepTimer = true
+            } label: {
+                Label(player.sleepTimerEndOfTrack ? ReChordL10n.string("after_this_song", fallback: "After this song") : timerLabel, systemImage: "moon.zzz.fill")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.84))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Color.white.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    /// Balanced 3-slot bottom dock matching Android `PlayerControls.kt` `PlayerActionRow`:
+    /// When `showQueue` is active, center slot smoothly expands into the 3-mode Queue capsule (Shuffle · Repeat · Clear)!
     private var playerActionRow: some View {
         GeometryReader { geo in
-            let compactInset = max(12, (geo.size.width - 88 - 128) / 4)
+            let compactInset = showQueue ? 8 : max(12, (geo.size.width - 88 - 128) / 4)
 
             HStack(spacing: 0) {
                 // Left: Lyrics toggle
                 Button {
+                    ReChordHaptics.tap(enabled: hapticsEnabled)
                     showMusicVideo = false
+                    showQueue = false
                     showLyrics.toggle()
                 } label: {
                     Image(systemName: showLyrics ? "quote.bubble.fill" : "quote.bubble")
@@ -966,8 +1311,8 @@ public struct NowPlayingView: View {
                         .foregroundStyle(showLyrics ? .black : .white.opacity(0.74))
                         .frame(width: 35, height: 35)
                         .background(
-                            showLyrics ? Color.white.opacity(0.88) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            showLyrics ? Color.white.opacity(0.90) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
@@ -977,56 +1322,93 @@ public struct NowPlayingView: View {
 
                 Spacer(minLength: 0)
 
-                // Center: AirPlay / Audio Output route picker
-                AirPlayRoutePicker()
-                    .frame(width: 44, height: 44)
-                    .accessibilityLabel("Audio Output")
+                // Center: Either animated 3-mode Queue capsule (Shuffle · Repeat · Clear) OR AirPlay Route Picker
+                if showQueue {
+                    HStack(spacing: 4) {
+                        queueModePillButton(
+                            systemImage: "shuffle",
+                            isActive: player.queue.isShuffled,
+                            accessibilityLabel: "Shuffle"
+                        ) {
+                            ReChordHaptics.tap(enabled: hapticsEnabled)
+                            player.toggleShuffle()
+                        }
+
+                        queueModePillButton(
+                            systemImage: player.queue.repeatMode == .one ? "repeat.1" : "repeat",
+                            isActive: player.queue.repeatMode != .off,
+                            accessibilityLabel: "Repeat"
+                        ) {
+                            ReChordHaptics.tap(enabled: hapticsEnabled)
+                            player.cycleRepeatMode()
+                        }
+
+                        queueModePillButton(
+                            systemImage: "infinity",
+                            isActive: !player.settings.dontRepeatSongs,
+                            accessibilityLabel: "Autoplay"
+                        ) {
+                            ReChordHaptics.tap(enabled: hapticsEnabled)
+                            player.settings.dontRepeatSongs.toggle()
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.12), in: Capsule(style: .continuous))
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.75))
+                    .transition(.scale(scale: 0.88).combined(with: .opacity))
+                } else {
+                    AirPlayRoutePicker(tintColor: .white.opacity(0.74))
+                        .frame(width: 44, height: 44)
+                        .accessibilityLabel("Audio Output")
+                        .transition(.opacity)
+                }
 
                 Spacer(minLength: 0)
 
-                // Right: Up Next Queue
+                // Right: Inline Queue toggle
                 Button {
-                    showQueue = true
+                    ReChordHaptics.tap(enabled: hapticsEnabled)
+                    showLyrics = false
+                    showMusicVideo = false
+                    showQueue.toggle()
                 } label: {
                     Image(systemName: "list.bullet")
                         .font(.system(size: 21, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.74))
+                        .foregroundStyle(showQueue ? .black : .white.opacity(0.74))
+                        .frame(width: 35, height: 35)
+                        .background(
+                            showQueue ? Color.white.opacity(0.90) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Up Next Queue")
+                .accessibilityLabel(showQueue ? "Close Queue" : "Up Next Queue")
             }
             .padding(.horizontal, compactInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.80), value: showQueue)
         }
         .frame(height: 44)
     }
 
-    /// Exact Android `PlaybackPillFrame`: `52 × 46 pt` hit slot holding a `46 × 38 pt` frosted capsule pill.
-    private func playbackPillBody(systemImage: String, tint: Color) -> some View {
-        Capsule(style: .continuous)
-            .fill(.white.opacity(0.13))
-            .frame(width: 46, height: 38)
-            .overlay(
-                Image(systemName: systemImage)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(tint)
-            )
-            .frame(width: 52, height: 44)
-            .contentShape(Rectangle())
-    }
-
-    private func playbackPillButton(
+    private func queueModePillButton(
         systemImage: String,
-        tint: Color,
+        isActive: Bool,
         accessibilityLabel: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            playbackPillBody(systemImage: systemImage, tint: tint)
+            Image(systemName: systemImage)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(isActive ? .black : .white.opacity(0.76))
+                .frame(width: 34, height: 30)
+                .background(isActive ? Color.white : Color.clear, in: Capsule())
+                .contentShape(Capsule())
         }
-        .buttonStyle(ScalePressButtonStyle())
+        .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel)
     }
 
@@ -1034,67 +1416,51 @@ public struct NowPlayingView: View {
         systemImage: String,
         tint: Color,
         accessibilityLabel: String,
+        extraScale: CGFloat = 1.0,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             Circle()
                 .fill(.white.opacity(0.14))
-                .frame(width: 34, height: 34)
+                .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 0.75))
+                .frame(width: 36, height: 36)
                 .overlay(
                     Image(systemName: systemImage)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(tint)
                 )
+                .scaleEffect(extraScale)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(ScalePressButtonStyle())
         .accessibilityLabel(accessibilityLabel)
     }
 
-    /// Unified More (`⋯`) menu in EXACT Android `SongActionsMenu.kt` order.
-    private func moreOptionsMenu<LabelContent: View>(@ViewBuilder label: () -> LabelContent) -> some View {
-        Menu {
-            if let song = player.currentSong {
-                SongActionsMenuItems(
-                    song: song,
-                    player: player,
-                    online: online,
-                    fromQueue: false,
-                    isNowPlayingContext: true,
-                    onSelectSkin: { candidate in
-                        withAnimation(reduceMotion ? nil : .snappy) {
-                            player.settings.nowPlayingSkin = candidate
-                            showLyrics = false
-                            showMusicVideo = false
-                        }
-                    },
-                    onToggleVideoMode: {
-                        showLyrics = false
-                        showMusicVideo.toggle()
-                    },
-                    isVideoModeActive: showMusicVideo,
-                    onOpenEqualizer: { showEqualizer = true },
-                    onOpenAudioPipeline: { showAudioPipeline = true },
-                    onOpenSongInfo: { showSongInfo = true },
-                    onOpenSleepTimer: { showSleepTimer = true },
-                    onLyricsOffset: { showLyricsOffsetSheet = true },
-                    onCopyDiagnosticLog: { copyPlaybackDiagnosticLog(player: player) }
-                )
-            } else {
-                Button {
-                    showEqualizer = true
-                } label: {
-                    Label("Equalizer", systemImage: "slider.vertical.3")
-                }
-                Button {
-                    showAudioPipeline = true
-                } label: {
-                    Label("Audio Pipeline", systemImage: "waveform.path.ecg")
-                }
-            }
-        } label: {
-            label()
+    private func triggerSkipNudge(isNext: Bool) {
+        guard !reduceMotion else { return }
+        withAnimation(.spring(response: 0.16, dampingFraction: 0.56)) {
+            if isNext { nextNudge = 6 } else { prevNudge = -6 }
         }
-        .accessibilityLabel("More Options")
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                if isNext { nextNudge = 0 } else { prevNudge = 0 }
+            }
+        }
+    }
+
+    private func triggerHeartPop() {
+        guard !reduceMotion else { return }
+        withAnimation(.spring(response: 0.20, dampingFraction: 0.45)) {
+            heartPopScale = 1.24
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(140))
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                heartPopScale = 1.0
+            }
+        }
     }
 }
 
@@ -1131,7 +1497,7 @@ private struct LyricsOffsetSheet: View {
             .padding()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle("Lyrics Offset")
+            .navigationTitle(ReChordL10n.string("lyrics_offset", fallback: "Lyrics offset"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -1162,24 +1528,31 @@ private struct LyricsOffsetSheet: View {
     }
 }
 
-// MARK: - ThinSlider Progress Scrubber (Android ThinSlider.kt Parity)
+// MARK: - ThinSlider Progress Scrubber (44pt Hit Target, Shimmer, Haptics, Tappable Duration & Badges)
 
 private struct ThinScrubberRow: View {
     let player: ReChordPlayerEngine
     let showQualityLabel: Bool
     let showTotalDuration: Bool
+    let reduceMotion: Bool
+    let hapticEnabled: Bool
     let onTapQuality: () -> Void
+    let onTapSleepTimer: () -> Void
+    let onToggleDurationMode: () -> Void
 
     @State private var isDragging = false
     @State private var dragFraction: Double = 0
+    @State private var shimmerPhase: CGFloat = -0.5
 
     var body: some View {
         let duration = max(0, player.clock.duration)
         let current = isDragging ? (duration * dragFraction) : player.clock.currentTime
         let progress = duration > 0 ? min(1, max(0, current / duration)) : 0
         let remaining = max(0, duration - current)
+        let fmt = player.activeFormat
+        let badge = fmt.technicalBadgeText ?? player.currentSong?.technicalBadgeText ?? "Audio Pipeline"
 
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
             GeometryReader { geo in
                 let trackHeight: CGFloat = isDragging ? 10 : 6
                 ZStack(alignment: .leading) {
@@ -1187,8 +1560,25 @@ private struct ThinScrubberRow: View {
                         .fill(.white.opacity(0.22))
                         .frame(height: trackHeight)
 
+                    if player.isBuffering && !reduceMotion {
+                        Capsule(style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [.clear, .white.opacity(0.45), .clear],
+                                    startPoint: UnitPoint(x: shimmerPhase, y: 0.5),
+                                    endPoint: UnitPoint(x: shimmerPhase + 0.5, y: 0.5)
+                                )
+                            )
+                            .frame(height: trackHeight)
+                            .onAppear {
+                                withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) {
+                                    shimmerPhase = 1.2
+                                }
+                            }
+                    }
+
                     Capsule(style: .continuous)
-                        .fill(.white.opacity(isDragging ? 1.0 : 0.86))
+                        .fill(.white.opacity(isDragging ? 1.0 : 0.88))
                         .frame(width: max(trackHeight, geo.size.width * progress), height: trackHeight)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -1197,6 +1587,9 @@ private struct ThinScrubberRow: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             guard duration > 0 else { return }
+                            if !isDragging {
+                                ReChordHaptics.tap(enabled: hapticEnabled)
+                            }
                             isDragging = true
                             dragFraction = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
                         }
@@ -1212,34 +1605,64 @@ private struct ThinScrubberRow: View {
                 )
                 .animation(.easeOut(duration: 0.14), value: isDragging)
             }
-            .frame(height: 22)
+            .frame(height: 44)
+            .padding(.vertical, -10)
 
-            HStack(alignment: .center) {
+            HStack(alignment: .center, spacing: 6) {
                 Text(Self.formatTime(current))
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.58))
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 if showQualityLabel {
-                    Button(action: onTapQuality) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 9.5, weight: .medium))
-                            Text(player.activeFormat.technicalBadgeText ?? player.currentSong?.technicalBadgeText ?? "Audio Pipeline")
-                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    HStack(spacing: 6) {
+                        Button(action: onTapQuality) {
+                            HStack(spacing: 4) {
+                                Image(systemName: fmt.isLossless ? "waveform.circle.fill" : "waveform")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(badge)
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(fmt.isHiRes ? ReChordPalette.hiResGold : .white.opacity(0.76))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                fmt.isHiRes ? ReChordPalette.hiResGold.opacity(0.14) : Color.white.opacity(0.08),
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
                         }
-                        .foregroundStyle(.white.opacity(0.72))
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        if let timerLabel = player.sleepTimerStatusLabel {
+                            Button(action: onTapSleepTimer) {
+                                Label(player.sleepTimerEndOfTrack ? "End" : timerLabel, systemImage: "moon.zzz.fill")
+                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.84))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Color.white.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    Spacer()
+                    Spacer(minLength: 4)
                 }
 
-                Text(showTotalDuration ? Self.formatTime(duration) : "-\(Self.formatTime(remaining))")
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.58))
+                // Tappable right timestamp toggles remaining ↔ total duration
+                Button(action: onToggleDurationMode) {
+                    Text(showTotalDuration ? Self.formatTime(duration) : "-\(Self.formatTime(remaining))")
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.58))
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Toggle remaining or total duration")
             }
+            .padding(.top, 2)
         }
     }
 
@@ -1250,9 +1673,10 @@ private struct ThinScrubberRow: View {
     }
 }
 
-// MARK: - Interactive Draggable Volume Row (Android PlayerControls.kt VolumeRow Parity)
+// MARK: - Interactive Draggable Volume Row (44pt Hit Target + Interactive Speaker Icons)
 
 private struct ThinVolumeRow: View {
+    let hapticEnabled: Bool
     @State private var volume: Double = Self.readSystemVolume()
     @State private var isDragging = false
 
@@ -1265,10 +1689,21 @@ private struct ThinVolumeRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "speaker.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(.white.opacity(0.58))
+        HStack(spacing: 8) {
+            Button {
+                ReChordHaptics.tap(enabled: hapticEnabled)
+                let next = max(0, volume - 0.10)
+                volume = next
+                SystemVolumeBridge.shared.setVolume(Float(next))
+            } label: {
+                Image(systemName: volume <= 0.01 ? "speaker.slash.fill" : "speaker.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.58))
+                    .frame(width: 28, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Decrease Volume")
 
             GeometryReader { geo in
                 let trackHeight: CGFloat = isDragging ? 10 : 6
@@ -1285,6 +1720,9 @@ private struct ThinVolumeRow: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            if !isDragging {
+                                ReChordHaptics.tap(enabled: hapticEnabled)
+                            }
                             isDragging = true
                             let next = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
                             volume = next
@@ -1299,12 +1737,24 @@ private struct ThinVolumeRow: View {
                 )
                 .animation(.easeOut(duration: 0.14), value: isDragging)
             }
-            .frame(height: 22)
+            .frame(height: 44)
 
-            Image(systemName: "speaker.wave.3.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(.white.opacity(0.58))
+            Button {
+                ReChordHaptics.tap(enabled: hapticEnabled)
+                let next = min(1, volume + 0.10)
+                volume = next
+                SystemVolumeBridge.shared.setVolume(Float(next))
+            } label: {
+                Image(systemName: "speaker.wave.3.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.58))
+                    .frame(width: 28, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Increase Volume")
         }
+        .padding(.vertical, -8)
         .background {
             #if os(iOS)
             HiddenSystemVolumeHost()
@@ -1331,7 +1781,6 @@ private struct HiddenSystemVolumeHost: UIViewRepresentable {
 }
 #endif
 
-/// Lightweight main-actor bridge updating iOS system output volume cleanly via a mounted hidden `MPVolumeView` slider.
 @MainActor
 private final class SystemVolumeBridge {
     static let shared = SystemVolumeBridge()
@@ -1355,71 +1804,33 @@ private final class SystemVolumeBridge {
     }
 }
 
-// MARK: - Live Lyric Previews (Default, Vinyl/Tape Deck, and Poster Mid-Stage)
+// MARK: - Live Lyric Preview Line (Smooth Crossfade via .id)
 
-/// Single/two-line live lyric preview displayed on Default (above scrubber) and Vinyl / Tape Deck (below Artist).
 private struct InlineLiveLyricLine: View {
     let clock: PlaybackClock
     let lyrics: LyricsResult
     let offsetMs: Int64
     let fontSize: CGFloat
     let lineLimit: Int
-
-    var body: some View {
-        let posMs = Int64((clock.currentTime * 1_000.0).rounded())
-        if let idx = lyrics.activeLineIndex(at: posMs, offsetMs: offsetMs),
-           idx < lyrics.lines.count {
-            let line = lyrics.lines[idx]
-            if !line.isGap && !line.text.isEmpty {
-                Text(line.text)
-                    .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.84))
-                    .lineLimit(lineLimit)
-                    .transition(.opacity)
-            }
-        }
-    }
-}
-
-/// Expressive two-line mid-stage live lyrics displayed directly beneath Poster's curved artwork rim.
-private struct PosterMidStageLyrics: View {
-    let clock: PlaybackClock
-    let lyrics: LyricsResult
-    let offsetMs: Int64
+    let reduceMotion: Bool
 
     var body: some View {
         let posMs = Int64((clock.currentTime * 1_000.0).rounded())
         let activeIdx = lyrics.activeLineIndex(at: posMs, offsetMs: offsetMs)
         let activeLine = activeIdx.flatMap { $0 < lyrics.lines.count ? lyrics.lines[$0] : nil }
-        let nextLine: LyricLine? = {
-            guard let activeIdx else { return nil }
-            for idx in (activeIdx + 1)..<lyrics.lines.count {
-                let candidate = lyrics.lines[idx]
-                if !candidate.isGap && !candidate.text.isEmpty {
-                    return candidate
-                }
-            }
-            return nil
-        }()
+        let lineText = (activeLine?.isGap == false) ? (activeLine?.text ?? "") : ""
 
-        VStack(alignment: .leading, spacing: 6) {
-            if let activeLine, !activeLine.isGap && !activeLine.text.isEmpty {
-                Text(activeLine.text)
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.94))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-            }
-            if let nextLine {
-                Text(nextLine.text)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.46))
-                    .lineLimit(1)
-                    .multilineTextAlignment(.leading)
+        ZStack(alignment: .leading) {
+            if !lineText.isEmpty {
+                Text(lineText)
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(lineLimit)
+                    .id(activeIdx ?? -1)
+                    .transition(.opacity)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .transition(.opacity)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: activeIdx)
     }
 }
 

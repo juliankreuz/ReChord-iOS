@@ -57,6 +57,7 @@ public final class ReChordPlayerEngine {
 
     public var currentSong: Song? { queue.currentSong }
     public var spectrumAnalyzer: SpectrumAnalyzer { renderState.spectrum }
+    public var isUsingRemoteTransport: Bool { usingRemoteTransport }
     public private(set) var activeVideoPlayer: AVPlayer? = nil
     public private(set) var hasActiveVideoTrack: Bool = false
     public private(set) var isAppForeground: Bool = true

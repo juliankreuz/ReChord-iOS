@@ -615,14 +615,23 @@ public enum ReChordBackupCodec {
         map["preferAudioOnly"] = .bool(settings.preferAudioOnly)
         map["nowPlayingSkin"] = .string(settings.nowPlayingSkin.rawValue)
         map["vinylFinish"] = .string(settings.vinylFinish.rawValue)
+        map["vinylFullDisc"] = .bool(settings.vinylFullDisc)
+        if let hex = settings.vinylCustomColorHex, !hex.isEmpty {
+            map["vinylCustomColorHex"] = .string(hex)
+        }
         map["tapeDeckFinish"] = .string(settings.tapeDeckFinish.rawValue)
+        if let hex = settings.tapeDeckCustomColorHex, !hex.isEmpty {
+            map["tapeDeckCustomColorHex"] = .string(hex)
+        }
         map["lyricsStyle"] = .string(settings.lyricsStyle.rawValue)
         map["preferredTheme"] = .string(settings.preferredTheme.rawValue)
         map["hideVolumeBar"] = .bool(settings.hideVolumeBar)
         map["showTotalDuration"] = .bool(settings.showTotalDuration)
         map["hideStatusBarInPlayer"] = .bool(settings.hideStatusBarInPlayer)
         map["posterVisualizer"] = .bool(settings.posterVisualizer)
+        map["posterInteractiveLyrics"] = .bool(settings.posterInteractiveLyrics)
         map["tapeDeckWholeReels"] = .bool(settings.tapeDeckWholeReels)
+        map["tapeDeckReelsLevel"] = .bool(settings.tapeDeckReelsLevel)
         map["dynamicArtworkTint"] = .bool(settings.dynamicArtworkTint)
         map["highPerformanceMode"] = .bool(settings.highPerformanceMode)
         map["reduceDynamicBlur"] = .bool(settings.reduceDynamicBlur)
@@ -676,14 +685,19 @@ public enum ReChordBackupCodec {
         if let v = s["preferAudioOnly"]?.boolValue { settings.preferAudioOnly = v }
         if let v = s["nowPlayingSkin"]?.stringValue.flatMap(NowPlayingSkin.init) { settings.nowPlayingSkin = v }
         if let v = s["vinylFinish"]?.stringValue.flatMap(VinylFinish.init) { settings.vinylFinish = v }
+        if let v = s["vinylFullDisc"]?.boolValue { settings.vinylFullDisc = v }
+        if let v = s["vinylCustomColorHex"]?.stringValue { settings.vinylCustomColorHex = v }
         if let v = s["tapeDeckFinish"]?.stringValue.flatMap(TapeDeckFinish.init) { settings.tapeDeckFinish = v }
+        if let v = s["tapeDeckCustomColorHex"]?.stringValue { settings.tapeDeckCustomColorHex = v }
         if let v = s["lyricsStyle"]?.stringValue.flatMap(LyricsStyle.init) { settings.lyricsStyle = v }
         if let v = s["preferredTheme"]?.stringValue.flatMap(AppThemePreference.init) { settings.preferredTheme = v }
         if let v = s["hideVolumeBar"]?.boolValue { settings.hideVolumeBar = v }
         if let v = s["showTotalDuration"]?.boolValue { settings.showTotalDuration = v }
         if let v = s["hideStatusBarInPlayer"]?.boolValue { settings.hideStatusBarInPlayer = v }
         if let v = s["posterVisualizer"]?.boolValue { settings.posterVisualizer = v }
+        if let v = s["posterInteractiveLyrics"]?.boolValue { settings.posterInteractiveLyrics = v }
         if let v = s["tapeDeckWholeReels"]?.boolValue { settings.tapeDeckWholeReels = v }
+        if let v = s["tapeDeckReelsLevel"]?.boolValue { settings.tapeDeckReelsLevel = v }
         if let v = s["dynamicArtworkTint"]?.boolValue { settings.dynamicArtworkTint = v }
         if let v = s["highPerformanceMode"]?.boolValue { settings.highPerformanceMode = v }
         if let v = s["reduceDynamicBlur"]?.boolValue { settings.reduceDynamicBlur = v }

@@ -174,7 +174,7 @@ public struct SongActionsMenuItems: View {
             Divider()
         }
 
-        // Group 1: Now Playing Controls (Layout, Video Mode, Equalizer, Audio Pipeline — L260-277)
+        // Group 1: Now Playing Controls (Layout, Video Mode, Equalizer — exact Android SongActionsMenu.kt)
         if isNowPlayingContext {
             if let onSelectSkin {
                 Menu {
@@ -189,64 +189,14 @@ public struct SongActionsMenuItems: View {
                         }
                     }
                 } label: {
-                    Label("Now Playing Layout", systemImage: "square.grid.2x2")
-                }
-
-                if player.settings.nowPlayingSkin == .vinyl {
-                    Menu {
-                        ForEach(VinylFinish.allCases) { finish in
-                            Button {
-                                player.settings.vinylFinish = finish
-                            } label: {
-                                Label(
-                                    finish.displayName,
-                                    systemImage: player.settings.vinylFinish == finish ? "checkmark" : "opticaldisc"
-                                )
-                            }
-                        }
-                        Divider()
-                        Button {
-                            player.settings.vinylFullDisc.toggle()
-                        } label: {
-                            Label(
-                                "Show Whole Disc",
-                                systemImage: player.settings.vinylFullDisc ? "checkmark" : "circle.dashed"
-                            )
-                        }
-                    } label: {
-                        Label("Vinyl Appearance", systemImage: "opticaldisc")
-                    }
-                } else if player.settings.nowPlayingSkin == .tapeDeck {
-                    Menu {
-                        ForEach(TapeDeckFinish.allCases) { finish in
-                            Button {
-                                player.settings.tapeDeckFinish = finish
-                            } label: {
-                                Label(
-                                    finish.displayName,
-                                    systemImage: player.settings.tapeDeckFinish == finish ? "checkmark" : "recordingtape"
-                                )
-                            }
-                        }
-                        Divider()
-                        Button {
-                            player.settings.tapeDeckWholeReels.toggle()
-                        } label: {
-                            Label(
-                                "Show Whole Reels",
-                                systemImage: player.settings.tapeDeckWholeReels ? "checkmark" : "arrow.up.left.and.arrow.down.right"
-                            )
-                        }
-                    } label: {
-                        Label("Tape Deck Appearance", systemImage: "recordingtape")
-                    }
+                    Label(ReChordL10n.string("now_playing_layout", fallback: "Now Playing layout"), systemImage: "square.grid.2x2")
                 }
             }
 
             if let onToggleVideoMode, player.hasActiveVideoTrack {
                 Button(action: onToggleVideoMode) {
                     Label(
-                        isVideoModeActive ? "Switch to Audio" : "Switch to Music Video",
+                        ReChordL10n.string("video_mode", fallback: "Video mode"),
                         systemImage: isVideoModeActive ? "music.note" : "play.rectangle"
                     )
                 }
@@ -254,13 +204,7 @@ public struct SongActionsMenuItems: View {
 
             if let onOpenEqualizer {
                 Button(action: onOpenEqualizer) {
-                    Label("Equalizer · \(player.settings.activeEqualizerLabel)", systemImage: "slider.vertical.3")
-                }
-            }
-
-            if let onOpenAudioPipeline {
-                Button(action: onOpenAudioPipeline) {
-                    Label("Audio Pipeline (\(player.fidelityAssessment.score)/100)", systemImage: "waveform.path.ecg")
+                    Label("\(ReChordL10n.string("equalizer", fallback: "Equalizer")) · \(player.settings.activeEqualizerLabel)", systemImage: "slider.vertical.3")
                 }
             }
 
@@ -379,7 +323,7 @@ public struct SongActionsMenuItems: View {
 
             if let onCopyDiagnosticLog {
                 Button(action: onCopyDiagnosticLog) {
-                    Label("Copy Diagnostic Log", systemImage: "doc.on.clipboard")
+                    Label(ReChordL10n.string("copy_log", fallback: "Copy log"), systemImage: "doc.on.clipboard")
                 }
             }
         }

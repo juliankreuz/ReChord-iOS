@@ -1,580 +1,757 @@
-// ReChordUI — Tape Deck Now Playing skin (open reel-to-reel parity with Android TapeDeck.kt).
-// Two large staggered 3-window metallic reels (iterative 2.04r clearance), dynamically wound magnetic
-// tape packs, polished steel guide rollers, optical tape sensor, magnetic head + felt pad, and direct
-// rotational reel drag-to-scrub with floating time HUD.
-// Tape Deck concept contributed to ReChord by @jomzxc (GPL-3.0).
+// ReChordUI — Tape Deck Now Playing skin (Android TapeDeck.kt + AlternateNowPlaying.kt parity).
+// Supports all 4 ReelsGeometry layouts (PORTRAIT, CROPPED, STAGGERED, LEVEL), true circle-tangent
+// non-crossing tape routing, physically linked frame-by-frame angular integration (zero 0° pause
+// snap and zero runaway spin), proper hardware Z-order, magnetic head engage/retract motion,
+// optical sensor LED, rotational multi-revolution ReelScrubState with SWIPE_SLOPE arbitration,
+// and 5 metallic studio finishes + custom anodized tint.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import ReChordAudio
 import ReChordCore
-import ReChordLibrary
 import SwiftUI
+
+/// Reference-type frame-rate accumulator so 60Hz reel inertia never rebuilds SwiftUI view trees.
+@MainActor
+private final class TapeSpinDriver {
+    var physics = TapeDeckPhysics()
+    var lastTimestamp: TimeInterval?
+
+    func advance(
+        now: TimeInterval,
+        isPlaying: Bool,
+        isScrubbing: Bool,
+        progress: Double,
+        geometry: TapeReelsGeometry,
+        reduceAnimation: Bool
+    ) -> TapeDeckPhysics {
+        defer { lastTimestamp = now }
+        guard !reduceAnimation else {
+            physics.linearSpeed = 0
+            return physics
+        }
+        let dt = lastTimestamp.map { max(0, min(0.05, now - $0)) } ?? (1.0 / 60.0)
+        physics.step(
+            dt: dt,
+            isPlaying: isPlaying,
+            isScrubbing: isScrubbing,
+            progress: progress,
+            geometry: geometry
+        )
+        return physics
+    }
+
+    var isMoving: Bool {
+        abs(physics.linearSpeed) > 0.05
+    }
+}
 
 public struct TapeDeckSkinView: View {
     public let song: Song?
     public let isPlaying: Bool
     public let finish: TapeDeckFinish
+    public let customColorHex: String?
     public let reduceAnimation: Bool
-    public let clock: PlaybackClock?
     public let wholeReels: Bool
+    public let reelsLevel: Bool
+    public let landscape: Bool
+    public let clock: PlaybackClock?
+    public let hapticEnabled: Bool
+    public let previewOnly: Bool
     public let onSeek: ((Double) -> Void)?
+    public let onSkipNext: (() -> Void)?
+    public let onSkipPrevious: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var isScrubbing = false
-    @State private var scrubFraction: CGFloat = 0
-    @State private var dragStartFraction: CGFloat = 0
-    @State private var scrubAngleDelta: Double = 0
+    @State private var spinDriver = TapeSpinDriver()
+    @State private var scrubSession: TapeReelScrubSession? = nil
+    @State private var gestureClaimedForScrub: Bool? = nil
+    @State private var swipeState = TrackSwipeState()
+    @State private var headEngaged: Double = 0.0
+    @State private var reloadScale: CGFloat = 1.0
 
     public init(
         song: Song?,
         isPlaying: Bool,
         finish: TapeDeckFinish,
+        customColorHex: String? = nil,
         reduceAnimation: Bool,
-        clock: PlaybackClock? = nil,
         wholeReels: Bool = false,
-        onSeek: ((Double) -> Void)? = nil
+        reelsLevel: Bool = false,
+        landscape: Bool = false,
+        clock: PlaybackClock? = nil,
+        hapticEnabled: Bool = true,
+        previewOnly: Bool = false,
+        onSeek: ((Double) -> Void)? = nil,
+        onSkipNext: (() -> Void)? = nil,
+        onSkipPrevious: (() -> Void)? = nil
     ) {
         self.song = song
         self.isPlaying = isPlaying
         self.finish = finish
+        self.customColorHex = customColorHex
         self.reduceAnimation = reduceAnimation
-        self.clock = clock
         self.wholeReels = wholeReels
+        self.reelsLevel = reelsLevel
+        self.landscape = landscape
+        self.clock = clock
+        self.hapticEnabled = hapticEnabled
+        self.previewOnly = previewOnly
         self.onSeek = onSeek
+        self.onSkipNext = onSkipNext
+        self.onSkipPrevious = onSkipPrevious
     }
 
-    /// Exact metallic flange palette matching Android `TapeDeck.kt` `reelColors(...)`.
-    private var reelPalette: (light: Color, mid: Color, dark: Color, tapeMid: Color, tapeEdge: Color, tapeLight: Color) {
-        switch finish {
-        case .brushedSilver: // Aluminum
-            return (
-                Color(red: 0.914, green: 0.922, blue: 0.937),
-                Color(red: 0.663, green: 0.682, blue: 0.714),
-                Color(red: 0.369, green: 0.388, blue: 0.420),
-                Color(red: 0.227, green: 0.149, blue: 0.098),
-                Color(red: 0.090, green: 0.063, blue: 0.043),
-                Color(red: 0.561, green: 0.400, blue: 0.275)
-            )
-        case .matteGraphite: // Black anodized
-            return (
-                Color(red: 0.416, green: 0.431, blue: 0.459),
-                Color(red: 0.173, green: 0.180, blue: 0.200),
-                Color(red: 0.059, green: 0.063, blue: 0.071),
-                Color(red: 0.149, green: 0.149, blue: 0.165),
-                Color(red: 0.035, green: 0.035, blue: 0.043),
-                Color(red: 0.424, green: 0.427, blue: 0.463)
-            )
-        case .champagneGold: // Gold
-            return (
-                Color(red: 0.965, green: 0.906, blue: 0.722),
-                Color(red: 0.788, green: 0.643, blue: 0.361),
-                Color(red: 0.420, green: 0.318, blue: 0.149),
-                Color(red: 0.227, green: 0.149, blue: 0.098),
-                Color(red: 0.090, green: 0.063, blue: 0.043),
-                Color(red: 0.561, green: 0.400, blue: 0.275)
-            )
-        case .midnightAnodized: // Smoked translucent
-            return (
-                Color(red: 0.788, green: 0.808, blue: 0.839).opacity(0.68),
-                Color(red: 0.408, green: 0.439, blue: 0.475).opacity(0.58),
-                Color(red: 0.094, green: 0.102, blue: 0.118).opacity(0.76),
-                Color(red: 0.227, green: 0.149, blue: 0.098),
-                Color(red: 0.090, green: 0.063, blue: 0.043),
-                Color(red: 0.561, green: 0.400, blue: 0.275)
-            )
-        case .rawTitanium: // Chrome
-            return (
-                Color.white,
-                Color(red: 0.769, green: 0.788, blue: 0.820),
-                Color(red: 0.204, green: 0.220, blue: 0.247),
-                Color(red: 0.227, green: 0.149, blue: 0.098),
-                Color(red: 0.090, green: 0.063, blue: 0.043),
-                Color(red: 0.561, green: 0.400, blue: 0.275)
-            )
-        }
+    private var isScrubbing: Bool { scrubSession != nil }
+
+    private var effectiveProgress: Double {
+        if let session = scrubSession { return session.currentProgress }
+        return clock?.progress ?? 0.34
+    }
+
+    private var durationSeconds: Double {
+        clock?.duration ?? song?.durationSeconds ?? 0
+    }
+
+    private var palette: TapeDeckFinishPalette {
+        TapeDeckFinishPalette.resolve(finish: finish, customColorHex: customColorHex)
     }
 
     public var body: some View {
-        let shouldSpin = isPlaying && !reduceAnimation && !isScrubbing && scenePhase == .active
-
         GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            let deck = ReelDeckGeometry.compute(width: w, height: h, wholeReels: wholeReels)
+            let size = geo.size
+            let layoutMode = TapeReelLayoutMode.resolve(
+                landscape: landscape,
+                wholeReels: wholeReels,
+                reelsLevel: reelsLevel
+            )
+            let geometry = TapeReelsGeometry(
+                stageSize: SkinSize(width: Double(size.width), height: Double(size.height)),
+                layout: layoutMode
+            )
+            let pauseTimeline = scenePhase != .active || reduceAnimation || (!isPlaying && !spinDriver.isMoving && !isScrubbing)
 
             ZStack(alignment: .topLeading) {
-                TimelineView(.animation(paused: !shouldSpin)) { timeline in
-                    let elapsed = shouldSpin ? timeline.date.timeIntervalSinceReferenceDate : 0
-                    let progress = displayedProgress
-                    // Wound magnetic tape pack radii shift smoothly with playback progress
-                    let supplyPackFrac: CGFloat = 0.88 - 0.36 * progress
-                    let takeUpPackFrac: CGFloat = 0.52 + 0.36 * progress
-                    let supplyAngle = isScrubbing
-                        ? scrubAngleDelta
-                        : (elapsed * 42.0).truncatingRemainder(dividingBy: 360.0)
-                    let takeUpAngle = isScrubbing
-                        ? scrubAngleDelta * Double(supplyPackFrac / max(0.35, takeUpPackFrac))
-                        : (elapsed * (42.0 * Double(supplyPackFrac / max(0.35, takeUpPackFrac)))).truncatingRemainder(dividingBy: 360.0)
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: pauseTimeline)) { timeline in
+                    let state = spinDriver.advance(
+                        now: timeline.date.timeIntervalSinceReferenceDate,
+                        isPlaying: isPlaying && !swipeState.isSwiping,
+                        isScrubbing: isScrubbing,
+                        progress: effectiveProgress,
+                        geometry: geometry,
+                        reduceAnimation: reduceAnimation
+                    )
 
-                    ZStack {
-                        // 1. Magnetic tape ribbon path + fixed deck hardware (rollers, sensor, head + felt pad)
-                        TapeTransportHardwareCanvas(
-                            supplyCenter: deck.supplyCenter,
-                            takeUpCenter: deck.takeUpCenter,
-                            radius: deck.radius,
-                            supplyPackFrac: supplyPackFrac,
-                            takeUpPackFrac: takeUpPackFrac,
-                            rollerLeft: deck.rollerLeft,
-                            guideRoller: deck.guideRoller,
-                            rollerRight: deck.rollerRight,
-                            palette: reelPalette,
-                            rollerAngle: isScrubbing
-                                ? scrubAngleDelta * 2.5
-                                : (elapsed * 140.0).truncatingRemainder(dividingBy: 360.0),
-                            tapeLoaded: song != nil
+                    Canvas { ctx, canvasSize in
+                        // Z-Layer 1: Subtle deck chassis plate markings & spindle wells
+                        drawChassisDetails(ctx: &ctx, size: canvasSize, geometry: geometry)
+
+                        // Z-Layer 2: Reel drop shadows, dark backplates, and magnetic oxide tape packs
+                        drawReelPack(
+                            ctx: &ctx,
+                            center: CGPoint(x: geometry.supply.x, y: geometry.supply.y),
+                            radius: CGFloat(geometry.radius),
+                            hubRadius: CGFloat(geometry.hubRadius),
+                            packRadius: CGFloat(geometry.packRadius(fraction: 1.0 - effectiveProgress))
+                        )
+                        drawReelPack(
+                            ctx: &ctx,
+                            center: CGPoint(x: geometry.takeUp.x, y: geometry.takeUp.y),
+                            radius: CGFloat(geometry.radius),
+                            hubRadius: CGFloat(geometry.hubRadius),
+                            packRadius: CGFloat(geometry.packRadius(fraction: effectiveProgress))
                         )
 
-                        // 2. Take-Up Reel (lower-left in portrait, right in wholeReels preview)
-                        OpenTapeReelView(
-                            radius: deck.radius,
-                            packFraction: takeUpPackFrac,
-                            angleDegrees: takeUpAngle,
-                            palette: reelPalette,
-                            song: nil
-                        )
-                        .position(deck.takeUpCenter)
+                        // Z-Layer 3: True circle-tangent magnetic tape ribbon emerging from between the reel flanges
+                        drawTapeRibbon(ctx: &ctx, geometry: geometry, progress: effectiveProgress)
 
-                        // 3. Supply Reel (upper-right in portrait, left in wholeReels preview) carrying center album art
-                        OpenTapeReelView(
-                            radius: deck.radius,
-                            packFraction: supplyPackFrac,
-                            angleDegrees: supplyAngle,
-                            palette: reelPalette,
-                            song: song
+                        // Z-Layer 4: Front machined 3-spoke NAB metallic flanges + hub clamps ON TOP of tape ribbon
+                        drawReelFlange(
+                            ctx: &ctx,
+                            center: CGPoint(x: geometry.supply.x, y: geometry.supply.y),
+                            radius: CGFloat(geometry.radius),
+                            hubRadius: CGFloat(geometry.hubRadius),
+                            angleDeg: state.supplyAngleDeg,
+                            palette: palette
                         )
-                        .position(deck.supplyCenter)
+                        drawReelFlange(
+                            ctx: &ctx,
+                            center: CGPoint(x: geometry.takeUp.x, y: geometry.takeUp.y),
+                            radius: CGFloat(geometry.radius),
+                            hubRadius: CGFloat(geometry.hubRadius),
+                            angleDeg: state.takeUpAngleDeg,
+                            palette: palette
+                        )
+
+                        // Z-Layer 5: Transport hardware ON TOP of reels/tape so shadows never clip hardware
+                        drawTransportHardware(
+                            ctx: &ctx,
+                            geometry: geometry,
+                            rollerAngleDeg: state.rollerAngleDeg,
+                            headEngage: headEngaged,
+                            isPlaying: isPlaying
+                        )
                     }
-                    .frame(width: w, height: h)
+                    .scaleEffect(reloadScale)
+                    .offset(x: swipeState.offsetX * 0.45)
                 }
 
-                // Floating monochrome scrub HUD when dragging reels
-                if isScrubbing, let duration = clock?.duration, duration > 0 {
-                    let target = duration * Double(scrubFraction)
-                    Text("\(Self.formatTime(target)) / \(Self.formatTime(duration))")
+                // Floating scrub time pill while rotating a reel
+                if let session = scrubSession, durationSeconds > 0 {
+                    let scrubbedSec = session.currentProgress * durationSeconds
+                    Text(formatTime(scrubbedSec))
                         .font(.system(size: 13, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.black.opacity(0.68), in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.75))
-                        .padding(.top, 56)
-                        .padding(.leading, 20)
-                        .transition(.opacity)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.76), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.75))
+                        .position(
+                            x: max(50, min(size.width - 50, CGFloat(session.reelCenter.x))),
+                            y: max(28, CGFloat(session.reelCenter.y) - CGFloat(geometry.radius) * 0.55)
+                        )
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                        .allowsHitTesting(false)
                 }
             }
-            .frame(width: w, height: h)
-            .clipped()
             .contentShape(Rectangle())
+            // Rotational multi-revolution ReelScrubState with SWIPE_SLOPE = 1.3 arbitration!
             .gesture(
-                DragGesture(minimumDistance: 6)
+                DragGesture(minimumDistance: 6, coordinateSpace: .local)
                     .onChanged { value in
-                        guard onSeek != nil, let duration = clock?.duration, duration > 0 else { return }
-                        if !isScrubbing {
-                            guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                            isScrubbing = true
-                            dragStartFraction = currentClockProgress
+                        guard !previewOnly, onSeek != nil else { return }
+                        let startPt = SkinPoint(x: Double(value.startLocation.x), y: Double(value.startLocation.y))
+                        let locPt = SkinPoint(x: Double(value.location.x), y: Double(value.location.y))
+
+                        if gestureClaimedForScrub == nil {
+                            if let (reel, center) = TapeReelScrubSession.reelAt(point: startPt, geometry: geometry) {
+                                let delta = SkinPoint(
+                                    x: Double(value.translation.width),
+                                    y: Double(value.translation.height)
+                                )
+                                // Wait for a small vector before deciding rotational scrub vs horizontal track swipe
+                                guard delta.length >= 8.0 else { return }
+                                let claims = TapeReelScrubSession.turnsReel(
+                                    delta: delta,
+                                    touchPoint: startPt,
+                                    reelCenter: center
+                                )
+                                gestureClaimedForScrub = claims
+                                if claims {
+                                    scrubSession = TapeReelScrubSession(
+                                        reel: reel,
+                                        reelCenter: center,
+                                        touchPoint: locPt,
+                                        startProgress: effectiveProgress
+                                    )
+                                    ReChordHaptics.tap(enabled: hapticEnabled)
+                                }
+                            } else {
+                                gestureClaimedForScrub = false
+                            }
                         }
-                        // Horizontal reel wind scrub (REEL_SEEK_PER_TURN = 0.5 across deck width)
-                        let deltaFrac = (value.translation.width / max(180, w * 0.75)) * 0.5
-                        let next = min(1, max(0, dragStartFraction + deltaFrac))
-                        scrubFraction = next
-                        scrubAngleDelta = Double(value.translation.width) * 1.15
+
+                        guard gestureClaimedForScrub == true, var session = scrubSession else { return }
+                        let result = session.update(touchPoint: locPt)
+                        scrubSession = session
+                        spinDriver.physics.applyScrubDelta(
+                            radians: result.deltaRadians,
+                            progress: result.progress,
+                            geometry: geometry
+                        )
                     }
                     .onEnded { _ in
-                        guard isScrubbing else { return }
-                        let finalFrac = scrubFraction
-                        isScrubbing = false
-                        if let duration = clock?.duration, duration > 0 {
-                            onSeek?(duration * Double(finalFrac))
+                        defer {
+                            gestureClaimedForScrub = nil
+                            scrubSession = nil
+                        }
+                        guard gestureClaimedForScrub == true, let session = scrubSession else { return }
+                        if durationSeconds > 0 {
+                            onSeek?(session.currentProgress * durationSeconds)
                         }
                     }
             )
+            // Horizontal AlternateTrackSwipe works smoothly across the deck when not turning a reel!
+            .alternateTrackSwipe(
+                enabled: !previewOnly && !isScrubbing && (onSkipNext != nil || onSkipPrevious != nil),
+                reduceMotion: reduceAnimation,
+                hapticEnabled: hapticEnabled,
+                state: $swipeState,
+                onSkipNext: { onSkipNext?() },
+                onSkipPrevious: { onSkipPrevious?() }
+            )
+        }
+        .onAppear {
+            headEngaged = isPlaying ? 1.0 : 0.0
+        }
+        .onChange(of: isPlaying) { _, playing in
+            if reduceAnimation {
+                headEngaged = playing ? 1.0 : 0.0
+            } else {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.76)) {
+                    headEngaged = playing ? 1.0 : 0.0
+                }
+            }
+        }
+        .task(id: song?.id) {
+            guard !previewOnly, !reduceAnimation else { return }
+            withAnimation(.easeOut(duration: 0.14)) { reloadScale = 0.965 }
+            try? await Task.sleep(for: .milliseconds(130))
+            guard !Task.isCancelled else { return }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) { reloadScale = 1.0 }
         }
     }
 
-    private var currentClockProgress: CGFloat {
-        guard let clock, clock.duration > 0 else { return 0.32 }
-        return CGFloat(min(1, max(0, clock.currentTime / clock.duration)))
+    // MARK: - Z-Layer 1: Deck Chassis Details
+
+    private func drawChassisDetails(
+        ctx: inout GraphicsContext,
+        size: CGSize,
+        geometry: TapeReelsGeometry
+    ) {
+        // Subtle recessed spindle well halos beneath each reel
+        for center in [geometry.supply, geometry.takeUp] {
+            let wellR = CGFloat(geometry.radius * 1.03)
+            let rect = CGRect(
+                x: CGFloat(center.x) - wellR,
+                y: CGFloat(center.y) - wellR,
+                width: wellR * 2,
+                height: wellR * 2
+            )
+            ctx.stroke(Path(ellipseIn: rect), with: .color(.white.opacity(0.05)), lineWidth: 1.0)
+        }
     }
 
-    private var displayedProgress: CGFloat {
-        isScrubbing ? scrubFraction : currentClockProgress
+    // MARK: - Z-Layer 2: Machined 3-Spoke NAB Reel + Dark Oxide Tape Pack
+
+    private func drawReelPack(
+        ctx: inout GraphicsContext,
+        center: CGPoint,
+        radius: CGFloat,
+        hubRadius: CGFloat,
+        packRadius: CGFloat
+    ) {
+        let outerRect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        let outerPath = Path(ellipseIn: outerRect)
+
+        // Drop shadow under flange
+        ctx.drawLayer { shadowCtx in
+            shadowCtx.addFilter(.blur(radius: 10))
+            let shadowRect = outerRect.offsetBy(dx: 2, dy: 8)
+            shadowCtx.fill(Path(ellipseIn: shadowRect), with: .color(.black.opacity(0.45)))
+        }
+
+        // Back flange plate (visible through the 3 radial cutouts)
+        ctx.fill(outerPath, with: .color(Color(white: 0.07)))
+
+        // Magnetic oxide tape pack wound around the hub
+        let packRect = CGRect(
+            x: center.x - packRadius,
+            y: center.y - packRadius,
+            width: packRadius * 2,
+            height: packRadius * 2
+        )
+        ctx.fill(
+            Path(ellipseIn: packRect),
+            with: .radialGradient(
+                Gradient(colors: [
+                    Color(red: 0.16, green: 0.10, blue: 0.08),
+                    Color(red: 0.09, green: 0.06, blue: 0.05),
+                    Color(red: 0.14, green: 0.09, blue: 0.07),
+                ]),
+                center: center,
+                startRadius: hubRadius,
+                endRadius: max(hubRadius + 1, packRadius)
+            )
+        )
+        // Subtle tape layer rings on the oxide pack
+        let ringStep = max(4.0, (packRadius - hubRadius) / 6.0)
+        var r = hubRadius + ringStep
+        while r < packRadius - 1.5 {
+            let rr = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+            ctx.stroke(Path(ellipseIn: rr), with: .color(.white.opacity(0.05)), lineWidth: 0.6)
+            r += ringStep
+        }
     }
 
-    private static func formatTime(_ seconds: Double) -> String {
-        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
-        let total = Int(seconds.rounded(.down))
+    private func drawReelFlange(
+        ctx: inout GraphicsContext,
+        center: CGPoint,
+        radius: CGFloat,
+        hubRadius: CGFloat,
+        angleDeg: Double,
+        palette: TapeDeckFinishPalette
+    ) {
+        let outerRect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        let outerPath = Path(ellipseIn: outerRect)
+
+        // Front machined aluminum flange with 3 classic NAB trapezoid window cutouts (even-odd fill!)
+        let angleRad = angleDeg * .pi / 180.0
+        var flangePath = Path()
+        flangePath.addEllipse(in: outerRect)
+
+        let innerCutR = hubRadius * 1.18
+        let outerCutR = radius * 0.86
+        let halfSpan = 0.42 // radians per window (~48° wide cutout)
+        for spoke in 0..<3 {
+            let midAngle = angleRad + Double(spoke) * (2.0 * .pi / 3.0)
+            let a0 = midAngle - halfSpan
+            let a1 = midAngle + halfSpan
+            var window = Path()
+            window.addArc(
+                center: center,
+                radius: outerCutR,
+                startAngle: .radians(a0),
+                endAngle: .radians(a1),
+                clockwise: false
+            )
+            window.addArc(
+                center: center,
+                radius: innerCutR,
+                startAngle: .radians(a1 - 0.06),
+                endAngle: .radians(a0 + 0.06),
+                clockwise: true
+            )
+            window.closeSubpath()
+            flangePath.addPath(window)
+        }
+
+        // Brushed metallic fill with anisotropic sheen
+        ctx.fill(
+            flangePath,
+            with: .conicGradient(
+                Gradient(stops: [
+                    .init(color: palette.base, location: 0.0),
+                    .init(color: palette.highlight, location: 0.14),
+                    .init(color: palette.shadow, location: 0.34),
+                    .init(color: palette.base, location: 0.50),
+                    .init(color: palette.highlight, location: 0.64),
+                    .init(color: palette.shadow, location: 0.84),
+                    .init(color: palette.base, location: 1.0),
+                ]),
+                center: center,
+                angle: .degrees(-30)
+            ),
+            style: FillStyle(eoFill: true)
+        )
+
+        // Machined outer bezel & cutout edge highlights
+        ctx.stroke(outerPath, with: .color(.white.opacity(0.26)), lineWidth: 1.2)
+        let innerBezelRect = CGRect(
+            x: center.x - radius,
+            y: center.y - radius,
+            width: radius * 2,
+            height: radius * 2
+        ).insetBy(dx: 2.0, dy: 2.0)
+        ctx.stroke(Path(ellipseIn: innerBezelRect), with: .color(.black.opacity(0.28)), lineWidth: 0.8)
+
+        // NAB precision hub clamp & 3 locking bolts rotating with the reel
+        let hubRect = CGRect(x: center.x - hubRadius, y: center.y - hubRadius, width: hubRadius * 2, height: hubRadius * 2)
+        ctx.fill(
+            Path(ellipseIn: hubRect),
+            with: .radialGradient(
+                Gradient(colors: [palette.hubHighlight, palette.hubBase, Color(white: 0.10)]),
+                center: CGPoint(x: center.x - hubRadius * 0.2, y: center.y - hubRadius * 0.2),
+                startRadius: 2,
+                endRadius: hubRadius
+            )
+        )
+        ctx.stroke(Path(ellipseIn: hubRect), with: .color(.white.opacity(0.24)), lineWidth: 1.0)
+
+        let boltOrbit = hubRadius * 0.62
+        let boltR = max(2.2, hubRadius * 0.11)
+        for b in 0..<3 {
+            let ba = angleRad + Double(b) * (2.0 * .pi / 3.0) + (.pi / 3.0)
+            let bx = center.x + cos(ba) * boltOrbit
+            let by = center.y + sin(ba) * boltOrbit
+            let bRect = CGRect(x: bx - boltR, y: by - boltR, width: boltR * 2, height: boltR * 2)
+            ctx.fill(Path(ellipseIn: bRect), with: .color(Color(white: 0.16)))
+            ctx.stroke(Path(ellipseIn: bRect), with: .color(.white.opacity(0.38)), lineWidth: 0.7)
+        }
+
+        // Center trident spindle hole
+        let spindleR = max(4.0, hubRadius * 0.24)
+        let spRect = CGRect(x: center.x - spindleR, y: center.y - spindleR, width: spindleR * 2, height: spindleR * 2)
+        ctx.fill(Path(ellipseIn: spRect), with: .color(Color(white: 0.05)))
+        ctx.stroke(Path(ellipseIn: spRect), with: .color(.white.opacity(0.32)), lineWidth: 1.0)
+    }
+
+    // MARK: - Z-Layer 3: Magnetic Tape Ribbon
+
+    private func drawTapeRibbon(
+        ctx: inout GraphicsContext,
+        geometry: TapeReelsGeometry,
+        progress: Double
+    ) {
+        let pts = geometry.tapeRibbonPoints(progress: progress)
+        guard pts.count >= 2 else { return }
+
+        var tapePath = Path()
+        tapePath.move(to: CGPoint(x: pts[0].x, y: pts[0].y))
+        for pt in pts.dropFirst() {
+            tapePath.addLine(to: CGPoint(x: pt.x, y: pt.y))
+        }
+
+        // Subtle shadow behind ribbon
+        ctx.stroke(
+            tapePath.offsetBy(dx: 0, dy: 2.0),
+            with: .color(.black.opacity(0.45)),
+            style: StrokeStyle(lineWidth: 3.4, lineCap: .round, lineJoin: .round)
+        )
+        // Dark brown-black magnetic oxide ribbon
+        ctx.stroke(
+            tapePath,
+            with: .color(Color(red: 0.22, green: 0.14, blue: 0.10)),
+            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
+        )
+        // Specular sheen highlight along ribbon edge
+        ctx.stroke(
+            tapePath,
+            with: .color(.white.opacity(0.24)),
+            style: StrokeStyle(lineWidth: 0.75, lineCap: .round, lineJoin: .round)
+        )
+    }
+
+    // MARK: - Z-Layer 4: Rollers, Guide, Capstan + Pinch Roller, Magnetic Head, Optical Sensor LED
+
+    private func drawTransportHardware(
+        ctx: inout GraphicsContext,
+        geometry: TapeReelsGeometry,
+        rollerAngleDeg: Double,
+        headEngage: Double,
+        isPlaying: Bool
+    ) {
+        let rollerRad = rollerAngleDeg * .pi / 180.0
+
+        // 1. Outer guide rollers
+        for roller in geometry.rollers {
+            drawMachinedRoller(
+                ctx: &ctx,
+                center: CGPoint(x: roller.x, y: roller.y),
+                radius: CGFloat(geometry.rollerRadius),
+                angleRad: rollerRad
+            )
+        }
+
+        // 2. Portrait inner guide roller
+        if geometry.layout == .portrait {
+            drawMachinedRoller(
+                ctx: &ctx,
+                center: CGPoint(x: geometry.guide.x, y: geometry.guide.y),
+                radius: CGFloat(geometry.guideRadius),
+                angleRad: -rollerRad
+            )
+        }
+
+        // 3. Landscape capstan shaft & rubber pinch roller
+        if let capstan = geometry.capstan, let pinch = geometry.pinch {
+            let cR = CGFloat(geometry.capstanRadius)
+            let capRect = CGRect(x: CGFloat(capstan.x) - cR, y: CGFloat(capstan.y) - cR, width: cR * 2, height: cR * 2)
+            ctx.fill(Path(ellipseIn: capRect), with: .color(Color(white: 0.84)))
+            ctx.stroke(Path(ellipseIn: capRect), with: .color(.black.opacity(0.45)), lineWidth: 0.8)
+
+            // Rubber pinch roller moves slightly tighter against capstan when playing
+            let engageShift = CGFloat(1.0 - headEngage) * 4.5
+            let pR = CGFloat(geometry.pinchRadius)
+            let pCenter = CGPoint(x: CGFloat(pinch.x), y: CGFloat(pinch.y) + engageShift)
+            let pRect = CGRect(x: pCenter.x - pR, y: pCenter.y - pR, width: pR * 2, height: pR * 2)
+            ctx.fill(Path(ellipseIn: pRect), with: .color(Color(white: 0.12)))
+            ctx.stroke(Path(ellipseIn: pRect), with: .color(.white.opacity(0.18)), lineWidth: 1.0)
+            let hubR = pR * 0.44
+            let hRect = CGRect(x: pCenter.x - hubR, y: pCenter.y - hubR, width: hubR * 2, height: hubR * 2)
+            ctx.fill(Path(ellipseIn: hRect), with: .color(Color(white: 0.65)))
+        }
+
+        // 4. Magnetic Read/Write Head (smoothly engages toward tape run while playing)
+        let headBase = geometry.headCenter
+        let runVec = geometry.runEnd - geometry.runStart
+        let runAngle = atan2(runVec.y, runVec.x)
+        let normalVec = SkinPoint(x: -sin(runAngle), y: cos(runAngle)) * geometry.runNormalSign
+        let retractDistance = (1.0 - headEngage) * 5.0
+        let headOffset = geometry.partUnit * 0.14 + retractDistance
+        let headPos = headBase + normalVec * headOffset
+        let headW = CGFloat(max(20.0, geometry.partUnit * 0.26))
+        let headH = CGFloat(max(13.0, geometry.partUnit * 0.17))
+
+        var headPath = Path(roundedRect: CGRect(x: -headW * 0.5, y: -headH * 0.5, width: headW, height: headH), cornerRadius: 4)
+        let headT = CGAffineTransform(translationX: CGFloat(headPos.x), y: CGFloat(headPos.y)).rotated(by: runAngle)
+        headPath = headPath.applying(headT)
+        ctx.fill(headPath, with: .color(Color(white: 0.24)))
+        ctx.stroke(headPath, with: .color(.white.opacity(0.32)), lineWidth: 1.0)
+
+        // Shield gap line on magnetic head
+        var gapLine = Path()
+        gapLine.move(to: CGPoint(x: 0, y: -headH * 0.42))
+        gapLine.addLine(to: CGPoint(x: 0, y: headH * 0.42))
+        ctx.stroke(gapLine.applying(headT), with: .color(.white.opacity(0.45)), lineWidth: 1.0)
+
+        // 5. Optical Tape Sensor + Status LED (verifiedGreen when playing, soft dim when paused)
+        let sensorBase = geometry.sensorCenter
+        let sensorPos = sensorBase + normalVec * (geometry.partUnit * 0.11)
+        let ledR: CGFloat = max(3.0, CGFloat(geometry.partUnit * 0.032))
+        let ledRect = CGRect(
+            x: CGFloat(sensorPos.x) - ledR,
+            y: CGFloat(sensorPos.y) - ledR,
+            width: ledR * 2,
+            height: ledR * 2
+        )
+        let ledColor = isPlaying ? ReChordPalette.verifiedGreen : Color(white: 0.45)
+        if isPlaying {
+            let glowR = ledR * 2.4
+            let glowRect = CGRect(
+                x: CGFloat(sensorPos.x) - glowR,
+                y: CGFloat(sensorPos.y) - glowR,
+                width: glowR * 2,
+                height: glowR * 2
+            )
+            ctx.fill(Path(ellipseIn: glowRect), with: .color(ledColor.opacity(0.32)))
+        }
+        ctx.fill(Path(ellipseIn: ledRect), with: .color(ledColor))
+        ctx.stroke(Path(ellipseIn: ledRect), with: .color(.white.opacity(0.35)), lineWidth: 0.6)
+    }
+
+    private func drawMachinedRoller(
+        ctx: inout GraphicsContext,
+        center: CGPoint,
+        radius: CGFloat,
+        angleRad: Double
+    ) {
+        let r = max(5.0, radius)
+        let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+        ctx.fill(
+            Path(ellipseIn: rect),
+            with: .radialGradient(
+                Gradient(colors: [Color(white: 0.86), Color(white: 0.46), Color(white: 0.24)]),
+                center: CGPoint(x: center.x - r * 0.25, y: center.y - r * 0.25),
+                startRadius: 1,
+                endRadius: r
+            )
+        )
+        ctx.stroke(Path(ellipseIn: rect), with: .color(.white.opacity(0.32)), lineWidth: 0.9)
+
+        // Tiny rotating index notch so roller spin is visibly alive
+        let nx = center.x + cos(angleRad) * (r * 0.55)
+        let ny = center.y + sin(angleRad) * (r * 0.55)
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: nx - 1.2, y: ny - 1.2, width: 2.4, height: 2.4)),
+            with: .color(Color(white: 0.14))
+        )
+    }
+
+    private func formatTime(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
 
-// MARK: - Exact Android TapeDeck.kt ReelLayout.PORTRAIT Geometry
+// MARK: - 5 Tape Deck Finishes Palette & 52pt Swatch View
 
-private struct ReelDeckGeometry {
-    let radius: CGFloat
-    let supplyCenter: CGPoint
-    let takeUpCenter: CGPoint
-    let rollerLeft: CGPoint
-    let guideRoller: CGPoint
-    let rollerRight: CGPoint
+public struct TapeDeckFinishPalette: Sendable {
+    public let base: Color
+    public let highlight: Color
+    public let shadow: Color
+    public let hubBase: Color
+    public let hubHighlight: Color
 
-    static func compute(width w: CGFloat, height h: CGFloat, wholeReels: Bool) -> ReelDeckGeometry {
-        if wholeReels {
-            let r = min(h * 0.31, w * 0.215)
-            let supply = CGPoint(x: w * 0.5 - r * 1.14, y: h * 0.44)
-            let takeUp = CGPoint(x: w * 0.5 + r * 1.14, y: h * 0.44)
-            let rollerLeft = CGPoint(x: supply.x - r * 0.12, y: supply.y + r * 1.24)
-            let guide = CGPoint(x: w * 0.5, y: supply.y + r * 1.32)
-            let rollerRight = CGPoint(x: takeUp.x + r * 0.12, y: takeUp.y + r * 1.24)
-            return ReelDeckGeometry(
-                radius: r,
-                supplyCenter: supply,
-                takeUpCenter: takeUp,
-                rollerLeft: rollerLeft,
-                guideRoller: guide,
-                rollerRight: rollerRight
+    public static func resolve(
+        finish: TapeDeckFinish,
+        customColorHex: String? = nil
+    ) -> TapeDeckFinishPalette {
+        if let custom = Color(hexString: customColorHex) {
+            return TapeDeckFinishPalette(
+                base: custom,
+                highlight: custom.opacity(0.88),
+                shadow: Color.black.opacity(0.45),
+                hubBase: Color(white: 0.22),
+                hubHighlight: Color(white: 0.52)
             )
         }
-
-        // Iterative Android ReelLayout.PORTRAIT sizing: starts at min(w * 0.40, bottom * 0.50)
-        // and shrinks by 0.97 until reel center distance >= r * 2.04 (zero overlap on any aspect ratio).
-        let topAnchor = max(54, h * 0.14)
-        let bottomBound = h - 18
-        var r = min(w * 0.40, (bottomBound - topAnchor) * 0.50)
-        var supply = CGPoint(x: w * 0.80, y: topAnchor + r * 0.68)
-        var takeUp = CGPoint(x: w * 0.18, y: bottomBound - r)
-
-        for _ in 0..<24 {
-            supply = CGPoint(x: w * 0.80, y: topAnchor + r * 0.68)
-            takeUp = CGPoint(x: w * 0.18, y: bottomBound - r)
-            let dist = hypot(takeUp.x - supply.x, takeUp.y - supply.y)
-            if dist >= r * 2.04 { break }
-            r *= 0.97
+        switch finish {
+        case .brushedSilver:
+            return TapeDeckFinishPalette(
+                base: Color(white: 0.76),
+                highlight: Color(white: 0.92),
+                shadow: Color(white: 0.50),
+                hubBase: Color(white: 0.28),
+                hubHighlight: Color(white: 0.58)
+            )
+        case .matteGraphite:
+            return TapeDeckFinishPalette(
+                base: Color(white: 0.24),
+                highlight: Color(white: 0.36),
+                shadow: Color(white: 0.14),
+                hubBase: Color(white: 0.16),
+                hubHighlight: Color(white: 0.34)
+            )
+        case .champagneGold:
+            return TapeDeckFinishPalette(
+                base: Color(red: 0.80, green: 0.69, blue: 0.44),
+                highlight: Color(red: 0.94, green: 0.85, blue: 0.60),
+                shadow: Color(red: 0.56, green: 0.46, blue: 0.26),
+                hubBase: Color(red: 0.36, green: 0.28, blue: 0.16),
+                hubHighlight: Color(red: 0.64, green: 0.52, blue: 0.32)
+            )
+        case .midnightAnodized:
+            return TapeDeckFinishPalette(
+                base: Color(red: 0.14, green: 0.20, blue: 0.32),
+                highlight: Color(red: 0.26, green: 0.36, blue: 0.52),
+                shadow: Color(red: 0.08, green: 0.11, blue: 0.19),
+                hubBase: Color(red: 0.10, green: 0.14, blue: 0.24),
+                hubHighlight: Color(red: 0.24, green: 0.32, blue: 0.48)
+            )
+        case .rawTitanium:
+            return TapeDeckFinishPalette(
+                base: Color(red: 0.56, green: 0.55, blue: 0.52),
+                highlight: Color(red: 0.74, green: 0.72, blue: 0.68),
+                shadow: Color(red: 0.36, green: 0.35, blue: 0.33),
+                hubBase: Color(white: 0.24),
+                hubHighlight: Color(white: 0.50)
+            )
         }
-
-        // Polished steel rollers, optical sensor & magnetic head along the lower open transport path
-        let rollerLeft = CGPoint(x: w * 0.28, y: min(h - 18, takeUp.y + r * 0.88))
-        let guide = CGPoint(x: w * 0.58, y: min(h - 22, (supply.y + takeUp.y) * 0.5 + r * 0.82))
-        let rollerRight = CGPoint(x: w * 0.84, y: min(h - 28, supply.y + r * 1.08))
-
-        return ReelDeckGeometry(
-            radius: r,
-            supplyCenter: supply,
-            takeUpCenter: takeUp,
-            rollerLeft: rollerLeft,
-            guideRoller: guide,
-            rollerRight: rollerRight
-        )
     }
 }
 
-/// Draws the taut magnetic tape ribbon, polished steel rollers, optical tape sensor, and magnetic head/pad.
-private struct TapeTransportHardwareCanvas: View {
-    let supplyCenter: CGPoint
-    let takeUpCenter: CGPoint
-    let radius: CGFloat
-    let supplyPackFrac: CGFloat
-    let takeUpPackFrac: CGFloat
-    let rollerLeft: CGPoint
-    let guideRoller: CGPoint
-    let rollerRight: CGPoint
-    let palette: (light: Color, mid: Color, dark: Color, tapeMid: Color, tapeEdge: Color, tapeLight: Color)
-    let rollerAngle: Double
-    let tapeLoaded: Bool
+/// Miniature `52 pt` visual NAB reel finish swatch used in `TapeDeckAppearanceEditorView`.
+public struct TapeReelFinishSwatch: View {
+    public let finish: TapeDeckFinish
+    public let size: CGFloat
 
-    var body: some View {
-        Canvas { context, _ in
-            let rollerR = max(7, radius * 0.085)
-            let guideR = max(6.5, radius * 0.075)
-            let u = radius * 0.85
-
-            // Taut magnetic tape path from supply pack -> right roller -> guide -> left roller -> take-up pack
-            let supplyExit = CGPoint(
-                x: supplyCenter.x + radius * supplyPackFrac * 0.42,
-                y: supplyCenter.y + radius * supplyPackFrac * 0.84
-            )
-            let takeUpEntry = CGPoint(
-                x: takeUpCenter.x + radius * takeUpPackFrac * 0.22,
-                y: takeUpCenter.y + radius * takeUpPackFrac * 0.86
-            )
-
-            var tapePath = Path()
-            tapePath.move(to: supplyExit)
-            tapePath.addLine(to: rollerRight)
-            tapePath.addLine(to: guideRoller)
-            tapePath.addLine(to: rollerLeft)
-            tapePath.addLine(to: takeUpEntry)
-
-            // Shadow under ribbon
-            context.stroke(tapePath, with: .color(.black.opacity(0.45)), style: StrokeStyle(lineWidth: 4.5, lineCap: .round, lineJoin: .round))
-            // Magnetic oxide tape strand
-            context.stroke(tapePath, with: .color(palette.tapeMid), style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round))
-            // Specular edge glint along ribbon
-            context.stroke(tapePath, with: .color(palette.tapeLight.opacity(0.55)), style: StrokeStyle(lineWidth: 0.9, lineCap: .round, lineJoin: .round))
-
-            // Draw magnetic head + felt pressure pad along the run between rollerLeft and guideRoller
-            let headPos = CGPoint(
-                x: rollerLeft.x + (guideRoller.x - rollerLeft.x) * 0.62,
-                y: rollerLeft.y + (guideRoller.y - rollerLeft.y) * 0.62
-            )
-            let runAngle = atan2(guideRoller.y - rollerLeft.y, guideRoller.x - rollerLeft.x)
-
-            context.drawLayer { headCtx in
-                headCtx.translateBy(x: headPos.x, y: headPos.y)
-                headCtx.rotate(by: .radians(runAngle))
-
-                // Magnetic shield plate below tape
-                let shieldRect = CGRect(x: -0.17 * u, y: 0.03 * u, width: 0.34 * u, height: 0.095 * u)
-                headCtx.fill(Path(roundedRect: shieldRect, cornerRadius: 0.015 * u), with: .color(Color(white: 0.36)))
-
-                // Bronze leaf spring
-                var spring = Path()
-                spring.move(to: CGPoint(x: -0.13 * u, y: 0.09 * u))
-                spring.addQuadCurve(to: CGPoint(x: 0.13 * u, y: 0.09 * u), control: CGPoint(x: 0, y: 0.05 * u))
-                headCtx.stroke(spring, with: .color(Color(red: 0.788, green: 0.545, blue: 0.290)), lineWidth: max(1.2, 0.014 * u))
-
-                // Pale felt pressure pad
-                let padRect = CGRect(x: -0.075 * u, y: 0.005 * u, width: 0.15 * u, height: 0.062 * u)
-                headCtx.fill(Path(roundedRect: padRect, cornerRadius: 0.014 * u), with: .color(Color(red: 0.86, green: 0.80, blue: 0.66)))
-
-                // Polished magnetic head can above tape
-                let canRect = CGRect(x: -0.13 * u, y: -0.16 * u, width: 0.26 * u, height: 0.145 * u)
-                headCtx.fill(Path(roundedRect: canRect, cornerRadius: 0.024 * u), with: .color(Color(white: 0.66)))
-                let faceRect = CGRect(x: -0.095 * u, y: -0.055 * u, width: 0.19 * u, height: 0.052 * u)
-                headCtx.fill(Path(roundedRect: faceRect, cornerRadius: 0.015 * u), with: .color(Color(white: 0.88)))
-                // Head read gap line
-                var gapLine = Path()
-                gapLine.move(to: CGPoint(x: 0, y: -0.055 * u))
-                gapLine.addLine(to: .zero)
-                headCtx.stroke(gapLine, with: .color(Color(white: 0.10)), lineWidth: 1.2)
-            }
-
-            // Optical tape sensor along run at 0.22 (with green status LED when tape loaded)
-            let sensorPos = CGPoint(
-                x: rollerLeft.x + (guideRoller.x - rollerLeft.x) * 0.22,
-                y: rollerLeft.y + (guideRoller.y - rollerLeft.y) * 0.22
-            )
-            context.drawLayer { sensorCtx in
-                sensorCtx.translateBy(x: sensorPos.x, y: sensorPos.y)
-                sensorCtx.rotate(by: .radians(runAngle))
-                let sw = 0.12 * u
-                sensorCtx.fill(
-                    Path(roundedRect: CGRect(x: -sw / 2, y: -0.12 * u, width: sw, height: 0.095 * u), cornerRadius: 0.016 * u),
-                    with: .color(Color(white: 0.14))
-                )
-                sensorCtx.fill(
-                    Path(roundedRect: CGRect(x: -sw / 2, y: 0.025 * u, width: sw, height: 0.055 * u), cornerRadius: 0.016 * u),
-                    with: .color(Color(white: 0.14))
-                )
-                let ledCenter = CGPoint(x: 0, y: -0.075 * u)
-                if tapeLoaded {
-                    let glowR = 0.048 * u
-                    sensorCtx.fill(
-                        Path(ellipseIn: CGRect(x: ledCenter.x - glowR, y: ledCenter.y - glowR, width: glowR * 2, height: glowR * 2)),
-                        with: .color(Color(red: 0.486, green: 0.969, blue: 0.639).opacity(0.32))
-                    )
-                }
-                let ledR = 0.018 * u
-                sensorCtx.fill(
-                    Path(ellipseIn: CGRect(x: ledCenter.x - ledR, y: ledCenter.y - ledR, width: ledR * 2, height: ledR * 2)),
-                    with: .color(tapeLoaded ? Color(red: 0.486, green: 0.969, blue: 0.639) : Color(red: 0.169, green: 0.290, blue: 0.208))
-                )
-            }
-
-            // Polished steel guide rollers
-            drawSteelRoller(in: &context, center: rollerLeft, radius: rollerR, angleDeg: -rollerAngle)
-            drawSteelRoller(in: &context, center: guideRoller, radius: guideR, angleDeg: rollerAngle)
-            drawSteelRoller(in: &context, center: rollerRight, radius: rollerR, angleDeg: -rollerAngle)
-        }
+    public init(finish: TapeDeckFinish, size: CGFloat = 52) {
+        self.finish = finish
+        self.size = size
     }
 
-    private func drawSteelRoller(in context: inout GraphicsContext, center: CGPoint, radius r: CGFloat, angleDeg: Double) {
-        let shadowRect = CGRect(x: center.x - r * 1.15, y: center.y - r * 0.9, width: r * 2.3, height: r * 2.3)
-        context.fill(Path(ellipseIn: shadowRect), with: .color(.black.opacity(0.42)))
+    public var body: some View {
+        let pal = TapeDeckFinishPalette.resolve(finish: finish)
+        Canvas { ctx, canvasSize in
+            let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+            let r = min(canvasSize.width, canvasSize.height) * 0.48
+            let hubR = r * 0.36
+            let outerRect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
+            ctx.fill(Path(ellipseIn: outerRect), with: .color(Color(red: 0.12, green: 0.08, blue: 0.06)))
 
-        let bodyRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-        context.fill(
-            Path(ellipseIn: bodyRect),
-            with: .radialGradient(
-                Gradient(colors: [Color(white: 0.94), Color(white: 0.68), Color(white: 0.42)]),
-                center: CGPoint(x: center.x - r * 0.25, y: center.y - r * 0.25),
-                startRadius: 0,
-                endRadius: r * 1.2
+            var flange = Path()
+            flange.addEllipse(in: outerRect)
+            for s in 0..<3 {
+                let a = Double(s) * (2.0 * .pi / 3.0) - .pi / 2.0
+                var win = Path()
+                win.addArc(center: c, radius: r * 0.85, startAngle: .radians(a - 0.38), endAngle: .radians(a + 0.38), clockwise: false)
+                win.addArc(center: c, radius: hubR * 1.18, startAngle: .radians(a + 0.32), endAngle: .radians(a - 0.32), clockwise: true)
+                win.closeSubpath()
+                flange.addPath(win)
+            }
+            ctx.fill(
+                flange,
+                with: .conicGradient(
+                    Gradient(colors: [pal.base, pal.highlight, pal.shadow, pal.base, pal.highlight, pal.shadow, pal.base]),
+                    center: c
+                ),
+                style: FillStyle(eoFill: true)
             )
-        )
-        for i in 0..<3 {
-            let rad = (angleDeg + Double(i) * 120.0) * .pi / 180.0
-            let dot = CGPoint(x: center.x + CGFloat(cos(rad)) * r * 0.62, y: center.y + CGFloat(sin(rad)) * r * 0.62)
-            let dr = r * 0.13
-            context.fill(Path(ellipseIn: CGRect(x: dot.x - dr, y: dot.y - dr, width: dr * 2, height: dr * 2)), with: .color(Color(white: 0.34)))
+            let hubRect = CGRect(x: c.x - hubR, y: c.y - hubR, width: hubR * 2, height: hubR * 2)
+            ctx.fill(Path(ellipseIn: hubRect), with: .color(pal.hubBase))
+            let holeR = hubR * 0.36
+            ctx.fill(Path(ellipseIn: CGRect(x: c.x - holeR, y: c.y - holeR, width: holeR * 2, height: holeR * 2)), with: .color(.black))
         }
-        let axleR = r * 0.30
-        context.fill(
-            Path(ellipseIn: CGRect(x: center.x - axleR, y: center.y - axleR, width: axleR * 2, height: axleR * 2)),
-            with: .color(Color(white: 0.10))
-        )
-    }
-}
-
-/// One open-reel metallic flange with 3 cut-out windows revealing wound magnetic tape + optional center artwork hub.
-private struct OpenTapeReelView: View {
-    let radius: CGFloat
-    let packFraction: CGFloat
-    let angleDegrees: Double
-    let palette: (light: Color, mid: Color, dark: Color, tapeMid: Color, tapeEdge: Color, tapeLight: Color)
-    let song: Song?
-
-    var body: some View {
-        let diameter = radius * 2
-        let hubDiameter = radius * 0.84
-
-        ZStack {
-            // Soft reel shadow
-            Circle()
-                .fill(.black.opacity(0.45))
-                .frame(width: diameter * 1.04, height: diameter * 1.04)
-                .blur(radius: 10)
-                .offset(x: 4, y: 8)
-
-            // Back flange darkened silhouette
-            Circle()
-                .fill(palette.dark.opacity(0.92))
-                .frame(width: diameter * 0.98, height: diameter * 0.98)
-
-            // Dynamically wound magnetic tape pack (visible through the 3 cut-out windows)
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [palette.tapeEdge, palette.tapeMid, palette.tapeEdge],
-                            center: .center,
-                            startRadius: radius * 0.36,
-                            endRadius: radius * packFraction
-                        )
-                    )
-                // Fine concentric tape-layer rings
-                Canvas { context, size in
-                    let c = CGPoint(x: size.width / 2, y: size.height / 2)
-                    let outer = min(size.width, size.height) / 2
-                    let inner = radius * 0.42
-                    let steps = 16
-                    for i in 0..<steps {
-                        let rr = inner + (outer - inner) * (CGFloat(i) / CGFloat(steps))
-                        let rect = CGRect(x: c.x - rr, y: c.y - rr, width: rr * 2, height: rr * 2)
-                        context.stroke(
-                            Path(ellipseIn: rect),
-                            with: .color(palette.tapeLight.opacity(i.isMultiple(of: 2) ? 0.18 : 0.08)),
-                            lineWidth: 0.7
-                        )
-                    }
-                }
-            }
-            .frame(width: diameter * packFraction, height: diameter * packFraction)
-
-            // Front brushed metallic 3-window flange
-            ReelFlangeShape()
-                .fill(
-                    AngularGradient(
-                        colors: [
-                            palette.mid, palette.light, palette.dark,
-                            palette.mid, palette.light, palette.dark, palette.mid,
-                        ],
-                        center: .center
-                    ),
-                    style: FillStyle(eoFill: true)
-                )
-                .overlay(
-                    ReelFlangeShape()
-                        .stroke(.white.opacity(0.24), lineWidth: 1)
-                )
-                .frame(width: diameter, height: diameter)
-                .rotationEffect(.degrees(angleDegrees))
-
-            // Hub ring & optional center album artwork printed on the supply reel
-            if let song {
-                SongArtworkView(
-                    song: song,
-                    size: hubDiameter,
-                    cornerRadius: hubDiameter / 2,
-                    showBorder: false
-                )
-                .rotationEffect(.degrees(angleDegrees))
-                .overlay(
-                    Circle()
-                        .stroke(palette.dark.opacity(0.65), lineWidth: 2.5)
-                )
-                .overlay(
-                    Circle()
-                        .stroke(.white.opacity(0.22), lineWidth: 0.8)
-                )
-            } else {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [palette.light.opacity(0.75), palette.mid, palette.dark],
-                            center: .center,
-                            startRadius: 2,
-                            endRadius: hubDiameter * 0.55
-                        )
-                    )
-                    .frame(width: hubDiameter * 0.78, height: hubDiameter * 0.78)
-                    .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 1))
-            }
-
-            // 3-prong NAB metal spindle lock
-            ZStack {
-                Circle()
-                    .fill(Color(white: 0.12))
-                    .frame(width: radius * 0.24, height: radius * 0.24)
-                    .overlay(Circle().stroke(palette.light.opacity(0.7), lineWidth: 1.5))
-                ForEach(0..<3, id: \.self) { i in
-                    Capsule()
-                        .fill(palette.light.opacity(0.85))
-                        .frame(width: max(2.5, radius * 0.032), height: radius * 0.14)
-                        .offset(y: -radius * 0.08)
-                        .rotationEffect(.degrees(Double(i) * 120 + angleDegrees))
-                }
-                Circle()
-                    .fill(Color(white: 0.35))
-                    .frame(width: radius * 0.08, height: radius * 0.08)
-            }
-        }
-        .frame(width: diameter, height: diameter)
-        .drawingGroup(opaque: false)
-    }
-}
-
-/// Classic 3-window NAB open-reel flange shape (even-odd filled circle minus 3 sector windows).
-private struct ReelFlangeShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let r = min(rect.width, rect.height) / 2
-        let innerR = r * 0.44
-        let outerR = r * 0.88
-        let sweep: Double = 80.0
-
-        var path = Path()
-        path.addEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-
-        for i in 0..<3 {
-            let startDeg = Double(i) * 120.0 - sweep / 2.0
-            let endDeg = startDeg + sweep
-            var win = Path()
-            win.addArc(center: center, radius: outerR, startAngle: .degrees(startDeg), endAngle: .degrees(endDeg), clockwise: false)
-            win.addArc(center: center, radius: innerR, startAngle: .degrees(endDeg), endAngle: .degrees(startDeg), clockwise: true)
-            win.closeSubpath()
-            path.addPath(win)
-        }
-        return path
+        .frame(width: size, height: size)
     }
 }

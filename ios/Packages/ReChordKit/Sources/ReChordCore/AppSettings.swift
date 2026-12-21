@@ -219,8 +219,26 @@ public final class AppSettings {
     public var vinylFullDisc: Bool {
         didSet { defaults.set(vinylFullDisc, forKey: Keys.vinylFullDisc) }
     }
+    public var vinylCustomColorHex: String? {
+        didSet {
+            if let hex = vinylCustomColorHex, !hex.isEmpty {
+                defaults.set(hex, forKey: Keys.vinylCustomColorHex)
+            } else {
+                defaults.removeObject(forKey: Keys.vinylCustomColorHex)
+            }
+        }
+    }
     public var tapeDeckFinish: TapeDeckFinish {
         didSet { defaults.set(tapeDeckFinish.rawValue, forKey: Keys.tapeDeckFinish) }
+    }
+    public var tapeDeckCustomColorHex: String? {
+        didSet {
+            if let hex = tapeDeckCustomColorHex, !hex.isEmpty {
+                defaults.set(hex, forKey: Keys.tapeDeckCustomColorHex)
+            } else {
+                defaults.removeObject(forKey: Keys.tapeDeckCustomColorHex)
+            }
+        }
     }
     public var lyricsStyle: LyricsStyle {
         didSet { defaults.set(lyricsStyle.rawValue, forKey: Keys.lyricsStyle) }
@@ -254,6 +272,9 @@ public final class AppSettings {
     }
     public var tapeDeckWholeReels: Bool {
         didSet { defaults.set(tapeDeckWholeReels, forKey: Keys.tapeDeckWholeReels) }
+    }
+    public var tapeDeckReelsLevel: Bool {
+        didSet { defaults.set(tapeDeckReelsLevel, forKey: Keys.tapeDeckReelsLevel) }
     }
     public var dynamicArtworkTint: Bool {
         didSet { defaults.set(dynamicArtworkTint, forKey: Keys.dynamicArtworkTint) }
@@ -436,7 +457,9 @@ public final class AppSettings {
         self.nowPlayingSkin = defaults.string(forKey: Keys.nowPlayingSkin).flatMap(NowPlayingSkin.init) ?? .default
         self.vinylFinish = defaults.string(forKey: Keys.vinylFinish).flatMap(VinylFinish.init) ?? .classicBlack
         self.vinylFullDisc = defaults.object(forKey: Keys.vinylFullDisc) as? Bool ?? false
+        self.vinylCustomColorHex = defaults.string(forKey: Keys.vinylCustomColorHex)
         self.tapeDeckFinish = defaults.string(forKey: Keys.tapeDeckFinish).flatMap(TapeDeckFinish.init) ?? .brushedSilver
+        self.tapeDeckCustomColorHex = defaults.string(forKey: Keys.tapeDeckCustomColorHex)
         self.lyricsStyle = defaults.string(forKey: Keys.lyricsStyle).flatMap(LyricsStyle.init) ?? .default
         self.syncedLyricsEnabled = defaults.object(forKey: Keys.syncedLyricsEnabled) as? Bool ?? true
         self.hideLyricsPreview = defaults.object(forKey: Keys.hideLyricsPreview) as? Bool ?? false
@@ -448,6 +471,7 @@ public final class AppSettings {
         self.hideStatusBarInPlayer = defaults.object(forKey: Keys.hideStatusBarInPlayer) as? Bool ?? false
         self.posterVisualizer = defaults.object(forKey: Keys.posterVisualizer) as? Bool ?? true
         self.tapeDeckWholeReels = defaults.object(forKey: Keys.tapeDeckWholeReels) as? Bool ?? false
+        self.tapeDeckReelsLevel = defaults.object(forKey: Keys.tapeDeckReelsLevel) as? Bool ?? false
         self.dynamicArtworkTint = defaults.object(forKey: Keys.dynamicArtworkTint) as? Bool ?? true
 
         self.highPerformanceMode = defaults.object(forKey: Keys.highPerformanceMode) as? Bool ?? false
@@ -702,7 +726,9 @@ public final class AppSettings {
         static let nowPlayingSkin = "rechord.ui.nowPlayingSkin"
         static let vinylFinish = "rechord.ui.vinylFinish"
         static let vinylFullDisc = "rechord.ui.vinylFullDisc"
+        static let vinylCustomColorHex = "rechord.ui.vinylCustomColorHex"
         static let tapeDeckFinish = "rechord.ui.tapeDeckFinish"
+        static let tapeDeckCustomColorHex = "rechord.ui.tapeDeckCustomColorHex"
         static let lyricsStyle = "rechord.ui.lyricsStyle"
         static let syncedLyricsEnabled = "rechord.ui.syncedLyricsEnabled"
         static let hideLyricsPreview = "rechord.ui.hideLyricsPreview"
@@ -714,6 +740,7 @@ public final class AppSettings {
         static let hideStatusBarInPlayer = "rechord.ui.hideStatusBarInPlayer"
         static let posterVisualizer = "rechord.ui.posterVisualizer"
         static let tapeDeckWholeReels = "rechord.ui.tapeDeckWholeReels"
+        static let tapeDeckReelsLevel = "rechord.ui.tapeDeckReelsLevel"
         static let dynamicArtworkTint = "rechord.ui.dynamicArtworkTint"
 
         static let highPerformanceMode = "rechord.ui.highPerformanceMode"
