@@ -1037,12 +1037,43 @@ public final class OnlineMusicStore {
     }
 
     public func searchRich(query: String, filter: InnerTubeSearchFilter = .all) async -> OnlineSearchResults {
+        (try? await searchRichChecked(query: query, filter: filter)) ?? OnlineSearchResults()
+    }
+
+    /// Like `searchRich`, but a network/server failure is thrown instead of looking like "no results".
+    /// One automatic retry covers cold-start timeouts; cancellation is never retried.
+    public func searchRichChecked(query: String, filter: InnerTubeSearchFilter = .all) async throws -> OnlineSearchResults {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return OnlineSearchResults() }
-        if let result = try? await innerTube.searchRich(query: trimmed, filter: filter) {
-            return result
+        do {
+            return try await innerTube.searchRich(query: trimmed, filter: filter)
+        } catch {
+            if Self.isRetryableSearchError(error) {
+                try await Task.sleep(for: .milliseconds(600))
+                return try await innerTube.searchRich(query: trimmed, filter: filter)
+            }
+            throw error
         }
-        return OnlineSearchResults()
+    }
+
+    nonisolated static func isRetryableSearchError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled, .notConnectedToInternet, .internationalRoamingOff, .dataNotAllowed, .badURL, .unsupportedURL:
+                return false
+            default:
+                return true
+            }
+        }
+        if let tube = error as? InnerTubeError {
+            switch tube {
+            case .httpStatus(let code): return code >= 500 || code == 429
+            case .invalidJSON: return true
+            case .invalidURL, .sessionExpired, .unplayable: return false
+            }
+        }
+        return false
     }
 
     private static func extractUniqueSongs(from page: BrowsePage) -> [Song] {

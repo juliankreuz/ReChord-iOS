@@ -32,7 +32,10 @@ public struct SearchView: View {
     @State private var isSearching = false
     @State private var isLoadingTypeahead = false
     @State private var hasSubmittedCurrentQuery = false
+    @State private var searchFailed = false
     @State private var lastSubmittedQuery = ""
+    @State private var searchGeneration = 0
+    @State private var typeaheadGeneration = 0
     @State private var typeaheadTask: Task<Void, Never>?
     @State private var searchTask: Task<Void, Never>?
     @State private var infoSong: Song?
@@ -220,6 +223,8 @@ public struct SearchView: View {
             youtubeTypeaheadBody
         } else if isSearching && !hasAnyResults {
             loadingSkeletonBody
+        } else if searchFailed && !hasAnyResults && scope == .youtube {
+            searchFailedBody
         } else if !hasAnyResults && hasSubmittedCurrentQuery {
             noResultsBody
         } else if scope == .youtube {
@@ -933,6 +938,35 @@ public struct SearchView: View {
     }
 
     @ViewBuilder
+    private var searchFailedBody: some View {
+        VStack(spacing: 16) {
+            Spacer(minLength: 48)
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(colors.onSurfaceVariant.opacity(0.6))
+            Text(ReChordL10n.string("search_failed", fallback: "Couldn’t load results"))
+                .font(.system(size: 15))
+                .foregroundStyle(colors.onSurfaceVariant)
+                .multilineTextAlignment(.center)
+            Button {
+                ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                submitSearch(for: trimmedQuery, recordInHistory: false)
+            } label: {
+                Text(ReChordL10n.string("retry", fallback: "Retry"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(colors.onBackground)
+                    .padding(.horizontal, 22)
+                    .frame(height: 38)
+                    .background(Capsule().stroke(colors.outline, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+        .background(colors.background)
+    }
+
+    @ViewBuilder
     private func emptyStatePrompt(symbol: String, message: String) -> some View {
         VStack(spacing: 12) {
             Spacer(minLength: 48)
@@ -983,6 +1017,8 @@ public struct SearchView: View {
     }
 
     private func clearQuery() {
+        typeaheadGeneration &+= 1
+        searchGeneration &+= 1
         typeaheadTask?.cancel()
         searchTask?.cancel()
         query = ""
@@ -993,6 +1029,7 @@ public struct SearchView: View {
         isSearching = false
         isLoadingTypeahead = false
         hasSubmittedCurrentQuery = false
+        searchFailed = false
     }
 
     private func handleHistoryTap(_ entry: SearchHistoryEntry) {
@@ -1093,10 +1130,14 @@ public struct SearchView: View {
     }
 
     private func handleQueryTyping(_ text: String) {
+        typeaheadGeneration &+= 1
+        searchGeneration &+= 1
         typeaheadTask?.cancel()
         searchTask?.cancel()
         isSearching = false
+        isLoadingTypeahead = false
         hasSubmittedCurrentQuery = false
+        searchFailed = false
 
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -1113,13 +1154,18 @@ public struct SearchView: View {
         }
 
         if scope == .youtube {
+            let generation = typeaheadGeneration
             isLoadingTypeahead = true
             typeaheadTask = Task {
-                defer { isLoadingTypeahead = false }
+                defer {
+                    if typeaheadGeneration == generation {
+                        isLoadingTypeahead = false
+                    }
+                }
                 try? await Task.sleep(for: .milliseconds(180))
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, typeaheadGeneration == generation else { return }
                 let fetched = await online.searchTypeahead(for: trimmed)
-                if !Task.isCancelled {
+                if !Task.isCancelled && typeaheadGeneration == generation {
                     typeahead = fetched
                 }
             }
@@ -1128,13 +1174,18 @@ public struct SearchView: View {
 
         // JioSaavn / Add-ons debounced live search
         let activeScope = scope
+        let generation = searchGeneration
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(420))
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, searchGeneration == generation else { return }
             isSearching = true
-            defer { isSearching = false }
+            defer {
+                if searchGeneration == generation {
+                    isSearching = false
+                }
+            }
             let found = await online.search(query: trimmed, scope: activeScope)
-            if !Task.isCancelled {
+            if !Task.isCancelled && searchGeneration == generation {
                 flatSongs = found
                 hasSubmittedCurrentQuery = true
             }
@@ -1142,14 +1193,21 @@ public struct SearchView: View {
     }
 
     private func submitSearch(for text: String, recordInHistory: Bool = true) {
+        typeaheadGeneration &+= 1
+        searchGeneration &+= 1
         typeaheadTask?.cancel()
         searchTask?.cancel()
+        isLoadingTypeahead = false
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             clearQuery()
             return
         }
         lastSubmittedQuery = trimmed
+        if query != trimmed {
+            query = trimmed
+        }
+        searchFailed = false
         isSearchFocused = false
 
         if recordInHistory && scope != .local {
@@ -1165,18 +1223,33 @@ public struct SearchView: View {
 
         let activeScope = scope
         let activeFilter = filter
+        let generation = searchGeneration
+        richResults = OnlineSearchResults()
+        flatSongs = []
         isSearching = true
         hasSubmittedCurrentQuery = true
         searchTask = Task {
-            defer { isSearching = false }
+            defer {
+                if searchGeneration == generation {
+                    isSearching = false
+                }
+            }
             if activeScope == .youtube {
-                let found = await online.searchRich(query: trimmed, filter: activeFilter)
-                if !Task.isCancelled {
-                    richResults = found
+                do {
+                    let found = try await online.searchRichChecked(query: trimmed, filter: activeFilter)
+                    if !Task.isCancelled && searchGeneration == generation {
+                        richResults = found
+                        searchFailed = false
+                    }
+                } catch {
+                    if !Task.isCancelled && !(error is CancellationError) && searchGeneration == generation {
+                        richResults = OnlineSearchResults()
+                        searchFailed = true
+                    }
                 }
             } else {
                 let found = await online.search(query: trimmed, scope: activeScope)
-                if !Task.isCancelled {
+                if !Task.isCancelled && searchGeneration == generation {
                     flatSongs = found
                 }
             }
