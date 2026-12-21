@@ -508,3 +508,77 @@ public struct YouTubeAccountChannel: Sendable, Equatable, Hashable, Identifiable
         self.activeOnWeb = activeOnWeb
     }
 }
+
+// MARK: - Search Filters & Rich Search Results (Android Models.kt Parity)
+
+/// YouTube Music search category filter matching Android `SearchFilter`.
+public enum InnerTubeSearchFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case songs = "Songs"
+    case videos = "Videos"
+    case albums = "Albums"
+    case artists = "Artists"
+    case playlists = "Playlists"
+    case library = "Library"
+
+    public var id: String { rawValue }
+
+    /// Exact InnerTube `params` token matching Android `Models.kt`.
+    public var params: String? {
+        switch self {
+        case .all: return nil
+        case .songs: return "EgWKAQIIAWoKEAkQChAFEAMQBA=="
+        case .videos: return "EgWKAQIQAWoKEAkQChAFEAMQBA=="
+        case .albums: return "EgWKAQIYAWoKEAkQChAFEAMQBA=="
+        case .artists: return "EgWKAQIgAWoKEAkQChAFEAMQBA=="
+        case .playlists: return "EgWKAQIoAWoKEAkQChAFEAMQBA=="
+        case .library: return "agIYBA=="
+        }
+    }
+
+    public static func available(signedIn: Bool) -> [InnerTubeSearchFilter] {
+        signedIn ? allCases : allCases.filter { $0 != .library }
+    }
+}
+
+/// Structured search results matching Android `SearchResult` (Top Result + categorized entities).
+public struct OnlineSearchResults: Sendable, Equatable {
+    public let topResult: BrowseItem?
+    public let songs: [Song]
+    public let artists: [BrowseCollection]
+    public let albums: [BrowseCollection]
+    public let playlists: [BrowseCollection]
+
+    public init(
+        topResult: BrowseItem? = nil,
+        songs: [Song] = [],
+        artists: [BrowseCollection] = [],
+        albums: [BrowseCollection] = [],
+        playlists: [BrowseCollection] = []
+    ) {
+        self.topResult = topResult
+        self.songs = songs
+        self.artists = artists
+        self.albums = albums
+        self.playlists = playlists
+    }
+
+    public var isEmpty: Bool {
+        topResult == nil && songs.isEmpty && artists.isEmpty && albums.isEmpty && playlists.isEmpty
+    }
+}
+
+/// Live typeahead response containing text completions and playable/browsable media items.
+public struct SearchTypeaheadResult: Sendable, Equatable {
+    public let queries: [String]
+    public let items: [BrowseItem]
+
+    public init(queries: [String] = [], items: [BrowseItem] = []) {
+        self.queries = queries
+        self.items = items
+    }
+
+    public var isEmpty: Bool {
+        queries.isEmpty && items.isEmpty
+    }
+}

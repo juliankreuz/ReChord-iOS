@@ -13,6 +13,8 @@ public struct SongArtworkView: View {
     public let size: CGFloat?
     public let cornerRadius: CGFloat
     public let placeholderSymbol: String
+    public let showsPlaceholderSymbol: Bool
+    public let placeholderColor: Color?
     public let showBorder: Bool
     public let preservePreviousDuringLoad: Bool
     public let onImageLoaded: ((CGImage?) -> Void)?
@@ -25,6 +27,8 @@ public struct SongArtworkView: View {
         size: CGFloat? = 48,
         cornerRadius: CGFloat = 8,
         placeholderSymbol: String = "music.note",
+        showsPlaceholderSymbol: Bool = true,
+        placeholderColor: Color? = nil,
         showBorder: Bool = true,
         preservePreviousDuringLoad: Bool = false,
         onImageLoaded: ((CGImage?) -> Void)? = nil
@@ -34,6 +38,8 @@ public struct SongArtworkView: View {
         self.size = size
         self.cornerRadius = cornerRadius
         self.placeholderSymbol = placeholderSymbol
+        self.showsPlaceholderSymbol = showsPlaceholderSymbol
+        self.placeholderColor = placeholderColor
         self.showBorder = showBorder
         self.preservePreviousDuringLoad = preservePreviousDuringLoad
         self.onImageLoaded = onImageLoaded
@@ -44,6 +50,8 @@ public struct SongArtworkView: View {
         size: CGFloat? = 48,
         cornerRadius: CGFloat = 8,
         placeholderSymbol: String = "music.note",
+        showsPlaceholderSymbol: Bool = true,
+        placeholderColor: Color? = nil,
         showBorder: Bool = true,
         preservePreviousDuringLoad: Bool = false,
         onImageLoaded: ((CGImage?) -> Void)? = nil
@@ -53,6 +61,8 @@ public struct SongArtworkView: View {
         self.size = size
         self.cornerRadius = cornerRadius
         self.placeholderSymbol = placeholderSymbol
+        self.showsPlaceholderSymbol = showsPlaceholderSymbol
+        self.placeholderColor = placeholderColor
         self.showBorder = showBorder
         self.preservePreviousDuringLoad = preservePreviousDuringLoad
         self.onImageLoaded = onImageLoaded
@@ -75,7 +85,7 @@ public struct SongArtworkView: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         ZStack {
             Rectangle()
-                .fill(Color.secondary.opacity(0.14))
+                .fill(placeholderColor ?? Color.secondary.opacity(0.14))
 
             if let image {
                 Image(decorative: image, scale: 1.0)
@@ -85,7 +95,7 @@ public struct SongArtworkView: View {
                     .clipped()
                     .id(loadedKey)
                     .transition(.opacity)
-            } else {
+            } else if showsPlaceholderSymbol {
                 Image(systemName: placeholderSymbol)
                     .font(.system(size: max(14, (size ?? 120) * 0.32), weight: .medium))
                     .foregroundStyle(.secondary.opacity(0.75))

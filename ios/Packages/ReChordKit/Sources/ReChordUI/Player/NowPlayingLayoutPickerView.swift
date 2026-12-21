@@ -291,7 +291,19 @@ public struct NowPlayingLayoutPickerView: View {
             .padding(.vertical, 6)
             .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         case .default:
-            EmptyView()
+            HStack(spacing: 10) {
+                Toggle(isOn: Binding(
+                    get: { player.settings.fullBleedArtwork },
+                    set: { player.settings.fullBleedArtwork = $0 }
+                )) {
+                    Text(ReChordL10n.string("full_screen_cover_art", fallback: "Full-screen cover art"))
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .tint(colors.primary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
     }
 
@@ -365,24 +377,83 @@ public struct NowPlayingLayoutPickerView: View {
 
     @ViewBuilder
     private func miniDefaultPreview(song: Song, landscape: Bool) -> some View {
+        let fullBleed = player.settings.fullBleedArtwork
         if landscape {
-            HStack(spacing: 28) {
-                SongArtworkView(song: song, size: 280, cornerRadius: 16)
-                    .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
-                miniDefaultControls(song: song)
+            if fullBleed {
+                ZStack(alignment: .trailing) {
+                    GeometryReader { geo in
+                        SongArtworkView(
+                            song: song,
+                            size: max(geo.size.width * 0.56, geo.size.height),
+                            cornerRadius: 0
+                        )
+                        .frame(width: geo.size.width * 0.56, height: geo.size.height)
+                        .clipped()
+                        .mask(
+                            LinearGradient(
+                                stops: PosterExpressiveMath.smootherStepFeatherStops(fadeStart: 0.72, steps: 10).map {
+                                    Gradient.Stop(color: .white.opacity($0.opacity), location: $0.location)
+                                },
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                    }
+                    miniDefaultControls(song: song)
+                        .frame(width: 380)
+                        .padding(.trailing, 30)
+                }
+            } else {
+                HStack(spacing: 28) {
+                    SongArtworkView(song: song, size: 280, cornerRadius: 8)
+                        .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+                    miniDefaultControls(song: song)
+                }
+                .padding(32)
             }
-            .padding(32)
         } else {
-            VStack(spacing: 0) {
-                Capsule().fill(.white.opacity(0.30)).frame(width: 36, height: 4.5).padding(.top, 18)
-                Spacer(minLength: 26)
-                SongArtworkView(song: song, size: 320, cornerRadius: 14)
-                    .shadow(color: .black.opacity(0.45), radius: 22, y: 12)
-                Spacer(minLength: 28)
-                miniDefaultControls(song: song)
+            if fullBleed {
+                ZStack(alignment: .bottom) {
+                    VStack(spacing: 0) {
+                        ZStack(alignment: .top) {
+                            SongArtworkView(song: song, size: 408, cornerRadius: 0)
+                                .frame(width: 408, height: 408)
+                                .clipped()
+                                .mask(
+                                    LinearGradient(
+                                        stops: PosterExpressiveMath.smootherStepFeatherStops(fadeStart: 0.64, steps: 10).map {
+                                            Gradient.Stop(color: .white.opacity($0.opacity), location: $0.location)
+                                        },
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                            LinearGradient(
+                                colors: [.black.opacity(0.42), .clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 64)
+                            Capsule().fill(.white.opacity(0.30)).frame(width: 36, height: 4.5).padding(.top, 18)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    miniDefaultControls(song: song)
+                        .padding(.horizontal, 28)
+                        .padding(.bottom, 28)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    Capsule().fill(.white.opacity(0.30)).frame(width: 36, height: 4.5).padding(.top, 18)
+                    Spacer(minLength: 26)
+                    SongArtworkView(song: song, size: 320, cornerRadius: 8)
+                        .shadow(color: .black.opacity(0.45), radius: 22, y: 12)
+                    Spacer(minLength: 28)
+                    miniDefaultControls(song: song)
+                }
+                .padding(.horizontal, 28)
+                .padding(.bottom, 28)
             }
-            .padding(.horizontal, 28)
-            .padding(.bottom, 28)
         }
     }
 
@@ -457,9 +528,8 @@ public struct NowPlayingLayoutPickerView: View {
                     tintSample: tintSample,
                     previewOnly: true
                 )
-                .frame(height: 450)
-                Spacer(minLength: 12)
-                miniAlternateFooter(song: song)
+                .frame(height: 440)
+                miniAlternatePortraitBody(song: song)
             }
         }
     }
@@ -474,6 +544,8 @@ public struct NowPlayingLayoutPickerView: View {
                     showVisualizer: player.settings.posterVisualizer,
                     reduceAnimation: true,
                     sideways: true,
+                    tintSample: tintSample,
+                    showTotalDuration: player.settings.showTotalDuration,
                     previewOnly: true
                 )
                 .frame(width: 420)
@@ -487,22 +559,53 @@ public struct NowPlayingLayoutPickerView: View {
                     showVisualizer: player.settings.posterVisualizer,
                     reduceAnimation: true,
                     sideways: false,
+                    tintSample: tintSample,
+                    showTotalDuration: player.settings.showTotalDuration,
                     previewOnly: true
                 )
-                .frame(height: 420)
-                Spacer(minLength: 14)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Every note echoes through the midnight air")
-                        .font(.system(size: 21, weight: .bold))
-                        .foregroundStyle(.white)
-                    Text("Waiting for the chorus to begin")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.45))
+                .frame(height: 365)
+
+                ZStack(alignment: .bottomTrailing) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Spacer(minLength: 8)
+                        VStack(alignment: .leading, spacing: -2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text("Every")
+                                    .font(.system(size: 38, weight: .heavy))
+                                    .foregroundStyle(.white)
+                                Text("note")
+                                    .font(.system(size: 56, weight: .black))
+                                    .foregroundStyle(.white)
+                            }
+                            Text("echoes through")
+                                .font(.system(size: 36, weight: .heavy))
+                                .foregroundStyle(.white.opacity(0.82))
+                            Text("the midnight air")
+                                .font(.system(size: 36, weight: .heavy))
+                                .foregroundStyle(.white.opacity(0.50))
+                        }
+                        .padding(.leading, 22)
+                        .padding(.trailing, 76)
+
+                        Spacer(minLength: 10)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(song.title).font(.system(size: 19, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+                            Text(song.artist).font(.system(size: 14.5)).foregroundStyle(.white.opacity(0.68)).lineLimit(1)
+                        }
+                        .padding(.leading, 22)
+                        .padding(.trailing, 76)
+                        .padding(.bottom, 16)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+
+                    miniVerticalPillRail
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 10)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 28)
-                Spacer(minLength: 14)
-                miniAlternateFooter(song: song)
+                .frame(maxHeight: .infinity)
+
+                miniBottomBar
             }
         }
     }
@@ -538,40 +641,70 @@ public struct NowPlayingLayoutPickerView: View {
                     landscape: false,
                     previewOnly: true
                 )
-                .frame(height: 450)
-                Spacer(minLength: 12)
-                miniAlternateFooter(song: song)
+                .frame(height: 440)
+                miniAlternatePortraitBody(song: song)
             }
         }
     }
 
-    private func miniAlternateFooter(song: Song) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(song.title).font(.system(size: 21, weight: .bold)).foregroundStyle(.white).lineLimit(1)
-                Text(song.artist).font(.system(size: 15.5)).foregroundStyle(.white.opacity(0.68)).lineLimit(1)
-            }
-            HStack(spacing: 8) {
-                ForEach(["heart", "backward.fill", "pause.fill", "forward.fill", "ellipsis"], id: \.self) { icon in
-                    Capsule()
-                        .fill(.white.opacity(0.14))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .overlay(Image(systemName: icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(.white))
+    private func miniAlternatePortraitBody(song: Song) -> some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .bottom, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Spacer(minLength: 0)
+                    Text("Every note echoes through the midnight air")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineLimit(1)
+                    Text(song.title)
+                        .font(.system(size: 21, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(song.artist)
+                        .font(.system(size: 15.5))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 10)
+
+                miniVerticalPillRail
             }
-            HStack {
-                Image(systemName: "quote.bubble").foregroundStyle(.white.opacity(0.70))
-                Spacer()
-                Image(systemName: "airplayaudio").foregroundStyle(.white.opacity(0.70))
-                Spacer()
-                Image(systemName: "list.bullet").foregroundStyle(.white.opacity(0.70))
-            }
-            .font(.system(size: 20))
-            .padding(.horizontal, 26)
+            .padding(.leading, 22)
+            .padding(.trailing, 14)
+            .padding(.bottom, 12)
+            .frame(maxHeight: .infinity)
+
+            miniBottomBar
         }
-        .padding(.horizontal, 26)
-        .padding(.bottom, 24)
+    }
+
+    private var miniVerticalPillRail: some View {
+        VStack(spacing: 6) {
+            ForEach(["ellipsis", "heart", "backward.fill", "pause.fill", "forward.fill"], id: \.self) { icon in
+                Capsule()
+                    .fill(.white.opacity(0.13))
+                    .frame(width: 44, height: 37)
+                    .overlay(
+                        Image(systemName: icon)
+                            .font(.system(size: icon == "pause.fill" ? 18 : 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                    )
+            }
+        }
+    }
+
+    private var miniBottomBar: some View {
+        HStack {
+            Image(systemName: "quote.bubble").foregroundStyle(.white.opacity(0.70))
+            Spacer()
+            Image(systemName: "airplayaudio").foregroundStyle(.white.opacity(0.70))
+            Spacer()
+            Image(systemName: "list.bullet").foregroundStyle(.white.opacity(0.70))
+        }
+        .font(.system(size: 20))
+        .padding(.horizontal, 48)
+        .padding(.bottom, 22)
     }
 
     private func miniAlternateInfoColumn(song: Song) -> some View {
@@ -582,9 +715,9 @@ public struct NowPlayingLayoutPickerView: View {
                 Text(song.artist).font(.system(size: 16)).foregroundStyle(.white.opacity(0.68)).lineLimit(1)
             }
             HStack(spacing: 6) {
-                ForEach(["heart", "backward.fill", "pause.fill", "forward.fill", "ellipsis"], id: \.self) { icon in
+                ForEach(["backward.fill", "pause.fill", "forward.fill", "heart", "ellipsis"], id: \.self) { icon in
                     Capsule()
-                        .fill(.white.opacity(0.14))
+                        .fill(.white.opacity(0.13))
                         .frame(maxWidth: .infinity)
                         .frame(height: 38)
                         .overlay(Image(systemName: icon).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white))

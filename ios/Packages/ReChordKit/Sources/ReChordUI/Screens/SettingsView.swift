@@ -551,7 +551,7 @@ public struct SettingsView: View {
         }
 
         // 4. Appearance
-        if matches("Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Lyrics", "Blur", "Volume Bar", "Status Bar", "Visualizer") {
+        if matches("Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Full-screen", "Cover Art", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Lyrics", "Blur", "Volume Bar", "Status Bar", "Visualizer") {
             list.append(CategoryRowEntry(id: "appearance", view: AnyView(
                 NavigationLink {
                     AppearanceSettingsSubmenu(player: player)
@@ -1565,6 +1565,20 @@ private struct AppearanceSettingsSubmenu: View {
 
                 // Player Chrome options (Android Appearance toggles)
                 ReChordSettingsGroup(header: "Now Playing Display", colors: colors) {
+                    ReChordSettingsToggleRow(
+                        icon: "photo.fill",
+                        title: ReChordL10n.string("full_screen_cover_art", fallback: "Full-screen cover art"),
+                        subtitle: ReChordL10n.string(
+                            "full_screen_cover_art_subtitle",
+                            fallback: "Stretch album artwork edge-to-edge in Now Playing"
+                        ),
+                        isOn: Binding(
+                            get: { player.settings.fullBleedArtwork },
+                            set: { player.settings.fullBleedArtwork = $0 }
+                        ),
+                        colors: colors
+                    )
+                    ReChordRowDivider(colors: colors)
                     ReChordSettingsToggleRow(
                         icon: "paintpalette",
                         title: "Dynamic Artwork Backdrop",

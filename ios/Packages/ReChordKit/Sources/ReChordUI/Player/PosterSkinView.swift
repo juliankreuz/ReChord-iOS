@@ -1,13 +1,14 @@
 // ReChordUI — Poster Now Playing skin (Android AlternateNowPlaying.kt PosterArtwork +
-// PosterArtworkSideways + rememberPosterRimExpand + drawCurvedRimVisualizer parity).
-// Full-bleed curved-edge artwork, rim-restricted curved scrub gesture (leaving poster body
-// free for vertical dismiss & horizontal AlternateTrackSwipe), 3s track-start rim expand peek,
-// 1.4s release hold, and live 32-band curved rim visualizer (local FFT + remote envelope).
+// PosterArtworkSideways + LayoutArtwork placeholder + curved rim timestamps + visualizer parity).
+// Full-bleed curved-edge artwork with diagonal tonal gradient placeholder (zero music.note icon),
+// tangential rotated rim endpoint timestamps, rim-restricted curved scrub gesture, 3s track-start
+// rim expand peek, 1.4s release hold, and live 32-band curved rim visualizer.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import ReChordAudio
 import ReChordCore
 import ReChordDSP
+import ReChordLibrary
 import SwiftUI
 
 public struct PosterSkinView: View {
@@ -17,6 +18,8 @@ public struct PosterSkinView: View {
     public let showVisualizer: Bool
     public let reduceAnimation: Bool
     public let sideways: Bool
+    public let tintSample: ArtworkTintSample?
+    public let showTotalDuration: Bool
     public let clock: PlaybackClock?
     public let spectrumAnalyzer: SpectrumAnalyzer?
     public let hapticEnabled: Bool
@@ -40,6 +43,8 @@ public struct PosterSkinView: View {
         showVisualizer: Bool,
         reduceAnimation: Bool,
         sideways: Bool = false,
+        tintSample: ArtworkTintSample? = nil,
+        showTotalDuration: Bool = false,
         clock: PlaybackClock? = nil,
         spectrumAnalyzer: SpectrumAnalyzer? = nil,
         hapticEnabled: Bool = true,
@@ -54,6 +59,8 @@ public struct PosterSkinView: View {
         self.showVisualizer = showVisualizer
         self.reduceAnimation = reduceAnimation
         self.sideways = sideways
+        self.tintSample = tintSample
+        self.showTotalDuration = showTotalDuration
         self.clock = clock
         self.spectrumAnalyzer = spectrumAnalyzer
         self.hapticEnabled = hapticEnabled
@@ -72,6 +79,32 @@ public struct PosterSkinView: View {
         clock?.duration ?? song?.durationSeconds ?? 0
     }
 
+    private var showsRimTimestamps: Bool {
+        !previewOnly && durationSeconds > 0
+    }
+
+    /// Exact Android `LayoutArtwork` diagonal tonal gradient placeholder (ZERO giant `music.note` icon).
+    private var posterPlaceholderGradient: LinearGradient {
+        let baseTop = (r: 0x24 / 255.0, g: 0x23 / 255.0, b: 0x32 / 255.0)
+        let topColor: Color
+        if let tint = tintSample {
+            let mix = 0.46
+            topColor = Color(
+                red: baseTop.r + (tint.primaryRed - baseTop.r) * mix,
+                green: baseTop.g + (tint.primaryGreen - baseTop.g) * mix,
+                blue: baseTop.b + (tint.primaryBlue - baseTop.b) * mix
+            )
+        } else {
+            topColor = Color(red: baseTop.r, green: baseTop.g, blue: baseTop.b)
+        }
+        let bottomColor = Color(red: 0x29 / 255.0, green: 0x20 / 255.0, blue: 0x23 / 255.0)
+        return LinearGradient(
+            colors: [topColor, bottomColor],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
     public var body: some View {
         GeometryReader { geo in
             let size = geo.size
@@ -79,24 +112,33 @@ public struct PosterSkinView: View {
                 size: SkinSize(width: Double(size.width), height: Double(size.height)),
                 sideways: sideways
             )
-            let anchors = showVisualizer ? rim.visualizerAnchors(count: 32) : []
+            let arcStart: Double = showsRimTimestamps ? 0.14 : 0.0
+            let arcEnd: Double = showsRimTimestamps ? 0.86 : 1.0
+            let anchors = showVisualizer
+                ? rim.visualizerAnchors(count: 32, tRange: showsRimTimestamps ? (arcStart...arcEnd) : nil)
+                : []
             let pauseTimeline = scenePhase != .active || !isPlaying || reduceAnimation || !showVisualizer
 
             ZStack(alignment: .topLeading) {
-                // 1. Curved-edge full-bleed poster artwork
-                SongArtworkView(
-                    song: song,
-                    size: nil,
-                    cornerRadius: 0,
-                    placeholderSymbol: "music.note",
-                    showBorder: false,
-                    preservePreviousDuringLoad: true
-                )
+                // 1. Curved-edge full-bleed poster artwork over diagonal tonal gradient placeholder (zero music.note icon)
+                ZStack {
+                    posterPlaceholderGradient
+                    SongArtworkView(
+                        song: song,
+                        size: nil,
+                        cornerRadius: 0,
+                        placeholderSymbol: "music.note",
+                        showsPlaceholderSymbol: false,
+                        placeholderColor: .clear,
+                        showBorder: false,
+                        preservePreviousDuringLoad: true
+                    )
+                }
                 .frame(width: size.width, height: size.height)
                 .clipShape(PosterArtworkClipShape(rim: rim))
                 .overlay(
                     LinearGradient(
-                        colors: [.black.opacity(0.28), .clear, .black.opacity(0.32)],
+                        colors: [.black.opacity(0.26), .clear, .black.opacity(0.32)],
                         startPoint: sideways ? .leading : .top,
                         endPoint: sideways ? .trailing : .bottom
                     )
@@ -105,7 +147,7 @@ public struct PosterSkinView: View {
                 )
                 .offset(x: swipeState.offsetX * 0.55)
 
-                // 2. Curved rim visualizer (draws ZERO bars when showVisualizer == false!)
+                // 2. Curved rim visualizer (draws ZERO bars when showVisualizer == false)
                 if showVisualizer {
                     TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: pauseTimeline)) { timeline in
                         let bands = resolvedSpectrumBands(now: timeline.date.timeIntervalSinceReferenceDate)
@@ -121,21 +163,34 @@ public struct PosterSkinView: View {
                     }
                 }
 
-                // 3. Curved rim seek track + expanding thumb + scrub timestamp HUD
+                // 3. Curved rim seek track + expanding thumb + tangential rotated endpoint timestamps
                 Canvas { ctx, _ in
                     drawCurvedSeekRim(
                         ctx: &ctx,
                         rim: rim,
                         progress: effectiveProgress,
+                        arcStart: arcStart,
+                        arcEnd: arcEnd,
                         expand: rimExpand,
                         isScrubbing: isScrubbing
                     )
+                    if showsRimTimestamps {
+                        drawRimEndpointTimestamps(
+                            ctx: &ctx,
+                            rim: rim,
+                            progress: effectiveProgress,
+                            duration: durationSeconds,
+                            showTotal: showTotalDuration,
+                            expand: rimExpand
+                        )
+                    }
                 }
                 .allowsHitTesting(false)
 
                 // 4. Scrub time pill along curved rim
                 if isScrubbing && durationSeconds > 0 {
-                    let pt = rim.point(at: effectiveProgress)
+                    let mappedT = arcStart + (arcEnd - arcStart) * effectiveProgress
+                    let pt = rim.point(at: mappedT)
                     let scrubbedSec = effectiveProgress * durationSeconds
                     Text(formatTime(scrubbedSec))
                         .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
@@ -153,7 +208,7 @@ public struct PosterSkinView: View {
                 }
             }
             .contentShape(Rectangle())
-            // Rim-restricted scrub gesture: ONLY claims drags starting within POSTER_RIM_TOUCH_TOLERANCE of the curve!
+            // Rim-restricted scrub gesture: ONLY claims drags starting within POSTER_RIM_TOUCH_TOLERANCE of the curve
             .gesture(
                 DragGesture(minimumDistance: 4, coordinateSpace: .local)
                     .onChanged { value in
@@ -166,14 +221,14 @@ public struct PosterSkinView: View {
                             if hitRim {
                                 releaseHoldTask?.cancel()
                                 isScrubbing = true
-                                scrubProgress = proj.progress
+                                scrubProgress = remapRimProgress(proj.progress, arcStart: arcStart, arcEnd: arcEnd)
                                 ReChordHaptics.tap(enabled: hapticEnabled)
                                 animateRimExpand(to: 1.0, spring: true)
                             }
                         }
                         guard activeRimClaimed == true else { return }
                         let loc = SkinPoint(x: Double(value.location.x), y: Double(value.location.y))
-                        scrubProgress = rim.project(loc).progress
+                        scrubProgress = remapRimProgress(rim.project(loc).progress, arcStart: arcStart, arcEnd: arcEnd)
                     }
                     .onEnded { _ in
                         defer { activeRimClaimed = nil }
@@ -192,7 +247,7 @@ public struct PosterSkinView: View {
                         }
                     }
             )
-            // Horizontal AlternateTrackSwipe works smoothly across the entire poster body!
+            // Horizontal AlternateTrackSwipe across the poster body
             .alternateTrackSwipe(
                 enabled: !previewOnly && !isScrubbing && (onSkipNext != nil || onSkipPrevious != nil),
                 reduceMotion: reduceAnimation,
@@ -214,6 +269,11 @@ public struct PosterSkinView: View {
         .onDisappear {
             releaseHoldTask?.cancel()
         }
+    }
+
+    private func remapRimProgress(_ rawT: Double, arcStart: Double, arcEnd: Double) -> Double {
+        let span = max(0.01, arcEnd - arcStart)
+        return max(0.0, min(1.0, (rawT - arcStart) / span))
     }
 
     private func animateRimExpand(to target: Double, spring: Bool) {
@@ -245,12 +305,9 @@ public struct PosterSkinView: View {
             }
         }
 
-        // Smooth, organic multi-harmonic playback envelope when AVPlayer handles online streams
-        // or when Pure Path bypasses the FFT tap. Strictly zero-allocation small stack math.
         let seed = Double((song?.videoId.hashValue ?? 7) & 0xFF) * 0.13
         return (0..<count).map { i in
             let norm = Double(i) / Double(count - 1)
-            // Bass/mid energy slightly fuller in the middle-left, tapering gracefully at extremes
             let bell = sin(norm * .pi)
             let w1 = sin(now * 5.2 + norm * 7.4 + seed)
             let w2 = sin(now * 8.6 - norm * 11.2 + seed * 1.7)
@@ -292,45 +349,53 @@ public struct PosterSkinView: View {
         }
     }
 
-    // MARK: - Curved Seek Rim Drawing
+    // MARK: - Curved Seek Rim & Tangential Rotated Endpoint Timestamps
+
+    private func subBezierPath(rim: PosterRimGeometry, t0: Double, t1: Double) -> Path {
+        let a = max(0.0, min(1.0, t0))
+        let b = max(a, min(1.0, t1))
+        let steps = 28
+        var path = Path()
+        for i in 0...steps {
+            let f = Double(i) / Double(steps)
+            let pt = rim.point(at: a + (b - a) * f)
+            let cg = CGPoint(x: pt.x, y: pt.y)
+            if i == 0 {
+                path.move(to: cg)
+            } else {
+                path.addLine(to: cg)
+            }
+        }
+        return path
+    }
 
     private func drawCurvedSeekRim(
         ctx: inout GraphicsContext,
         rim: PosterRimGeometry,
         progress: Double,
+        arcStart: Double,
+        arcEnd: Double,
         expand: Double,
         isScrubbing: Bool
     ) {
         let trackWidth = CGFloat(2.4 + expand * 2.4)
-        var fullCurve = Path()
-        fullCurve.move(to: CGPoint(x: rim.p0.x, y: rim.p0.y))
-        fullCurve.addQuadCurve(
-            to: CGPoint(x: rim.p2.x, y: rim.p2.y),
-            control: CGPoint(x: rim.p1.x, y: rim.p1.y)
-        )
+        let fullArc = subBezierPath(rim: rim, t0: arcStart, t1: arcEnd)
         ctx.stroke(
-            fullCurve,
+            fullArc,
             with: .color(.white.opacity(0.24 + expand * 0.16)),
             style: StrokeStyle(lineWidth: trackWidth, lineCap: .round)
         )
 
-        // Sub-curve from 0 to progress using de Casteljau subdivision
-        let clamped = max(0.001, min(1.0, progress))
-        let q0 = rim.p0 + (rim.p1 - rim.p0) * clamped
-        let endPt = rim.point(at: clamped)
-        var activeCurve = Path()
-        activeCurve.move(to: CGPoint(x: rim.p0.x, y: rim.p0.y))
-        activeCurve.addQuadCurve(
-            to: CGPoint(x: endPt.x, y: endPt.y),
-            control: CGPoint(x: q0.x, y: q0.y)
-        )
+        let clamped = max(0.0, min(1.0, progress))
+        let activeEnd = arcStart + (arcEnd - arcStart) * max(0.002, clamped)
+        let activeArc = subBezierPath(rim: rim, t0: arcStart, t1: activeEnd)
         ctx.stroke(
-            activeCurve,
+            activeArc,
             with: .color(.white.opacity(0.88 + expand * 0.12)),
             style: StrokeStyle(lineWidth: trackWidth + 0.6, lineCap: .round)
         )
 
-        // Expanding glowing thumb dot along the curve
+        let endPt = rim.point(at: activeEnd)
         let thumbRadius = CGFloat(3.6 + expand * 3.2 + (isScrubbing ? 1.8 : 0))
         let thumbRect = CGRect(
             x: CGFloat(endPt.x) - thumbRadius,
@@ -339,6 +404,55 @@ public struct PosterSkinView: View {
             height: thumbRadius * 2
         )
         ctx.fill(Path(ellipseIn: thumbRect), with: .color(.white))
+    }
+
+    /// Draws elapsed and remaining/total timestamps tangentially rotated along the curved rim endpoints
+    /// (Android `AlternateNowPlaying.kt` `PosterArtwork` rim labels parity).
+    private func drawRimEndpointTimestamps(
+        ctx: inout GraphicsContext,
+        rim: PosterRimGeometry,
+        progress: Double,
+        duration: Double,
+        showTotal: Bool,
+        expand: Double
+    ) {
+        let elapsed = max(0, min(duration, progress * duration))
+        let startLabel = formatTime(elapsed)
+        let endLabel = showTotal
+            ? formatTime(duration)
+            : "-\(formatTime(max(0, duration - elapsed)))"
+        let opacity = 0.65 + expand * 0.25
+
+        drawTangentialLabel(ctx: &ctx, text: startLabel, rim: rim, t: 0.06, opacity: opacity)
+        drawTangentialLabel(ctx: &ctx, text: endLabel, rim: rim, t: 0.94, opacity: opacity)
+    }
+
+    private func drawTangentialLabel(
+        ctx: inout GraphicsContext,
+        text: String,
+        rim: PosterRimGeometry,
+        t: Double,
+        opacity: Double
+    ) {
+        let pt = rim.point(at: t)
+        let tan = rim.unitTangent(at: t)
+        var angle = atan2(tan.y, tan.x)
+        // Keep text upright (avoid upside-down rotation in portrait or sideways curves)
+        if angle > .pi * 0.5 {
+            angle -= .pi
+        } else if angle < -.pi * 0.5 {
+            angle += .pi
+        }
+        let resolved = ctx.resolve(
+            Text(text)
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.white.opacity(opacity))
+        )
+        ctx.drawLayer { layer in
+            layer.translateBy(x: pt.x, y: pt.y)
+            layer.rotate(by: .radians(angle))
+            layer.draw(resolved, at: .zero, anchor: .center)
+        }
     }
 
     private func formatTime(_ seconds: Double) -> String {

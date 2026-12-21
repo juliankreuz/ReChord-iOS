@@ -928,4 +928,181 @@ struct ReChordCoreTests {
         let expected = 0.25 + (1.0 / TapeReelScrubSession.revolutionsPerFullTrack)
         #expect(abs(session.currentProgress - expected) < 0.02)
     }
+
+    // MARK: - Full-Bleed Artwork, SearchHistoryStore & PosterExpressiveMath Tests
+
+    @Test("AppSettings.fullBleedArtwork defaults to true, persists, and stays v1 backup compatible")
+    @MainActor
+    func fullBleedArtworkPersistenceAndBackupCompatibility() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord_fullbleed_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteA = "rechord.fullbleed.a.\(UUID().uuidString)"
+        let suiteB = "rechord.fullbleed.b.\(UUID().uuidString)"
+        let suiteLegacy = "rechord.fullbleed.legacy.\(UUID().uuidString)"
+        let defaultsA = UserDefaults(suiteName: suiteA) ?? .standard
+        let defaultsB = UserDefaults(suiteName: suiteB) ?? .standard
+        let defaultsLegacy = UserDefaults(suiteName: suiteLegacy) ?? .standard
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            defaultsB.removePersistentDomain(forName: suiteB)
+            defaultsLegacy.removePersistentDomain(forName: suiteLegacy)
+        }
+
+        let src = AppSettings(defaults: defaultsA)
+        #expect(src.fullBleedArtwork)
+        src.fullBleedArtwork = false
+
+        let reloaded = AppSettings(defaults: defaultsA)
+        #expect(!reloaded.fullBleedArtwork)
+
+        let stats = ListeningStatsStore(storageURL: tempDir.appendingPathComponent("stats.json"))
+        let exported = ReChordBackupCodec.exportSnapshot(settings: src, stats: stats)
+        let data = try ReChordBackupCodec.encode(exported)
+        let decoded = try ReChordBackupCodec.decode(data)
+
+        let dst = AppSettings(defaults: defaultsB)
+        #expect(dst.fullBleedArtwork)
+        _ = ReChordBackupCodec.apply(decoded, to: dst, stats: ListeningStatsStore(storageURL: tempDir.appendingPathComponent("dst.json")))
+        #expect(!dst.fullBleedArtwork)
+
+        // Legacy v1 snapshot without "fullBleedArtwork" preserves default true
+        var raw = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        if var settingsDict = raw["settings"] as? [String: Any] {
+            settingsDict.removeValue(forKey: "fullBleedArtwork")
+            raw["settings"] = settingsDict
+        }
+        let legacyData = try JSONSerialization.data(withJSONObject: raw)
+        let legacyDecoded = try ReChordBackupCodec.decode(legacyData)
+        let legacyDst = AppSettings(defaults: defaultsLegacy)
+        _ = ReChordBackupCodec.apply(legacyDecoded, to: legacyDst, stats: ListeningStatsStore(storageURL: tempDir.appendingPathComponent("legacy.json")))
+        #expect(legacyDst.fullBleedArtwork)
+    }
+
+    @Test("SearchHistoryStore deduplicates case-insensitively, caps at 30, separates queries, and persists")
+    @MainActor
+    func searchHistoryStoreBehaviorAndPersistence() {
+        let suite = "rechord.search.history.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = SearchHistoryStore(defaults: defaults)
+        #expect(store.entries.isEmpty)
+
+        store.recordQuery("   ") // ignored
+        #expect(store.entries.isEmpty)
+
+        store.recordQuery("Daft Punk", nowMs: 1000)
+        store.recordSong(sampleSong("vid-1", title: "Instant Crush"), nowMs: 2000)
+        store.recordBrowse(
+            type: .album,
+            browseId: "MPREb_123",
+            title: "Random Access Memories",
+            subtitle: "Daft Punk",
+            thumbnailURL: "https://example.com/ram.jpg",
+            nowMs: 3000
+        )
+        // Re-recording query with different casing moves it to the top without duplicating
+        store.recordQuery("daft punk", nowMs: 4000)
+
+        #expect(store.entries.count == 3)
+        #expect(store.entries.first?.type == .query)
+        #expect(store.entries.first?.title == "daft punk")
+        #expect(store.recentQueries.count == 1)
+        #expect(store.entries[1].type == .album)
+        #expect(store.entries[2].type == .song)
+
+        // Reload from UserDefaults
+        let reloaded = SearchHistoryStore(defaults: defaults)
+        #expect(reloaded.entries.count == 3)
+        #expect(reloaded.entries.first?.title == "daft punk")
+
+        // Cap at 30 items
+        for i in 1...35 {
+            reloaded.recordQuery("query-\(i)", nowMs: Int64(5000 + i))
+        }
+        #expect(reloaded.entries.count == SearchHistoryStore.maxEntries)
+        #expect(reloaded.entries.first?.title == "query-35")
+
+        // Remove single entry and clearAll
+        if let firstId = reloaded.entries.first?.id {
+            reloaded.remove(id: firstId)
+        }
+        #expect(reloaded.entries.count == SearchHistoryStore.maxEntries - 1)
+
+        reloaded.clearAll()
+        #expect(reloaded.entries.isEmpty)
+        #expect(SearchHistoryStore(defaults: defaults).entries.isEmpty)
+    }
+
+    @Test("PosterExpressiveMath sizes typography, emphasizes words, balances wrapping, clamps stack scale, and detects interludes")
+    func posterExpressiveMathParity() {
+        // 1. maxBaseFontSize bounds
+        #expect(PosterExpressiveMath.maxBaseFontSize(width: 40, height: 60) == 14.0)
+        #expect(PosterExpressiveMath.maxBaseFontSize(width: 40, height: 120) == 22.0)
+        #expect(PosterExpressiveMath.maxBaseFontSize(width: 1000, height: 1000) == 116.0)
+        let normalStage = PosterExpressiveMath.maxBaseFontSize(width: 340, height: 220)
+        #expect(normalStage > 80.0 && normalStage <= 116.0)
+
+        // 2. wordScales: first shortest >= 3 chars gets 1.55x; >= 9 gets 0.86x; >= 11 gets 0.74x; single word stays 1.0x
+        #expect(PosterExpressiveMath.wordScales(for: ["Echoes"]) == [1.0])
+        let scales = PosterExpressiveMath.wordScales(for: ["In", "the", "moonlight", "extraordinary", "sky"])
+        // "the" is the first word with len >= 3 and len == 3 ("sky" is also 3, first wins)
+        #expect(scales == [1.0, 1.55, 0.86, 0.74, 1.0])
+
+        // 3. balancedPosterWrap avoids awkward orphans when splitting 4 equal words across 2 rows
+        let rows = PosterExpressiveMath.balancedPosterWrap(
+            wordWidths: [90, 90, 90, 90],
+            space: 10,
+            fitWidth: 300
+        )
+        // Greedy would put 3 on row 0 and orphan 1 on row 1; DP balances 2 + 2
+        #expect(rows == [0, 0, 1, 1])
+
+        // 4. binarySearchMaxFit converges tightly near threshold
+        let fitted = PosterExpressiveMath.binarySearchMaxFit(minSize: 10, maxSize: 100, iterations: 10) { $0 <= 42.5 }
+        #expect(fitted <= 42.5 && fitted >= 42.0)
+
+        // 5. stackFitScale clamps within 0.35...1.0
+        #expect(PosterExpressiveMath.stackFitScale(heights: [80, 80], holds: [1.0, 1.0], gap: 16, containerHeight: 200) == 1.0)
+        let shrunk = PosterExpressiveMath.stackFitScale(heights: [150, 150], holds: [1.0, 1.0], gap: 20, containerHeight: 160)
+        #expect(abs(shrunk - 0.5) < 0.01)
+        let floored = PosterExpressiveMath.stackFitScale(heights: [500, 500], holds: [1.0, 1.0], gap: 20, containerHeight: 100)
+        #expect(floored == 0.35)
+
+        // 6. smootherStepFeatherStops monotonically decreases from 1.0 to 0.0
+        let stops = PosterExpressiveMath.smootherStepFeatherStops(fadeStart: 0.58, steps: 10)
+        #expect(stops.first?.location == 0.0 && stops.first?.opacity == 1.0)
+        #expect(stops.last?.location == 1.0 && stops.last?.opacity == 0.0)
+        for i in 1..<stops.count {
+            #expect(stops[i].location >= stops[i - 1].location)
+            #expect(stops[i].opacity <= stops[i - 1].opacity + 1e-9)
+        }
+
+        // 7. RTL detection & CJK sungLength
+        #expect(PosterExpressiveMath.isRtlText("مرحبا بالعالم"))
+        #expect(!PosterExpressiveMath.isRtlText("Hello world"))
+        #expect(PosterExpressiveMath.sungLength("東京") == 6)
+        #expect(PosterExpressiveMath.sungLength("Hi") == 2)
+
+        // 8. Interlude detection for >= 4000 ms intro and mid-track gaps
+        let entries = PosterExpressiveMath.prepareLines(lines: [
+            LyricLine(timeMs: 6_000, text: "First line", sungUntilMs: 8_000),
+            LyricLine(timeMs: 15_000, text: "Second line", sungUntilMs: 18_000),
+        ])
+        let ends: [Int64] = [8_000, 18_000]
+        let enterAts = PosterExpressiveMath.enterTimes(for: entries)
+        let interludes = PosterExpressiveMath.interludes(
+            entries: entries,
+            ends: ends,
+            enterAts: enterAts,
+            duet: false,
+            rtl: false
+        )
+        #expect(interludes.count == 2)
+        #expect(interludes[0].afterIndex == -1)
+        #expect(interludes[1].afterIndex == 0)
+    }
 }

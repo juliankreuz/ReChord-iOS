@@ -633,6 +633,7 @@ public enum ReChordBackupCodec {
         map["tapeDeckWholeReels"] = .bool(settings.tapeDeckWholeReels)
         map["tapeDeckReelsLevel"] = .bool(settings.tapeDeckReelsLevel)
         map["dynamicArtworkTint"] = .bool(settings.dynamicArtworkTint)
+        map["fullBleedArtwork"] = .bool(settings.fullBleedArtwork)
         map["highPerformanceMode"] = .bool(settings.highPerformanceMode)
         map["reduceDynamicBlur"] = .bool(settings.reduceDynamicBlur)
         map["reduceAnimation"] = .bool(settings.reduceAnimation)
@@ -699,6 +700,7 @@ public enum ReChordBackupCodec {
         if let v = s["tapeDeckWholeReels"]?.boolValue { settings.tapeDeckWholeReels = v }
         if let v = s["tapeDeckReelsLevel"]?.boolValue { settings.tapeDeckReelsLevel = v }
         if let v = s["dynamicArtworkTint"]?.boolValue { settings.dynamicArtworkTint = v }
+        if let v = s["fullBleedArtwork"]?.boolValue { settings.fullBleedArtwork = v }
         if let v = s["highPerformanceMode"]?.boolValue { settings.highPerformanceMode = v }
         if let v = s["reduceDynamicBlur"]?.boolValue { settings.reduceDynamicBlur = v }
         if let v = s["reduceAnimation"]?.boolValue { settings.reduceAnimation = v }

@@ -258,40 +258,38 @@ public struct PlaybackPillPressStyle: ButtonStyle {
     }
 }
 
-/// Frosted glass capsule matching Android `PlaybackPillFrame` (`36–52 pt` adaptive width, subtle rim).
+/// Frosted capsule matching Android `PlaybackPillFrame` (`46 × 39 pt` borderless `.white.opacity(0.13)` capsule inside `52 × 48 pt` frame).
 public struct FrostedPlaybackPill: View {
     public let systemImage: String
     public let tint: Color
     public let isLoading: Bool
     public let pillWidth: CGFloat
+    public let pillHeight: CGFloat
     public let iconSize: CGFloat
 
     public init(
         systemImage: String,
         tint: Color = .white,
         isLoading: Bool = false,
-        pillWidth: CGFloat = 50,
-        iconSize: CGFloat = 19
+        pillWidth: CGFloat = 52,
+        pillHeight: CGFloat = 48,
+        iconSize: CGFloat = 21
     ) {
         self.systemImage = systemImage
         self.tint = tint
         self.isLoading = isLoading
         self.pillWidth = pillWidth
+        self.pillHeight = pillHeight
         self.iconSize = iconSize
     }
 
     public var body: some View {
-        let pillH = min(48, max(38, pillWidth * 0.92))
-        let capsuleW = max(34, pillWidth - 4)
-        let capsuleH = max(32, pillH - 8)
+        let capsuleW = max(32, pillWidth - 6)
+        let capsuleH = max(30, pillHeight - 9)
 
         ZStack {
             Capsule(style: .continuous)
-                .fill(.white.opacity(0.14))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(.white.opacity(0.14), lineWidth: 0.75)
-                )
+                .fill(.white.opacity(0.13))
                 .frame(width: capsuleW, height: capsuleH)
 
             if isLoading {
@@ -305,12 +303,13 @@ public struct FrostedPlaybackPill: View {
                     .contentTransition(.symbolEffect(.replace))
             }
         }
-        .frame(width: pillWidth, height: max(44, pillH))
+        .frame(width: pillWidth, height: pillHeight)
         .contentShape(Rectangle())
     }
 }
 
-/// Adaptive horizontal row of frosted playback pills matching Android `AdaptivePlaybackPillRow`.
+/// Adaptive horizontal row of frosted playback pills matching Android `AdaptivePlaybackPillRow`
+/// in exact Android order: `⏮  ▶/⏸  ⏭  ♥  ⋯` (used in Landscape and inline Lyrics/Queue panes).
 public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
     public let isLiked: Bool
     public let isPlaying: Bool
@@ -355,9 +354,60 @@ public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
         GeometryReader { geo in
             let gap: CGFloat = geo.size.width < 290 ? 2 : 4
             let pillW = min(52, max(36, (geo.size.width - gap * 4) / 5))
-            let iconSz: CGFloat = pillW < 44 ? 17 : 19
+            let pillH = min(48, max(38, pillW * 0.92))
+            let iconSz: CGFloat = pillW < 44 ? 18 : 21
 
             HStack(spacing: gap) {
+                Button {
+                    ReChordHaptics.tap(enabled: hapticEnabled)
+                    triggerNudge(isNext: false)
+                    onSkipPrevious()
+                } label: {
+                    FrostedPlaybackPill(
+                        systemImage: "backward.fill",
+                        tint: .white,
+                        pillWidth: pillW,
+                        pillHeight: pillH,
+                        iconSize: iconSz
+                    )
+                    .offset(x: prevNudge)
+                }
+                .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+                .accessibilityLabel("Previous Track")
+
+                Button {
+                    ReChordHaptics.medium(enabled: hapticEnabled)
+                    onTogglePlayPause()
+                } label: {
+                    FrostedPlaybackPill(
+                        systemImage: isPlaying ? "pause.fill" : "play.fill",
+                        tint: .white,
+                        isLoading: isBuffering,
+                        pillWidth: pillW,
+                        pillHeight: pillH,
+                        iconSize: iconSz + 2
+                    )
+                }
+                .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+                .accessibilityLabel(isPlaying ? "Pause" : "Play")
+
+                Button {
+                    ReChordHaptics.tap(enabled: hapticEnabled)
+                    triggerNudge(isNext: true)
+                    onSkipNext()
+                } label: {
+                    FrostedPlaybackPill(
+                        systemImage: "forward.fill",
+                        tint: .white,
+                        pillWidth: pillW,
+                        pillHeight: pillH,
+                        iconSize: iconSz
+                    )
+                    .offset(x: nextNudge)
+                }
+                .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+                .accessibilityLabel("Next Track")
+
                 Button {
                     ReChordHaptics.tap(enabled: hapticEnabled)
                     if !reduceMotion {
@@ -377,66 +427,205 @@ public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
                         systemImage: isLiked ? "heart.fill" : "heart",
                         tint: isLiked ? ReChordPalette.accentRed : .white,
                         pillWidth: pillW,
+                        pillHeight: pillH,
                         iconSize: iconSz
                     )
                     .scaleEffect(heartScale)
                 }
                 .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
-                .accessibilityLabel(isLiked ? ReChordL10n.string("remove_from_liked", fallback: "Remove from Liked Music") : ReChordL10n.string("like", fallback: "Like"))
-
-                Button {
-                    ReChordHaptics.tap(enabled: hapticEnabled)
-                    triggerNudge(isNext: false)
-                    onSkipPrevious()
-                } label: {
-                    FrostedPlaybackPill(
-                        systemImage: "backward.fill",
-                        tint: .white,
-                        pillWidth: pillW,
-                        iconSize: iconSz
-                    )
-                    .offset(x: prevNudge)
-                }
-                .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
-                .accessibilityLabel("Previous Track")
-
-                Button {
-                    ReChordHaptics.medium(enabled: hapticEnabled)
-                    onTogglePlayPause()
-                } label: {
-                    FrostedPlaybackPill(
-                        systemImage: isPlaying ? "pause.fill" : "play.fill",
-                        tint: .white,
-                        isLoading: isBuffering,
-                        pillWidth: pillW,
-                        iconSize: iconSz + 1
-                    )
-                }
-                .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
-                .accessibilityLabel(isPlaying ? "Pause" : "Play")
-
-                Button {
-                    ReChordHaptics.tap(enabled: hapticEnabled)
-                    triggerNudge(isNext: true)
-                    onSkipNext()
-                } label: {
-                    FrostedPlaybackPill(
-                        systemImage: "forward.fill",
-                        tint: .white,
-                        pillWidth: pillW,
-                        iconSize: iconSz
-                    )
-                    .offset(x: nextNudge)
-                }
-                .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
-                .accessibilityLabel("Next Track")
+                .accessibilityLabel(
+                    isLiked
+                        ? ReChordL10n.string("remove_from_liked", fallback: "Remove from Liked Music")
+                        : ReChordL10n.string("like", fallback: "Like")
+                )
 
                 trailingMenu()
-                    .frame(width: pillW, height: max(44, pillW * 0.92))
+                    .frame(width: pillW, height: pillH)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(height: 48)
+    }
+
+    private func triggerNudge(isNext: Bool) {
+        guard !reduceMotion else { return }
+        withAnimation(.spring(response: 0.16, dampingFraction: 0.55)) {
+            if isNext { nextNudge = 5 } else { prevNudge = -5 }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                if isNext { nextNudge = 0 } else { prevNudge = 0 }
+            }
+        }
+    }
+}
+
+/// Vertical right-side 5-pill control rail matching Android `AlternateNowPlaying.kt` (`PlaybackPillStack`)
+/// for Vinyl, Poster, and Tape Deck Portrait screens.
+/// Standard order (top → bottom): `⋯` → `♥` → `⏮` → `▶/⏸` → `⏭` (`52 × 240 pt`).
+/// Compact mode (`compact == true`, heights `< 465 pt`): 2 columns `[⋯, ♥, ⏮]` + `[▶/⏸, ⏭]` (`108 × 144 pt`).
+public struct VerticalPlaybackPillRail<OverflowMenu: View>: View {
+    public let isLiked: Bool
+    public let isPlaying: Bool
+    public let isBuffering: Bool
+    public let compact: Bool
+    public let reduceMotion: Bool
+    public let hapticEnabled: Bool
+    public let onToggleLike: () -> Void
+    public let onSkipPrevious: () -> Void
+    public let onTogglePlayPause: () -> Void
+    public let onSkipNext: () -> Void
+    public let overflowMenu: () -> OverflowMenu
+
+    @State private var prevNudge: CGFloat = 0
+    @State private var nextNudge: CGFloat = 0
+    @State private var heartScale: CGFloat = 1.0
+
+    public init(
+        isLiked: Bool,
+        isPlaying: Bool,
+        isBuffering: Bool = false,
+        compact: Bool = false,
+        reduceMotion: Bool = false,
+        hapticEnabled: Bool = true,
+        onToggleLike: @escaping () -> Void,
+        onSkipPrevious: @escaping () -> Void,
+        onTogglePlayPause: @escaping () -> Void,
+        onSkipNext: @escaping () -> Void,
+        @ViewBuilder overflowMenu: @escaping () -> OverflowMenu
+    ) {
+        self.isLiked = isLiked
+        self.isPlaying = isPlaying
+        self.isBuffering = isBuffering
+        self.compact = compact
+        self.reduceMotion = reduceMotion
+        self.hapticEnabled = hapticEnabled
+        self.onToggleLike = onToggleLike
+        self.onSkipPrevious = onSkipPrevious
+        self.onTogglePlayPause = onTogglePlayPause
+        self.onSkipNext = onSkipNext
+        self.overflowMenu = overflowMenu
+    }
+
+    public var body: some View {
+        if compact {
+            HStack(alignment: .bottom, spacing: 4) {
+                VStack(spacing: 0) {
+                    menuPill
+                    likePill
+                    previousPill
+                }
+                VStack(spacing: 0) {
+                    playPausePill
+                    nextPill
+                }
+            }
+            .frame(width: 108, height: 144, alignment: .bottom)
+        } else {
+            VStack(spacing: 0) {
+                menuPill
+                likePill
+                previousPill
+                playPausePill
+                nextPill
+            }
+            .frame(width: 52, height: 240)
+        }
+    }
+
+    private var menuPill: some View {
+        overflowMenu()
+            .frame(width: 52, height: 48)
+    }
+
+    private var likePill: some View {
+        Button {
+            ReChordHaptics.tap(enabled: hapticEnabled)
+            if !reduceMotion {
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.48)) {
+                    heartScale = 1.24
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(140))
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                        heartScale = 1.0
+                    }
+                }
+            }
+            onToggleLike()
+        } label: {
+            FrostedPlaybackPill(
+                systemImage: isLiked ? "heart.fill" : "heart",
+                tint: isLiked ? ReChordPalette.accentRed : .white,
+                pillWidth: 52,
+                pillHeight: 48,
+                iconSize: 21
+            )
+            .scaleEffect(heartScale)
+        }
+        .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+        .accessibilityLabel(
+            isLiked
+                ? ReChordL10n.string("remove_from_liked", fallback: "Remove from Liked Music")
+                : ReChordL10n.string("like", fallback: "Like")
+        )
+    }
+
+    private var previousPill: some View {
+        Button {
+            ReChordHaptics.tap(enabled: hapticEnabled)
+            triggerNudge(isNext: false)
+            onSkipPrevious()
+        } label: {
+            FrostedPlaybackPill(
+                systemImage: "backward.fill",
+                tint: .white,
+                pillWidth: 52,
+                pillHeight: 48,
+                iconSize: 21
+            )
+            .offset(x: prevNudge)
+        }
+        .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+        .accessibilityLabel("Previous Track")
+    }
+
+    private var playPausePill: some View {
+        Button {
+            ReChordHaptics.medium(enabled: hapticEnabled)
+            onTogglePlayPause()
+        } label: {
+            FrostedPlaybackPill(
+                systemImage: isPlaying ? "pause.fill" : "play.fill",
+                tint: .white,
+                isLoading: isBuffering,
+                pillWidth: 52,
+                pillHeight: 48,
+                iconSize: 23
+            )
+        }
+        .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+        .accessibilityLabel(isPlaying ? "Pause" : "Play")
+    }
+
+    private var nextPill: some View {
+        Button {
+            ReChordHaptics.tap(enabled: hapticEnabled)
+            triggerNudge(isNext: true)
+            onSkipNext()
+        } label: {
+            FrostedPlaybackPill(
+                systemImage: "forward.fill",
+                tint: .white,
+                pillWidth: 52,
+                pillHeight: 48,
+                iconSize: 21
+            )
+            .offset(x: nextNudge)
+        }
+        .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+        .accessibilityLabel("Next Track")
     }
 
     private func triggerNudge(isNext: Bool) {

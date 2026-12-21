@@ -230,7 +230,7 @@ public struct ReChordRootView: View {
                     }
                 }
 
-                Tab(value: .search, role: .search) {
+                Tab("Search", systemImage: "magnifyingglass", value: .search) {
                     SearchView(
                         player: player,
                         library: library,
@@ -328,7 +328,7 @@ public struct ReChordRootView: View {
                     }
                 }
 
-                Tab(value: .search, role: .search) {
+                Tab("Search", systemImage: "magnifyingglass", value: .search) {
                     withFloatingMiniPlayer(
                         SearchView(
                             player: player,

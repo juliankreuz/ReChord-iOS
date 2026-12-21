@@ -132,6 +132,105 @@ public enum InnerTubeParser {
         return results
     }
 
+    /// Parses `/music/get_search_suggestions` into both text completions and direct media entities.
+    public static func parseSearchTypeahead(_ root: [String: Any]) -> SearchTypeaheadResult {
+        var queries: [String] = []
+        var items: [BrowseItem] = []
+        var seenQueries: Set<String> = []
+        var seenItems: Set<String> = []
+        collectTypeahead(
+            in: root,
+            seenQueries: &seenQueries,
+            seenItems: &seenItems,
+            queries: &queries,
+            items: &items
+        )
+        return SearchTypeaheadResult(queries: queries, items: items)
+    }
+
+    /// Parses a YouTube Music `/search` payload into Android-style structured results
+    /// (`topResult` from `musicCardShelfRenderer` + deduplicated `songs`, `artists`, `albums`, `playlists`).
+    public static func parseSearchResults(_ root: [String: Any]) -> OnlineSearchResults {
+        let page = parseBrowsePage(root)
+        var topResult: BrowseItem?
+        var songs: [Song] = []
+        var artists: [BrowseCollection] = []
+        var albums: [BrowseCollection] = []
+        var playlists: [BrowseCollection] = []
+
+        var seenSongs: Set<String> = []
+        var seenArtists: Set<String> = []
+        var seenAlbums: Set<String> = []
+        var seenPlaylists: Set<String> = []
+
+        for shelf in page.shelves {
+            let lowerTitle = shelf.title.lowercased()
+            let isTopShelf = lowerTitle.contains("top result")
+            for (idx, item) in shelf.items.enumerated() {
+                if isTopShelf && idx == 0 && topResult == nil {
+                    topResult = item
+                    continue
+                }
+                switch item {
+                case .song(let song):
+                    if seenSongs.insert(song.videoId).inserted {
+                        songs.append(song)
+                    }
+                case .collection(let col):
+                    let inferredKind: BrowseCollectionKind
+                    if lowerTitle.contains("artist") {
+                        inferredKind = .artist
+                    } else if lowerTitle.contains("album") {
+                        inferredKind = .album
+                    } else if lowerTitle.contains("playlist") {
+                        inferredKind = .playlist
+                    } else {
+                        inferredKind = col.kind
+                    }
+                    let normalized = col.kind == inferredKind
+                        ? col
+                        : BrowseCollection(
+                            browseId: col.browseId,
+                            title: col.title,
+                            subtitle: col.subtitle,
+                            thumbnailURL: col.thumbnailURL,
+                            kind: inferredKind
+                        )
+                    switch inferredKind {
+                    case .artist:
+                        if seenArtists.insert(normalized.browseId).inserted { artists.append(normalized) }
+                    case .album:
+                        if seenAlbums.insert(normalized.browseId).inserted { albums.append(normalized) }
+                    case .playlist:
+                        if seenPlaylists.insert(normalized.browseId).inserted { playlists.append(normalized) }
+                    }
+                }
+            }
+        }
+
+        // Remove topResult duplicate from its matching section if already featured in the Top Result card.
+        if let topResult {
+            switch topResult {
+            case .song(let topSong):
+                songs.removeAll { $0.videoId == topSong.videoId }
+            case .collection(let topCol):
+                switch topCol.kind {
+                case .artist: artists.removeAll { $0.browseId == topCol.browseId }
+                case .album: albums.removeAll { $0.browseId == topCol.browseId }
+                case .playlist: playlists.removeAll { $0.browseId == topCol.browseId }
+                }
+            }
+        }
+
+        return OnlineSearchResults(
+            topResult: topResult,
+            songs: songs,
+            artists: artists,
+            albums: albums,
+            playlists: playlists
+        )
+    }
+
     // MARK: - Shelf Extraction
 
     private static func collectShelves(in node: Any, into shelves: inout [BrowseShelf]) {
@@ -203,7 +302,9 @@ public enum InnerTubeParser {
                 items.append(topItem)
             }
             let contents = cardShelf["contents"] as? [Any] ?? []
-            items.append(contentsOf: contents.compactMap(parseBrowseItem))
+            // Rows inside an artist's promoted card often list only "Song • 4:30"; bill them to the card's artist.
+            let cardArtist = cardShelfArtistCredit(cardShelf)
+            items.append(contentsOf: contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: cardArtist) })
             if !items.isEmpty {
                 shelves.append(BrowseShelf(title: title, items: items))
             }
@@ -348,9 +449,13 @@ public enum InnerTubeParser {
     }
 
     private static func parseBrowseItem(_ element: Any) -> BrowseItem? {
+        parseBrowseItemWithCredit(element, fallbackArtist: nil)
+    }
+
+    private static func parseBrowseItemWithCredit(_ element: Any, fallbackArtist: String?) -> BrowseItem? {
         guard let dict = element as? [String: Any] else { return nil }
         if let listItem = dict["musicResponsiveListItemRenderer"] as? [String: Any] {
-            return parseResponsiveListItem(listItem)
+            return parseResponsiveListItem(listItem, fallbackArtist: fallbackArtist)
         }
         if let twoRow = dict["musicTwoRowItemRenderer"] as? [String: Any] {
             return parseTwoRowItem(twoRow)
@@ -358,7 +463,7 @@ public enum InnerTubeParser {
         return nil
     }
 
-    private static func parseResponsiveListItem(_ item: [String: Any]) -> BrowseItem? {
+    private static func parseResponsiveListItem(_ item: [String: Any], fallbackArtist: String? = nil) -> BrowseItem? {
         let flexColumns = item["flexColumns"] as? [[String: Any]] ?? []
         let title = flexColumnText(flexColumns, index: 0) ?? ""
         guard !title.isEmpty else { return nil }
@@ -370,7 +475,7 @@ public enum InnerTubeParser {
         // 1. Direct track identity (`playlistItemData.videoId` or `navigationEndpoint.watchEndpoint.videoId`)
         if let directVideoId = extractDirectVideoId(from: item) {
             let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
-            let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts)
+            let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
             let song = Song(
                 videoId: directVideoId,
                 title: title,
@@ -403,7 +508,7 @@ public enum InnerTubeParser {
         // 3. Fallback playable videoId (overlay play button, flex-column watchEndpoint, or `MPED<videoId>`)
         if let videoId = extractVideoId(from: item) ?? extractMPEDVideoId(from: item) {
             let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
-            let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts)
+            let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
             let song = Song(
                 videoId: videoId,
                 title: title,
@@ -418,6 +523,19 @@ public enum InnerTubeParser {
         }
 
         return nil
+    }
+
+    /// The artist a `musicCardShelfRenderer` is promoting (only when the card opens an artist page).
+    private static func cardShelfArtistCredit(_ card: [String: Any]) -> String? {
+        guard let onTap = card["onTap"] as? [String: Any],
+              let browse = onTap["browseEndpoint"] as? [String: Any],
+              let config = (browse["browseEndpointContextSupportedConfigs"] as? [String: Any])?["browseEndpointContextMusicConfig"] as? [String: Any],
+              let pageType = config["pageType"] as? String,
+              pageType.contains("ARTIST"),
+              let name = runsText(card["title"]), !name.isEmpty else {
+            return nil
+        }
+        return name
     }
 
     private static func parseTwoRowItem(_ item: [String: Any]) -> BrowseItem? {
@@ -724,7 +842,10 @@ public enum InnerTubeParser {
         extractArtistAndAlbumFromParts(parts).artist
     }
 
-    private static func extractArtistAndAlbumFromParts(_ parts: [String]) -> (artist: String, album: String?) {
+    private static func extractArtistAndAlbumFromParts(
+        _ parts: [String],
+        fallbackArtist: String? = nil
+    ) -> (artist: String, album: String?) {
         let filtered = parts.filter { part in
             let lower = part.lowercased()
             if ["song", "video", "single", "ep", "album"].contains(lower) { return false }
@@ -732,7 +853,7 @@ public enum InnerTubeParser {
             if lower.contains("plays") || lower.contains("views") || lower.contains("listeners") { return false }
             return !part.isEmpty
         }
-        let artist = filtered.first ?? "Unknown Artist"
+        let artist = filtered.first ?? fallbackArtist ?? "Unknown Artist"
         let album = filtered.count >= 2 ? filtered[1] : nil
         return (artist, album)
     }
@@ -810,6 +931,50 @@ public enum InnerTubeParser {
         } else if let array = node as? [Any] {
             for element in array {
                 collectSuggestions(in: element, into: &out)
+            }
+        }
+    }
+
+    private static func collectTypeahead(
+        in node: Any,
+        seenQueries: inout Set<String>,
+        seenItems: inout Set<String>,
+        queries: inout [String],
+        items: inout [BrowseItem]
+    ) {
+        if let dict = node as? [String: Any] {
+            if let renderer = dict["searchSuggestionRenderer"] as? [String: Any],
+               let text = runsText(renderer["suggestion"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                if seenQueries.insert(text.lowercased()).inserted {
+                    queries.append(text)
+                }
+                return
+            }
+            if let listItem = dict["musicResponsiveListItemRenderer"] as? [String: Any],
+               let parsed = parseResponsiveListItem(listItem),
+               seenItems.insert(parsed.id).inserted {
+                items.append(parsed)
+                return
+            }
+            for value in dict.values {
+                collectTypeahead(
+                    in: value,
+                    seenQueries: &seenQueries,
+                    seenItems: &seenItems,
+                    queries: &queries,
+                    items: &items
+                )
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                collectTypeahead(
+                    in: element,
+                    seenQueries: &seenQueries,
+                    seenItems: &seenItems,
+                    queries: &queries,
+                    items: &items
+                )
             }
         }
     }

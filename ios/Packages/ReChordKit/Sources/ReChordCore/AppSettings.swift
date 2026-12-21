@@ -279,6 +279,9 @@ public final class AppSettings {
     public var dynamicArtworkTint: Bool {
         didSet { defaults.set(dynamicArtworkTint, forKey: Keys.dynamicArtworkTint) }
     }
+    public var fullBleedArtwork: Bool {
+        didSet { defaults.set(fullBleedArtwork, forKey: Keys.fullBleedArtwork) }
+    }
 
     // MARK: - Performance
     public var highPerformanceMode: Bool {
@@ -473,6 +476,7 @@ public final class AppSettings {
         self.tapeDeckWholeReels = defaults.object(forKey: Keys.tapeDeckWholeReels) as? Bool ?? false
         self.tapeDeckReelsLevel = defaults.object(forKey: Keys.tapeDeckReelsLevel) as? Bool ?? false
         self.dynamicArtworkTint = defaults.object(forKey: Keys.dynamicArtworkTint) as? Bool ?? true
+        self.fullBleedArtwork = defaults.object(forKey: Keys.fullBleedArtwork) as? Bool ?? true
 
         self.highPerformanceMode = defaults.object(forKey: Keys.highPerformanceMode) as? Bool ?? false
         self.reduceDynamicBlur = defaults.object(forKey: Keys.reduceDynamicBlur) as? Bool ?? false
@@ -742,6 +746,7 @@ public final class AppSettings {
         static let tapeDeckWholeReels = "rechord.ui.tapeDeckWholeReels"
         static let tapeDeckReelsLevel = "rechord.ui.tapeDeckReelsLevel"
         static let dynamicArtworkTint = "rechord.ui.dynamicArtworkTint"
+        static let fullBleedArtwork = "rechord.ui.fullBleedArtwork"
 
         static let highPerformanceMode = "rechord.ui.highPerformanceMode"
         static let reduceDynamicBlur = "rechord.ui.reduceDynamicBlur"

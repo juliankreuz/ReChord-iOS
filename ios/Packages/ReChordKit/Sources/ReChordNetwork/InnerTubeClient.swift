@@ -899,7 +899,7 @@ public actor InnerTubeClient {
     }
 
     /// InnerTube `params` token for YouTube Music's "Songs" search filter.
-    public static let songsSearchParams = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+    public static let songsSearchParams = InnerTubeSearchFilter.songs.params ?? "EgWKAQIIAWoKEAkQChAFEAMQBA=="
 
     public func search(query: String, params: String? = nil) async throws -> BrowsePage {
         var extras: [String: Any] = ["query": query]
@@ -908,17 +908,31 @@ public actor InnerTubeClient {
         return InnerTubeParser.parseBrowsePage(json)
     }
 
+    public func searchRich(query: String, filter: InnerTubeSearchFilter = .all) async throws -> OnlineSearchResults {
+        var extras: [String: Any] = ["query": query]
+        if let params = filter.params, !params.isEmpty { extras["params"] = params }
+        let json = try await postMusic(endpoint: "search", bodyExtras: extras)
+        return InnerTubeParser.parseSearchResults(json)
+    }
+
     /// Anonymous search typeahead suggestions (deliberately omits cookies so intermediate keystrokes are not logged).
     public func searchSuggestions(query: String) async -> [String] {
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        await searchTypeahead(query: query).queries
+    }
+
+    /// Anonymous search typeahead returning both query completions and live media entities.
+    public func searchTypeahead(query: String) async -> SearchTypeaheadResult {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return SearchTypeaheadResult()
+        }
         guard let json = try? await postMusic(
             endpoint: "music/get_search_suggestions",
             bodyExtras: ["input": query],
             includeAuth: false
         ) else {
-            return []
+            return SearchTypeaheadResult()
         }
-        return InnerTubeParser.parseSearchSuggestions(json)
+        return InnerTubeParser.parseSearchTypeahead(json)
     }
 
     /// Fetches `/youtubei/v1/player` raw JSON `Data` (strictly `Sendable`) using a specific `PlayerClientProfile`.

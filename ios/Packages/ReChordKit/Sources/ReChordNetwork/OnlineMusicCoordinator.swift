@@ -1032,6 +1032,19 @@ public final class OnlineMusicStore {
         await innerTube.searchSuggestions(query: query)
     }
 
+    public func searchTypeahead(for query: String) async -> SearchTypeaheadResult {
+        await innerTube.searchTypeahead(query: query)
+    }
+
+    public func searchRich(query: String, filter: InnerTubeSearchFilter = .all) async -> OnlineSearchResults {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return OnlineSearchResults() }
+        if let result = try? await innerTube.searchRich(query: trimmed, filter: filter) {
+            return result
+        }
+        return OnlineSearchResults()
+    }
+
     private static func extractUniqueSongs(from page: BrowsePage) -> [Song] {
         var seenVideoIds: Set<String> = []
         var songs: [Song] = []
