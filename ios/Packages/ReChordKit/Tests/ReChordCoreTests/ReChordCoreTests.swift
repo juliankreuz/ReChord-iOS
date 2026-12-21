@@ -511,4 +511,119 @@ struct ReChordCoreTests {
         let decoded = try JSONDecoder().decode(SavedAccountSessionsSnapshot.self, from: encoded)
         #expect(decoded == snapshot)
     }
+
+    @Test("TrackMatcher rejects wrong versions/previews/artists and ranks exact Hi-Res recordings first")
+    func trackMatcherRejectsWrongVersionsAndPrefersExactHiRes() {
+        let target = TrackMatcher.Target(
+            title: "Midnight City (Official Music Video)",
+            artist: "M83",
+            albumName: "Hurry Up, We're Dreaming",
+            durationSeconds: 243
+        )
+
+        let queries = TrackMatcher.queries(for: target)
+        #expect(queries.first == "m83 midnight city")
+
+        let remix = TrackMatcher.Candidate(
+            id: "remix",
+            title: "Midnight City (Eric Prydz Remix)",
+            artist: "M83",
+            durationSeconds: 243,
+            isLossless: true,
+            isHiRes: true
+        )
+        let instrumental = TrackMatcher.Candidate(
+            id: "inst",
+            title: "Midnight City Instrumental",
+            artist: "M83",
+            durationSeconds: 243,
+            isLossless: true
+        )
+        let preview = TrackMatcher.Candidate(
+            id: "preview",
+            title: "Midnight City",
+            artist: "M83",
+            durationSeconds: 30,
+            isLossless: true
+        )
+        let wrongArtist = TrackMatcher.Candidate(
+            id: "cover",
+            title: "Midnight City",
+            artist: "Piano Tribute Players",
+            durationSeconds: 238,
+            isLossless: true
+        )
+        let cdLossless = TrackMatcher.Candidate(
+            id: "cd",
+            title: "Midnight City (Album Version)",
+            artist: "M83",
+            albumName: "Hurry Up, We're Dreaming (Deluxe)",
+            durationSeconds: 244,
+            isLossless: true,
+            isHiRes: false
+        )
+        let hiRes = TrackMatcher.Candidate(
+            id: "hires",
+            title: "Midnight City",
+            artist: "M83",
+            albumName: "Hurry Up, We're Dreaming",
+            durationSeconds: 243,
+            isLossless: true,
+            isHiRes: true
+        )
+
+        let ranked = TrackMatcher.ranked(
+            candidates: [remix, instrumental, preview, wrongArtist, cdLossless, hiRes],
+            target: target
+        )
+        #expect(ranked.map(\.id) == ["hires", "cd"])
+        #expect(TrackMatcher.best(candidates: [remix, instrumental, preview, wrongArtist], target: target) == nil)
+    }
+
+    @Test("AppSettings enforces Direct Source / Seamless mutual exclusivity, pins playlists, and formats live PlaybackAudioFormat")
+    @MainActor
+    func streamModeMutualExclusivityAndPinnedPlaylists() {
+        let suite = "rechord.direct.exclusivity.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.directSourceStream)
+        #expect(!settings.seamlessQualityUpgrade)
+
+        settings.seamlessQualityUpgrade = true
+        #expect(settings.seamlessQualityUpgrade)
+        #expect(!settings.directSourceStream)
+
+        settings.directSourceStream = true
+        #expect(settings.directSourceStream)
+        #expect(!settings.seamlessQualityUpgrade)
+
+        settings.togglePinnedPlaylist("PL_123")
+        #expect(settings.isPlaylistPinned("PL_123"))
+
+        let reloaded = AppSettings(defaults: defaults)
+        #expect(reloaded.directSourceStream)
+        #expect(!reloaded.seamlessQualityUpgrade)
+        #expect(reloaded.isPlaylistPinned("PL_123"))
+
+        let hiResFmt = PlaybackAudioFormat(
+            codecName: "FLAC",
+            sourceSampleRateHz: 96_000,
+            sourceBitDepth: 24,
+            bitrateKbps: 2800
+        )
+        #expect(hiResFmt.isLossless)
+        #expect(hiResFmt.isHiRes)
+        #expect(hiResFmt.technicalBadgeText == "FLAC · 24-bit · 96 kHz")
+
+        let lossyFmt = PlaybackAudioFormat(
+            codecName: "AAC",
+            sourceSampleRateHz: 48_000,
+            sourceBitDepth: 16,
+            bitrateKbps: 128
+        )
+        #expect(!lossyFmt.isLossless)
+        #expect(lossyFmt.technicalBadgeText == "AAC · 128 kbps")
+    }
 }

@@ -580,6 +580,128 @@ public actor InnerTubeClient {
         return InnerTubeParser.parseBrowsePage(json)
     }
 
+    /// Mirrors Android `YtMusicRepository.library()` — fetches YouTube Music's 6 library feeds in parallel
+    /// (`VLLM` Liked Music, Playlists, Albums, Artists, Subscriptions, Podcasts).
+    public func browseLibraryFeeds() async throws -> (shelves: [BrowseShelf], likedSongs: [Song]) {
+        guard isSignedIn else { return ([], []) }
+        let feeds: [(id: String, title: String, layout: BrowseShelfLayout)] = [
+            ("FEmusic_liked_playlists", "Playlists", .carousel),
+            ("FEmusic_liked_albums", "Albums", .carousel),
+            ("FEmusic_library_corpus_track_artists", "Artists", .carousel),
+            ("FEmusic_library_corpus_artists", "Subscriptions", .carousel),
+            ("FEmusic_library_non_music_audio_list", "Podcasts", .carousel),
+        ]
+
+        async let likedPageTask: BrowsePage? = try? await browse(browseId: "VLLM")
+        let fetchedShelves: [(Int, BrowseShelf)] = await withTaskGroup(of: (Int, BrowseShelf?).self) { group in
+            for (idx, feed) in feeds.enumerated() {
+                group.addTask {
+                    guard let page = try? await self.browse(browseId: feed.id) else {
+                        return (idx, nil)
+                    }
+                    var items: [BrowseItem] = []
+                    var seen = Set<String>()
+                    for shelf in page.shelves {
+                        for item in shelf.items where seen.insert(item.id).inserted {
+                            items.append(item)
+                        }
+                    }
+                    guard !items.isEmpty else { return (idx, nil) }
+                    return (idx, BrowseShelf(
+                        id: feed.id,
+                        title: feed.title,
+                        items: items,
+                        layout: feed.layout,
+                        moreBrowseId: feed.id
+                    ))
+                }
+            }
+            var out: [(Int, BrowseShelf)] = []
+            for await (idx, shelf) in group {
+                if let shelf { out.append((idx, shelf)) }
+            }
+            return out.sorted { $0.0 < $1.0 }
+        }
+
+        let likedPage = await likedPageTask
+        var likedSongs: [Song] = []
+        if let likedPage {
+            var seenIds = Set<String>()
+            for shelf in likedPage.shelves {
+                for item in shelf.items {
+                    if case .song(let song) = item, seenIds.insert(song.videoId).inserted {
+                        likedSongs.append(song)
+                    }
+                }
+            }
+        }
+
+        var orderedShelves = fetchedShelves.map(\.1)
+        // Ensure a Liked Music collection tile leads Playlists when signed in (matching Android)
+        if !likedSongs.isEmpty {
+            let likedCollection = BrowseCollection(
+                browseId: "VLLM",
+                title: "Liked Music",
+                subtitle: "\(likedSongs.count) songs",
+                thumbnailURL: likedSongs.first?.thumbnailURL,
+                kind: .playlist
+            )
+            if let playlistIdx = orderedShelves.firstIndex(where: { $0.id == "FEmusic_liked_playlists" }) {
+                var items = orderedShelves[playlistIdx].items
+                let hasLiked = items.contains { item in
+                    if case .collection(let col) = item {
+                        return col.browseId == "VLLM" || col.browseId == "VL_LM" || col.title.caseInsensitiveCompare("Liked Music") == .orderedSame
+                    }
+                    return false
+                }
+                if !hasLiked {
+                    items.insert(.collection(likedCollection), at: 0)
+                    let old = orderedShelves[playlistIdx]
+                    orderedShelves[playlistIdx] = BrowseShelf(
+                        id: old.id,
+                        title: old.title,
+                        items: items,
+                        layout: old.layout,
+                        moreBrowseId: old.moreBrowseId,
+                        moreParams: old.moreParams
+                    )
+                }
+            } else {
+                orderedShelves.insert(
+                    BrowseShelf(
+                        id: "FEmusic_liked_playlists",
+                        title: "Playlists",
+                        items: [.collection(likedCollection)],
+                        layout: .carousel,
+                        moreBrowseId: "FEmusic_liked_playlists"
+                    ),
+                    at: 0
+                )
+            }
+        }
+        return (orderedShelves, likedSongs)
+    }
+
+    /// Creates a new private/unlisted/public YouTube Music playlist and returns its playlistId.
+    public func createPlaylist(
+        title: String,
+        description: String = "",
+        privacyStatus: String = "PRIVATE"
+    ) async throws -> String? {
+        guard isSignedIn else { throw InnerTubeError.sessionExpired }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let json = try await postMusic(
+            endpoint: "playlist/create",
+            bodyExtras: [
+                "title": trimmed,
+                "description": description,
+                "privacyStatus": privacyStatus,
+            ]
+        )
+        return json["playlistId"] as? String
+    }
+
     public func browse(browseId: String, params: String? = nil) async throws -> BrowsePage {
         var extras: [String: Any] = ["browseId": browseId]
         if let params, !params.isEmpty { extras["params"] = params }

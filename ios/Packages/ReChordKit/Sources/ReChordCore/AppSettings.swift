@@ -16,17 +16,45 @@ public final class AppSettings {
         didSet { defaults.set(appMode.rawValue, forKey: Keys.appMode) }
     }
 
-    // MARK: - Account & Scrobbling
+    // MARK: - Account & Scrobbling (non-secret preferences; tokens live exclusively in KeychainStore)
+    public var listenBrainzEnabled: Bool {
+        didSet { defaults.set(listenBrainzEnabled, forKey: Keys.listenBrainzEnabled) }
+    }
     public var scrobblePrimaryArtistOnly: Bool {
         didSet { defaults.set(scrobblePrimaryArtistOnly, forKey: Keys.scrobblePrimaryArtistOnly) }
+    }
+    public var discordRpcEnabled: Bool {
+        didSet { defaults.set(discordRpcEnabled, forKey: Keys.discordRpcEnabled) }
+    }
+    public var discordUsername: String {
+        didSet { defaults.set(discordUsername, forKey: Keys.discordUsername) }
+    }
+    public var discordStatus: String {
+        didSet { defaults.set(discordStatus, forKey: Keys.discordStatus) }
+    }
+    public var discordActivityKind: String {
+        didSet { defaults.set(discordActivityKind, forKey: Keys.discordActivityKind) }
+    }
+    public var discordArtworkSource: String {
+        didSet { defaults.set(discordArtworkSource, forKey: Keys.discordArtworkSource) }
     }
 
     // MARK: - Audio Quality & Sources
     public var directSourceStream: Bool {
-        didSet { defaults.set(directSourceStream, forKey: Keys.directSourceStream) }
+        didSet {
+            defaults.set(directSourceStream, forKey: Keys.directSourceStream)
+            if directSourceStream && seamlessQualityUpgrade {
+                seamlessQualityUpgrade = false
+            }
+        }
     }
     public var seamlessQualityUpgrade: Bool {
-        didSet { defaults.set(seamlessQualityUpgrade, forKey: Keys.seamlessQualityUpgrade) }
+        didSet {
+            defaults.set(seamlessQualityUpgrade, forKey: Keys.seamlessQualityUpgrade)
+            if seamlessQualityUpgrade && directSourceStream {
+                directSourceStream = false
+            }
+        }
     }
     public var wifiAudioQuality: StreamingAudioQuality {
         didSet { defaults.set(wifiAudioQuality.rawValue, forKey: Keys.wifiAudioQuality) }
@@ -313,22 +341,35 @@ public final class AppSettings {
         didSet { saveCodable(localFoldersSort, forKey: Keys.localFoldersSort) }
     }
 
-    // MARK: - Liked & Disliked Library State
+    // MARK: - Liked, Disliked & Pinned Library State
     public private(set) var likedSongs: [Song] {
         didSet { saveCodable(likedSongs, forKey: Keys.likedSongs) }
     }
     public private(set) var dislikedSongIds: Set<String> {
         didSet { saveCodable(Array(dislikedSongIds), forKey: Keys.dislikedSongIds) }
     }
+    public private(set) var pinnedPlaylistIds: [String] {
+        didSet { saveCodable(pinnedPlaylistIds, forKey: Keys.pinnedPlaylistIds) }
+    }
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
         self.appMode = defaults.string(forKey: Keys.appMode).flatMap(AppMode.init) ?? .onlineAndLocal
+        self.listenBrainzEnabled = defaults.object(forKey: Keys.listenBrainzEnabled) as? Bool ?? false
         self.scrobblePrimaryArtistOnly = defaults.object(forKey: Keys.scrobblePrimaryArtistOnly) as? Bool ?? false
+        self.discordRpcEnabled = defaults.object(forKey: Keys.discordRpcEnabled) as? Bool ?? false
+        self.discordUsername = defaults.string(forKey: Keys.discordUsername) ?? ""
+        self.discordStatus = defaults.string(forKey: Keys.discordStatus) ?? "online"
+        self.discordActivityKind = defaults.string(forKey: Keys.discordActivityKind) ?? "listening"
+        self.discordArtworkSource = defaults.string(forKey: Keys.discordArtworkSource) ?? "auto"
 
-        self.directSourceStream = defaults.object(forKey: Keys.directSourceStream) as? Bool ?? true
-        self.seamlessQualityUpgrade = defaults.object(forKey: Keys.seamlessQualityUpgrade) as? Bool ?? true
+        let savedDirect = defaults.object(forKey: Keys.directSourceStream) as? Bool
+        let savedSeamless = defaults.object(forKey: Keys.seamlessQualityUpgrade) as? Bool
+        let resolvedDirect = savedDirect ?? true
+        let resolvedSeamless = resolvedDirect ? false : (savedSeamless ?? false)
+        self.directSourceStream = resolvedDirect
+        self.seamlessQualityUpgrade = resolvedSeamless
         self.wifiAudioQuality = defaults.string(forKey: Keys.wifiAudioQuality).flatMap(StreamingAudioQuality.init) ?? .high
         self.mobileAudioQuality = defaults.string(forKey: Keys.mobileAudioQuality).flatMap(StreamingAudioQuality.init) ?? .medium
         self.dolbyAtmosSpatial = defaults.object(forKey: Keys.dolbyAtmosSpatial) as? Bool ?? false
@@ -438,6 +479,7 @@ public final class AppSettings {
         self.likedSongs = Self.loadCodable(defaults, forKey: Keys.likedSongs) ?? []
         let loadedDisliked: [String] = Self.loadCodable(defaults, forKey: Keys.dislikedSongIds) ?? []
         self.dislikedSongIds = Set(loadedDisliked)
+        self.pinnedPlaylistIds = Self.loadCodable(defaults, forKey: Keys.pinnedPlaylistIds) ?? []
     }
 
     /// Returns whether a Home section key is currently enabled.
@@ -501,7 +543,7 @@ public final class AppSettings {
         customEqPresets.removeAll { $0.id == id }
     }
 
-    // MARK: - Like / Dislike Helpers
+    // MARK: - Like / Dislike / Pin Helpers
 
     public func isLiked(_ song: Song?) -> Bool {
         guard let song else { return false }
@@ -531,6 +573,18 @@ public final class AppSettings {
         }
     }
 
+    public func isPlaylistPinned(_ id: String) -> Bool {
+        pinnedPlaylistIds.contains(id)
+    }
+
+    public func togglePinnedPlaylist(_ id: String) {
+        if let idx = pinnedPlaylistIds.firstIndex(of: id) {
+            pinnedPlaylistIds.remove(at: idx)
+        } else {
+            pinnedPlaylistIds.insert(id, at: 0)
+        }
+    }
+
     private func saveCodable<T: Encodable>(_ value: T, forKey key: String) {
         if let data = try? JSONEncoder().encode(value) {
             defaults.set(data, forKey: key)
@@ -544,7 +598,13 @@ public final class AppSettings {
 
     private enum Keys {
         static let appMode = "rechord.app.mode"
+        static let listenBrainzEnabled = "rechord.scrobble.listenBrainzEnabled"
         static let scrobblePrimaryArtistOnly = "rechord.scrobble.primaryArtistOnly"
+        static let discordRpcEnabled = "rechord.discord.rpcEnabled"
+        static let discordUsername = "rechord.discord.username"
+        static let discordStatus = "rechord.discord.status"
+        static let discordActivityKind = "rechord.discord.activityKind"
+        static let discordArtworkSource = "rechord.discord.artworkSource"
 
         static let directSourceStream = "rechord.sources.directSourceStream"
         static let seamlessQualityUpgrade = "rechord.sources.seamlessQualityUpgrade"
@@ -641,5 +701,6 @@ public final class AppSettings {
 
         static let likedSongs = "rechord.library.likedSongs"
         static let dislikedSongIds = "rechord.library.dislikedSongIds"
+        static let pinnedPlaylistIds = "rechord.library.pinnedPlaylistIds"
     }
 }

@@ -54,10 +54,17 @@ public struct NowPlayingView: View {
 
     private var playbackOriginText: String? {
         guard !player.settings.hideSongStatus, let song = player.currentSong else { return nil }
+        let addonName = (player.activeStreamSourceKind == .addon) ? player.activeStreamSourceName : nil
         if let album = song.albumName, !album.isEmpty {
+            if let addonName, !addonName.isEmpty {
+                return "Playing from \(album) · \(addonName)"
+            }
             return "Playing from \(album)"
         }
-        switch song.sourceKind {
+        if let addonName, !addonName.isEmpty {
+            return "Playing from \(addonName)"
+        }
+        switch player.activeStreamSourceKind ?? song.sourceKind {
         case .local: return "Playing from Local Hi-Res"
         case .download: return "Playing from Downloads"
         case .youtube: return "Playing from YouTube Music"
@@ -921,8 +928,9 @@ public struct NowPlayingView: View {
 
     /// Unified understated audio quality label (matches Android `PlaybackQualityLabel`: clean 11.5 pt typography, no bulky pill box).
     private var playbackQualityLabel: some View {
-        let badge = player.currentSong?.technicalBadgeText
-            ?? (player.activeFormat.codecName ?? "Audio Pipeline")
+        let badge = player.activeFormat.technicalBadgeText
+            ?? player.currentSong?.technicalBadgeText
+            ?? "Audio Pipeline"
         return Button {
             showAudioPipeline = true
         } label: {
@@ -1218,7 +1226,7 @@ private struct ThinScrubberRow: View {
                         HStack(spacing: 4) {
                             Image(systemName: "waveform")
                                 .font(.system(size: 9.5, weight: .medium))
-                            Text(player.currentSong?.technicalBadgeText ?? player.activeFormat.codecName ?? "Audio Pipeline")
+                            Text(player.activeFormat.technicalBadgeText ?? player.currentSong?.technicalBadgeText ?? "Audio Pipeline")
                                 .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                         }
                         .foregroundStyle(.white.opacity(0.72))

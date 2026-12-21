@@ -165,9 +165,11 @@ public struct ResolvedStream: Sendable, Equatable {
     public let codecName: String
     public let bitrateKbps: Int
     public let sampleRateHz: Int?
+    public let bitDepth: Int?
     public let contentLength: Int64?
     public let expiresAt: Date
     public let sourceKind: TrackSourceKind
+    public let sourceName: String?
     public let videoURL: URL?
     public let videoHeaders: [String: String]?
 
@@ -178,9 +180,11 @@ public struct ResolvedStream: Sendable, Equatable {
         codecName: String = "AAC",
         bitrateKbps: Int = 128,
         sampleRateHz: Int? = nil,
+        bitDepth: Int? = nil,
         contentLength: Int64? = nil,
         expiresAt: Date = Date().addingTimeInterval(3600),
         sourceKind: TrackSourceKind = .youtube,
+        sourceName: String? = nil,
         videoURL: URL? = nil,
         videoHeaders: [String: String]? = nil
     ) {
@@ -190,9 +194,11 @@ public struct ResolvedStream: Sendable, Equatable {
         self.codecName = codecName
         self.bitrateKbps = bitrateKbps
         self.sampleRateHz = sampleRateHz
+        self.bitDepth = bitDepth
         self.contentLength = contentLength
         self.expiresAt = expiresAt
         self.sourceKind = sourceKind
+        self.sourceName = sourceName
         self.videoURL = videoURL
         self.videoHeaders = videoHeaders
     }

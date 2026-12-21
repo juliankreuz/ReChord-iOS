@@ -1,0 +1,824 @@
+// ReChordUI — Account & Integrations screen (Android AccountAndScrobblingScreen.kt,
+// SettingsPrimitives.kt AccountCard & DiscordScreen.kt parity).
+// Strict monochrome inset-card grammar across Light / Dark / AMOLED Black.
+// All credentials/tokens live exclusively in KeychainStore.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import ReChordCore
+import ReChordNetwork
+import SwiftUI
+
+// MARK: - Account & Integrations Screen
+
+public struct AccountAndIntegrationsSettingsView: View {
+    public let online: OnlineMusicStore
+    public let settings: AppSettings
+    @Binding public var showSignIn: Bool
+    public var onOpenAccountSwitcher: (() -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    @State private var isSpotifyConnected = false
+    @State private var isDiscordConnected = false
+    @State private var hasListenBrainzToken = false
+    @State private var openListenBrainz = false
+    @State private var showSwitchAccountOverlay = false
+
+    public init(
+        online: OnlineMusicStore,
+        settings: AppSettings,
+        showSignIn: Binding<Bool>,
+        onOpenAccountSwitcher: (() -> Void)? = nil
+    ) {
+        self.online = online
+        self.settings = settings
+        self._showSignIn = showSignIn
+        self.onOpenAccountSwitcher = onOpenAccountSwitcher
+    }
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    private var isLocalOnly: Bool {
+        settings.appMode == .localOnly
+    }
+
+    private var activeChannelSubtitle: String {
+        if let name = online.activeAccountDisplayName, !name.isEmpty {
+            return name
+        }
+        return "YouTube Music default profile"
+    }
+
+    private var discordSubtitle: String {
+        guard isDiscordConnected else { return "Tap to connect" }
+        guard settings.discordRpcEnabled else { return "Connected · Presence off" }
+        let user = settings.discordUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        return user.isEmpty ? "Sharing listens" : "Sharing as \(user)"
+    }
+
+    private var listenBrainzSubtitle: String {
+        if hasListenBrainzToken {
+            return settings.listenBrainzEnabled ? "Connected · Scrobbling on" : "Connected · Paused"
+        }
+        return "Tap to configure"
+    }
+
+    public var body: some View {
+        ZStack {
+            ScrollView {
+                VStack(spacing: 0) {
+                    // 1. YouTube Music Account Group (hidden in Local Only mode)
+                    if !isLocalOnly {
+                        ReChordSettingsGroup(
+                            footer: online.isSignedInToYouTube
+                                ? "A Google account can have Personal and Brand profiles. Each has its own library, likes and history."
+                                : nil,
+                            topSpacing: 16,
+                            colors: colors
+                        ) {
+                            ReChordAccountCard(
+                                name: online.activeAccountDisplayName,
+                                email: online.currentAccount?.email,
+                                avatarURL: online.activeAvatarURL,
+                                isSignedIn: online.isSignedInToYouTube,
+                                colors: colors
+                            ) {
+                                if online.isSignedInToYouTube {
+                                    triggerAccountSwitcher()
+                                } else {
+                                    showSignIn = true
+                                }
+                            }
+
+                            if online.isSignedInToYouTube {
+                                ReChordRowDivider(startInset: 0, colors: colors)
+
+                                Button {
+                                    triggerAccountSwitcher()
+                                } label: {
+                                    ReChordSettingsRow(
+                                        icon: "person.2",
+                                        title: "Listen as",
+                                        subtitle: activeChannelSubtitle,
+                                        showChevron: true,
+                                        colors: colors
+                                    )
+                                }
+                                .buttonStyle(.plain)
+
+                                ReChordRowDivider(startInset: 0, colors: colors)
+
+                                Button {
+                                    Task { await online.saveYouTubeCookie(nil) }
+                                } label: {
+                                    HStack(spacing: 14) {
+                                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                                            .font(.system(size: 18, weight: .regular))
+                                            .foregroundStyle(ReChordPalette.accentRed)
+                                            .frame(width: 22, height: 22, alignment: .center)
+                                        Text("Sign Out")
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(ReChordPalette.accentRed)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 12)
+                                    .frame(minHeight: 52)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        // 2. Spotify Group (hidden in Local Only mode)
+                        ReChordSettingsGroup(
+                            header: "Spotify",
+                            footer: "Sign in to load your playlists. Playback uses YouTube Music.",
+                            colors: colors
+                        ) {
+                            NavigationLink {
+                                SpotifyConnectView(onStatusChanged: { connected in
+                                    isSpotifyConnected = connected
+                                })
+                            } label: {
+                                ReChordSettingsRow(
+                                    icon: "music.note.list",
+                                    title: "Spotify",
+                                    subtitle: isSpotifyConnected ? "Connected" : "Tap to connect",
+                                    showChevron: true,
+                                    colors: colors
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            if isSpotifyConnected {
+                                ReChordRowDivider(startInset: 0, colors: colors)
+                                Button {
+                                    Task {
+                                        await SpotifyAccountStore.shared.setCookie(nil)
+                                        isSpotifyConnected = false
+                                    }
+                                } label: {
+                                    HStack(spacing: 14) {
+                                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                                            .font(.system(size: 18, weight: .regular))
+                                            .foregroundStyle(ReChordPalette.accentRed)
+                                            .frame(width: 22, height: 22, alignment: .center)
+                                        Text("Disconnect Spotify")
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(ReChordPalette.accentRed)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 12)
+                                    .frame(minHeight: 52)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    // 3. Rich Presence (Discord) Group
+                    ReChordSettingsGroup(
+                        header: "Rich Presence",
+                        footer: "Show what you are playing on your Discord profile.",
+                        topSpacing: isLocalOnly ? 16 : 26,
+                        colors: colors
+                    ) {
+                        NavigationLink {
+                            DiscordSettingsView(
+                                settings: settings,
+                                onStatusChanged: { connected in
+                                    isDiscordConnected = connected
+                                }
+                            )
+                        } label: {
+                            ReChordSettingsRow(
+                                icon: "gamecontroller",
+                                title: "Discord",
+                                subtitle: discordSubtitle,
+                                showChevron: true,
+                                colors: colors
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // 4. Scrobbling (ListenBrainz) Group with inline monochrome switch
+                    ReChordSettingsGroup(
+                        header: "Scrobbling",
+                        footer: "Scrobble your listens to ListenBrainz.",
+                        colors: colors
+                    ) {
+                        HStack(spacing: 12) {
+                            Button {
+                                openListenBrainz = true
+                            } label: {
+                                HStack(spacing: 14) {
+                                    Image(systemName: "waveform.path.ecg")
+                                        .font(.system(size: 18, weight: .regular))
+                                        .foregroundStyle(colors.onBackground)
+                                        .frame(width: 22, height: 22, alignment: .center)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("ListenBrainz")
+                                            .font(.system(size: 16, weight: .regular))
+                                            .foregroundStyle(colors.onBackground)
+                                            .lineLimit(1)
+                                        Text(listenBrainzSubtitle)
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(colors.onSurfaceVariant)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 8)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Toggle("", isOn: Binding(
+                                get: { settings.listenBrainzEnabled && hasListenBrainzToken },
+                                set: { wantOn in
+                                    if wantOn {
+                                        if hasListenBrainzToken {
+                                            settings.listenBrainzEnabled = true
+                                        } else {
+                                            openListenBrainz = true
+                                        }
+                                    } else {
+                                        settings.listenBrainzEnabled = false
+                                    }
+                                }
+                            ))
+                            .labelsHidden()
+                            .tint(colors.isDark ? Color(white: 0.45) : .black)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .frame(minHeight: 52)
+
+                        if settings.listenBrainzEnabled && hasListenBrainzToken {
+                            ReChordRowDivider(colors: colors)
+
+                            ReChordSettingsToggleRow(
+                                icon: "person",
+                                title: "Scrobble Primary Artist Only",
+                                subtitle: "Strip featured collaborators when submitting listens",
+                                isOn: Binding(
+                                    get: { settings.scrobblePrimaryArtistOnly },
+                                    set: { settings.scrobblePrimaryArtistOnly = $0 }
+                                ),
+                                colors: colors
+                            )
+                        }
+                    }
+                }
+                .padding(.bottom, 32)
+            }
+            .background(colors.background.ignoresSafeArea())
+
+            if showSwitchAccountOverlay {
+                AccountProfileSelectorView(
+                    online: online,
+                    onDismiss: {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            showSwitchAccountOverlay = false
+                        }
+                    },
+                    onAddAccount: {
+                        showSignIn = true
+                    },
+                    onOpenSettings: {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            showSwitchAccountOverlay = false
+                        }
+                    }
+                )
+                .zIndex(20)
+            }
+        }
+        .navigationTitle("Account & Integrations")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .navigationDestination(isPresented: $openListenBrainz) {
+            ListenBrainzSettingsView(settings: settings, onTokenChanged: { hasToken in
+                hasListenBrainzToken = hasToken
+            })
+        }
+        .task {
+            await refreshIntegrationStates()
+        }
+        .onChange(of: online.authRevision) { _, _ in
+            Task { await refreshIntegrationStates() }
+        }
+    }
+
+    private func triggerAccountSwitcher() {
+        if let onOpenAccountSwitcher {
+            onOpenAccountSwitcher()
+        } else {
+            withAnimation(.snappy(duration: 0.22)) {
+                showSwitchAccountOverlay = true
+            }
+        }
+    }
+
+    private func refreshIntegrationStates() async {
+        async let sp = SpotifyAccountStore.shared.isConnected()
+        async let dc = DiscordAccountStore.shared.hasToken()
+        async let lb = ListenBrainzClient.shared.hasSavedToken()
+        let (spotify, discord, listenBrainz) = await (sp, dc, lb)
+        isSpotifyConnected = spotify
+        isDiscordConnected = discord
+        hasListenBrainzToken = listenBrainz
+        if online.isSignedInToYouTube && online.currentAccount == nil {
+            await online.loadAccount()
+        }
+    }
+}
+
+// MARK: - Android SettingsPrimitives.kt AccountCard Parity
+
+private struct ReChordAccountCard: View {
+    let name: String?
+    let email: String?
+    let avatarURL: URL?
+    let isSignedIn: Bool
+    let colors: ReChordColors
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 14) {
+                avatarView
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(primaryTitle)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(colors.onBackground)
+                        .lineLimit(1)
+
+                    Text(secondarySubtitle)
+                        .font(.system(size: 13))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                if !isSignedIn {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(colors.onSurfaceVariant.opacity(0.7))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var primaryTitle: String {
+        if isSignedIn {
+            if let name, !name.isEmpty { return name }
+            return "Signed in"
+        }
+        return "Not signed in"
+    }
+
+    private var secondarySubtitle: String {
+        if isSignedIn {
+            if let email, !email.isEmpty { return email }
+            return "YouTube Music account"
+        }
+        return "Tap to sign in with Google"
+    }
+
+    @ViewBuilder
+    private var avatarView: some View {
+        ZStack {
+            Circle()
+                .fill(colors.isAmoled ? Color(white: 0.14) : colors.onBackground.opacity(0.08))
+
+            if isSignedIn, let avatarURL {
+                AsyncImage(url: avatarURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .scaledToFill()
+                    default:
+                        fallbackAvatarIcon
+                    }
+                }
+            } else {
+                fallbackAvatarIcon
+            }
+        }
+        .frame(width: 52, height: 52)
+        .clipShape(Circle())
+        .overlay(
+            Circle()
+                .stroke(colors.outline, lineWidth: 0.75)
+        )
+    }
+
+    private var fallbackAvatarIcon: some View {
+        Image(systemName: isSignedIn ? "person.fill" : "person")
+            .font(.system(size: 22, weight: .medium))
+            .foregroundStyle(colors.onSurfaceVariant)
+    }
+}
+
+// MARK: - Discord Rich Presence Settings (Android DiscordScreen.kt Parity)
+
+public struct DiscordSettingsView: View {
+    public let settings: AppSettings
+    public var onStatusChanged: ((Bool) -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    @State private var tokenInput = ""
+    @State private var isConnected = false
+    @State private var isVerifying = false
+    @State private var statusMessage: String?
+
+    public init(settings: AppSettings, onStatusChanged: ((Bool) -> Void)? = nil) {
+        self.settings = settings
+        self.onStatusChanged = onStatusChanged
+    }
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    private let statusOptions: [(id: String, label: String)] = [
+        ("online", "Online"),
+        ("idle", "Idle"),
+        ("dnd", "Do Not Disturb"),
+    ]
+
+    private let activityOptions: [(id: String, label: String)] = [
+        ("listening", "Listening"),
+        ("playing", "Playing"),
+        ("watching", "Watching"),
+        ("competing", "Competing"),
+    ]
+
+    private let artworkOptions: [(id: String, label: String)] = [
+        ("auto", "Auto"),
+        ("apple", "Apple Music"),
+        ("deezer", "Deezer"),
+        ("youtube", "YouTube Music"),
+        ("off", "Off"),
+    ]
+
+    public var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                if isConnected {
+                    ReChordSettingsGroup(
+                        header: "Account",
+                        footer: "Your Discord token is encrypted in iOS Keychain and never stored in backups.",
+                        topSpacing: 16,
+                        colors: colors
+                    ) {
+                        ReChordSettingsRow(
+                            icon: "checkmark.seal",
+                            title: settings.discordUsername.isEmpty ? "Discord Connected" : settings.discordUsername,
+                            subtitle: settings.discordRpcEnabled ? "Rich Presence active" : "Rich Presence paused",
+                            badge: "Keychain",
+                            colors: colors
+                        )
+                        ReChordRowDivider(startInset: 0, colors: colors)
+                        Button {
+                            Task {
+                                await DiscordAccountStore.shared.setToken(nil)
+                                settings.discordRpcEnabled = false
+                                settings.discordUsername = ""
+                                tokenInput = ""
+                                isConnected = false
+                                statusMessage = "Disconnected from Discord."
+                                onStatusChanged?(false)
+                            }
+                        } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "rectangle.portrait.and.arrow.right")
+                                    .font(.system(size: 18, weight: .regular))
+                                    .foregroundStyle(ReChordPalette.accentRed)
+                                    .frame(width: 22, height: 22)
+                                Text("Disconnect Discord")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(ReChordPalette.accentRed)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .frame(minHeight: 52)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ReChordSettingsGroup(header: "Rich Presence", colors: colors) {
+                        ReChordSettingsToggleRow(
+                            icon: "waveform",
+                            title: "Share Listening Activity",
+                            subtitle: "Display current track, artist, and artwork on Discord",
+                            isOn: Binding(
+                                get: { settings.discordRpcEnabled },
+                                set: { settings.discordRpcEnabled = $0 }
+                            ),
+                            colors: colors
+                        )
+                        ReChordRowDivider(colors: colors)
+                        pickerRow(
+                            icon: "circle.fill",
+                            title: "Status",
+                            selection: Binding(
+                                get: { settings.discordStatus },
+                                set: { settings.discordStatus = $0 }
+                            ),
+                            options: statusOptions
+                        )
+                        ReChordRowDivider(colors: colors)
+                        pickerRow(
+                            icon: "headphones",
+                            title: "Activity Type",
+                            selection: Binding(
+                                get: { settings.discordActivityKind },
+                                set: { settings.discordActivityKind = $0 }
+                            ),
+                            options: activityOptions
+                        )
+                        ReChordRowDivider(colors: colors)
+                        pickerRow(
+                            icon: "photo",
+                            title: "Artwork Source",
+                            selection: Binding(
+                                get: { settings.discordArtworkSource },
+                                set: { settings.discordArtworkSource = $0 }
+                            ),
+                            options: artworkOptions
+                        )
+                    }
+                } else {
+                    ReChordSettingsGroup(
+                        header: "Connect Discord",
+                        footer: "Paste your Discord token to enable Rich Presence. Stored exclusively in iOS Keychain.",
+                        topSpacing: 16,
+                        colors: colors
+                    ) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            SecureField("Discord User Token", text: $tokenInput)
+                                #if os(iOS)
+                                #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                                #endif
+                                .autocorrectionDisabled()
+                                .font(.system(size: 15))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(colors.background.opacity(0.6))
+                                )
+
+                            Button {
+                                connectDiscord()
+                            } label: {
+                                HStack {
+                                    if isVerifying {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(colors.onPrimary)
+                                    }
+                                    Text(isVerifying ? "Verifying…" : "Connect Discord")
+                                        .font(.system(size: 15, weight: .semibold))
+                                }
+                                .foregroundStyle(colors.onPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(colors.primary)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isVerifying)
+                            .opacity(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1.0)
+                        }
+                        .padding(16)
+                    }
+                }
+
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 12)
+                }
+            }
+            .padding(.bottom, 32)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle("Discord")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task {
+            let has = await DiscordAccountStore.shared.hasToken()
+            isConnected = has
+            onStatusChanged?(has)
+        }
+    }
+
+    private func connectDiscord() {
+        let trimmed = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isVerifying = true
+        statusMessage = nil
+        Task {
+            do {
+                let username = try await DiscordAccountStore.shared.verifyToken(trimmed)
+                await DiscordAccountStore.shared.setToken(trimmed)
+                settings.discordUsername = username
+                settings.discordRpcEnabled = true
+                isConnected = true
+                isVerifying = false
+                statusMessage = "Connected as \(username)."
+                onStatusChanged?(true)
+            } catch {
+                // Save only if verified — fail closed on invalid token
+                isVerifying = false
+                statusMessage = "Could not verify Discord token. Check the token and try again."
+            }
+        }
+    }
+
+    private func pickerRow(
+        icon: String,
+        title: String,
+        selection: Binding<String>,
+        options: [(id: String, label: String)]
+    ) -> some View {
+        let currentLabel = options.first(where: { $0.id == selection.wrappedValue })?.label ?? options.first?.label ?? ""
+        return Menu {
+            ForEach(options, id: \.id) { option in
+                Button {
+                    selection.wrappedValue = option.id
+                } label: {
+                    if selection.wrappedValue == option.id {
+                        Label(option.label, systemImage: "checkmark")
+                    } else {
+                        Text(option.label)
+                    }
+                }
+            }
+        } label: {
+            ReChordSettingsRow(
+                icon: icon,
+                title: title,
+                value: currentLabel,
+                showChevron: true,
+                colors: colors
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Spotify Connect View
+
+public struct SpotifyConnectView: View {
+    public var onStatusChanged: ((Bool) -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    @State private var cookieInput = ""
+    @State private var isConnected = false
+    @State private var statusMessage: String?
+
+    public init(onStatusChanged: ((Bool) -> Void)? = nil) {
+        self.onStatusChanged = onStatusChanged
+    }
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                ReChordSettingsGroup(
+                    header: "Spotify Session",
+                    footer: "Sign in to load your Spotify playlists into Library. Audio playback always uses YouTube Music or your configured Add-ons. Credentials are stored exclusively in iOS Keychain.",
+                    topSpacing: 16,
+                    colors: colors
+                ) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SecureField("Spotify sp_dc cookie", text: $cookieInput)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .autocorrectionDisabled()
+                            .font(.system(size: 15))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(colors.background.opacity(0.6))
+                            )
+
+                        Button {
+                            let trimmed = cookieInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Task {
+                                await SpotifyAccountStore.shared.setCookie(trimmed)
+                                isConnected = !trimmed.isEmpty
+                                statusMessage = isConnected
+                                    ? "Spotify session saved securely to iOS Keychain."
+                                    : "Spotify session cleared."
+                                onStatusChanged?(isConnected)
+                            }
+                        } label: {
+                            Text(isConnected ? "Update Session" : "Connect Spotify")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(colors.onPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(colors.primary)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .opacity(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1.0)
+                    }
+                    .padding(16)
+
+                    if isConnected {
+                        ReChordRowDivider(startInset: 0, colors: colors)
+                        Button {
+                            Task {
+                                await SpotifyAccountStore.shared.setCookie(nil)
+                                cookieInput = ""
+                                isConnected = false
+                                statusMessage = "Disconnected Spotify."
+                                onStatusChanged?(false)
+                            }
+                        } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "rectangle.portrait.and.arrow.right")
+                                    .font(.system(size: 18, weight: .regular))
+                                    .foregroundStyle(ReChordPalette.accentRed)
+                                    .frame(width: 22, height: 22)
+                                Text("Disconnect Spotify")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(ReChordPalette.accentRed)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .frame(minHeight: 52)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 12)
+                }
+            }
+            .padding(.bottom, 32)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle("Spotify")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task {
+            let saved = await SpotifyAccountStore.shared.savedCookie()
+            cookieInput = saved
+            isConnected = !saved.isEmpty
+            onStatusChanged?(isConnected)
+        }
+    }
+}

@@ -248,7 +248,7 @@ public struct SettingsView: View {
 
     @ViewBuilder
     private var accountAndPartyGroup: some View {
-        let showAccount = matches("Account & Integrations", "Account", "YouTube", "ListenBrainz", "Scrobbling", "Discord", "Integrations")
+        let showAccount = matches("Account & Integrations", "Account", "YouTube", "Spotify", "ListenBrainz", "Scrobbling", "Discord", "Rich Presence", "Integrations")
         let showParty = !isLocalOnly && matches("Listen Together", "Jam", "Party", "Sync", "Friends")
 
         if showAccount || showParty {
@@ -265,7 +265,7 @@ public struct SettingsView: View {
                             icon: "person.crop.circle",
                             title: "Account & Integrations",
                             subtitle: isLocalOnly
-                                ? "ListenBrainz"
+                                ? "Discord & ListenBrainz"
                                 : (online.isSignedInToYouTube ? (online.activeAccountDisplayName ?? "Signed in") : "Not signed in"),
                             showChevron: true,
                             colors: colors
@@ -1080,90 +1080,6 @@ private struct ReChordSettingsSearchField: View {
                     .stroke(colors.outline, lineWidth: 0.75)
             }
         }
-    }
-}
-
-// MARK: - Submenu: Account & Integrations
-
-private struct AccountAndIntegrationsSettingsView: View {
-    let online: OnlineMusicStore
-    let settings: AppSettings
-    @Binding var showSignIn: Bool
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.rechordThemePreference) private var themePreference
-
-    var body: some View {
-        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
-        ScrollView {
-            VStack(spacing: 0) {
-                ReChordSettingsGroup(header: "YouTube Music", colors: colors) {
-                    if online.isSignedInToYouTube {
-                        ReChordSettingsRow(
-                            icon: "checkmark.seal",
-                            title: "YouTube Music",
-                            subtitle: "Signed in via Keychain session",
-                            badge: "Active",
-                            colors: colors
-                        )
-                        ReChordRowDivider(colors: colors)
-                        Button {
-                            Task { await online.saveYouTubeCookie(nil) }
-                        } label: {
-                            Text("Sign Out")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(ReChordPalette.accentRed)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 14)
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        Button {
-                            showSignIn = true
-                        } label: {
-                            ReChordSettingsRow(
-                                icon: "person.crop.circle.badge.plus",
-                                title: "Sign In to YouTube Music",
-                                subtitle: "Sync Home mixes, Liked Songs, and playlists",
-                                showChevron: true,
-                                colors: colors
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                ReChordSettingsGroup(header: "Scrobbling", colors: colors) {
-                    NavigationLink {
-                        ListenBrainzSettingsView()
-                    } label: {
-                        ReChordSettingsRow(
-                            icon: "waveform.path.ecg",
-                            title: "ListenBrainz",
-                            subtitle: "Private listen history & offline retry outbox",
-                            showChevron: true,
-                            colors: colors
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    ReChordRowDivider(colors: colors)
-
-                    ReChordSettingsToggleRow(
-                        icon: "person",
-                        title: "Scrobble Primary Artist Only",
-                        subtitle: "Strip featured collaborators when submitting listens",
-                        isOn: Binding(
-                            get: { settings.scrobblePrimaryArtistOnly },
-                            set: { settings.scrobblePrimaryArtistOnly = $0 }
-                        ),
-                        colors: colors
-                    )
-                }
-            }
-            .padding(.bottom, 24)
-        }
-        .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Account & Integrations")
     }
 }
 

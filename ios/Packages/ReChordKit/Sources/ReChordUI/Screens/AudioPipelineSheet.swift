@@ -22,6 +22,25 @@ public struct AudioPipelineSheet: View {
     private var assessment: AudioFidelity.Assessment { player.fidelityAssessment }
     private var format: PlaybackAudioFormat { player.activeFormat }
 
+    private var activeSourceDisplayLabel: String? {
+        if let name = player.activeStreamSourceName, !name.isEmpty {
+            if player.activeStreamSourceKind == .addon && player.currentSong?.sourceKind == .youtube {
+                return "\(name) (Direct Source)"
+            }
+            return name
+        }
+        guard let kind = player.activeStreamSourceKind ?? player.currentSong?.sourceKind else { return nil }
+        switch kind {
+        case .local: return "Local Music"
+        case .download: return "Downloads"
+        case .youtube: return "YouTube Music"
+        case .jiosaavn: return "JioSaavn"
+        case .addon: return "Open Add-on"
+        case .webdav: return "WebDAV"
+        case .smb: return "SMB"
+        }
+    }
+
     private var scoreColor: Color {
         switch assessment.score {
         case 95...100: return ReChordPalette.verifiedGreen
@@ -95,7 +114,13 @@ public struct AudioPipelineSheet: View {
 
                 // Signal chain telemetry
                 Section("Signal Chain") {
+                    if let sourceLabel = activeSourceDisplayLabel {
+                        LabeledContent("Stream Source", value: sourceLabel)
+                    }
                     LabeledContent("Source Codec", value: format.codecName ?? "—")
+                    if let kbps = format.bitrateKbps, kbps > 0 {
+                        LabeledContent("Bitrate", value: "\(kbps) kbps")
+                    }
                     LabeledContent(
                         "Source Rate",
                         value: format.sourceSampleRateHz.map(AudioFidelity.formatRate) ?? "—"

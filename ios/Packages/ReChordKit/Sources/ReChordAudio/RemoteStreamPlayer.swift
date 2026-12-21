@@ -15,6 +15,9 @@ public struct RemoteAudioSource: Sendable, Equatable {
     public let codecName: String
     public let bitrateKbps: Int
     public let sampleRateHz: Int?
+    public let bitDepth: Int?
+    public let sourceKind: TrackSourceKind
+    public let sourceName: String?
     public let videoURL: URL?
     public let videoHeaders: [String: String]?
 
@@ -24,6 +27,9 @@ public struct RemoteAudioSource: Sendable, Equatable {
         codecName: String = "AAC",
         bitrateKbps: Int = 128,
         sampleRateHz: Int? = nil,
+        bitDepth: Int? = nil,
+        sourceKind: TrackSourceKind = .youtube,
+        sourceName: String? = nil,
         videoURL: URL? = nil,
         videoHeaders: [String: String]? = nil
     ) {
@@ -32,6 +38,9 @@ public struct RemoteAudioSource: Sendable, Equatable {
         self.codecName = codecName
         self.bitrateKbps = bitrateKbps
         self.sampleRateHz = sampleRateHz
+        self.bitDepth = bitDepth
+        self.sourceKind = sourceKind
+        self.sourceName = sourceName
         self.videoURL = videoURL
         self.videoHeaders = videoHeaders
     }
@@ -58,7 +67,7 @@ final class RemoteStreamPlayer {
     var onPlaybackError: ((String) -> Void)?
     var onVideoStateChanged: ((_ hasVideo: Bool, _ activePlayer: AVPlayer?) -> Void)?
 
-    func load(source: RemoteAudioSource, autoPlay: Bool) {
+    func load(source: RemoteAudioSource, autoPlay: Bool, startAtSeconds: Double? = nil) {
         stop()
 
         var assetOptions: [String: Any] = [:]
@@ -111,7 +120,16 @@ final class RemoteStreamPlayer {
         pendingVideoAssetOptions = videoOptions
 
         audioPlayer = player
-        if autoPlay {
+        if let startAtSeconds, startAtSeconds > 0.5 {
+            let target = CMTime(seconds: startAtSeconds, preferredTimescale: 600)
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                if autoPlay {
+                    Task { @MainActor in
+                        player.play()
+                    }
+                }
+            }
+        } else if autoPlay {
             player.play()
         }
         if isVideoVisible {

@@ -217,67 +217,126 @@ public struct ListenTogetherView: View {
 // MARK: - ListenBrainz Scrobbling Screen
 
 public struct ListenBrainzSettingsView: View {
+    public let settings: AppSettings?
+    public var onTokenChanged: ((Bool) -> Void)?
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var tokenInput = ""
     @State private var pendingCount = 0
     @State private var statusMessage: String?
 
-    public init() {}
+    public init(settings: AppSettings? = nil, onTokenChanged: ((Bool) -> Void)? = nil) {
+        self.settings = settings
+        self.onTokenChanged = onTokenChanged
+    }
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
     public var body: some View {
-        Form {
-            Section {
-                SecureField("ListenBrainz User Token", text: $tokenInput)
-                    .autocorrectionDisabled()
-                Button("Save Token to Keychain") {
-                    Task {
-                        await ListenBrainzClient.shared.setToken(tokenInput)
-                        statusMessage = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? "Token removed."
-                            : "Token saved securely to iOS Keychain."
-                    }
-                }
-            } header: {
-                Text("Credentials")
-            } footer: {
-                Text("Find your user token at listenbrainz.org/settings/. Offline listens queue automatically in a durable retry outbox.")
-            }
-            .listRowBackground(colors.surfaceVariant)
+        ScrollView {
+            VStack(spacing: 0) {
+                ReChordSettingsGroup(
+                    header: "Credentials",
+                    footer: "Find your user token at listenbrainz.org/settings/. Offline listens queue automatically in a durable retry outbox.",
+                    topSpacing: 16,
+                    colors: colors
+                ) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SecureField("ListenBrainz User Token", text: $tokenInput)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .autocorrectionDisabled()
+                            .font(.system(size: 15))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(colors.background.opacity(0.6))
+                            )
 
-            Section("Outbox") {
-                LabeledContent("Pending Scrobbles", value: "\(pendingCount)")
-                Button("Flush Pending Queue") {
-                    Task {
-                        let sent = await ListenBrainzClient.shared.flushOutbox()
-                        pendingCount = await ListenBrainzClient.shared.pendingCount()
-                        statusMessage = "Delivered \(sent) queued scrobble(s)."
+                        Button {
+                            let trimmed = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Task {
+                                await ListenBrainzClient.shared.setToken(trimmed)
+                                let hasToken = !trimmed.isEmpty
+                                if hasToken {
+                                    settings?.listenBrainzEnabled = true
+                                } else {
+                                    settings?.listenBrainzEnabled = false
+                                }
+                                statusMessage = hasToken
+                                    ? "Token saved securely to iOS Keychain."
+                                    : "Token removed."
+                                onTokenChanged?(hasToken)
+                            }
+                        } label: {
+                            Text("Save Token to Keychain")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(colors.onPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(colors.primary)
+                                )
+                        }
+                        .buttonStyle(.plain)
                     }
+                    .padding(16)
                 }
-                .disabled(pendingCount == 0)
-            }
-            .listRowBackground(colors.surfaceVariant)
 
-            if let statusMessage {
-                Section {
+                ReChordSettingsGroup(header: "Outbox", colors: colors) {
+                    ReChordSettingsRow(
+                        icon: "tray.full",
+                        title: "Pending Scrobbles",
+                        value: "\(pendingCount)",
+                        colors: colors
+                    )
+                    ReChordRowDivider(colors: colors)
+                    Button {
+                        Task {
+                            let sent = await ListenBrainzClient.shared.flushOutbox()
+                            pendingCount = await ListenBrainzClient.shared.pendingCount()
+                            statusMessage = "Delivered \(sent) queued scrobble(s)."
+                        }
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "arrow.triangle.2.circlepath",
+                            title: "Flush Pending Queue",
+                            subtitle: pendingCount == 0 ? "All listens are up to date" : "Retry queued listens now",
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(pendingCount == 0)
+                    .opacity(pendingCount == 0 ? 0.5 : 1.0)
+                }
+
+                if let statusMessage {
                     Text(statusMessage)
-                        .font(.caption)
+                        .font(.system(size: 13))
                         .foregroundStyle(colors.onSurfaceVariant)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 12)
                 }
-                .listRowBackground(colors.surfaceVariant)
             }
+            .padding(.bottom, 32)
         }
-        .scrollContentBackground(.hidden)
         .background(colors.background.ignoresSafeArea())
         .tint(colors.primary)
         .navigationTitle("ListenBrainz")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .task {
             tokenInput = await ListenBrainzClient.shared.savedToken()
             pendingCount = await ListenBrainzClient.shared.pendingCount()
+            onTokenChanged?(!tokenInput.isEmpty)
         }
     }
 }

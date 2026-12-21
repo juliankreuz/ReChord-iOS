@@ -40,12 +40,18 @@ public final class ReChordPlayerEngine {
     public private(set) var lastError: String?
     public private(set) var activeFormat: PlaybackAudioFormat = PlaybackAudioFormat()
     public private(set) var fidelityAssessment: AudioFidelity.Assessment
+    public private(set) var activeStreamSourceKind: TrackSourceKind? = nil
+    public private(set) var activeStreamSourceName: String? = nil
 
     public let clock = PlaybackClock()
     public let settings: AppSettings
 
     /// Optional async stream resolver injected by `ReChordNetwork` for online sources (YouTube Music, JioSaavn, Add-ons).
     public var remoteStreamResolver: (@MainActor (Song) async throws -> RemoteAudioSource)?
+    /// Optional YouTube fallback resolver used if a Direct Source Stream addon URL fails at AVPlayerItem load time.
+    public var remoteFallbackStreamResolver: (@MainActor (Song) async throws -> RemoteAudioSource)?
+    /// Optional background lossless upgrade resolver for Seamless Quality Upgrade mode.
+    public var seamlessUpgradeResolver: (@MainActor (Song) async -> RemoteAudioSource?)?
     /// Optional hook invoked whenever a track starts playing (used for Listening History & Replay stats).
     public var onTrackStarted: (@MainActor (Song) -> Void)?
 
@@ -85,7 +91,9 @@ public final class ReChordPlayerEngine {
 
     private var usingRemoteTransport: Bool = false
     private var videoDisplayRequested: Bool = false
+    private var hasAttemptedFallbackForCurrentTrack: Bool = false
     private var resolveTask: Task<Void, Never>?
+    private var seamlessUpgradeTask: Task<Void, Never>?
     private var sessionActivationTask: Task<Void, Never>?
     private var sleepTimerTask: Task<Void, Never>?
     private var engine: AVAudioEngine?
@@ -112,6 +120,35 @@ public final class ReChordPlayerEngine {
         }
         remotePlayer.onPlaybackError = { [weak self] message in
             guard let self else { return }
+            if self.activeStreamSourceKind == .addon,
+               !self.hasAttemptedFallbackForCurrentTrack,
+               let song = self.currentSong,
+               song.sourceKind == .youtube,
+               let fallbackResolver = self.remoteFallbackStreamResolver {
+                self.hasAttemptedFallbackForCurrentTrack = true
+                let resumeAt = self.clock.currentTime > 1.0 ? self.clock.currentTime : nil
+                self.remotePlayer.stop()
+                self.isBuffering = true
+                self.lastError = nil
+                self.resolveTask?.cancel()
+                self.resolveTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    do {
+                        let fallback = try await fallbackResolver(song)
+                        if Task.isCancelled || self.currentSong?.videoId != song.videoId { return }
+                        await self.activateAndPlayRemote(resolved: fallback, for: song, startAtSeconds: resumeAt, notifyStarted: false)
+                    } catch {
+                        if Task.isCancelled { return }
+                        self.isPlaying = false
+                        self.isBuffering = false
+                        self.lastError = message
+                        self.clockTask?.cancel()
+                        self.clockTask = nil
+                        self.updateNowPlayingMetadata()
+                    }
+                }
+                return
+            }
             self.isPlaying = false
             self.isBuffering = false
             self.lastError = message
@@ -409,6 +446,11 @@ public final class ReChordPlayerEngine {
         sessionActivationTask = nil
         resolveTask?.cancel()
         resolveTask = nil
+        seamlessUpgradeTask?.cancel()
+        seamlessUpgradeTask = nil
+        hasAttemptedFallbackForCurrentTrack = false
+        activeStreamSourceKind = nil
+        activeStreamSourceName = nil
         decodeTask?.cancel()
         decodeTask = nil
         clockTask?.cancel()
@@ -496,6 +538,9 @@ public final class ReChordPlayerEngine {
         lastError = nil
         resolveTask?.cancel()
         resolveTask = nil
+        seamlessUpgradeTask?.cancel()
+        seamlessUpgradeTask = nil
+        hasAttemptedFallbackForCurrentTrack = false
         restoreUnityOutputVolume()
         guard let song = currentSong else {
             stop()
@@ -503,6 +548,8 @@ public final class ReChordPlayerEngine {
         }
         if let url = song.localURL {
             usingRemoteTransport = false
+            activeStreamSourceKind = song.sourceKind
+            activeStreamSourceName = song.sourceKind == .download ? "Downloads" : "Local Music"
             remotePlayer.stop()
             startDecoding(url: url, song: song, startOffsetSeconds: 0, autoPlay: true)
             return
@@ -518,6 +565,8 @@ public final class ReChordPlayerEngine {
         renderState.setPlaying(false)
         teardownEngine()
         usingRemoteTransport = true
+        activeStreamSourceKind = song.sourceKind
+        activeStreamSourceName = nil
         isBuffering = true
         clock.reset(duration: song.durationSeconds ?? 0)
 
@@ -525,37 +574,38 @@ public final class ReChordPlayerEngine {
             guard let self else { return }
             do {
                 let resolved = try await resolver(song)
-                if Task.isCancelled { return }
+                if Task.isCancelled || self.currentSong?.videoId != song.videoId { return }
                 if resolved.url.isFileURL {
                     self.usingRemoteTransport = false
+                    self.activeStreamSourceKind = .download
+                    self.activeStreamSourceName = "Downloads"
                     self.remotePlayer.stop()
                     self.startDecoding(url: resolved.url, song: song, startOffsetSeconds: 0, autoPlay: true)
                     return
                 }
-                let route = await self.sessionSupervisor.activateAsync(
-                    preferredSampleRateHz: resolved.sampleRateHz,
-                    matchNativeRate: false
-                )
-                if Task.isCancelled { return }
-                self.restoreUnityOutputVolume()
-                self.activeFormat = PlaybackAudioFormat(
-                    codecName: resolved.codecName,
-                    sourceSampleRateHz: resolved.sampleRateHz ?? 48_000,
-                    outputSampleRateHz: route.hardwareSampleRateHz,
-                    sourceBitDepth: 16,
-                    outputBitDepth: 32,
-                    channelCount: 2,
-                    routeKind: route.routeKind,
-                    outputPortName: route.portName,
-                    systemOutputVolume: route.systemOutputVolume
-                )
-                self.recomputeFidelity()
-                self.remotePlayer.load(source: resolved, autoPlay: true)
-                self.isBuffering = false
-                self.isPlaying = true
-                self.onTrackStarted?(song)
-                self.startClockLoop()
-                self.updateNowPlayingMetadata()
+                await self.activateAndPlayRemote(resolved: resolved, for: song, startAtSeconds: nil, notifyStarted: true)
+                if resolved.sourceKind == .youtube,
+                   self.settings.seamlessQualityUpgrade,
+                   !self.settings.directSourceStream,
+                   let upgrader = self.seamlessUpgradeResolver {
+                    self.seamlessUpgradeTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        guard let upgraded = await upgrader(song) else { return }
+                        guard !Task.isCancelled,
+                              self.currentSong?.videoId == song.videoId,
+                              self.usingRemoteTransport,
+                              self.activeStreamSourceKind != .addon else { return }
+                        let resumePos = self.clock.currentTime
+                        let wasPlaying = self.isPlaying
+                        await self.activateAndPlayRemote(
+                            resolved: upgraded,
+                            for: song,
+                            startAtSeconds: resumePos > 0.5 ? resumePos : nil,
+                            notifyStarted: false,
+                            autoPlay: wasPlaying
+                        )
+                    }
+                }
             } catch {
                 if Task.isCancelled { return }
                 self.isBuffering = false
@@ -563,6 +613,44 @@ public final class ReChordPlayerEngine {
                 self.lastError = error.localizedDescription
             }
         }
+    }
+
+    private func activateAndPlayRemote(
+        resolved: RemoteAudioSource,
+        for song: Song,
+        startAtSeconds: Double?,
+        notifyStarted: Bool,
+        autoPlay: Bool = true
+    ) async {
+        let route = await sessionSupervisor.activateAsync(
+            preferredSampleRateHz: resolved.sampleRateHz,
+            matchNativeRate: false
+        )
+        if Task.isCancelled || currentSong?.videoId != song.videoId { return }
+        restoreUnityOutputVolume()
+        activeStreamSourceKind = resolved.sourceKind
+        activeStreamSourceName = resolved.sourceName
+        activeFormat = PlaybackAudioFormat(
+            codecName: resolved.codecName,
+            sourceSampleRateHz: resolved.sampleRateHz ?? 48_000,
+            outputSampleRateHz: route.hardwareSampleRateHz,
+            sourceBitDepth: resolved.bitDepth ?? 16,
+            outputBitDepth: 32,
+            bitrateKbps: resolved.bitrateKbps > 0 ? resolved.bitrateKbps : nil,
+            channelCount: 2,
+            routeKind: route.routeKind,
+            outputPortName: route.portName,
+            systemOutputVolume: route.systemOutputVolume
+        )
+        recomputeFidelity()
+        remotePlayer.load(source: resolved, autoPlay: autoPlay, startAtSeconds: startAtSeconds)
+        isBuffering = false
+        isPlaying = autoPlay
+        if notifyStarted {
+            onTrackStarted?(song)
+        }
+        startClockLoop()
+        updateNowPlayingMetadata()
     }
 
     private func startDecoding(url: URL, song: Song, startOffsetSeconds: Double, autoPlay: Bool) {
@@ -634,6 +722,7 @@ public final class ReChordPlayerEngine {
                         outputSampleRateHz: Int(targetGraphRate.rounded()),
                         sourceBitDepth: fileBitDepth,
                         outputBitDepth: 32,
+                        bitrateKbps: song.bitrateKbps,
                         channelCount: channelCount,
                         routeKind: route.routeKind,
                         outputPortName: route.portName,

@@ -253,8 +253,12 @@ struct ReChordNetworkTests {
         #expect(AddonClient.normalizeBaseURL("https://addon.example.com/manifest.json/") == "https://addon.example.com")
         let manifest = AddonManifest(id: "lossless-demo", name: "Demo", resources: ["search", "stream"])
         #expect(manifest.isPlayable)
-        let incomplete = AddonManifest(id: "search-only", resources: ["search"])
-        #expect(!incomplete.isPlayable)
+        let inlineSearchOnly = AddonManifest(id: "search-only", resources: ["search"])
+        #expect(inlineSearchOnly.isPlayable)
+        let implicitResources = AddonManifest(id: "implicit", resources: [])
+        #expect(implicitResources.isPlayable)
+        let lyricsOnly = AddonManifest(id: "lyrics-only", resources: ["lyrics"])
+        #expect(!lyricsOnly.isPlayable)
     }
 
     @Test("Bulk add-on import parses lines, skips comments/duplicates, preserves order, handles partial failures, and enforces cap")
@@ -699,5 +703,84 @@ struct ReChordNetworkTests {
         #expect(InnerTubeClient.extractSAPISID(fromCookie: "__Secure-1PAPISID=one; __Secure-3PAPISID=three; SAPISID=plain") == "plain")
         #expect(InnerTubeClient.extractSAPISID(fromCookie: "__Secure-1PAPISID=one; __Secure-3PAPISID=three") == "three")
         #expect(InnerTubeClient.extractSAPISID(fromCookie: "__Secure-1PAPISID=one") == "one")
+    }
+
+    @Test("AddonClient decodes lenient real-world manifests, inline streamUrl tracks, float audio telemetry, and bps bitrates")
+    func addonLenientProtocolDecoding() throws {
+        let manifestJSON = Data(#"""
+        {
+            "id": "hi-res-bridge",
+            "name": "Hi-Res Bridge",
+            "resources": ["search"],
+            "searchMetadata": true,
+            "qualityOptions": ["HI_RES_LOSSLESS", "LOSSLESS"],
+            "settings": [
+                { "id": "region", "type": "select", "default": "US" }
+            ]
+        }
+        """#.utf8)
+        let manifest = try JSONDecoder().decode(AddonManifest.self, from: manifestJSON)
+        #expect(manifest.isPlayable)
+        #expect(manifest.searchMetadata == true)
+        #expect(manifest.qualityOptions == ["HI_RES_LOSSLESS", "LOSSLESS"])
+        #expect(manifest.settings.first?.id == "region")
+        #expect(manifest.settings.first?.defaultValue == "US")
+
+        let searchJSON = Data(#"""
+        {
+            "tracks": [
+                {
+                    "id": 987654,
+                    "title": "Midnight City",
+                    "artists": ["M83"],
+                    "album": "Hurry Up, We're Dreaming",
+                    "duration": "4:03",
+                    "artworkUrl": "https://cdn.example.com/art.jpg",
+                    "audioQuality": "HI_RES_LOSSLESS",
+                    "streamUrl": "https://cdn.example.com/track.flac",
+                    "sampleRate": 96000.0,
+                    "bitDepth": 24.0,
+                    "bitrate": 2840000
+                }
+            ]
+        }
+        """#.utf8)
+        let searchResp = try JSONDecoder().decode(AddonSearchResponse.self, from: searchJSON)
+        let track = try #require(searchResp.tracks.first)
+        #expect(track.id == "987654")
+        #expect(track.artist == "M83")
+        #expect(track.duration == 243)
+        #expect(track.streamURL == "https://cdn.example.com/track.flac")
+        #expect(track.sampleRate == 96_000)
+        #expect(track.bitDepth == 24)
+        #expect(track.bitrateKbps == 2840)
+        #expect(track.isHiRes)
+        #expect(track.isLossless)
+
+        let streamJSON = Data(#"""
+        {
+            "url": "https://stream.example.com/lossless.flac",
+            "fileCodec": "flac",
+            "mediaType": "audio/flac",
+            "sampleRate": 44100.0,
+            "bitDepth": 16.0,
+            "bitrate": 950000,
+            "encrypted": false
+        }
+        """#.utf8)
+        let streamResp = try JSONDecoder().decode(AddonStreamResponse.self, from: streamJSON)
+        #expect(streamResp.url == "https://stream.example.com/lossless.flac")
+        #expect(streamResp.codec == "flac")
+        #expect(streamResp.sampleRate == 44_100)
+        #expect(streamResp.bitDepth == 16)
+        #expect(streamResp.bitrateKbps == 950)
+        #expect(!streamResp.encrypted)
+
+        let tierHigh = OnlineMusicStore.addonQualityTier(for: .high, dolbyAtmos: false)
+        let tierMed = OnlineMusicStore.addonQualityTier(for: .medium, dolbyAtmos: false)
+        let tierAtmos = OnlineMusicStore.addonQualityTier(for: .high, dolbyAtmos: true)
+        #expect(tierHigh == "HI_RES_LOSSLESS")
+        #expect(tierMed == "HIGH")
+        #expect(tierAtmos == "ATMOS")
     }
 }

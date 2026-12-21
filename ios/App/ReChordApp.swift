@@ -60,24 +60,54 @@ struct ReChordApp: App {
         let audioEngine = ReChordPlayerEngine(settings: appSettings)
         let onlineStore = OnlineMusicStore()
 
-        // Bridge ReChordNetwork stream resolution into ReChordAudio without creating circular dependencies
+        // Bridge ReChordNetwork stream resolution (including Direct Source Stream & Add-on fallback)
+        // into ReChordAudio without creating circular module dependencies.
         audioEngine.remoteStreamResolver = { song in
-            let resolved = try await onlineStore.resolvePlayableStream(for: song)
-            return RemoteAudioSource(
-                url: resolved.url,
-                headers: resolved.headers,
-                codecName: resolved.codecName,
-                bitrateKbps: resolved.bitrateKbps,
-                sampleRateHz: resolved.sampleRateHz,
-                videoURL: resolved.videoURL,
-                videoHeaders: resolved.videoHeaders
+            let tier = OnlineMusicStore.addonQualityTier(
+                for: appSettings.wifiAudioQuality,
+                dolbyAtmos: appSettings.dolbyAtmosSpatial
             )
+            let resolved = try await onlineStore.resolvePlayableStream(
+                for: song,
+                directSourceStream: appSettings.directSourceStream,
+                qualityTier: tier
+            )
+            return Self.makeRemoteSource(from: resolved)
+        }
+        audioEngine.remoteFallbackStreamResolver = { song in
+            let resolved = try await onlineStore.resolveYouTubeFallback(for: song)
+            return Self.makeRemoteSource(from: resolved)
+        }
+        audioEngine.seamlessUpgradeResolver = { song in
+            let tier = OnlineMusicStore.addonQualityTier(
+                for: appSettings.wifiAudioQuality,
+                dolbyAtmos: appSettings.dolbyAtmosSpatial
+            )
+            guard let resolved = await onlineStore.resolveAddonUpgrade(for: song, qualityTier: tier) else {
+                return nil
+            }
+            return Self.makeRemoteSource(from: resolved)
         }
 
         _settings = State(initialValue: appSettings)
         _player = State(initialValue: audioEngine)
         _library = State(initialValue: LocalLibraryStore())
         _online = State(initialValue: onlineStore)
+    }
+
+    private static func makeRemoteSource(from resolved: ResolvedStream) -> RemoteAudioSource {
+        RemoteAudioSource(
+            url: resolved.url,
+            headers: resolved.headers,
+            codecName: resolved.codecName,
+            bitrateKbps: resolved.bitrateKbps,
+            sampleRateHz: resolved.sampleRateHz,
+            bitDepth: resolved.bitDepth,
+            sourceKind: resolved.sourceKind,
+            sourceName: resolved.sourceName,
+            videoURL: resolved.videoURL,
+            videoHeaders: resolved.videoHeaders
+        )
     }
 
     var body: some Scene {

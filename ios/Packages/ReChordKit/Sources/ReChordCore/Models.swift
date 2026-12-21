@@ -353,6 +353,7 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
     public let outputSampleRateHz: Int?
     public let sourceBitDepth: Int?
     public let outputBitDepth: Int?
+    public let bitrateKbps: Int?
     public let channelCount: Int
     public let routeKind: AudioRouteKind
     public let outputPortName: String
@@ -366,6 +367,7 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
         outputSampleRateHz: Int? = nil,
         sourceBitDepth: Int? = nil,
         outputBitDepth: Int? = nil,
+        bitrateKbps: Int? = nil,
         channelCount: Int = 2,
         routeKind: AudioRouteKind = .speaker,
         outputPortName: String = "iPhone Speaker",
@@ -378,12 +380,56 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
         self.outputSampleRateHz = outputSampleRateHz
         self.sourceBitDepth = sourceBitDepth
         self.outputBitDepth = outputBitDepth
+        self.bitrateKbps = bitrateKbps
         self.channelCount = channelCount
         self.routeKind = routeKind
         self.outputPortName = outputPortName
         self.systemOutputVolume = systemOutputVolume
         self.isDSD = isDSD
         self.isDoPActive = isDoPActive
+    }
+
+    public var isLossless: Bool {
+        guard let codec = codecName?.lowercased() else { return false }
+        return ["flac", "alac", "wav", "aiff", "pcm", "dsd", "dsf", "dff", "ape", "wavpack"].contains {
+            codec.contains($0)
+        }
+    }
+
+    public var isHiRes: Bool {
+        guard isLossless else { return false }
+        let rate = sourceSampleRateHz ?? 0
+        let bits = sourceBitDepth ?? 0
+        return rate > 48_000 || bits > 16
+    }
+
+    /// Concise live format summary for Now Playing pill and Audio Pipeline sheet.
+    public var technicalBadgeText: String? {
+        guard let codec = codecName?.trimmingCharacters(in: .whitespacesAndNewlines), !codec.isEmpty else {
+            return nil
+        }
+        var parts: [String] = [codec.uppercased()]
+        if isLossless {
+            if let bits = sourceBitDepth, bits > 0 {
+                parts.append("\(bits)-bit")
+            }
+            if let rate = sourceSampleRateHz, rate > 0 {
+                if rate % 1000 == 0 {
+                    parts.append("\(rate / 1000) kHz")
+                } else {
+                    parts.append(String(format: "%.1f kHz", Double(rate) / 1000.0))
+                }
+            }
+        } else if let kbps = bitrateKbps, kbps > 0 {
+            parts.append("\(kbps) kbps")
+        } else if let rate = sourceSampleRateHz, rate > 0 {
+            if rate % 1000 == 0 {
+                parts.append("\(rate / 1000) kHz")
+            } else {
+                parts.append(String(format: "%.1f kHz", Double(rate) / 1000.0))
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

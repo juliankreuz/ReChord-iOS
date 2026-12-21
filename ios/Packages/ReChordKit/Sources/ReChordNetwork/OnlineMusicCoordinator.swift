@@ -54,6 +54,10 @@ public final class OnlineMusicStore {
     public private(set) var authRevision: Int = 0
     public private(set) var lastHomeError: String?
     public private(set) var sessionExpiredNotice: String?
+    public private(set) var libraryShelves: [BrowseShelf] = []
+    public private(set) var youtubeLikedSongs: [Song] = []
+    public private(set) var isLoadingLibrary: Bool = false
+    public private(set) var libraryError: String?
 
     /// Active profile avatar URL for the top-right account button (prefers live `account_menu`, falls back to cached saved profile).
     public var activeAvatarURL: URL? {
@@ -100,6 +104,7 @@ public final class OnlineMusicStore {
     private var addonClients: [String: AddonClient] = [:]
     private var homeLoadGeneration: Int = 0
     private var exploreLoadGeneration: Int = 0
+    private var libraryLoadGeneration: Int = 0
     private var accountLoadGeneration: Int = 0
     private var moodCategoryCache: [String: [BrowseShelf]] = [:]
     private static let addonsKey = "rechord.network.addons"
@@ -458,6 +463,7 @@ public final class OnlineMusicStore {
     private func resetFeedCachesForAuthChange() {
         homeLoadGeneration += 1
         exploreLoadGeneration += 1
+        libraryLoadGeneration += 1
         authRevision += 1
 
         homeShelves = []
@@ -465,12 +471,16 @@ public final class OnlineMusicStore {
         exploreShelves = []
         moodGenreSections = []
         topPicks = []
+        libraryShelves = []
+        youtubeLikedSongs = []
         homeContinuationToken = nil
         lastHomeError = nil
+        libraryError = nil
         sessionExpiredNotice = nil
         moodCategoryCache.removeAll()
         isLoadingHome = false
         isLoadingMoreHome = false
+        isLoadingLibrary = false
     }
 
     /// Forces a fresh reload of Account info, Home (with Recents + Top Picks), and Explore (with Moods & Genres).
@@ -478,7 +488,8 @@ public final class OnlineMusicStore {
         async let accountTask: Void = loadAccount()
         async let homeTask: Void = refreshHome(force: true)
         async let exploreTask: Void = refreshExplore(force: true)
-        _ = await (accountTask, homeTask, exploreTask)
+        async let libraryTask: Void = loadLibrary(force: true)
+        _ = await (accountTask, homeTask, exploreTask, libraryTask)
     }
 
     /// Saves (or clears) the YouTube Music session and awaits a fresh Home + Explore reload.
@@ -755,6 +766,54 @@ public final class OnlineMusicStore {
         try await innerTube.browse(browseId: browseId, params: params)
     }
 
+    /// Loads YouTube Music's signed-in Library feeds (`VLLM` Liked Music, Playlists, Albums, Artists, Subscriptions, Podcasts).
+    public func loadLibrary(force: Bool = false) async {
+        if !force && isLoadingLibrary { return }
+        if !force && !libraryShelves.isEmpty { return }
+        if force {
+            libraryLoadGeneration += 1
+        }
+        let generation = libraryLoadGeneration
+        let signedIn = await innerTube.isSignedIn
+        if generation == libraryLoadGeneration {
+            isSignedInToYouTube = signedIn
+        }
+        guard signedIn else {
+            if generation == libraryLoadGeneration {
+                libraryShelves = []
+                youtubeLikedSongs = []
+                libraryError = nil
+                isLoadingLibrary = false
+            }
+            return
+        }
+
+        isLoadingLibrary = true
+        libraryError = nil
+        defer {
+            if generation == libraryLoadGeneration {
+                isLoadingLibrary = false
+            }
+        }
+        do {
+            let result = try await innerTube.browseLibraryFeeds()
+            guard generation == libraryLoadGeneration else { return }
+            libraryShelves = result.shelves
+            youtubeLikedSongs = result.likedSongs
+        } catch {
+            guard generation == libraryLoadGeneration else { return }
+            libraryError = error.localizedDescription
+        }
+    }
+
+    /// Creates a new YouTube Music playlist and refreshes the Library feed.
+    @discardableResult
+    public func createYouTubePlaylist(title: String, description: String = "") async throws -> String? {
+        let createdId = try await innerTube.createPlaylist(title: title, description: description)
+        await loadLibrary(force: true)
+        return createdId
+    }
+
     /// Combines Recents + Home shelves + optional Explore supplements (Top Songs, Trending)
     /// filtered and ordered via Android's `HomeSections.arrange`.
     public func arrangedHomeShelves(overrides: [String: Bool], hideVideos: Bool) -> [BrowseShelf] {
@@ -936,7 +995,25 @@ public final class OnlineMusicStore {
 
     // MARK: - Unified Stream Resolution for Playback & Downloads
 
-    public func resolvePlayableStream(for song: Song) async throws -> ResolvedStream {
+    /// Maps ReChord's streaming quality & Atmos toggles into Open Add-on quality tier identifiers.
+    nonisolated public static func addonQualityTier(
+        for quality: StreamingAudioQuality,
+        dolbyAtmos: Bool = false
+    ) -> String {
+        if dolbyAtmos { return "ATMOS" }
+        switch quality {
+        case .auto, .high: return "HI_RES_LOSSLESS"
+        case .medium: return "HIGH"
+        case .low: return "LOW"
+        }
+    }
+
+    public func resolvePlayableStream(
+        for song: Song,
+        directSourceStream: Bool = true,
+        qualityTier: String = "LOSSLESS",
+        inParty: Bool = false
+    ) async throws -> ResolvedStream {
         // 1. Offline downloaded copy always wins (zero network, CoreAudio AVAudioEngine path)
         if let downloaded = downloads.localSong(for: song.videoId), let localURL = downloaded.localURL {
             return ResolvedStream(
@@ -944,7 +1021,9 @@ public final class OnlineMusicStore {
                 codecName: downloaded.codecName ?? "M4A",
                 bitrateKbps: downloaded.bitrateKbps ?? 320,
                 sampleRateHz: downloaded.sampleRateHz,
-                sourceKind: .download
+                bitDepth: downloaded.bitDepth,
+                sourceKind: .download,
+                sourceName: "Downloads"
             )
         }
 
@@ -959,12 +1038,92 @@ public final class OnlineMusicStore {
         case .addon:
             let parts = song.videoId.split(separator: ":", maxSplits: 2)
             if parts.count == 3, let config = addons.first(where: { $0.id == String(parts[1]) }) {
-                return try await clientFor(config).resolveStream(trackId: String(parts[2]))
+                return try await clientFor(config).resolveStream(
+                    trackId: String(parts[2]),
+                    tier: config.preferredQuality ?? qualityTier,
+                    addonName: config.name
+                )
             }
             throw AddonError.invalidBaseURL
 
         default:
-            return try await streamResolver.resolve(videoId: song.videoId)
+            // Direct Source Stream: when enabled and at least one addon is active, query addons in priority order
+            // with TrackMatcher + bounded timeout before falling back seamlessly to YouTube Music.
+            let activeAddons = addons.filter(\.enabled)
+            if directSourceStream && !inParty && !activeAddons.isEmpty {
+                if let direct = await resolveFromEnabledAddons(
+                    for: song,
+                    addons: activeAddons,
+                    qualityTier: qualityTier,
+                    timeoutSeconds: 8
+                ) {
+                    return direct
+                }
+            }
+            return try await resolveYouTubeFallback(for: song)
+        }
+    }
+
+    /// Direct YouTube Music stream resolution bypassing addons (used as fallback if an addon stream fails to load).
+    public func resolveYouTubeFallback(for song: Song) async throws -> ResolvedStream {
+        let base = try await streamResolver.resolve(videoId: song.videoId)
+        return ResolvedStream(
+            url: base.url,
+            headers: base.headers,
+            mimeType: base.mimeType,
+            codecName: base.codecName,
+            bitrateKbps: base.bitrateKbps,
+            sampleRateHz: base.sampleRateHz,
+            bitDepth: base.bitDepth,
+            contentLength: base.contentLength,
+            expiresAt: base.expiresAt,
+            sourceKind: .youtube,
+            sourceName: "YouTube Music",
+            videoURL: base.videoURL,
+            videoHeaders: base.videoHeaders
+        )
+    }
+
+    /// Background addon lookup used by Seamless Quality Upgrade mode while YouTube audio is already playing.
+    public func resolveAddonUpgrade(for song: Song, qualityTier: String = "LOSSLESS") async -> ResolvedStream? {
+        let activeAddons = addons.filter(\.enabled)
+        guard song.sourceKind == .youtube, !activeAddons.isEmpty else { return nil }
+        return await resolveFromEnabledAddons(
+            for: song,
+            addons: activeAddons,
+            qualityTier: qualityTier,
+            timeoutSeconds: 10
+        )
+    }
+
+    private func resolveFromEnabledAddons(
+        for song: Song,
+        addons activeAddons: [AddonConfig],
+        qualityTier: String,
+        timeoutSeconds: UInt64
+    ) async -> ResolvedStream? {
+        let target = TrackMatcher.Target(song: song)
+        let workItems: [(AddonClient, String, String)] = activeAddons.map { config in
+            (clientFor(config), config.name, config.preferredQuality ?? qualityTier)
+        }
+
+        return await withTaskGroup(of: ResolvedStream?.self) { group in
+            group.addTask {
+                for (client, name, tier) in workItems {
+                    if Task.isCancelled { return nil }
+                    if let resolved = await client.resolveDirectStream(for: target, addonName: name, tier: tier) {
+                        return resolved
+                    }
+                }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
     }
 
