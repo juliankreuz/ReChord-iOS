@@ -379,7 +379,10 @@ public actor InnerTubeClient {
 
     /// Hydrates live `LOGGED_IN`, normalized `DATASYNC_ID`, `DELEGATED_SESSION_ID`, `SESSION_INDEX`,
     /// `VISITOR_DATA`, and `INNERTUBE_CLIENT_VERSION` from `https://music.youtube.com/` on relaunch or 401.
-    public func ensureSessionScope(force: Bool = false) async {
+    public func ensureSessionScope(
+        force: Bool = false,
+        preserveSelectedBrandChannel: Bool = true
+    ) async {
         guard let activeCookie = cookie, !activeCookie.isEmpty else { return }
         if !force && sessionScopeResolved { return }
 
@@ -396,7 +399,10 @@ public actor InnerTubeClient {
         let gen = scopeGeneration
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.performSessionScopeFetch(expectedCookie: activeCookie)
+            await self.performSessionScopeFetch(
+                expectedCookie: activeCookie,
+                preserveSelectedBrandChannel: preserveSelectedBrandChannel
+            )
         }
         scopeTask = task
         await task.value
@@ -405,7 +411,10 @@ public actor InnerTubeClient {
         }
     }
 
-    private func performSessionScopeFetch(expectedCookie: String) async {
+    private func performSessionScopeFetch(
+        expectedCookie: String,
+        preserveSelectedBrandChannel: Bool
+    ) async {
         guard let url = URL(string: "\(PlayerClientProfile.musicOrigin)/") else {
             sessionScopeResolved = true
             return
@@ -415,6 +424,10 @@ public actor InnerTubeClient {
         request.setValue(PlayerClientProfile.webUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(Self.acceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
         request.setValue(expectedCookie, forHTTPHeaderField: "Cookie")
+        request.setValue(authUser, forHTTPHeaderField: "X-Goog-AuthUser")
+        if preserveSelectedBrandChannel, let activePageId = pageId, !activePageId.isEmpty {
+            request.setValue(activePageId, forHTTPHeaderField: "X-Goog-PageId")
+        }
         if let sapisid = Self.extractSAPISID(fromCookie: expectedCookie) {
             request.setValue(
                 Self.sapisidHash(sapisid: sapisid, origin: PlayerClientProfile.musicOrigin),
@@ -439,8 +452,16 @@ public actor InnerTubeClient {
             webRemixVersion = version
         }
         if shell.loggedIn {
-            pageId = shell.pageId
-            dataSyncId = shell.dataSyncId
+            // Preserve an explicitly selected Brand channel across cold relaunches when the generic
+            // HTML shell reports no `DELEGATED_SESSION_ID` (`shell.pageId == nil`).
+            if preserveSelectedBrandChannel, let activeBrandPageId = pageId, !activeBrandPageId.isEmpty, shell.pageId == nil {
+                if dataSyncId == nil {
+                    dataSyncId = activeBrandPageId
+                }
+            } else {
+                pageId = shell.pageId
+                dataSyncId = shell.dataSyncId
+            }
             authUser = shell.authUser
             if let shellVisitor = shell.visitorData {
                 visitorData = shellVisitor
@@ -580,11 +601,15 @@ public actor InnerTubeClient {
         return InnerTubeParser.parseBrowsePage(json)
     }
 
-    /// Mirrors Android `YtMusicRepository.library()` — fetches YouTube Music's 6 library feeds in parallel
-    /// (`VLLM` Liked Music, Playlists, Albums, Artists, Subscriptions, Podcasts).
-    public func browseLibraryFeeds() async throws -> (shelves: [BrowseShelf], likedSongs: [Song]) {
-        guard isSignedIn else { return ([], []) }
-        let feeds: [(id: String, title: String, layout: BrowseShelfLayout)] = [
+    /// Mirrors Android `YtMusicRepository.library()` — fetches YouTube Music's library feeds in parallel
+    /// with full continuation pagination (`VLLM` Liked Music, `FEmusic_liked_videos` Songs,
+    /// Playlists, Albums, Artists, Subscriptions, Podcasts), propagating auth/network failures instead of returning empty.
+    public func browseLibraryFeeds() async throws -> LibraryFeedSyncResult {
+        guard isSignedIn else { return LibraryFeedSyncResult() }
+        // Resolve session scope once upfront before fanning out parallel library requests.
+        await ensureSessionScope()
+
+        let collectionFeeds: [(id: String, title: String, layout: BrowseShelfLayout)] = [
             ("FEmusic_liked_playlists", "Playlists", .carousel),
             ("FEmusic_liked_albums", "Albums", .carousel),
             ("FEmusic_library_corpus_track_artists", "Artists", .carousel),
@@ -592,57 +617,126 @@ public actor InnerTubeClient {
             ("FEmusic_library_non_music_audio_list", "Podcasts", .carousel),
         ]
 
-        async let likedPageTask: BrowsePage? = try? await browse(browseId: "VLLM")
-        let fetchedShelves: [(Int, BrowseShelf)] = await withTaskGroup(of: (Int, BrowseShelf?).self) { group in
-            for (idx, feed) in feeds.enumerated() {
+        async let likedResultTask: Result<(songs: [Song], continuation: String?), Error> = {
+            do {
+                return .success(try await self.browsePlaylistSongsPaged(browseId: "VLLM", maxPages: 3))
+            } catch {
+                return .failure(error)
+            }
+        }()
+
+        async let librarySongsResultTask: Result<[Song], Error> = {
+            do {
+                let items = try await self.browseLibraryItemsPaged(browseId: "FEmusic_liked_videos", maxPages: 5)
+                let songs: [Song] = items.compactMap { item in
+                    if case .song(let song) = item { return song }
+                    return nil
+                }
+                return .success(songs)
+            } catch {
+                return .failure(error)
+            }
+        }()
+
+        let collectionOutcomes: [(Int, Result<BrowseShelf?, Error>)] = await withTaskGroup(
+            of: (Int, Result<BrowseShelf?, Error>).self
+        ) { group in
+            for (idx, feed) in collectionFeeds.enumerated() {
                 group.addTask {
-                    guard let page = try? await self.browse(browseId: feed.id) else {
-                        return (idx, nil)
+                    do {
+                        let items = try await self.browseLibraryItemsPaged(browseId: feed.id, maxPages: 10)
+                        guard !items.isEmpty else { return (idx, .success(nil)) }
+                        let shelf = BrowseShelf(
+                            id: feed.id,
+                            title: feed.title,
+                            items: items,
+                            layout: feed.layout,
+                            moreBrowseId: feed.id
+                        )
+                        return (idx, .success(shelf))
+                    } catch {
+                        return (idx, .failure(error))
                     }
-                    var items: [BrowseItem] = []
-                    var seen = Set<String>()
-                    for shelf in page.shelves {
-                        for item in shelf.items where seen.insert(item.id).inserted {
-                            items.append(item)
-                        }
-                    }
-                    guard !items.isEmpty else { return (idx, nil) }
-                    return (idx, BrowseShelf(
-                        id: feed.id,
-                        title: feed.title,
-                        items: items,
-                        layout: feed.layout,
-                        moreBrowseId: feed.id
-                    ))
                 }
             }
-            var out: [(Int, BrowseShelf)] = []
-            for await (idx, shelf) in group {
-                if let shelf { out.append((idx, shelf)) }
+            var out: [(Int, Result<BrowseShelf?, Error>)] = []
+            for await outcome in group {
+                out.append(outcome)
             }
             return out.sorted { $0.0 < $1.0 }
         }
 
-        let likedPage = await likedPageTask
-        var likedSongs: [Song] = []
-        if let likedPage {
-            var seenIds = Set<String>()
-            for shelf in likedPage.shelves {
-                for item in shelf.items {
-                    if case .song(let song) = item, seenIds.insert(song.videoId).inserted {
-                        likedSongs.append(song)
-                    }
-                }
+        let likedOutcome = await likedResultTask
+        let librarySongsOutcome = await librarySongsResultTask
+
+        var successCount = 0
+        var sessionExpiredError: Error?
+        var firstError: Error?
+
+        func recordError(_ error: Error) {
+            if let ytError = error as? InnerTubeError, ytError == .sessionExpired {
+                sessionExpiredError = ytError
+            }
+            if firstError == nil {
+                firstError = error
             }
         }
 
-        var orderedShelves = fetchedShelves.map(\.1)
-        // Ensure a Liked Music collection tile leads Playlists when signed in (matching Android)
+        var likedSongs: [Song] = []
+        var likedContinuation: String?
+        switch likedOutcome {
+        case .success(let liked):
+            successCount += 1
+            likedSongs = liked.songs
+            likedContinuation = liked.continuation
+        case .failure(let error):
+            recordError(error)
+        }
+
+        var librarySongs: [Song] = []
+        switch librarySongsOutcome {
+        case .success(let songs):
+            successCount += 1
+            let likedIds = Set(likedSongs.map(\.videoId))
+            librarySongs = songs.filter { !likedIds.contains($0.videoId) }
+            if librarySongs.isEmpty {
+                librarySongs = songs
+            }
+        case .failure(let error):
+            recordError(error)
+        }
+
+        var orderedShelves: [BrowseShelf] = []
+        for (_, outcome) in collectionOutcomes {
+            switch outcome {
+            case .success(let shelf):
+                successCount += 1
+                if let shelf {
+                    orderedShelves.append(shelf)
+                }
+            case .failure(let error):
+                recordError(error)
+            }
+        }
+
+        if successCount == 0 {
+            if let sessionExpiredError {
+                throw sessionExpiredError
+            }
+            if let firstError {
+                throw firstError
+            }
+        }
+
+        // Ensure a Liked Music collection tile leads Playlists when signed in (matching Android).
         if !likedSongs.isEmpty {
+            let countLabel = likedContinuation != nil
+                ? "\(likedSongs.count)+ songs"
+                : "\(likedSongs.count) songs"
             let likedCollection = BrowseCollection(
                 browseId: "VLLM",
                 title: "Liked Music",
-                subtitle: "\(likedSongs.count) songs",
+                subtitle: countLabel,
                 thumbnailURL: likedSongs.first?.thumbnailURL,
                 kind: .playlist
             )
@@ -650,7 +744,9 @@ public actor InnerTubeClient {
                 var items = orderedShelves[playlistIdx].items
                 let hasLiked = items.contains { item in
                     if case .collection(let col) = item {
-                        return col.browseId == "VLLM" || col.browseId == "VL_LM" || col.title.caseInsensitiveCompare("Liked Music") == .orderedSame
+                        return col.browseId == "VLLM"
+                            || col.browseId == "VL_LM"
+                            || col.title.caseInsensitiveCompare("Liked Music") == .orderedSame
                     }
                     return false
                 }
@@ -679,7 +775,89 @@ public actor InnerTubeClient {
                 )
             }
         }
-        return (orderedShelves, likedSongs)
+
+        return LibraryFeedSyncResult(
+            shelves: orderedShelves,
+            likedSongs: likedSongs,
+            librarySongs: librarySongs,
+            likedContinuationToken: likedContinuation
+        )
+    }
+
+    /// Paginates a single YouTube Music Library feed (`FEmusic_liked_*`, `FEmusic_library_*`) up to `maxPages`.
+    private func browseLibraryItemsPaged(browseId: String, maxPages: Int = 10) async throws -> [BrowseItem] {
+        let firstJson = try await postMusic(endpoint: "browse", bodyExtras: ["browseId": browseId])
+        var page = InnerTubeParser.parseLibraryItemPage(firstJson)
+        var allItems: [BrowseItem] = []
+        var seen = Set<String>()
+        for item in page.items where seen.insert(item.id).inserted {
+            allItems.append(item)
+        }
+
+        var pagesFetched = 1
+        while pagesFetched < maxPages, let token = page.continuationToken, !token.isEmpty {
+            let nextJson = try await postBrowseContinuation(token: token)
+            let nextPage = InnerTubeParser.parseLibraryItemPage(nextJson)
+            var addedAny = false
+            for item in nextPage.items where seen.insert(item.id).inserted {
+                allItems.append(item)
+                addedAny = true
+            }
+            pagesFetched += 1
+            if !addedAny || nextPage.continuationToken == token {
+                break
+            }
+            page = nextPage
+        }
+        return allItems
+    }
+
+    /// Paginates a playlist shelf (`VLLM` Liked Music) strictly without `"Suggestions"` items.
+    private func browsePlaylistSongsPaged(browseId: String, maxPages: Int = 3) async throws -> (songs: [Song], continuation: String?) {
+        let firstJson = try await postMusic(endpoint: "browse", bodyExtras: ["browseId": browseId])
+        var page = InnerTubeParser.parsePlaylistShelf(firstJson)
+        var allSongs: [Song] = []
+        var seenIds = Set<String>()
+        for song in page.songs where seenIds.insert(song.videoId).inserted {
+            allSongs.append(song)
+        }
+
+        var pagesFetched = 1
+        var nextToken = page.continuationToken
+        while pagesFetched < maxPages, let token = nextToken, !token.isEmpty {
+            let nextJson = try await postBrowseContinuation(token: token)
+            let nextPage = InnerTubeParser.parsePlaylistShelf(nextJson)
+            var addedAny = false
+            for song in nextPage.songs where seenIds.insert(song.videoId).inserted {
+                allSongs.append(song)
+                addedAny = true
+            }
+            pagesFetched += 1
+            if !addedAny || nextPage.continuationToken == token {
+                nextToken = nil
+                break
+            }
+            nextToken = nextPage.continuationToken
+        }
+        return (allSongs, nextToken)
+    }
+
+    /// Loads one continuation page for a playlist shelf (`VLLM` or playlist detail).
+    public func browsePlaylistContinuation(token: String) async throws -> PlaylistShelfPage {
+        let json = try await postBrowseContinuation(token: token)
+        return InnerTubeParser.parsePlaylistShelf(json)
+    }
+
+    private func postBrowseContinuation(token: String) async throws -> [String: Any] {
+        try await postMusic(
+            endpoint: "browse",
+            queryItems: [
+                URLQueryItem(name: "ctoken", value: token),
+                URLQueryItem(name: "continuation", value: token),
+                URLQueryItem(name: "type", value: "next"),
+            ],
+            bodyExtras: ["continuation": token]
+        )
     }
 
     /// Creates a new private/unlisted/public YouTube Music playlist and returns its playlistId.
@@ -706,6 +884,17 @@ public actor InnerTubeClient {
         var extras: [String: Any] = ["browseId": browseId]
         if let params, !params.isEmpty { extras["params"] = params }
         let json = try await postMusic(endpoint: "browse", bodyExtras: extras)
+        if browseId == "VLLM" || browseId == "VL_LM" {
+            let playlist = InnerTubeParser.parsePlaylistShelf(json)
+            let shelves = playlist.songs.isEmpty
+                ? []
+                : [BrowseShelf(title: "Tracks", items: playlist.songs.map { .song($0) }, layout: .list)]
+            return BrowsePage(
+                title: playlist.title ?? "Liked Music",
+                shelves: shelves,
+                continuationToken: playlist.continuationToken
+            )
+        }
         return InnerTubeParser.parseBrowsePage(json)
     }
 
@@ -822,8 +1011,9 @@ public actor InnerTubeClient {
                 includeDelegatedScope: true
             )
         } catch InnerTubeError.httpStatus(401) where includeAuth && cookie != nil {
-            // Self-heal HTTP 401: refresh live session scope once from music.youtube.com.
-            await ensureSessionScope(force: true)
+            // Self-heal HTTP 401: refresh live session scope once from music.youtube.com,
+            // allowing stale Brand channel scope to re-sync from the live shell.
+            await ensureSessionScope(force: true, preserveSelectedBrandChannel: false)
             do {
                 return try await performPostMusic(
                     endpoint: endpoint,

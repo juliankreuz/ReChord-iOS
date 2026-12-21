@@ -783,4 +783,249 @@ struct ReChordNetworkTests {
         #expect(tierMed == "HIGH")
         #expect(tierAtmos == "ATMOS")
     }
+
+    @Test("InnerTubeParser.parseLibraryItemPage prioritizes browseId over play overlay, maps MPED episodes, and extracts modern continuation tokens")
+    func parseLibraryItemPageClassificationAndContinuation() {
+        let payload: [String: Any] = [
+            "contents": [
+                "singleColumnBrowseResultsRenderer": [
+                    "tabs": [[
+                        "tabRenderer": [
+                            "content": [
+                                "sectionListRenderer": [
+                                    "contents": [[
+                                        "gridRenderer": [
+                                            "items": [
+                                                // Album card that also carries a play-button thumbnail overlay watchEndpoint
+                                                [
+                                                    "musicTwoRowItemRenderer": [
+                                                        "title": ["runs": [["text": "Random Access Memories"]]],
+                                                        "subtitle": ["runs": [["text": "Album • Daft Punk"]]],
+                                                        "navigationEndpoint": [
+                                                            "browseEndpoint": [
+                                                                "browseId": "MPREb_ram123",
+                                                                "browseEndpointContextSupportedConfigs": [
+                                                                    "browseEndpointContextMusicConfig": [
+                                                                        "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                                                    ]
+                                                                ]
+                                                            ]
+                                                        ],
+                                                        "thumbnailOverlay": [
+                                                            "musicItemThumbnailOverlayRenderer": [
+                                                                "content": [
+                                                                    "musicPlayButtonRenderer": [
+                                                                        "playNavigationEndpoint": [
+                                                                            "watchEndpoint": ["videoId": "overlay_track_1"]
+                                                                        ]
+                                                                    ]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ],
+                                                // Podcast episode card with MPED browseId must map to .song
+                                                [
+                                                    "musicTwoRowItemRenderer": [
+                                                        "title": ["runs": [["text": "Episode 42"]]],
+                                                        "subtitle": ["runs": [["text": "Audio Show"]]],
+                                                        "navigationEndpoint": [
+                                                            "browseEndpoint": ["browseId": "MPEDabc12345678"]
+                                                        ]
+                                                    ]
+                                                ],
+                                                // Responsive list playlist row with play overlay must remain .collection
+                                                [
+                                                    "musicResponsiveListItemRenderer": [
+                                                        "navigationEndpoint": [
+                                                            "browseEndpoint": [
+                                                                "browseId": "VLPL_my_mix_99",
+                                                                "browseEndpointContextSupportedConfigs": [
+                                                                    "browseEndpointContextMusicConfig": [
+                                                                        "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                                                                    ]
+                                                                ]
+                                                            ]
+                                                        ],
+                                                        "overlay": [
+                                                            "musicItemThumbnailOverlayRenderer": [
+                                                                "content": [
+                                                                    "musicPlayButtonRenderer": [
+                                                                        "playNavigationEndpoint": [
+                                                                            "watchEndpoint": ["videoId": "overlay_track_2"]
+                                                                        ]
+                                                                    ]
+                                                                ]
+                                                            ]
+                                                        ],
+                                                        "flexColumns": [
+                                                            [
+                                                                "musicResponsiveListItemFlexColumnRenderer": [
+                                                                    "text": ["runs": [["text": "Late Night Drive"]]]
+                                                                ]
+                                                            ],
+                                                            [
+                                                                "musicResponsiveListItemFlexColumnRenderer": [
+                                                                    "text": ["runs": [["text": "Playlist • 24 tracks"]]]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ],
+                                                // Modern continuationItemRenderer token
+                                                [
+                                                    "continuationItemRenderer": [
+                                                        "continuationEndpoint": [
+                                                            "continuationCommand": ["token": "modern_lib_token_p2"]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]]
+                                ]
+                            ]
+                        ]
+                    ]]
+                ]
+            ]
+        ]
+
+        let page = InnerTubeParser.parseLibraryItemPage(payload)
+        #expect(page.items.count == 3)
+        #expect(page.continuationToken == "modern_lib_token_p2")
+
+        if case .collection(let album) = page.items[0] {
+            #expect(album.id == "MPREb_ram123")
+            #expect(album.kind == .album)
+            #expect(album.title == "Random Access Memories")
+        } else {
+            Issue.record("Expected album collection, not song from thumbnail overlay")
+        }
+
+        if case .song(let ep) = page.items[1] {
+            #expect(ep.videoId == "abc12345678")
+            #expect(ep.title == "Episode 42")
+        } else {
+            Issue.record("Expected MPED podcast episode to map to .song")
+        }
+
+        if case .collection(let playlist) = page.items[2] {
+            #expect(playlist.id == "VLPL_my_mix_99")
+            #expect(playlist.kind == .playlist)
+            #expect(playlist.title == "Late Night Drive")
+        } else {
+            Issue.record("Expected responsive playlist row to remain .collection")
+        }
+
+        // Verify commandExecutorCommand wrapped continuation token extraction
+        let executorPayload: [String: Any] = [
+            "continuationContents": [
+                "gridContinuation": [
+                    "items": [[
+                        "continuationItemRenderer": [
+                            "continuationEndpoint": [
+                                "commandExecutorCommand": [
+                                    "commands": [
+                                        ["continuationCommand": ["token": "executor_token_p3"]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]]
+                ]
+            ]
+        ]
+        let execPage = InnerTubeParser.parseLibraryItemPage(executorPayload)
+        #expect(execPage.continuationToken == "executor_token_p3")
+    }
+
+    @Test("InnerTubeParser.parsePlaylistShelf scopes strictly to playlist tracks and excludes sibling Suggestions shelf")
+    func parsePlaylistShelfExcludesSuggestionsAndHandlesAppendContinuation() {
+        func mockSongRow(videoId: String, title: String, artist: String) -> [String: Any] {
+            [
+                "musicResponsiveListItemRenderer": [
+                    "playlistItemData": ["videoId": videoId],
+                    "flexColumns": [
+                        [
+                            "musicResponsiveListItemFlexColumnRenderer": [
+                                "text": ["runs": [["text": title]]]
+                            ]
+                        ],
+                        [
+                            "musicResponsiveListItemFlexColumnRenderer": [
+                                "text": ["runs": [["text": "\(artist) • 3:20"]]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        }
+
+        let vllmPayload: [String: Any] = [
+            "contents": [
+                "twoColumnBrowseResultsRenderer": [
+                    "secondaryContents": [
+                        "sectionListRenderer": [
+                            "contents": [
+                                [
+                                    "musicPlaylistShelfRenderer": [
+                                        "playlistId": "LM",
+                                        "contents": [
+                                            mockSongRow(videoId: "liked_vid_1", title: "Liked One", artist: "Artist A"),
+                                            mockSongRow(videoId: "liked_vid_2", title: "Liked Two", artist: "Artist B"),
+                                            [
+                                                "continuationItemRenderer": [
+                                                    "continuationEndpoint": [
+                                                        "continuationCommand": ["token": "vllm_next_page"]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                // Sibling Suggestions shelf MUST NOT be merged into Liked Music tracks
+                                [
+                                    "musicShelfRenderer": [
+                                        "title": ["runs": [["text": "Suggestions"]]],
+                                        "contents": [
+                                            mockSongRow(videoId: "suggested_vid_9", title: "Suggested Song", artist: "Other")
+                                        ],
+                                        "continuations": [[
+                                            "nextContinuationData": ["continuation": "suggestions_wrong_token"]
+                                        ]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let page1 = InnerTubeParser.parsePlaylistShelf(vllmPayload)
+        #expect(page1.songs.map(\.videoId) == ["liked_vid_1", "liked_vid_2"])
+        #expect(page1.continuationToken == "vllm_next_page")
+
+        let continuationPayload: [String: Any] = [
+            "onResponseReceivedActions": [[
+                "appendContinuationItemsAction": [
+                    "continuationItems": [
+                        mockSongRow(videoId: "liked_vid_3", title: "Liked Three", artist: "Artist C"),
+                        [
+                            "continuationItemRenderer": [
+                                "continuationEndpoint": [
+                                    "continuationCommand": ["token": "vllm_page_3"]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]]
+        ]
+
+        let page2 = InnerTubeParser.parsePlaylistShelf(continuationPayload)
+        #expect(page2.songs.map(\.videoId) == ["liked_vid_3"])
+        #expect(page2.continuationToken == "vllm_page_3")
+    }
 }

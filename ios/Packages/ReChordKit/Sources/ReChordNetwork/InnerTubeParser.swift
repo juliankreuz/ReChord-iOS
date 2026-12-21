@@ -24,6 +24,68 @@ public enum InnerTubeParser {
         return BrowsePage(title: nil, shelves: shelves, continuationToken: continuation)
     }
 
+    /// Parses a YouTube Music Library feed page or continuation response (`FEmusic_liked_*`, `FEmusic_library_*`),
+    /// walking both `musicTwoRowItemRenderer` and `musicResponsiveListItemRenderer` and deduplicating by item ID.
+    public static func parseLibraryItemPage(_ root: [String: Any]) -> LibraryItemPage {
+        var items: [BrowseItem] = []
+        var seen = Set<String>()
+        collectLibraryItems(in: root, seen: &seen, into: &items)
+        let continuation = findFirstContinuationToken(in: root)
+        return LibraryItemPage(items: items, continuationToken: continuation)
+    }
+
+    /// Parses a playlist shelf response (`VLLM` Liked Music or playlist continuation) strictly from
+    /// `musicPlaylistShelfRenderer`, `musicPlaylistShelfContinuation`, or `appendContinuationItemsAction`,
+    /// never merging sibling `"Suggestions"` `musicShelfRenderer` items.
+    public static func parsePlaylistShelf(_ root: [String: Any]) -> PlaylistShelfPage {
+        let title = extractHeaderTitle(root)
+        var songs: [Song] = []
+        var seenVideoIds = Set<String>()
+        var continuation: String?
+
+        func appendSongs(from elements: [Any]) {
+            for element in elements {
+                if let item = parseBrowseItem(element),
+                   case .song(let song) = item,
+                   seenVideoIds.insert(song.videoId).inserted {
+                    songs.append(song)
+                } else if continuation == nil,
+                          let token = extractContinuationTokenFromItem(element) {
+                    continuation = token
+                }
+            }
+        }
+
+        if let playlistShelf = findFirstDictionary(forKey: "musicPlaylistShelfRenderer", in: root) {
+            if let contents = playlistShelf["contents"] as? [Any] {
+                appendSongs(from: contents)
+            }
+            if continuation == nil {
+                continuation = findFirstContinuationToken(in: playlistShelf)
+            }
+        }
+
+        if let playlistContinuation = findFirstDictionary(forKey: "musicPlaylistShelfContinuation", in: root) {
+            if let contents = playlistContinuation["contents"] as? [Any] {
+                appendSongs(from: contents)
+            }
+            if continuation == nil {
+                continuation = findFirstContinuationToken(in: playlistContinuation)
+            }
+        }
+
+        if let actions = root["onResponseReceivedActions"] as? [[String: Any]] {
+            for action in actions {
+                if let append = action["appendContinuationItemsAction"] as? [String: Any],
+                   let contItems = append["continuationItems"] as? [Any] {
+                    appendSongs(from: contItems)
+                }
+            }
+        }
+
+        return PlaylistShelfPage(title: title, songs: songs, continuationToken: continuation)
+    }
+
     /// Parses `FEmusic_history` listening history into unique newest-first songs (mirrors Android `fetchHistory`).
     public static func parseHistorySongs(_ root: [String: Any], limit: Int = 20) -> [Song] {
         let page = parseBrowsePage(root)
@@ -257,6 +319,34 @@ public enum InnerTubeParser {
         return (fromList && allSongs) ? .list : .carousel
     }
 
+    private static func collectLibraryItems(
+        in node: Any,
+        seen: inout Set<String>,
+        into items: inout [BrowseItem]
+    ) {
+        if let dict = node as? [String: Any] {
+            if let listItem = dict["musicResponsiveListItemRenderer"] as? [String: Any] {
+                if let parsed = parseResponsiveListItem(listItem), seen.insert(parsed.id).inserted {
+                    items.append(parsed)
+                }
+                return
+            }
+            if let twoRow = dict["musicTwoRowItemRenderer"] as? [String: Any] {
+                if let parsed = parseTwoRowItem(twoRow), seen.insert(parsed.id).inserted {
+                    items.append(parsed)
+                }
+                return
+            }
+            for value in dict.values {
+                collectLibraryItems(in: value, seen: &seen, into: &items)
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                collectLibraryItems(in: element, seen: &seen, into: &items)
+            }
+        }
+    }
+
     private static func parseBrowseItem(_ element: Any) -> BrowseItem? {
         guard let dict = element as? [String: Any] else { return nil }
         if let listItem = dict["musicResponsiveListItemRenderer"] as? [String: Any] {
@@ -277,8 +367,41 @@ public enum InnerTubeParser {
         let subtitleParts = subtitleRaw.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
         let thumbURL = extractBestThumbnailURL(item["thumbnail"])
 
-        // Check for direct playable videoId
-        if let videoId = extractVideoId(from: item) {
+        // 1. Direct track identity (`playlistItemData.videoId` or `navigationEndpoint.watchEndpoint.videoId`)
+        if let directVideoId = extractDirectVideoId(from: item) {
+            let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
+            let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts)
+            let song = Song(
+                videoId: directVideoId,
+                title: title,
+                artist: artist,
+                thumbnailURL: thumbURL,
+                durationSeconds: duration,
+                albumName: albumName,
+                sourceKind: .youtube,
+                codecName: "AAC"
+            )
+            return .song(song)
+        }
+
+        // 2. Collection browse target (`navigationEndpoint.browseEndpoint.browseId` except `MPED` podcast episodes)
+        if let browse = extractBrowseEndpoint(from: item), !browse.browseId.hasPrefix("MPED") {
+            let kind = inferCollectionKind(
+                browseId: browse.browseId,
+                subtitle: subtitleRaw,
+                pageType: browse.pageType
+            )
+            return .collection(BrowseCollection(
+                browseId: browse.browseId,
+                title: title,
+                subtitle: subtitleRaw,
+                thumbnailURL: thumbURL,
+                kind: kind
+            ))
+        }
+
+        // 3. Fallback playable videoId (overlay play button, flex-column watchEndpoint, or `MPED<videoId>`)
+        if let videoId = extractVideoId(from: item) ?? extractMPEDVideoId(from: item) {
             let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
             let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts)
             let song = Song(
@@ -294,17 +417,6 @@ public enum InnerTubeParser {
             return .song(song)
         }
 
-        if let browseId = extractBrowseId(from: item) {
-            let kind = inferCollectionKind(browseId: browseId, subtitle: subtitleRaw)
-            return .collection(BrowseCollection(
-                browseId: browseId,
-                title: title,
-                subtitle: subtitleRaw,
-                thumbnailURL: thumbURL,
-                kind: kind
-            ))
-        }
-
         return nil
     }
 
@@ -313,7 +425,24 @@ public enum InnerTubeParser {
         let subtitle = runsText(item["subtitle"]) ?? ""
         let thumbURL = extractBestThumbnailURL(item["thumbnailRenderer"])
 
-        if let videoId = extractVideoId(from: item) {
+        // Check `navigationEndpoint.browseEndpoint.browseId` BEFORE overlay `watchEndpoint.videoId`
+        // so album/playlist/artist cards with a play-button overlay are never misclassified as songs.
+        if let browse = extractBrowseEndpoint(from: item), !browse.browseId.hasPrefix("MPED") {
+            let kind = inferCollectionKind(
+                browseId: browse.browseId,
+                subtitle: subtitle,
+                pageType: browse.pageType
+            )
+            return .collection(BrowseCollection(
+                browseId: browse.browseId,
+                title: title,
+                subtitle: subtitle,
+                thumbnailURL: thumbURL,
+                kind: kind
+            ))
+        }
+
+        if let videoId = extractVideoId(from: item) ?? extractMPEDVideoId(from: item) {
             let parts = subtitle.components(separatedBy: " • ")
             let artist = extractArtistFromParts(parts)
             return .song(Song(
@@ -326,16 +455,6 @@ public enum InnerTubeParser {
             ))
         }
 
-        if let browseId = extractBrowseId(from: item) {
-            let kind = inferCollectionKind(browseId: browseId, subtitle: subtitle)
-            return .collection(BrowseCollection(
-                browseId: browseId,
-                title: title,
-                subtitle: subtitle,
-                thumbnailURL: thumbURL,
-                kind: kind
-            ))
-        }
         return nil
     }
 
@@ -481,7 +600,7 @@ public enum InnerTubeParser {
         return joined.isEmpty ? nil : joined
     }
 
-    private static func extractVideoId(from item: [String: Any]) -> String? {
+    private static func extractDirectVideoId(from item: [String: Any]) -> String? {
         if let playlistData = item["playlistItemData"] as? [String: Any],
            let vid = playlistData["videoId"] as? String, !vid.isEmpty {
             return vid
@@ -490,6 +609,13 @@ public enum InnerTubeParser {
            let watch = nav["watchEndpoint"] as? [String: Any],
            let vid = watch["videoId"] as? String, !vid.isEmpty {
             return vid
+        }
+        return nil
+    }
+
+    private static func extractVideoId(from item: [String: Any]) -> String? {
+        if let direct = extractDirectVideoId(from: item) {
+            return direct
         }
         if let overlay = item["overlay"] as? [String: Any],
            let renderer = overlay["musicItemThumbnailOverlayRenderer"] as? [String: Any],
@@ -515,13 +641,40 @@ public enum InnerTubeParser {
         return nil
     }
 
-    private static func extractBrowseId(from item: [String: Any]) -> String? {
-        if let nav = item["navigationEndpoint"] as? [String: Any],
-           let browse = nav["browseEndpoint"] as? [String: Any],
-           let id = browse["browseId"] as? String, !id.isEmpty {
-            return id
+    private static func extractBrowseEndpoint(from item: [String: Any]) -> (browseId: String, pageType: String?)? {
+        let endpoint: [String: Any]? = {
+            if let nav = item["navigationEndpoint"] as? [String: Any],
+               let browse = nav["browseEndpoint"] as? [String: Any] {
+                return browse
+            }
+            if let titleDict = item["title"] as? [String: Any],
+               let runs = titleDict["runs"] as? [[String: Any]] {
+                for run in runs {
+                    if let nav = run["navigationEndpoint"] as? [String: Any],
+                       let browse = nav["browseEndpoint"] as? [String: Any] {
+                        return browse
+                    }
+                }
+            }
+            return nil
+        }()
+        guard let browse = endpoint,
+              let id = browse["browseId"] as? String, !id.isEmpty else {
+            return nil
         }
-        return nil
+        let supported = browse["browseEndpointContextSupportedConfigs"] as? [String: Any]
+        let musicConfig = supported?["browseEndpointContextMusicConfig"] as? [String: Any]
+        let pageType = musicConfig?["pageType"] as? String
+        return (id, pageType)
+    }
+
+    private static func extractMPEDVideoId(from item: [String: Any]) -> String? {
+        guard let browse = extractBrowseEndpoint(from: item),
+              browse.browseId.hasPrefix("MPED") else {
+            return nil
+        }
+        let suffix = String(browse.browseId.dropFirst(4))
+        return suffix.isEmpty ? nil : suffix
     }
 
     private static func extractBestThumbnailURL(_ node: Any?) -> URL? {
@@ -541,11 +694,27 @@ public enum InnerTubeParser {
         return nil
     }
 
-    private static func inferCollectionKind(browseId: String, subtitle: String) -> BrowseCollectionKind {
-        if browseId.hasPrefix("MPRE") || subtitle.localizedCaseInsensitiveContains("album") {
+    private static func inferCollectionKind(
+        browseId: String,
+        subtitle: String,
+        pageType: String? = nil
+    ) -> BrowseCollectionKind {
+        if let pageType {
+            switch pageType {
+            case "MUSIC_PAGE_TYPE_ALBUM":
+                return .album
+            case "MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL", "MUSIC_PAGE_TYPE_LIBRARY_ARTIST":
+                return .artist
+            case "MUSIC_PAGE_TYPE_PLAYLIST", "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE":
+                return .playlist
+            default:
+                break
+            }
+        }
+        if browseId.hasPrefix("MPRE") || browseId.hasPrefix("OLAK") || subtitle.localizedCaseInsensitiveContains("album") {
             return .album
         }
-        if browseId.hasPrefix("UC") || subtitle.localizedCaseInsensitiveContains("artist") {
+        if browseId.hasPrefix("UC") || browseId.hasPrefix("MPLA") || subtitle.localizedCaseInsensitiveContains("artist") {
             return .artist
         }
         return .playlist
@@ -578,10 +747,43 @@ public enum InnerTubeParser {
         }
     }
 
+    private static func extractContinuationTokenFromItem(_ node: Any) -> String? {
+        guard let dict = node as? [String: Any],
+              let itemRenderer = dict["continuationItemRenderer"] as? [String: Any] else {
+            return nil
+        }
+        return extractTokenFromContinuationEndpoint(itemRenderer["continuationEndpoint"])
+    }
+
+    private static func extractTokenFromContinuationEndpoint(_ endpointObj: Any?) -> String? {
+        guard let endpoint = endpointObj as? [String: Any] else { return nil }
+        if let command = endpoint["continuationCommand"] as? [String: Any],
+           let token = command["token"] as? String, !token.isEmpty {
+            return token
+        }
+        if let executor = endpoint["commandExecutorCommand"] as? [String: Any],
+           let commands = executor["commands"] as? [[String: Any]] {
+            for cmd in commands {
+                if let cont = cmd["continuationCommand"] as? [String: Any],
+                   let token = cont["token"] as? String, !token.isEmpty {
+                    return token
+                }
+            }
+        }
+        return nil
+    }
+
     private static func findFirstContinuationToken(in node: Any) -> String? {
         if let dict = node as? [String: Any] {
             if let next = dict["nextContinuationData"] as? [String: Any],
                let token = next["continuation"] as? String, !token.isEmpty {
+                return token
+            }
+            if let itemRenderer = dict["continuationItemRenderer"] as? [String: Any],
+               let token = extractTokenFromContinuationEndpoint(itemRenderer["continuationEndpoint"]) {
+                return token
+            }
+            if let token = extractTokenFromContinuationEndpoint(dict["continuationEndpoint"]) {
                 return token
             }
             for value in dict.values {

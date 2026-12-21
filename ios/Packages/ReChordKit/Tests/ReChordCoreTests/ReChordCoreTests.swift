@@ -626,4 +626,85 @@ struct ReChordCoreTests {
         #expect(!lossyFmt.isLossless)
         #expect(lossyFmt.technicalBadgeText == "AAC · 128 kbps")
     }
+
+    @Test("LocalMusicCategory has all 12 Android-parity categories, Song decodes legacy JSON without albumArtist/genre, and AppSettings persists hub customization with >= 1 visible guard")
+    @MainActor
+    func localMusicCategoriesSongCodableAndSettingsPersistence() throws {
+        #expect(LocalMusicCategory.allCases.count == 12)
+        #expect(LocalMusicCategory.albums.supportsGridView)
+        #expect(LocalMusicCategory.artists.supportsGridView)
+        #expect(LocalMusicCategory.albumArtists.supportsGridView)
+        #expect(LocalMusicCategory.genres.supportsGridView)
+        #expect(LocalMusicCategory.years.supportsGridView)
+        #expect(LocalMusicCategory.folders.supportsGridView)
+        #expect(LocalMusicCategory.playlists.supportsGridView)
+        #expect(!LocalMusicCategory.songs.supportsGridView)
+        #expect(!LocalMusicCategory.hiRes.supportsGridView)
+        #expect(!LocalMusicCategory.recentlyAdded.supportsGridView)
+        #expect(!LocalMusicCategory.recentlyPlayed.supportsGridView)
+        #expect(!LocalMusicCategory.mostPlayed.supportsGridView)
+
+        // Legacy Song JSON missing newly-added albumArtist & genre must decode cleanly
+        let baselineSong = Song(
+            videoId: "legacy-local-1",
+            title: "Old Track",
+            artist: "Classic Artist",
+            sourceKind: .local
+        )
+        let encodedBaseline = try JSONEncoder().encode(baselineSong)
+        var rawDict = try #require(JSONSerialization.jsonObject(with: encodedBaseline) as? [String: Any])
+        rawDict.removeValue(forKey: "albumArtist")
+        rawDict.removeValue(forKey: "genre")
+        let legacySongJSON = try JSONSerialization.data(withJSONObject: rawDict)
+        let decodedLegacy = try JSONDecoder().decode(Song.self, from: legacySongJSON)
+        #expect(decodedLegacy.videoId == "legacy-local-1")
+        #expect(decodedLegacy.albumArtist == nil)
+        #expect(decodedLegacy.genre == nil)
+
+        // Round-trip Song with albumArtist & genre
+        let enriched = Song(
+            videoId: "local-2",
+            title: "Giorgio by Moroder",
+            artist: "Daft Punk",
+            albumName: "Random Access Memories",
+            albumArtist: "Daft Punk",
+            genre: "Electronic",
+            sourceKind: .local
+        )
+        let roundTripped = try JSONDecoder().decode(Song.self, from: JSONEncoder().encode(enriched))
+        #expect(roundTripped.albumArtist == "Daft Punk")
+        #expect(roundTripped.genre == "Electronic")
+
+        // AppSettings Local Hub customization & persistence
+        let suite = "rechord.localhub.prefs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.visibleLocalCategories.count == 12)
+        #expect(settings.localViewMode == .list)
+        #expect(!settings.localHiResOnly)
+
+        // Hide 11 categories, leaving only .songs visible
+        for category in LocalMusicCategory.allCases where category != .songs {
+            settings.setLocalCategoryVisible(category, false)
+        }
+        #expect(settings.visibleLocalCategories == [.songs])
+
+        // Attempting to hide the last remaining category must be ignored
+        settings.setLocalCategoryVisible(.songs, false)
+        #expect(settings.visibleLocalCategories == [.songs])
+
+        settings.localViewMode = .grid
+        settings.localHiResOnly = true
+
+        let reloaded = AppSettings(defaults: defaults)
+        #expect(reloaded.visibleLocalCategories == [.songs])
+        #expect(reloaded.localViewMode == .grid)
+        #expect(reloaded.localHiResOnly)
+
+        reloaded.resetLocalHubCategories()
+        #expect(reloaded.visibleLocalCategories.count == 12)
+        #expect(reloaded.localHubHiddenCategories.isEmpty)
+    }
 }

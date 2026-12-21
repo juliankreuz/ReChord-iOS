@@ -195,6 +195,7 @@ public struct ReChordRootView: View {
                             library: library,
                             player: player,
                             online: online,
+                            stats: statsStore,
                             onOpenSettings: { showSettings = true },
                             onOpenAccountMenu: handleTopBarAccountTap,
                             onSwipeProfile: handleTopBarProfileSwipe
@@ -207,6 +208,7 @@ public struct ReChordRootView: View {
                             library: library,
                             player: player,
                             online: online,
+                            stats: statsStore,
                             onOpenSettings: { showSettings = true },
                             onOpenAccountMenu: handleTopBarAccountTap,
                             onSwipeProfile: handleTopBarProfileSwipe
@@ -287,6 +289,7 @@ public struct ReChordRootView: View {
                                 library: library,
                                 player: player,
                                 online: online,
+                                stats: statsStore,
                                 onOpenSettings: { showSettings = true },
                                 onOpenAccountMenu: handleTopBarAccountTap,
                                 onSwipeProfile: handleTopBarProfileSwipe
@@ -300,6 +303,7 @@ public struct ReChordRootView: View {
                                 library: library,
                                 player: player,
                                 online: online,
+                                stats: statsStore,
                                 onOpenSettings: { showSettings = true },
                                 onOpenAccountMenu: handleTopBarAccountTap,
                                 onSwipeProfile: handleTopBarProfileSwipe

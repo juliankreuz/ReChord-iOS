@@ -365,6 +365,51 @@ public struct BrowsePage: Sendable, Equatable {
     }
 }
 
+/// One parsed page from a YouTube Music Library feed (`FEmusic_liked_*`, `FEmusic_library_*`).
+public struct LibraryItemPage: Sendable, Equatable {
+    public let items: [BrowseItem]
+    public let continuationToken: String?
+
+    public init(items: [BrowseItem] = [], continuationToken: String? = nil) {
+        self.items = items
+        self.continuationToken = continuationToken
+    }
+}
+
+/// One parsed page from a playlist shelf (`VLLM` Liked Music or playlist continuations),
+/// strictly scoped to playlist track entries (excluding "Suggestions" shelves).
+public struct PlaylistShelfPage: Sendable, Equatable {
+    public let title: String?
+    public let songs: [Song]
+    public let continuationToken: String?
+
+    public init(title: String? = nil, songs: [Song] = [], continuationToken: String? = nil) {
+        self.title = title
+        self.songs = songs
+        self.continuationToken = continuationToken
+    }
+}
+
+/// Complete synced YouTube Music Library result across all feeds (`VLLM`, Library Songs, Playlists, Albums, Artists, Subscriptions, Podcasts).
+public struct LibraryFeedSyncResult: Sendable, Equatable {
+    public let shelves: [BrowseShelf]
+    public let likedSongs: [Song]
+    public let librarySongs: [Song]
+    public let likedContinuationToken: String?
+
+    public init(
+        shelves: [BrowseShelf] = [],
+        likedSongs: [Song] = [],
+        librarySongs: [Song] = [],
+        likedContinuationToken: String? = nil
+    ) {
+        self.shelves = shelves
+        self.likedSongs = likedSongs
+        self.librarySongs = librarySongs
+        self.likedContinuationToken = likedContinuationToken
+    }
+}
+
 /// One Mood or Genre button from YouTube Music's `FEmusic_moods_and_genres` page.
 public struct MoodGenreItem: Sendable, Hashable, Identifiable {
     public var id: String { "\(browseId):\(params ?? title)" }

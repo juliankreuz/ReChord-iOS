@@ -127,4 +127,91 @@ struct ReChordLibraryTests {
         // Neutral fallback must be charcoal-neutral, never purple
         #expect(abs(ArtworkTintSample.neutral.primaryRed - ArtworkTintSample.neutral.primaryBlue) < 0.05)
     }
+
+    @Test("LocalLibraryScanner discovers nested folders, resolves M3U8 playlists, and reports scan progress")
+    func localLibraryScannerDirectoriesPlaylistsAndProgress() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord_scanner_test_\(UUID().uuidString)", isDirectory: true)
+        let jazzDir = root.appendingPathComponent("Jazz", isDirectory: true)
+        let elecDir = root.appendingPathComponent("Electronic", isDirectory: true)
+        try FileManager.default.createDirectory(at: jazzDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: elecDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let wavData = Self.makeSilentPCM16Wav(sampleRate: 44_100, channels: 2, frameCount: 4_410)
+        let jazzFile = jazzDir.appendingPathComponent("01_Blue.wav")
+        let elecFile = elecDir.appendingPathComponent("02_Pulse.wav")
+        try wavData.write(to: jazzFile)
+        try wavData.write(to: elecFile)
+
+        let playlistFile = root.appendingPathComponent("Favorites.m3u8")
+        let m3u8Content = """
+        #EXTM3U
+        #EXTINF:1,Blue
+        Jazz/01_Blue.wav
+        #EXTINF:1,Pulse
+        Electronic/02_Pulse.wav
+        """
+        try m3u8Content.write(to: playlistFile, atomically: true, encoding: .utf8)
+
+        final class ProgressBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var events: [(Int, Int)] = []
+            func append(_ pair: (Int, Int)) {
+                lock.lock()
+                events.append(pair)
+                lock.unlock()
+            }
+            var snapshot: [(Int, Int)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return events
+            }
+        }
+        let box = ProgressBox()
+
+        let scanner = LocalLibraryScanner()
+        let result = await scanner.scan(folderURLs: [root]) { processed, total in
+            box.append((processed, total))
+        }
+
+        #expect(result.songs.count == 2)
+        #expect(result.directories.count == 2)
+        #expect(Set(result.directories.map(\.name)) == Set(["Jazz", "Electronic"]))
+        #expect(result.playlists.count == 1)
+        #expect(result.playlists.first?.name == "Favorites")
+        #expect(result.playlists.first?.songs.count == 2)
+
+        let progressEvents = box.snapshot
+        #expect(!progressEvents.isEmpty)
+        #expect(progressEvents.first?.0 == 0)
+        #expect(progressEvents.first?.1 == 2)
+        #expect(progressEvents.last?.0 == 2)
+        #expect(progressEvents.last?.1 == 2)
+    }
+
+    private static func makeSilentPCM16Wav(sampleRate: UInt32, channels: UInt16, frameCount: UInt32) -> Data {
+        let bitsPerSample: UInt16 = 16
+        let blockAlign = channels * (bitsPerSample / 8)
+        let byteRate = sampleRate * UInt32(blockAlign)
+        let dataSize = frameCount * UInt32(blockAlign)
+        let chunkSize = 36 + dataSize
+
+        var data = Data()
+        data.append(contentsOf: "RIFF".utf8)
+        withUnsafeBytes(of: chunkSize.littleEndian) { data.append(contentsOf: $0) }
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8)
+        withUnsafeBytes(of: UInt32(16).littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(1).littleEndian) { data.append(contentsOf: $0) } // PCM
+        withUnsafeBytes(of: channels.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: sampleRate.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: byteRate.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: blockAlign.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: bitsPerSample.littleEndian) { data.append(contentsOf: $0) }
+        data.append(contentsOf: "data".utf8)
+        withUnsafeBytes(of: dataSize.littleEndian) { data.append(contentsOf: $0) }
+        data.append(Data(count: Int(dataSize)))
+        return data
+    }
 }

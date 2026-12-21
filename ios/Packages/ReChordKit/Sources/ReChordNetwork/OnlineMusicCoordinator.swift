@@ -56,6 +56,10 @@ public final class OnlineMusicStore {
     public private(set) var sessionExpiredNotice: String?
     public private(set) var libraryShelves: [BrowseShelf] = []
     public private(set) var youtubeLikedSongs: [Song] = []
+    public private(set) var youtubeLikedSongIds: Set<String> = []
+    public private(set) var librarySongs: [Song] = []
+    public private(set) var likedContinuationToken: String?
+    public private(set) var isLoadingMoreLikedSongs: Bool = false
     public private(set) var isLoadingLibrary: Bool = false
     public private(set) var libraryError: String?
 
@@ -152,6 +156,9 @@ public final class OnlineMusicStore {
         }
         if currentAccount == nil {
             await loadAccount()
+        }
+        if libraryShelves.isEmpty && youtubeLikedSongs.isEmpty {
+            await loadLibrary(force: false)
         }
     }
 
@@ -473,6 +480,10 @@ public final class OnlineMusicStore {
         topPicks = []
         libraryShelves = []
         youtubeLikedSongs = []
+        youtubeLikedSongIds = []
+        librarySongs = []
+        likedContinuationToken = nil
+        isLoadingMoreLikedSongs = false
         homeContinuationToken = nil
         lastHomeError = nil
         libraryError = nil
@@ -766,10 +777,11 @@ public final class OnlineMusicStore {
         try await innerTube.browse(browseId: browseId, params: params)
     }
 
-    /// Loads YouTube Music's signed-in Library feeds (`VLLM` Liked Music, Playlists, Albums, Artists, Subscriptions, Podcasts).
+    /// Loads YouTube Music's signed-in Library feeds (`VLLM` Liked Music, `FEmusic_liked_videos` Songs,
+    /// Playlists, Albums, Artists, Subscriptions, Podcasts).
     public func loadLibrary(force: Bool = false) async {
         if !force && isLoadingLibrary { return }
-        if !force && !libraryShelves.isEmpty { return }
+        if !force && (!libraryShelves.isEmpty || !youtubeLikedSongs.isEmpty || !librarySongs.isEmpty) { return }
         if force {
             libraryLoadGeneration += 1
         }
@@ -782,6 +794,9 @@ public final class OnlineMusicStore {
             if generation == libraryLoadGeneration {
                 libraryShelves = []
                 youtubeLikedSongs = []
+                youtubeLikedSongIds = []
+                librarySongs = []
+                likedContinuationToken = nil
                 libraryError = nil
                 isLoadingLibrary = false
             }
@@ -800,9 +815,46 @@ public final class OnlineMusicStore {
             guard generation == libraryLoadGeneration else { return }
             libraryShelves = result.shelves
             youtubeLikedSongs = result.likedSongs
+            youtubeLikedSongIds = Set(result.likedSongs.map(\.videoId))
+            librarySongs = result.librarySongs
+            likedContinuationToken = result.likedContinuationToken
+            sessionExpiredNotice = nil
         } catch {
             guard generation == libraryLoadGeneration else { return }
+            if let ytError = error as? InnerTubeError, ytError == .sessionExpired {
+                sessionExpiredNotice = ytError.localizedDescription
+            }
             libraryError = error.localizedDescription
+        }
+    }
+
+    /// Appends the next continuation page of `VLLM` Liked Music songs.
+    public func loadMoreLikedSongs() async {
+        guard !isLoadingMoreLikedSongs, let token = likedContinuationToken, !token.isEmpty else { return }
+        let generation = libraryLoadGeneration
+        isLoadingMoreLikedSongs = true
+        defer {
+            if generation == libraryLoadGeneration {
+                isLoadingMoreLikedSongs = false
+            }
+        }
+        do {
+            let page = try await innerTube.browsePlaylistContinuation(token: token)
+            guard generation == libraryLoadGeneration else { return }
+            var seen = youtubeLikedSongIds
+            var merged = youtubeLikedSongs
+            var addedAny = false
+            for song in page.songs where seen.insert(song.videoId).inserted {
+                merged.append(song)
+                addedAny = true
+            }
+            youtubeLikedSongs = merged
+            youtubeLikedSongIds = seen
+            likedContinuationToken = (addedAny && page.continuationToken != token) ? page.continuationToken : nil
+        } catch {
+            if generation == libraryLoadGeneration {
+                likedContinuationToken = nil
+            }
         }
     }
 

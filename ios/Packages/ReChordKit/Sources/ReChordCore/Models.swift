@@ -68,6 +68,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
     public let artists: [ArtistRef]
     public let albumId: String?
     public let albumName: String?
+    public let albumArtist: String?
+    public let genre: String?
     public let trackNumber: Int?
     public let discNumber: Int?
     public let year: Int?
@@ -102,6 +104,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         artists: [ArtistRef] = [],
         albumId: String? = nil,
         albumName: String? = nil,
+        albumArtist: String? = nil,
+        genre: String? = nil,
         trackNumber: Int? = nil,
         discNumber: Int? = nil,
         year: Int? = nil,
@@ -133,6 +137,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.artists = artists
         self.albumId = albumId
         self.albumName = albumName
+        self.albumArtist = albumArtist
+        self.genre = genre
         self.trackNumber = trackNumber
         self.discNumber = discNumber
         self.year = year
@@ -549,6 +555,80 @@ public enum LocalMusicLayout: String, Codable, Sendable, CaseIterable, Identifia
         case .hub: return "Hub"
         case .tabs: return "Tabs"
         }
+    }
+}
+
+/// The 12 customizable Local Music categories matching Android `LocalFolderTab` / `LocalMusicHub.kt`.
+public enum LocalMusicCategory: String, Codable, Sendable, CaseIterable, Identifiable, Hashable {
+    case songs
+    case hiRes
+    case albums
+    case artists
+    case albumArtists
+    case genres
+    case years
+    case folders
+    case playlists
+    case recentlyAdded
+    case recentlyPlayed
+    case mostPlayed
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .songs: return "Songs"
+        case .hiRes: return "Hi-Res"
+        case .albums: return "Albums"
+        case .artists: return "Artists"
+        case .albumArtists: return "Album Artists"
+        case .genres: return "Genres"
+        case .years: return "Years"
+        case .folders: return "Folders"
+        case .playlists: return "Playlists"
+        case .recentlyAdded: return "Recently Added"
+        case .recentlyPlayed: return "Recently Played"
+        case .mostPlayed: return "Most Played"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .songs: return "music.note"
+        case .hiRes: return "hifispeaker"
+        case .albums: return "square.stack"
+        case .artists: return "music.mic"
+        case .albumArtists: return "person.2"
+        case .genres: return "guitars"
+        case .years: return "calendar"
+        case .folders: return "folder"
+        case .playlists: return "music.note.list"
+        case .recentlyAdded: return "calendar.badge.plus"
+        case .recentlyPlayed: return "clock.arrow.circlepath"
+        case .mostPlayed: return "chart.bar.fill"
+        }
+    }
+
+    /// Whether this category displays grouped collections that support List / Grid switching.
+    public var supportsGridView: Bool {
+        switch self {
+        case .albums, .artists, .albumArtists, .genres, .years, .folders, .playlists:
+            return true
+        case .songs, .hiRes, .recentlyAdded, .recentlyPlayed, .mostPlayed:
+            return false
+        }
+    }
+}
+
+/// List vs. Grid display preference for Local Music collection tabs (Android `LocalViewMode` parity).
+public enum LocalViewMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case list
+    case grid
+
+    public var id: String { rawValue }
+
+    public var toggled: LocalViewMode {
+        self == .list ? .grid : .list
     }
 }
 

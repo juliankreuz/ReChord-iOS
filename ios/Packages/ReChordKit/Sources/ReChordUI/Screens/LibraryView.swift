@@ -165,7 +165,7 @@ public struct LibraryView: View {
                 }
             }
             .navigationDestination(item: $selectedCollection) { collection in
-                if collection.browseId == "VLLM" && !player.settings.likedSongs.isEmpty && !online.isSignedInToYouTube {
+                if collection.browseId == "VLLM" || collection.browseId == "VL_LM" {
                     LikedSongsDetailView(player: player, online: online)
                 } else {
                     BrowseCollectionDetailView(collection: collection, player: player, online: online)
@@ -315,9 +315,20 @@ public struct LibraryView: View {
 
     // MARK: - 2. Plain Hairline Library Link List (Android LibraryLinkList Parity)
 
+    private var combinedLikedSongCount: Int {
+        var ids = Set(player.settings.likedSongs.map(\.videoId))
+        for song in online.youtubeLikedSongs {
+            ids.insert(song.videoId)
+        }
+        return ids.count
+    }
+
     private var libraryLinkList: some View {
         let showDownloads = !isLocalOnly || !online.downloads.records.isEmpty
-        let showLikedLink = isLocalOnly || !online.isSignedInToYouTube || !player.settings.likedSongs.isEmpty
+        let showLikedLink = isLocalOnly
+            || !online.isSignedInToYouTube
+            || !player.settings.likedSongs.isEmpty
+            || !online.youtubeLikedSongs.isEmpty
 
         return VStack(spacing: 0) {
             if showDownloads {
@@ -345,7 +356,7 @@ public struct LibraryView: View {
                 .buttonStyle(.plain)
             } else {
                 NavigationLink {
-                    LocalMusicView(library: library, player: player, online: online)
+                    LocalMusicView(library: library, player: player, online: online, stats: stats)
                 } label: {
                     libraryLinkRow(
                         icon: "hifispeaker.2",
@@ -364,7 +375,7 @@ public struct LibraryView: View {
                     libraryLinkRow(
                         icon: "heart",
                         title: "Liked Songs",
-                        count: max(player.settings.likedSongs.count, online.youtubeLikedSongs.count)
+                        count: combinedLikedSongCount
                     )
                 }
                 .buttonStyle(.plain)
@@ -548,12 +559,16 @@ public struct LibraryView: View {
     // MARK: - 4b. Signed-In YouTube Music Shelves (Android LibraryScreen.kt Parity)
 
     private var signedInYouTubeLibrarySection: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            if online.isLoadingLibrary && online.libraryShelves.isEmpty {
+        let hasAnyContent = !online.libraryShelves.isEmpty || !online.librarySongs.isEmpty
+        let isExpired = online.sessionExpiredNotice != nil
+            || (online.libraryError?.localizedCaseInsensitiveContains("expired") == true)
+
+        return VStack(alignment: .leading, spacing: 26) {
+            if online.isLoadingLibrary && !hasAnyContent {
                 libraryLoadingSkeleton
-            } else if let error = online.libraryError, online.libraryShelves.isEmpty {
+            } else if let error = online.libraryError, !hasAnyContent {
                 VStack(spacing: 12) {
-                    Text("Couldn't load your YouTube Music library")
+                    Text(isExpired ? "Your YouTube Music session expired" : "Couldn't load your YouTube Music library")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(colors.onBackground)
                     Text(error)
@@ -561,24 +576,44 @@ public struct LibraryView: View {
                         .foregroundStyle(colors.onSurfaceVariant)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 28)
-                    Button {
-                        Task { await online.loadLibrary(force: true) }
-                    } label: {
-                        Text("Retry")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(colors.onPrimary)
-                            .padding(.horizontal, 22)
-                            .padding(.vertical, 9)
-                            .background(colors.primary, in: Capsule())
+                    HStack(spacing: 12) {
+                        if isExpired {
+                            Button {
+                                showSignIn = true
+                            } label: {
+                                Text("Sign in")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(colors.onPrimary)
+                                    .padding(.horizontal, 22)
+                                    .padding(.vertical, 9)
+                                    .background(colors.primary, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Button {
+                            Task { await online.loadLibrary(force: true) }
+                        } label: {
+                            Text("Retry")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(isExpired ? colors.onBackground : colors.onPrimary)
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 9)
+                                .background(isExpired ? colors.surfaceVariant : colors.primary, in: Capsule())
+                                .overlay {
+                                    if isExpired {
+                                        Capsule().stroke(colors.outline, lineWidth: 0.75)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
             } else {
                 let shelves = online.libraryShelves
                 if shelves.isEmpty {
-                    // Signed-in but empty library — still show Playlists creation tiles
+                    // Signed-in but no collections yet — still show Playlists creation tiles
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Playlists")
                             .font(.system(size: 22, weight: .bold))
@@ -601,6 +636,72 @@ public struct LibraryView: View {
                         youtubeLibraryShelfRow(shelf)
                     }
                 }
+
+                if !online.librarySongs.isEmpty {
+                    youtubeLibrarySongsShelf(online.librarySongs)
+                }
+            }
+        }
+    }
+
+    private func youtubeLibrarySongsShelf(_ songs: [Song]) -> some View {
+        let songsShelf = BrowseShelf(
+            id: "FEmusic_liked_videos",
+            title: "Songs",
+            items: songs.map { .song($0) },
+            layout: .carousel,
+            moreBrowseId: "FEmusic_liked_videos"
+        )
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Songs")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(colors.onBackground)
+                Spacer()
+                if songs.count > 6 {
+                    Button {
+                        selectedShelfForGrid = songsShelf
+                    } label: {
+                        Text("Show all")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(songs.prefix(12).enumerated()), id: \.element.id) { index, song in
+                        Button {
+                            player.playCollection(songs, startIndex: index)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                SongArtworkView(song: song, size: 140, cornerRadius: 10)
+                                Text(song.title)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(colors.onBackground)
+                                    .lineLimit(1)
+                                Text(song.artist)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 140, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            SongActionsMenuItems(
+                                song: song,
+                                player: player,
+                                online: online,
+                                onOpenSongInfo: { infoSong = song }
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
             }
         }
     }
@@ -1267,12 +1368,44 @@ public struct LikedSongsDetailView: View {
                         }
                         .listRowBackground(colors.background)
                     }
+
+                    if online.likedContinuationToken != nil {
+                        HStack {
+                            Spacer()
+                            if online.isLoadingMoreLikedSongs {
+                                ProgressView()
+                                    .tint(colors.primary)
+                            } else {
+                                Button {
+                                    Task { await online.loadMoreLikedSongs() }
+                                } label: {
+                                    Text("Load More")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(colors.onBackground)
+                                        .padding(.horizontal, 20)
+                                        .padding(.vertical, 9)
+                                        .background(colors.surfaceVariant, in: Capsule())
+                                        .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 12)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
                 }
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(colors.background.ignoresSafeArea())
+        .refreshable {
+            if online.isSignedInToYouTube {
+                await online.loadLibrary(force: true)
+            }
+        }
         .navigationTitle("Liked Songs")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

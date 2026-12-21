@@ -286,6 +286,15 @@ public final class AppSettings {
     public var autoScanLocalOnLaunch: Bool {
         didSet { defaults.set(autoScanLocalOnLaunch, forKey: Keys.autoScanLocalOnLaunch) }
     }
+    public var localHubHiddenCategories: Set<String> {
+        didSet { saveCodable(Array(localHubHiddenCategories).sorted(), forKey: Keys.localHubHiddenCategories) }
+    }
+    public var localViewMode: LocalViewMode {
+        didSet { defaults.set(localViewMode.rawValue, forKey: Keys.localViewMode) }
+    }
+    public var localHiResOnly: Bool {
+        didSet { defaults.set(localHiResOnly, forKey: Keys.localHiResOnly) }
+    }
 
     // MARK: - Storage
     public var maxArtworkCacheMb: Int {
@@ -450,6 +459,15 @@ public final class AppSettings {
         self.localIgnoreArticles = defaults.string(forKey: Keys.localIgnoreArticles).flatMap(LocalIgnoreArticlesMode.init) ?? .the
         self.localMinDurationSeconds = defaults.object(forKey: Keys.localMinDurationSeconds) as? Int ?? 15
         self.autoScanLocalOnLaunch = defaults.object(forKey: Keys.autoScanLocalOnLaunch) as? Bool ?? true
+        let loadedHiddenLocal: [String] = Self.loadCodable(defaults, forKey: Keys.localHubHiddenCategories) ?? []
+        let validRawIds = Set(LocalMusicCategory.allCases.map(\.rawValue))
+        var sanitizedHidden = Set(loadedHiddenLocal.filter { validRawIds.contains($0) })
+        if sanitizedHidden.count >= LocalMusicCategory.allCases.count {
+            sanitizedHidden.remove(LocalMusicCategory.songs.rawValue)
+        }
+        self.localHubHiddenCategories = sanitizedHidden
+        self.localViewMode = defaults.string(forKey: Keys.localViewMode).flatMap(LocalViewMode.init) ?? .list
+        self.localHiResOnly = defaults.object(forKey: Keys.localHiResOnly) as? Bool ?? false
 
         self.maxArtworkCacheMb = defaults.object(forKey: Keys.maxArtworkCacheMb) as? Int ?? 128
         self.cacheStreamedAudio = defaults.object(forKey: Keys.cacheStreamedAudio) as? Bool ?? false
@@ -492,6 +510,34 @@ public final class AppSettings {
         var next = homeSectionOverrides
         next[key] = visible
         homeSectionOverrides = next
+    }
+
+    // MARK: - Local Music Hub Category Visibility (Android LocalHubCustomizeDialog Parity)
+
+    public var visibleLocalCategories: [LocalMusicCategory] {
+        let visible = LocalMusicCategory.allCases.filter { !localHubHiddenCategories.contains($0.rawValue) }
+        return visible.isEmpty ? [.songs] : visible
+    }
+
+    public func isLocalCategoryVisible(_ category: LocalMusicCategory) -> Bool {
+        !localHubHiddenCategories.contains(category.rawValue)
+    }
+
+    /// Toggles visibility of a Local Music category while always guaranteeing at least one category remains visible.
+    public func setLocalCategoryVisible(_ category: LocalMusicCategory, _ visible: Bool) {
+        var next = localHubHiddenCategories
+        if visible {
+            next.remove(category.rawValue)
+        } else {
+            let currentlyVisibleCount = LocalMusicCategory.allCases.count - next.count
+            guard currentlyVisibleCount > 1 else { return }
+            next.insert(category.rawValue)
+        }
+        localHubHiddenCategories = next
+    }
+
+    public func resetLocalHubCategories() {
+        localHubHiddenCategories = []
     }
 
     /// Computes the active `EqCurve` based on current manual/tone-pad settings.
@@ -679,6 +725,9 @@ public final class AppSettings {
         static let localIgnoreArticles = "rechord.local.ignoreArticles"
         static let localMinDurationSeconds = "rechord.local.minDurationSeconds"
         static let autoScanLocalOnLaunch = "rechord.local.autoScanLocalOnLaunch"
+        static let localHubHiddenCategories = "rechord.local.hubHiddenCategories"
+        static let localViewMode = "rechord.local.viewMode"
+        static let localHiResOnly = "rechord.local.hiResOnly"
 
         static let maxArtworkCacheMb = "rechord.storage.maxArtworkCacheMb"
         static let cacheStreamedAudio = "rechord.storage.cacheStreamedAudio"
