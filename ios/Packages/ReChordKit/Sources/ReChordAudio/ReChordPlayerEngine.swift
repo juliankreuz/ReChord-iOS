@@ -380,7 +380,7 @@ public final class ReChordPlayerEngine {
         if !foreground {
             // Stop hardware video decode immediately when screen locks or app leaves foreground.
             remotePlayer.setVideoVisible(false)
-            renderState.setSpectrumEnabled(false)
+            syncSpectrumCaptureState()
             if !isPlaying {
                 // App is paused in background: release audio hardware & session quickly so iOS can suspend.
                 scheduleIdleHardwareRelease(delay: .milliseconds(500))
@@ -390,7 +390,7 @@ public final class ReChordPlayerEngine {
             }
         } else {
             remotePlayer.setVideoVisible(videoDisplayRequested)
-            renderState.setSpectrumEnabled(spectrumRequested && !settings.purePathBitPerfect)
+            syncSpectrumCaptureState()
             if isPlaying {
                 refreshClockImmediately()
                 startClockLoop()
@@ -434,19 +434,38 @@ public final class ReChordPlayerEngine {
         }
     }
 
-    /// Enables or disables real-time spectrum sample capture (disabled during Pure Path / background).
+    /// Enables or disables real-time read-only spectrum & heard-bass capture (disabled in background or when unused).
     public func setSpectrumActive(_ active: Bool) {
         spectrumRequested = active
-        renderState.setSpectrumEnabled(active && isAppForeground && !settings.purePathBitPerfect)
+        syncSpectrumCaptureState()
     }
 
-    /// Samples the live sub-bass/kick band energy `[0...1]` lock-free and allocation-free from `SpectrumAnalyzer`
-    /// for driving the Speaker skin cone excursion (returns `0` when paused, Pure Path, or remote AVPlayer).
+    private func syncSpectrumCaptureState() {
+        // Read-only observation never modifies PCM samples, so it stays active even in Pure Path
+        // (matching Android PrecisionAudioSink / HeardSpectrum), disabled only in background or when unused.
+        let enabled = spectrumRequested && isAppForeground
+        renderState.setSpectrumEnabled(enabled)
+        remotePlayer.setSpectrumEnabled(enabled)
+    }
+
+    private func syncOutputLatency() {
+        let sessionLatency = sessionSupervisor.currentRoute.outputLatencySeconds
+        let sourceLatency = sourceNode?.outputPresentationLatency ?? 0
+        let outputLatency = engine?.outputNode.presentationLatency ?? 0
+        let effectiveSeconds = max(0, max(sessionLatency, max(sourceLatency, outputLatency)))
+        renderState.setOutputLatencyUs(Int64((effectiveSeconds * 1_000_000.0).rounded()))
+    }
+
+    /// Samples the live latency-compensated heard bass loudness `[0...1]` matching Android `HeardSpectrum.bass()`,
+    /// or returns `-1` when unheard, stale, paused, or unavailable.
     public func sampleBassEnergy() -> Float {
-        guard isPlaying, isAppForeground, !usingRemoteTransport, !settings.purePathBitPerfect else {
-            return 0
+        guard isPlaying, isAppForeground else {
+            return -1
         }
-        return renderState.spectrum.computeBassEnergy()
+        if usingRemoteTransport {
+            return remotePlayer.sampleBassEnergy()
+        }
+        return renderState.heardBass.readBass(atTimeUs: MachHostClock.nowMicros())
     }
 
     public func pause() {
@@ -573,7 +592,7 @@ public final class ReChordPlayerEngine {
         remotePlayer.stop()
         renderState.setPlaying(false)
         spectrumRequested = false
-        renderState.setSpectrumEnabled(false)
+        syncSpectrumCaptureState()
         renderState.ring.reset()
         teardownEngine()
         sessionSupervisor.deactivate()
@@ -688,7 +707,7 @@ public final class ReChordPlayerEngine {
             }
         }()
         renderState.eq.apply(enabled: eqOn, curve: curve, replayGainDb: rgDb)
-        renderState.setSpectrumEnabled(spectrumRequested && isAppForeground && !bypass)
+        syncSpectrumCaptureState()
         recomputeFidelity()
     }
 
@@ -1440,6 +1459,7 @@ public final class ReChordPlayerEngine {
             if !existing.isRunning {
                 try existing.start()
             }
+            syncOutputLatency()
             return
         }
 
@@ -1466,6 +1486,7 @@ public final class ReChordPlayerEngine {
         self.engine = newEngine
         self.sourceNode = node
         self.engineSampleRate = sampleRate
+        syncOutputLatency()
 
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -1485,14 +1506,24 @@ public final class ReChordPlayerEngine {
         format: AVAudioFormat,
         renderState: PlaybackRenderState
     ) -> AVAudioSourceNode {
-        AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+        let sampleRate = format.sampleRate
+        return AVAudioSourceNode(format: format) { _, timestamp, frameCount, audioBufferList -> OSStatus in
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
             guard abl.count >= 2,
                   let left = abl[0].mData?.assumingMemoryBound(to: Float.self),
                   let right = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
                 return noErr
             }
-            renderState.render(frameCount: Int(frameCount), leftOut: left, rightOut: right)
+            let hostTime: UInt64 = timestamp.pointee.mFlags.contains(.hostTimeValid)
+                ? timestamp.pointee.mHostTime
+                : 0
+            renderState.render(
+                frameCount: Int(frameCount),
+                leftOut: left,
+                rightOut: right,
+                sampleRate: sampleRate,
+                hostTime: hostTime
+            )
             return noErr
         }
     }
@@ -1629,6 +1660,7 @@ public final class ReChordPlayerEngine {
             isDoPActive: activeFormat.isDoPActive,
             isDolbyAtmos: activeFormat.isDolbyAtmos
         )
+        syncOutputLatency()
         recomputeFidelity()
     }
 

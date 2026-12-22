@@ -321,4 +321,20 @@ struct V131ParityTests {
         #expect(dst.secureDnsMode == .quad9)
         #expect(dst.secureDnsCustomUrl == "https://dns.example.com/dns-query")
     }
+
+    @Test("SpeakerBeatDetector.reset clears loud track peak history so quieter next tracks still kick")
+    func speakerBeatDetectorReset() {
+        var detector = SpeakerBeatDetector()
+        // Loud track drives adaptive peak up to ~0.95
+        for _ in 0..<10 {
+            _ = detector.feed(heard: 0.95, dt: 0.02)
+        }
+        // Drop to quiet pause, then moderate bass on a quieter track
+        _ = detector.feed(heard: 0.0, dt: 0.20)
+        // Reset on track switch restores sensitivity immediately
+        detector.reset()
+        #expect(detector.sway == 0)
+        let kick = detector.feed(heard: 0.25, dt: 0.02)
+        #expect(kick > 0.3)
+    }
 }

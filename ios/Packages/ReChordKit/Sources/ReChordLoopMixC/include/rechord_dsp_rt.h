@@ -69,6 +69,37 @@ void rechord_spectrum_push_planar(ReChordSpectrumTap* tap, const float* left, co
 /// UI/DSP thread copies the latest `sample_count` mono samples into `dest`. Returns samples copied.
 size_t rechord_spectrum_copy_latest(const ReChordSpectrumTap* tap, float* dest, size_t sample_count);
 
+// MARK: - 3b. Lock-Free Latency-Compensated Heard Bass Tracker (Android HeardSpectrum Parity)
+typedef struct ReChordHeardBass ReChordHeardBass;
+
+ReChordHeardBass* rechord_heard_bass_create(void);
+void rechord_heard_bass_destroy(ReChordHeardBass* tracker);
+/// Resets filter & invalidates buffered history cleanly from any thread (lock-free).
+void rechord_heard_bass_clear(ReChordHeardBass* tracker);
+/// Audio thread observes planar stereo (or mono when `right == NULL`) frames whose first frame plays at `first_frame_time_us`.
+/// Strictly wait-free, lock-free, and allocation-free. Never modifies input samples.
+void rechord_heard_bass_observe_planar(
+    ReChordHeardBass* tracker,
+    const float* left,
+    const float* right,
+    size_t frame_count,
+    double sample_rate,
+    int64_t first_frame_time_us
+);
+/// Audio thread observes interleaved Float32 frames whose first frame plays at `first_frame_time_us`.
+/// Strictly wait-free, lock-free, and allocation-free. Never modifies input samples.
+void rechord_heard_bass_observe_interleaved(
+    ReChordHeardBass* tracker,
+    const float* interleaved,
+    int32_t channel_count,
+    size_t frame_count,
+    double sample_rate,
+    int64_t first_frame_time_us
+);
+/// Reads the heard bass loudness in `[0, 1]` at `query_time_us`, or `-1.0f` when unheard/stale.
+/// Lock-free and allocation-free from any thread.
+float rechord_heard_bass_read(const ReChordHeardBass* tracker, int64_t query_time_us);
+
 // MARK: - 4. Signalsmith Stretch LoopMix Renderer Handle (AutoMix)
 typedef struct ReChordLoopMixHandle ReChordLoopMixHandle;
 
@@ -116,6 +147,8 @@ void rechord_transport_set_playing(ReChordTransportAtomics* state, bool playing)
 bool rechord_transport_is_playing(const ReChordTransportAtomics* state);
 void rechord_transport_set_spectrum_enabled(ReChordTransportAtomics* state, bool enabled);
 bool rechord_transport_is_spectrum_enabled(const ReChordTransportAtomics* state);
+void rechord_transport_set_output_latency_us(ReChordTransportAtomics* state, int64_t latency_us);
+int64_t rechord_transport_output_latency_us(const ReChordTransportAtomics* state);
 void rechord_transport_mark_eof(ReChordTransportAtomics* state, uint64_t generation);
 uint64_t rechord_transport_generation(const ReChordTransportAtomics* state);
 void rechord_transport_advance_rendered(ReChordTransportAtomics* state, int64_t frames);

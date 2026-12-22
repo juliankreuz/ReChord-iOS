@@ -176,6 +176,119 @@ struct ReChordSpectrumTap {
           samples(capacity, 0.0f) {}
 };
 
+// MARK: - Lock-Free Latency-Compensated Heard Bass Tracker (Android HeardSpectrum Parity)
+
+struct ReChordHeardBass {
+    static constexpr size_t kHistory = 256;
+    static constexpr size_t kMask = kHistory - 1;
+    static constexpr double kHopSeconds = 0.02;
+    static constexpr double kBassHz = 120.0;
+    static constexpr int64_t kReadingLastsUs = 100'000;
+
+    struct Slot {
+        std::atomic<uint32_t> seq{0};
+        std::atomic<int64_t> time_us{0};
+        std::atomic<float> bass{0.0f};
+    };
+
+    // Audio-thread-only filter & hop state
+    double configured_rate = 0.0;
+    int64_t hop_frames = 960;
+    int64_t frames_in_hop = 0;
+    float bass_peak = 0.0f;
+    double b0 = 0.0;
+    double a1 = 0.0;
+    double a2 = 0.0;
+    double z1 = 0.0;
+    double z2 = 0.0;
+    int64_t last_filed_time_us = 0;
+    bool has_last_filed = false;
+
+    // Lock-free cross-thread history ring
+    std::array<Slot, kHistory> slots{};
+    std::atomic<uint64_t> write_count{0};
+    std::atomic<uint64_t> valid_start{0};
+    std::atomic<uint64_t> clear_gen{0};
+    std::atomic<uint64_t> applied_clear_gen{0};
+
+    static inline float loudness(float peak) {
+        static const float kInvLn19 = 1.0f / std::log(19.0f);
+        const float clamped_peak = peak > 0.0f ? peak : 0.0f;
+        const float v = std::log(1.0f + clamped_peak * 18.0f) * kInvLn19;
+        return std::clamp(v, 0.0f, 1.0f);
+    }
+
+    void configure_if_needed(double sample_rate) {
+        if (std::abs(sample_rate - configured_rate) < 0.5) return;
+        configured_rate = sample_rate;
+        hop_frames = std::max<int64_t>(1, static_cast<int64_t>(sample_rate * kHopSeconds));
+        frames_in_hop = 0;
+        bass_peak = 0.0f;
+        z1 = 0.0;
+        z2 = 0.0;
+        const double clamped_hz = std::min(kBassHz, sample_rate * 0.45);
+        const double w = 2.0 * kPi * clamped_hz / sample_rate;
+        const double cos_w = std::cos(w);
+        const double alpha = std::sin(w) / std::sqrt(2.0);
+        const double inv_a0 = 1.0 / (1.0 + alpha);
+        b0 = (1.0 - cos_w) * 0.5 * inv_a0;
+        a1 = -2.0 * cos_w * inv_a0;
+        a2 = (1.0 - alpha) * inv_a0;
+    }
+
+    void apply_pending_clear_if_needed() {
+        const uint64_t req = clear_gen.load(std::memory_order_acquire);
+        const uint64_t applied = applied_clear_gen.load(std::memory_order_relaxed);
+        if (req == applied) return;
+        frames_in_hop = 0;
+        bass_peak = 0.0f;
+        z1 = 0.0;
+        z2 = 0.0;
+        has_last_filed = false;
+        const uint64_t w = write_count.load(std::memory_order_relaxed);
+        valid_start.store(w, std::memory_order_release);
+        applied_clear_gen.store(req, std::memory_order_release);
+    }
+
+    inline void tick_sample(float mono, size_t frame_index, double sample_rate, int64_t first_frame_time_us) {
+        const double x = static_cast<double>(mono);
+        const double low = b0 * x + z1;
+        z1 = 2.0 * b0 * x - a1 * low + z2;
+        z2 = b0 * x - a2 * low;
+        const float level = static_cast<float>(std::abs(low));
+        if (level > bass_peak) bass_peak = level;
+
+        if (++frames_in_hop >= hop_frames) {
+            // Filed under where the hop starts: drawing the frame takes about as long as the hop lasts.
+            const int64_t hop_offset_frames = static_cast<int64_t>(frame_index) + 1 - hop_frames;
+            const int64_t hop_time_us = first_frame_time_us + static_cast<int64_t>(
+                std::llround(static_cast<double>(hop_offset_frames) * 1'000'000.0 / sample_rate)
+            );
+            file_hop(hop_time_us, loudness(bass_peak));
+            frames_in_hop = 0;
+            bass_peak = 0.0f;
+        }
+    }
+
+    void file_hop(int64_t hop_time_us, float bass_level) {
+        const uint64_t w = write_count.load(std::memory_order_relaxed);
+        if (has_last_filed && hop_time_us <= last_filed_time_us) {
+            // Timeline stepped back (seek or output replay): invalidate later readings.
+            valid_start.store(w, std::memory_order_release);
+        }
+        Slot& slot = slots[w & kMask];
+        const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+        slot.seq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.time_us.store(hop_time_us, std::memory_order_relaxed);
+        slot.bass.store(bass_level, std::memory_order_relaxed);
+        slot.seq.store(s + 2, std::memory_order_release);
+        write_count.store(w + 1, std::memory_order_release);
+        last_filed_time_us = hop_time_us;
+        has_last_filed = true;
+    }
+};
+
 // MARK: - LoopMix Handle Implementation
 
 struct ReChordLoopMixHandle {
@@ -187,6 +300,7 @@ struct ReChordLoopMixHandle {
 struct ReChordTransportAtomics {
     std::atomic<bool> is_playing{false};
     std::atomic<bool> spectrum_enabled{false};
+    std::atomic<int64_t> output_latency_us{0};
     std::atomic<int64_t> rendered_frames{0};
     std::atomic<int64_t> base_frame_offset{0};
     std::atomic<int64_t> total_track_frames{0};
@@ -408,6 +522,124 @@ size_t rechord_spectrum_copy_latest(const ReChordSpectrumTap* tap, float* dest, 
     return count;
 }
 
+// Heard Bass Tracker C API (Android HeardSpectrum Parity)
+ReChordHeardBass* rechord_heard_bass_create(void) {
+    return new (std::nothrow) ReChordHeardBass();
+}
+
+void rechord_heard_bass_destroy(ReChordHeardBass* tracker) {
+    delete tracker;
+}
+
+void rechord_heard_bass_clear(ReChordHeardBass* tracker) {
+    if (!tracker) return;
+    tracker->clear_gen.fetch_add(1, std::memory_order_release);
+}
+
+void rechord_heard_bass_observe_planar(
+    ReChordHeardBass* tracker,
+    const float* left,
+    const float* right,
+    size_t frame_count,
+    double sample_rate,
+    int64_t first_frame_time_us
+) {
+    if (!tracker || !left || frame_count == 0 || sample_rate <= 0.0) return;
+    tracker->apply_pending_clear_if_needed();
+    tracker->configure_if_needed(sample_rate);
+    if (right) {
+        for (size_t i = 0; i < frame_count; ++i) {
+            const float mono = 0.5f * (left[i] + right[i]);
+            tracker->tick_sample(mono, i, sample_rate, first_frame_time_us);
+        }
+    } else {
+        for (size_t i = 0; i < frame_count; ++i) {
+            tracker->tick_sample(left[i], i, sample_rate, first_frame_time_us);
+        }
+    }
+}
+
+void rechord_heard_bass_observe_interleaved(
+    ReChordHeardBass* tracker,
+    const float* interleaved,
+    int32_t channel_count,
+    size_t frame_count,
+    double sample_rate,
+    int64_t first_frame_time_us
+) {
+    if (!tracker || !interleaved || channel_count <= 0 || frame_count == 0 || sample_rate <= 0.0) return;
+    tracker->apply_pending_clear_if_needed();
+    tracker->configure_if_needed(sample_rate);
+    if (channel_count == 1) {
+        for (size_t i = 0; i < frame_count; ++i) {
+            tracker->tick_sample(interleaved[i], i, sample_rate, first_frame_time_us);
+        }
+    } else if (channel_count == 2) {
+        for (size_t i = 0; i < frame_count; ++i) {
+            const size_t base = i * 2;
+            const float mono = 0.5f * (interleaved[base] + interleaved[base + 1]);
+            tracker->tick_sample(mono, i, sample_rate, first_frame_time_us);
+        }
+    } else {
+        const float inv_ch = 1.0f / static_cast<float>(channel_count);
+        const size_t ch = static_cast<size_t>(channel_count);
+        for (size_t i = 0; i < frame_count; ++i) {
+            const size_t base = i * ch;
+            float sum = 0.0f;
+            for (size_t c = 0; c < ch; ++c) {
+                sum += interleaved[base + c];
+            }
+            tracker->tick_sample(sum * inv_ch, i, sample_rate, first_frame_time_us);
+        }
+    }
+}
+
+float rechord_heard_bass_read(const ReChordHeardBass* tracker, int64_t query_time_us) {
+    if (!tracker) return -1.0f;
+    const uint64_t req_clear = tracker->clear_gen.load(std::memory_order_acquire);
+    if (req_clear != tracker->applied_clear_gen.load(std::memory_order_acquire)) {
+        return -1.0f;
+    }
+
+    const uint64_t end = tracker->write_count.load(std::memory_order_acquire);
+    uint64_t start = tracker->valid_start.load(std::memory_order_acquire);
+    const uint64_t earliest = (end > ReChordHeardBass::kHistory) ? (end - ReChordHeardBass::kHistory) : 0;
+    if (start < earliest) start = earliest;
+    if (end <= start) return -1.0f;
+
+    for (uint64_t idx = end; idx > start; --idx) {
+        const uint64_t i = idx - 1;
+        const ReChordHeardBass::Slot& slot = tracker->slots[i & ReChordHeardBass::kMask];
+        int64_t slot_time_us = 0;
+        float slot_bass = 0.0f;
+        bool valid = false;
+
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const uint32_t seq1 = slot.seq.load(std::memory_order_acquire);
+            if (seq1 & 1u) {
+                continue;
+            }
+            slot_time_us = slot.time_us.load(std::memory_order_relaxed);
+            slot_bass = slot.bass.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t seq2 = slot.seq.load(std::memory_order_relaxed);
+            if (seq1 == seq2) {
+                valid = true;
+                break;
+            }
+        }
+        if (!valid) continue;
+
+        if (slot_time_us <= query_time_us) {
+            if (query_time_us - slot_time_us <= ReChordHeardBass::kReadingLastsUs) {
+                return slot_bass;
+            }
+            return -1.0f;
+        }
+    }
+    return -1.0f;
+}
+
 // LoopMix C API
 ReChordLoopMixHandle* rechord_loopmix_create(int32_t sample_rate) {
     return new (std::nothrow) ReChordLoopMixHandle(sample_rate);
@@ -477,6 +709,15 @@ void rechord_transport_set_spectrum_enabled(ReChordTransportAtomics* state, bool
 
 bool rechord_transport_is_spectrum_enabled(const ReChordTransportAtomics* state) {
     return state ? state->spectrum_enabled.load(std::memory_order_relaxed) : false;
+}
+
+void rechord_transport_set_output_latency_us(ReChordTransportAtomics* state, int64_t latency_us) {
+    if (!state) return;
+    state->output_latency_us.store(latency_us > 0 ? latency_us : 0, std::memory_order_relaxed);
+}
+
+int64_t rechord_transport_output_latency_us(const ReChordTransportAtomics* state) {
+    return state ? state->output_latency_us.load(std::memory_order_relaxed) : 0;
 }
 
 void rechord_transport_mark_eof(ReChordTransportAtomics* state, uint64_t generation) {

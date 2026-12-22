@@ -6,7 +6,21 @@
 
 import AVFoundation
 import Foundation
+import MediaToolbox
 import ReChordCore
+import ReChordDSP
+import Synchronization
+
+/// Per-item, lock-free context owned by `MTAudioProcessingTap` for read-only heard-bass observation.
+/// Each `AVPlayerItem` gets its own instance so overlapping teardown never causes concurrent writers.
+private final class HeardBassTapContext: @unchecked Sendable {
+    let analyzer = HeardBassAnalyzer()
+    let enabled = Atomic<Bool>(false)
+    var sampleRate: Double = 48_000
+    var channelCount: Int32 = 2
+    var isNonInterleaved: Bool = true
+    var isFloat32: Bool = true
+}
 
 /// Playable remote stream descriptor handed to `ReChordPlayerEngine` by `ReChordNetwork`.
 public struct RemoteAudioSource: Sendable, Equatable {
@@ -89,6 +103,9 @@ final class RemoteStreamPlayer {
     var onMeasuredFormat: ((MeasuredRemoteAudioFormat) -> Void)?
     private var formatInspectTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
+    private var isSpectrumEnabled: Bool = false
+    private var currentSourceIsHLS: Bool = false
+    private var activeTapContext: HeardBassTapContext?
 
     func load(source: RemoteAudioSource, autoPlay: Bool, startAtSeconds: Double? = nil) {
         stop()
@@ -145,6 +162,12 @@ final class RemoteStreamPlayer {
 
         pendingVideoURL = source.videoURL
         videoSharesAudioPlayer = (source.videoURL != nil && source.videoURL == source.url)
+        let urlLower = source.url.absoluteString.lowercased()
+        let mimeLower = (source.mimeType ?? "").lowercased()
+        currentSourceIsHLS = source.url.pathExtension.lowercased() == "m3u8"
+            || urlLower.contains(".m3u8")
+            || mimeLower.contains("mpegurl")
+            || videoSharesAudioPlayer
 
         var videoOptions: [String: Any] = [:]
         let effectiveVideoHeaders = source.videoHeaders ?? source.headers
@@ -266,6 +289,7 @@ final class RemoteStreamPlayer {
     }
 
     func pause() {
+        activeTapContext?.analyzer.clear()
         audioPlayer?.pause()
         if !videoSharesAudioPlayer {
             videoPlayer?.pause()
@@ -273,11 +297,34 @@ final class RemoteStreamPlayer {
     }
 
     func seek(to seconds: Double) {
+        activeTapContext?.analyzer.clear()
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         audioPlayer?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         if !videoSharesAudioPlayer {
             videoPlayer?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         }
+    }
+
+    func setSpectrumEnabled(_ enabled: Bool) {
+        isSpectrumEnabled = enabled
+        activeTapContext?.enabled.store(enabled, ordering: .relaxed)
+        if !enabled {
+            activeTapContext?.analyzer.clear()
+        }
+    }
+
+    /// Returns heard bass loudness in `[0...1]` aligned to `AVPlayer.currentTime()`, or `-1` when unheard/unavailable.
+    func sampleBassEnergy() -> Float {
+        guard let player = audioPlayer,
+              player.timeControlStatus == .playing,
+              let ctx = activeTapContext else {
+            return -1
+        }
+        let time = player.currentTime()
+        guard time.isNumeric else { return -1 }
+        let sec = time.seconds
+        guard sec.isFinite else { return -1 }
+        return ctx.analyzer.readBass(atTimeUs: Int64((sec * 1_000_000.0).rounded()))
     }
 
     func currentSeconds() -> Double {
@@ -398,6 +445,10 @@ final class RemoteStreamPlayer {
             }
             if Task.isCancelled || self.audioPlayer?.currentItem !== item { return }
 
+            if !self.currentSourceIsHLS && item.audioMix == nil {
+                self.attachHeardBassTap(to: item, audioTrack: track)
+            }
+
             let descriptions = (try? await track.load(.formatDescriptions)) ?? []
             let estimatedRate = (try? await track.load(.estimatedDataRate)) ?? 0
             if Task.isCancelled || self.audioPlayer?.currentItem !== item { return }
@@ -448,6 +499,119 @@ final class RemoteStreamPlayer {
         }
     }
 
+    private func attachHeardBassTap(to item: AVPlayerItem, audioTrack: AVAssetTrack) {
+        let context = HeardBassTapContext()
+        context.enabled.store(isSpectrumEnabled, ordering: .relaxed)
+        guard let tap = Self.createHeardBassTap(context: context) else { return }
+
+        let inputParams = AVMutableAudioMixInputParameters(track: audioTrack)
+        inputParams.audioTapProcessor = tap
+        let audioMix = AVMutableAudioMix()
+        audioMix.inputParameters = [inputParams]
+        activeTapContext = context
+        item.audioMix = audioMix
+    }
+
+    nonisolated private static func createHeardBassTap(context: HeardBassTapContext) -> MTAudioProcessingTap? {
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: Unmanaged.passUnretained(context).toOpaque(),
+            init: { _, clientInfo, tapStorageOut in
+                guard let clientInfo else { return }
+                _ = Unmanaged<HeardBassTapContext>.fromOpaque(clientInfo).retain()
+                tapStorageOut.pointee = clientInfo
+            },
+            finalize: { tap in
+                let storage = MTAudioProcessingTapGetStorage(tap)
+                Unmanaged<HeardBassTapContext>.fromOpaque(storage).release()
+            },
+            prepare: { tap, _, processingFormat in
+                let storage = MTAudioProcessingTapGetStorage(tap)
+                let ctx = Unmanaged<HeardBassTapContext>.fromOpaque(storage).takeUnretainedValue()
+                let asbd = processingFormat.pointee
+                ctx.sampleRate = asbd.mSampleRate > 0 ? asbd.mSampleRate : 48_000
+                ctx.channelCount = max(1, Int32(asbd.mChannelsPerFrame))
+                ctx.isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+                ctx.isFloat32 = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0 && asbd.mBitsPerChannel == 32
+            },
+            unprepare: nil,
+            process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
+                var timeRange = CMTimeRange.zero
+                let status = MTAudioProcessingTapGetSourceAudio(
+                    tap,
+                    numberFrames,
+                    bufferListInOut,
+                    flagsOut,
+                    &timeRange,
+                    numberFramesOut
+                )
+                guard status == noErr else { return }
+                let frames = Int(numberFramesOut.pointee)
+                guard frames > 0 else { return }
+
+                let storage = MTAudioProcessingTapGetStorage(tap)
+                let ctx = Unmanaged<HeardBassTapContext>.fromOpaque(storage).takeUnretainedValue()
+                if (flagsOut.pointee & kMTAudioProcessingTapFlag_StartOfStream) != 0 {
+                    ctx.analyzer.clear()
+                }
+                guard ctx.enabled.load(ordering: .relaxed), ctx.isFloat32 else { return }
+
+                let startTime = timeRange.start
+                guard startTime.isNumeric else { return }
+                let startSec = startTime.seconds
+                guard startSec.isFinite else { return }
+                let firstFrameTimeUs = Int64((startSec * 1_000_000.0).rounded())
+
+                let abl = UnsafeMutableAudioBufferListPointer(bufferListInOut)
+                if ctx.isNonInterleaved {
+                    guard let leftBuf = abl.first,
+                          Int(leftBuf.mDataByteSize) >= frames * MemoryLayout<Float>.size,
+                          let leftData = leftBuf.mData?.assumingMemoryBound(to: Float.self) else {
+                        return
+                    }
+                    let rightData: UnsafePointer<Float>?
+                    if abl.count >= 2,
+                       Int(abl[1].mDataByteSize) >= frames * MemoryLayout<Float>.size,
+                       let rightRaw = abl[1].mData?.assumingMemoryBound(to: Float.self) {
+                        rightData = UnsafePointer(rightRaw)
+                    } else {
+                        rightData = nil
+                    }
+                    ctx.analyzer.observePlanar(
+                        left: UnsafePointer(leftData),
+                        right: rightData,
+                        frameCount: frames,
+                        sampleRate: ctx.sampleRate,
+                        firstFrameTimeUs: firstFrameTimeUs
+                    )
+                } else {
+                    let requiredBytes = frames * Int(ctx.channelCount) * MemoryLayout<Float>.size
+                    guard let buf = abl.first,
+                          Int(buf.mDataByteSize) >= requiredBytes,
+                          let data = buf.mData?.assumingMemoryBound(to: Float.self) else {
+                        return
+                    }
+                    ctx.analyzer.observeInterleaved(
+                        samples: UnsafePointer(data),
+                        channelCount: ctx.channelCount,
+                        frameCount: frames,
+                        sampleRate: ctx.sampleRate,
+                        firstFrameTimeUs: firstFrameTimeUs
+                    )
+                }
+            }
+        )
+        var tapOut: MTAudioProcessingTap?
+        let status = MTAudioProcessingTapCreate(
+            kCFAllocatorDefault,
+            &callbacks,
+            kMTAudioProcessingTapCreationFlag_PostEffects,
+            &tapOut
+        )
+        guard status == noErr else { return nil }
+        return tapOut
+    }
+
     private func notifyVideoState() {
         onVideoStateChanged?(hasVideoTrack, videoPlayer)
     }
@@ -456,6 +620,10 @@ final class RemoteStreamPlayer {
         loadGeneration &+= 1
         formatInspectTask?.cancel()
         formatInspectTask = nil
+        activeTapContext?.enabled.store(false, ordering: .relaxed)
+        activeTapContext?.analyzer.clear()
+        activeTapContext = nil
+        currentSourceIsHLS = false
         statusObservation?.invalidate()
         statusObservation = nil
         videoStatusObservation?.invalidate()
@@ -470,6 +638,7 @@ final class RemoteStreamPlayer {
         }
         let shared = videoSharesAudioPlayer
         audioPlayer?.pause()
+        audioPlayer?.currentItem?.audioMix = nil
         audioPlayer?.replaceCurrentItem(with: nil)
         audioPlayer = nil
         pendingVideoURL = nil

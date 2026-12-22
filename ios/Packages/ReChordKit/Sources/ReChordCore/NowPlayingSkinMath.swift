@@ -1926,6 +1926,15 @@ public struct SpeakerBeatDetector: Sendable, Equatable {
 
     public init() {}
 
+    public mutating func reset() {
+        slow = 0
+        peak = 0
+        average = 0
+        level = 0
+        last = 0
+        sinceKick = 1.0
+    }
+
     public var sway: Double {
         1.2 * (level - 0.75 * average)
     }

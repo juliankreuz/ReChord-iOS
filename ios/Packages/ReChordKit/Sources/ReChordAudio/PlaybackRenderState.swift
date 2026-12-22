@@ -3,8 +3,48 @@
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import AVFAudio
+import Darwin
 import Foundation
 import ReChordDSP
+
+/// Wait-free, lock-free Mach monotonic clock helper for aligning CoreAudio render host timestamps
+/// with UI display-link reads.
+enum MachHostClock {
+    private static let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        if info.denom == 0 {
+            info.numer = 1
+            info.denom = 1
+        }
+        return info
+    }()
+
+    /// Forces one-time `mach_timebase_info` initialization off the real-time audio thread.
+    static func warmUp() {
+        _ = timebase
+    }
+
+    /// Converts Mach absolute ticks to microseconds without syscalls, locks, or overflow traps.
+    @inline(__always)
+    static func hostTimeToMicros(_ hostTime: UInt64) -> Int64 {
+        let info = timebase
+        let nanos: UInt64
+        if info.numer == info.denom {
+            nanos = hostTime
+        } else {
+            let d = UInt64(info.denom)
+            let n = UInt64(info.numer)
+            nanos = (hostTime / d) &* n &+ ((hostTime % d) &* n) / d
+        }
+        return Int64(bitPattern: nanos / 1_000)
+    }
+
+    @inline(__always)
+    static func nowMicros() -> Int64 {
+        hostTimeToMicros(mach_absolute_time())
+    }
+}
 
 /// Snapshot of real-time playback transport counters sampled by the main-actor UI clock.
 struct PlaybackRenderSnapshot: Sendable, Equatable {
@@ -20,12 +60,15 @@ final class PlaybackRenderState: Sendable {
     let ring: AudioRingBuffer
     let eq: RealtimeEqualizer
     let spectrum: SpectrumAnalyzer
+    let heardBass: HeardBassAnalyzer
     private let counters: AtomicTransportCounters
 
     init(sampleRate: Double) {
+        MachHostClock.warmUp()
         self.ring = AudioRingBuffer(minFrameCapacity: 131_072)
         self.eq = RealtimeEqualizer(sampleRate: sampleRate)
         self.spectrum = SpectrumAnalyzer(fftSize: 1024, bandCount: 32)
+        self.heardBass = HeardBassAnalyzer()
         self.counters = AtomicTransportCounters(sampleRate: sampleRate)
     }
 
@@ -35,17 +78,28 @@ final class PlaybackRenderState: Sendable {
 
     func setSpectrumEnabled(_ enabled: Bool) {
         counters.setSpectrumEnabled(enabled)
+        if !enabled {
+            heardBass.clear()
+        }
+    }
+
+    func setOutputLatencyUs(_ latencyUs: Int64) {
+        counters.setOutputLatencyUs(max(0, latencyUs))
     }
 
     func configureTrack(sampleRate: Double, startFrame: Int64, totalFrames: Int64) -> UInt64 {
         let nextGen = counters.configure(sampleRate: sampleRate, startFrame: startFrame, totalFrames: totalFrames)
         ring.reset()
         eq.setSampleRate(sampleRate)
+        heardBass.clear()
         return nextGen
     }
 
     func setPlaying(_ playing: Bool) {
         counters.setPlaying(playing)
+        if !playing {
+            heardBass.clear()
+        }
     }
 
     func markEOF(generation: UInt64) {
@@ -70,7 +124,9 @@ final class PlaybackRenderState: Sendable {
     func render(
         frameCount: Int,
         leftOut: UnsafeMutablePointer<Float>,
-        rightOut: UnsafeMutablePointer<Float>
+        rightOut: UnsafeMutablePointer<Float>,
+        sampleRate: Double = 48_000,
+        hostTime: UInt64 = 0
     ) {
         guard counters.isPlaying else {
             memset(leftOut, 0, frameCount * MemoryLayout<Float>.size)
@@ -89,6 +145,17 @@ final class PlaybackRenderState: Sendable {
             eq.processPlanar(left: leftOut, right: rightOut, frameCount: read)
             if counters.isSpectrumEnabled {
                 spectrum.pushPlanar(left: leftOut, right: rightOut, frameCount: read)
+                let baseTimeUs = hostTime > 0
+                    ? MachHostClock.hostTimeToMicros(hostTime)
+                    : MachHostClock.nowMicros()
+                let audibleTimeUs = baseTimeUs + counters.outputLatencyUs
+                heardBass.observePlanar(
+                    left: leftOut,
+                    right: rightOut,
+                    frameCount: read,
+                    sampleRate: sampleRate,
+                    firstFrameTimeUs: audibleTimeUs
+                )
             }
             counters.advanceRendered(frames: Int64(read))
         } else {

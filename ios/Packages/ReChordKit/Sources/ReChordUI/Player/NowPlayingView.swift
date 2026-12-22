@@ -1379,7 +1379,7 @@ public struct NowPlayingView: View {
                 mountTopInset: Double(mountTopInset),
                 maxDiscBottom: maxStageBottom.map(Double.init),
                 sampleBassEnergy: { [weak player] in
-                    player?.sampleBassEnergy() ?? 0
+                    player?.sampleBassEnergy() ?? -1
                 },
                 onSeekProgress: { [weak player] frac in
                     guard let player else { return }

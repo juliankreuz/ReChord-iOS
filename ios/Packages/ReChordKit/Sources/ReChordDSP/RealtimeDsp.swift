@@ -241,6 +241,61 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
     }
 }
 
+/// Lock-free, latency-compensated 120 Hz Butterworth heard-bass tracker matching Android `HeardSpectrum.kt`.
+/// Audio thread calls `observePlanar` / `observeInterleaved` with the audible timestamp of the first frame
+/// (zero locks, zero allocations, zero modification of PCM samples).
+/// UI thread calls `readBass(atTimeUs:)` at display refresh rate and receives `[0...1]` or `-1` when unheard/stale.
+public final class HeardBassAnalyzer: @unchecked Sendable {
+    public let rawHandle: OpaquePointer
+
+    public init() {
+        guard let handle = rechord_heard_bass_create() else {
+            preconditionFailure("Failed to allocate ReChordHeardBass")
+        }
+        self.rawHandle = handle
+    }
+
+    deinit {
+        rechord_heard_bass_destroy(rawHandle)
+    }
+
+    public func clear() {
+        rechord_heard_bass_clear(rawHandle)
+    }
+
+    /// Real-time audio thread entry point — strictly lock-free and allocation-free.
+    @inline(__always)
+    public func observePlanar(
+        left: UnsafePointer<Float>,
+        right: UnsafePointer<Float>?,
+        frameCount: Int,
+        sampleRate: Double,
+        firstFrameTimeUs: Int64
+    ) {
+        guard frameCount > 0 else { return }
+        rechord_heard_bass_observe_planar(rawHandle, left, right, frameCount, sampleRate, firstFrameTimeUs)
+    }
+
+    /// Real-time audio thread entry point — strictly lock-free and allocation-free.
+    @inline(__always)
+    public func observeInterleaved(
+        samples: UnsafePointer<Float>,
+        channelCount: Int32,
+        frameCount: Int,
+        sampleRate: Double,
+        firstFrameTimeUs: Int64
+    ) {
+        guard frameCount > 0, channelCount > 0 else { return }
+        rechord_heard_bass_observe_interleaved(rawHandle, samples, channelCount, frameCount, sampleRate, firstFrameTimeUs)
+    }
+
+    /// Returns heard bass loudness in `[0...1]` at `queryTimeUs`, or `-1` when unheard/stale.
+    @inline(__always)
+    public func readBass(atTimeUs queryTimeUs: Int64) -> Float {
+        rechord_heard_bass_read(rawHandle, queryTimeUs)
+    }
+}
+
 
 /// Lock-free C++17 `std::atomic` transport counters compatible back to iOS 17.0 / macOS 14.0.
 /// Guaranteed lock-free, wait-free, allocation-free, and ARC-free on CoreAudio's real-time render thread.
@@ -281,6 +336,16 @@ public final class AtomicTransportCounters: @unchecked Sendable {
     public var isSpectrumEnabled: Bool {
         guard let handle else { return false }
         return rechord_transport_is_spectrum_enabled(handle)
+    }
+
+    public func setOutputLatencyUs(_ latencyUs: Int64) {
+        guard let handle else { return }
+        rechord_transport_set_output_latency_us(handle, latencyUs)
+    }
+
+    public var outputLatencyUs: Int64 {
+        guard let handle else { return 0 }
+        return rechord_transport_output_latency_us(handle)
     }
 
     public func markEOF(generation: UInt64) {

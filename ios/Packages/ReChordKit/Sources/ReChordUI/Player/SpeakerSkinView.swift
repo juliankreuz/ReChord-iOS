@@ -258,7 +258,7 @@ private final class SpeakerMotionDriver {
     private var beatDetector = SpeakerBeatDetector()
     private var lastTickTime: TimeInterval = 0
     private var elapsedPlaySeconds: Double = 0
-    private var silentDuration: Double = 0
+    private var unheardDuration: Double = 0
     private var didNotifySettled: Bool = true
 
     var isSettled: Bool {
@@ -269,8 +269,13 @@ private final class SpeakerMotionDriver {
         lastTickTime = 0
     }
 
+    func onTrackChanged() {
+        beatDetector.reset()
+        unheardDuration = 0
+    }
+
     func onPause() {
-        silentDuration = 0
+        unheardDuration = 0
         didNotifySettled = false
     }
 
@@ -311,26 +316,23 @@ private final class SpeakerMotionDriver {
             let prevSec = elapsedPlaySeconds
             elapsedPlaySeconds += dt
 
-            let heard = Double(sampleBassEnergy?() ?? 0)
-            if heard > 0.025 {
-                silentDuration = 0
+            var rest = SpeakerBeatDetector.fallbackBreath(seconds: elapsedPlaySeconds)
+            let heard = Double(sampleBassEnergy?() ?? -1)
+            if heard >= 0 {
+                unheardDuration = 0
                 let kick = beatDetector.feed(heard: heard, dt: dt)
+                rest += beatDetector.sway
                 if kick > 0 {
                     spring.kick(strength: kick)
                 }
-                spring.step(dt: dt, rest: beatDetector.sway)
             } else {
-                silentDuration += dt
-                if silentDuration > 1.8 {
-                    if SpeakerBeatDetector.fallbackBeat(from: prevSec, to: elapsedPlaySeconds) {
-                        spring.kick(strength: SpeakerBeatDetector.fallbackKick(seconds: elapsedPlaySeconds))
-                    }
-                    let breath = SpeakerBeatDetector.fallbackBreath(seconds: elapsedPlaySeconds)
-                    spring.step(dt: dt, rest: breath)
-                } else {
-                    spring.step(dt: dt, rest: 0)
+                unheardDuration += dt
+                if unheardDuration > 3.0,
+                   SpeakerBeatDetector.fallbackBeat(from: prevSec, to: elapsedPlaySeconds) {
+                    spring.kick(strength: SpeakerBeatDetector.fallbackKick(seconds: elapsedPlaySeconds))
                 }
             }
+            spring.step(dt: dt, rest: rest)
             follower.step(dt: dt, target: spring.position)
         } else {
             spring.step(dt: dt, rest: 0)
@@ -560,6 +562,7 @@ public struct SpeakerSkinView: View {
             )
         }
         .onChange(of: song?.id) { _, _ in
+            motionDriver.onTrackChanged()
             if !reduceAnimation && moveWithMusic && !previewOnly {
                 motionDriver.kick(strength: 0.95)
                 hasActiveImpulse = true

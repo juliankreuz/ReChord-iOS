@@ -12,19 +12,22 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
     public let hardwareSampleRateHz: Int
     public let outputChannels: Int
     public let systemOutputVolume: Float
+    public let outputLatencySeconds: Double
 
     public init(
         routeKind: AudioRouteKind = .speaker,
         portName: String = "Speaker",
         hardwareSampleRateHz: Int = 48_000,
         outputChannels: Int = 2,
-        systemOutputVolume: Float = 1.0
+        systemOutputVolume: Float = 1.0,
+        outputLatencySeconds: Double = 0
     ) {
         self.routeKind = routeKind
         self.portName = portName
         self.hardwareSampleRateHz = hardwareSampleRateHz
         self.outputChannels = outputChannels
         self.systemOutputVolume = systemOutputVolume
+        self.outputLatencySeconds = outputLatencySeconds
     }
 }
 
@@ -237,7 +240,8 @@ public final class AudioSessionSupervisor {
             portName: portName,
             hardwareSampleRateHz: rate > 0 ? rate : 48_000,
             outputChannels: channels,
-            systemOutputVolume: session.outputVolume
+            systemOutputVolume: session.outputVolume,
+            outputLatencySeconds: max(0, session.outputLatency)
         )
         #else
         return AudioRouteSnapshot(
@@ -245,7 +249,8 @@ public final class AudioSessionSupervisor {
             portName: "Mac Output",
             hardwareSampleRateHz: 48_000,
             outputChannels: 2,
-            systemOutputVolume: 1.0
+            systemOutputVolume: 1.0,
+            outputLatencySeconds: 0
         )
         #endif
     }
