@@ -844,6 +844,92 @@ struct ReChordCoreTests {
         }
     }
 
+    @Test("PosterRimGeometry portrait rim is a sloped sweep (lowest left, rising right), not a symmetric U")
+    func posterRimGeometryIsSlopedNotU() {
+        let rim = PosterRimGeometry(size: SkinSize(width: 390, height: 420), sideways: false)
+        let left = rim.point(at: 0.0)
+        let mid = rim.point(at: 0.5)
+        let right = rim.point(at: 1.0)
+        #expect(abs(left.x - 0) < 1e-6)
+        #expect(abs(right.x - 390) < 1e-6)
+        // Lowest at the left (largest y), rising monotonically toward the right.
+        #expect(left.y > mid.y)
+        #expect(mid.y > right.y)
+        #expect(left.y - right.y > 40)
+        var previousY = left.y
+        for i in 1...20 {
+            let y = rim.point(at: Double(i) / 20.0).y
+            #expect(y <= previousY + 1e-6)
+            previousY = y
+        }
+        // Outward normal stays unit length and points downward away from the cover.
+        let n = rim.outwardNormal(at: 0.5)
+        #expect(abs((n.x * n.x + n.y * n.y).squareRoot() - 1.0) < 1e-6)
+        #expect(n.y > 0)
+        // Rim must never dip past the stage bottom (footer reserved for timestamps).
+        #expect(left.y < 420 - PosterRimGeometry.portraitFooter(forHeight: 420) + 1e-6)
+    }
+
+    @Test("PosterRimGeometry sideways rim runs bottom to top, leaning toward the left at the bottom")
+    func posterRimGeometrySidewaysRunsBottomToTop() {
+        let rim = PosterRimGeometry(size: SkinSize(width: 420, height: 360), sideways: true)
+        let start = rim.point(at: 0.0)
+        let end = rim.point(at: 1.0)
+        let coverW = 420.0 - PosterRimGeometry.sidewaysGutter
+        #expect(abs(start.y - 360) < 1e-6)
+        #expect(abs(end.y - 0) < 1e-6)
+        #expect(abs(end.x - coverW * 0.90) < 1e-6)
+        #expect(abs(start.x - coverW * 0.66) < 1e-6)
+        #expect(start.x < end.x)
+        // Tangent points upward (negative y) and normal points right.
+        #expect(rim.unitTangent(at: 0.5).y < 0)
+        #expect(rim.outwardNormal(at: 0.5).x > 0)
+    }
+
+    @Test("PosterRimGeometry offsets seek rim outward by 9 pt and projects touches onto the offset curve")
+    func posterRimGeometrySeekGapAndProjection() {
+        let portrait = PosterRimGeometry(size: SkinSize(width: 390, height: 420), sideways: false)
+        let coverMid = portrait.point(at: 0.5)
+        let seekMid = portrait.seekPoint(at: 0.5)
+        #expect(abs(seekMid.x - coverMid.x) < 1e-6)
+        #expect(abs((seekMid.y - coverMid.y) - PosterRimGeometry.seekRimGap) < 1e-6)
+        let projP = portrait.projectSeekRim(seekMid)
+        #expect(abs(projP.progress - 0.5) < 0.02)
+        #expect(projP.distance < 0.5)
+
+        let anchorsP = portrait.visualizerAnchors(count: 16, seekGap: PosterRimGeometry.seekRimGap)
+        #expect(anchorsP.count == 16)
+        let firstCover = portrait.point(at: 0.04 + (0.96 - 0.04) * 0.5 / 16.0)
+        #expect(abs((anchorsP[0].y - firstCover.y) - PosterRimGeometry.seekRimGap) < 1e-6)
+
+        let sideways = PosterRimGeometry(size: SkinSize(width: 420, height: 360), sideways: true)
+        let sideCover = sideways.point(at: 0.5)
+        let sideSeek = sideways.seekPoint(at: 0.5)
+        #expect(abs((sideSeek.x - sideCover.x) - PosterRimGeometry.seekRimGap) < 1e-6)
+        #expect(abs(sideSeek.y - sideCover.y) < 1e-6)
+        let projS = sideways.projectSeekRim(sideSeek)
+        #expect(abs(projS.progress - 0.5) < 0.02)
+        #expect(projS.distance < 0.5)
+    }
+
+    @Test("PlayerOrientationOverride toggles cleanly and restores upright portrait when resetting from landscape")
+    func playerOrientationOverrideTransitions() {
+        #expect(PlayerOrientationOverride.toggled(currentlyLandscape: false) == .landscape)
+        #expect(PlayerOrientationOverride.toggled(currentlyLandscape: true) == .portrait)
+
+        // Resetting when already automatic is a no-op.
+        #expect(PlayerOrientationOverride.none.resetRestoreTarget(deviceIsLandscape: false) == nil)
+        #expect(PlayerOrientationOverride.none.resetRestoreTarget(deviceIsLandscape: true) == nil)
+
+        // Resetting an active landscape lock while device is upright/unknown restores portrait.
+        #expect(PlayerOrientationOverride.landscape.resetRestoreTarget(deviceIsLandscape: false) == .portrait)
+        #expect(PlayerOrientationOverride.landscape.resetRestoreTarget(deviceIsLandscape: true) == .landscape)
+
+        // Resetting an active portrait lock follows physical device orientation.
+        #expect(PlayerOrientationOverride.portrait.resetRestoreTarget(deviceIsLandscape: true) == .landscape)
+        #expect(PlayerOrientationOverride.portrait.resetRestoreTarget(deviceIsLandscape: false) == .portrait)
+    }
+
     @Test("TapeReelsGeometry never crosses tape ribbon across all 4 layouts and TapeDeckPhysics/Scrub behave accurately")
     func tapeDeckGeometryPhysicsAndScrub() {
         func segmentsCross(_ a: SkinPoint, _ b: SkinPoint, _ c: SkinPoint, _ d: SkinPoint) -> Bool {
@@ -867,9 +953,10 @@ struct ReChordCoreTests {
 
         for (mode, size) in configs {
             let geo = TapeReelsGeometry(stageSize: size, layout: mode)
+            let expectedMinPoints = (mode == .staggered || mode == .cropped) ? 4 : 5
             for p in stride(from: 0.0, through: 1.0, by: 0.25) {
                 let pts = geo.tapeRibbonPoints(progress: p)
-                #expect(pts.count >= 5)
+                #expect(pts.count >= expectedMinPoints)
                 for i in 0..<(pts.count - 1) where i + 2 < pts.count - 1 {
                     for j in (i + 2)..<(pts.count - 1) {
                         #expect(!segmentsCross(pts[i], pts[i + 1], pts[j], pts[j + 1]))
@@ -1104,5 +1191,361 @@ struct ReChordCoreTests {
         #expect(interludes.count == 2)
         #expect(interludes[0].afterIndex == -1)
         #expect(interludes[1].afterIndex == 0)
+    }
+
+    @Test("StreamFormatProbe parses real FLAC/ALAC/WAV/AAC/Atmos/MP3 headers and rejects HTML or JSON error bodies")
+    func streamFormatProbeVerification() {
+        // 1. FLAC STREAMINFO: 24-bit / 96 kHz / 2ch
+        var flac24_96 = Data([0x66, 0x4C, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22]) // "fLaC" + last-block STREAMINFO len 34
+        flac24_96.append(contentsOf: [UInt8](repeating: 0, count: 10)) // min/max block & frame sizes
+        // 20-bit sampleRate (96000 = 0x17700), 3-bit channels-1 (1), 5-bit bps-1 (23 = 0x17), 36-bit totalSamples
+        let sr96: UInt32 = 96_000
+        let b0 = UInt8((sr96 >> 12) & 0xFF)
+        let b1 = UInt8((sr96 >> 4) & 0xFF)
+        let b2 = UInt8(((sr96 & 0x0F) << 4) | (1 << 1) | ((23 >> 4) & 0x01))
+        let b3 = UInt8((23 & 0x0F) << 4)
+        flac24_96.append(contentsOf: [b0, b1, b2, b3, 0, 0, 0, 0])
+        flac24_96.append(contentsOf: [UInt8](repeating: 0, count: 16)) // MD5
+        let probedFlacHiRes = StreamFormatProbe.probe(data: flac24_96)
+        #expect(probedFlacHiRes?.codecName == "FLAC")
+        #expect(probedFlacHiRes?.isLossless == true)
+        #expect(probedFlacHiRes?.sampleRateHz == 96_000)
+        #expect(probedFlacHiRes?.bitDepth == 24)
+        #expect(probedFlacHiRes?.channelCount == 2)
+
+        // 2. FLAC STREAMINFO: 16-bit / 44.1 kHz / 2ch
+        var flac16_44 = Data([0x66, 0x4C, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22])
+        flac16_44.append(contentsOf: [UInt8](repeating: 0, count: 10))
+        let sr44: UInt32 = 44_100
+        flac16_44.append(contentsOf: [
+            UInt8((sr44 >> 12) & 0xFF),
+            UInt8((sr44 >> 4) & 0xFF),
+            UInt8(((sr44 & 0x0F) << 4) | (1 << 1) | ((15 >> 4) & 0x01)),
+            UInt8((15 & 0x0F) << 4),
+            0, 0, 0, 0,
+        ])
+        flac16_44.append(contentsOf: [UInt8](repeating: 0, count: 16))
+        let probedFlacCD = StreamFormatProbe.probe(data: flac16_44)
+        #expect(probedFlacCD?.codecName == "FLAC")
+        #expect(probedFlacCD?.isLossless == true)
+        #expect(probedFlacCD?.sampleRateHz == 44_100)
+        #expect(probedFlacCD?.bitDepth == 16)
+
+        // 3. MP4 with ALAC box + ALACSpecificConfig (24-bit / 48 kHz / 2ch)
+        var alacMP4 = Data([0x00, 0x00, 0x00, 0x18])
+        alacMP4.append(contentsOf: "ftypM4A ".utf8)
+        alacMP4.append(contentsOf: [0, 0, 0, 0])
+        alacMP4.append(contentsOf: "M4A ".utf8)
+        alacMP4.append(contentsOf: [0x00, 0x00, 0x00, 0x24])
+        alacMP4.append(contentsOf: "alac".utf8)
+        alacMP4.append(contentsOf: [0, 0, 0, 0]) // fullbox version/flags
+        alacMP4.append(contentsOf: [0x00, 0x00, 0x10, 0x00]) // frameLength = 4096
+        alacMP4.append(contentsOf: [0x00, 24, 40, 10, 14, 2]) // compatibleVersion, bitDepth=24, pb, mb, kb, numChannels=2
+        alacMP4.append(contentsOf: [0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) // maxRun, maxFrameBytes, avgBitRate
+        alacMP4.append(contentsOf: [0x00, 0x00, 0xBB, 0x80]) // sampleRate = 48000
+        let probedAlac = StreamFormatProbe.probe(data: alacMP4)
+        #expect(probedAlac?.codecName == "ALAC")
+        #expect(probedAlac?.isLossless == true)
+        #expect(probedAlac?.bitDepth == 24)
+        #expect(probedAlac?.sampleRateHz == 48_000)
+        #expect(probedAlac?.channelCount == 2)
+
+        // 4. MP4 with mp4a (AAC) MUST report lossy AAC, never lossless
+        var aacMP4 = Data([0x00, 0x00, 0x00, 0x14])
+        aacMP4.append(contentsOf: "ftypisom".utf8)
+        aacMP4.append(contentsOf: [0, 0, 0, 0])
+        aacMP4.append(contentsOf: "mp4a".utf8)
+        let probedAac = StreamFormatProbe.probe(data: aacMP4, contentType: "audio/mp4")
+        #expect(probedAac?.codecName == "AAC")
+        #expect(probedAac?.isLossless == false)
+
+        // 5. MP4 with ec-3 (Dolby Atmos / E-AC-3)
+        var atmosMP4 = Data([0x00, 0x00, 0x00, 0x14])
+        atmosMP4.append(contentsOf: "ftypmp42".utf8)
+        atmosMP4.append(contentsOf: [0, 0, 0, 0])
+        atmosMP4.append(contentsOf: "ec-3".utf8)
+        let probedAtmos = StreamFormatProbe.probe(data: atmosMP4)
+        #expect(probedAtmos?.isDolbyAtmos == true)
+        #expect(probedAtmos?.isLossless == false)
+
+        // 6. WAV 24-bit / 48 kHz
+        var wav = Data("RIFF".utf8)
+        wav.append(contentsOf: [0x24, 0x00, 0x00, 0x00])
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        wav.append(contentsOf: [16, 0, 0, 0, 1, 0, 2, 0]) // PCM, 2ch
+        wav.append(contentsOf: [0x80, 0xBB, 0x00, 0x00]) // 48000 Hz
+        wav.append(contentsOf: [0x00, 0x65, 0x04, 0x00, 6, 0, 24, 0]) // byteRate, blockAlign=6, bits=24
+        let probedWav = StreamFormatProbe.probe(data: wav)
+        #expect(probedWav?.codecName == "WAV")
+        #expect(probedWav?.isLossless == true)
+        #expect(probedWav?.sampleRateHz == 48_000)
+        #expect(probedWav?.bitDepth == 24)
+
+        // 7. ID3 MP3
+        let mp3 = Data("ID3\u{03}\u{00}\u{00}\u{00}\u{00}\u{00}\u{00}padding_bytes".utf8)
+        let probedMp3 = StreamFormatProbe.probe(data: mp3)
+        #expect(probedMp3?.codecName == "MP3")
+        #expect(probedMp3?.isLossless == false)
+
+        // 8. HTML / JSON error bodies MUST return nil even if URL ends in .flac
+        let htmlErr = Data("<!DOCTYPE html><html><body>403 Forbidden</body></html>".utf8)
+        let jsonErr = Data(#"{"error":"rate limited","status":429}"#.utf8)
+        let flacURL = URL(string: "https://cdn.example.com/track.flac")
+        #expect(StreamFormatProbe.probe(data: htmlErr, contentType: "audio/flac", url: flacURL) == nil)
+        #expect(StreamFormatProbe.probe(data: jsonErr, contentType: "audio/flac", url: flacURL) == nil)
+    }
+
+    @Test("PlaybackAudioFormat.qualityTier classifies Upgrading, Hi-Res Lossless, Lossless, Dolby Atmos, High Quality, and hidden low-bitrate lossy")
+    func audioQualityTierClassification() {
+        let hiRes24 = PlaybackAudioFormat(codecName: "FLAC", sourceSampleRateHz: 48_000, sourceBitDepth: 24)
+        #expect(hiRes24.qualityTier(isUpgrading: false) == .hiResLossless)
+        #expect(hiRes24.qualityTier(isUpgrading: true) == .upgrading)
+
+        let hiRes96 = PlaybackAudioFormat(codecName: "ALAC", sourceSampleRateHz: 96_000, sourceBitDepth: 16)
+        #expect(hiRes96.qualityTier(isUpgrading: false) == .hiResLossless)
+
+        let cdLossless = PlaybackAudioFormat(codecName: "FLAC", sourceSampleRateHz: 44_100, sourceBitDepth: 16)
+        #expect(cdLossless.qualityTier(isUpgrading: false) == .lossless)
+
+        let atmos = PlaybackAudioFormat(codecName: "E-AC-3", sourceSampleRateHz: 48_000, sourceBitDepth: 16, bitrateKbps: 768, isDolbyAtmos: true)
+        #expect(atmos.qualityTier(isUpgrading: false) == .dolbyAtmos)
+
+        let highAac = PlaybackAudioFormat(codecName: "AAC", sourceSampleRateHz: 44_100, sourceBitDepth: 16, bitrateKbps: 320)
+        #expect(highAac.qualityTier(isUpgrading: false) == .highQuality)
+
+        let highMp3 = PlaybackAudioFormat(codecName: "MP3", sourceSampleRateHz: 44_100, sourceBitDepth: 16, bitrateKbps: 256)
+        #expect(highMp3.qualityTier(isUpgrading: false) == .highQuality)
+
+        let lowAac = PlaybackAudioFormat(codecName: "AAC", sourceSampleRateHz: 44_100, sourceBitDepth: 16, bitrateKbps: 128)
+        #expect(lowAac.qualityTier(isUpgrading: false) == .none)
+        #expect(PlaybackAudioFormat.empty.qualityTier(isUpgrading: false) == .none)
+    }
+
+    @Test("VinylTonearmGeometry matches Android RecordGeometry proportions, top-flush portrait disc, and maxDiscBottom cap")
+    func vinylLabelAndGrooveRatios() {
+        let fullStage = SkinSize(width: 402, height: 874)
+        let geo = VinylTonearmGeometry(
+            stageSize: fullStage,
+            landscape: false,
+            fullDisc: false,
+            mountTopInset: 62,
+            maxDiscBottom: 568
+        )
+        #expect(abs(geo.labelRadius - geo.platterRadius * 0.516) < 1e-6)
+        #expect(abs(geo.innerGrooveRadius - geo.platterRadius * 0.565) < 1e-6)
+        #expect(abs(geo.outerGrooveRadius - geo.platterRadius * 0.952) < 1e-6)
+        // Android portrait RecordGeometry: large 0.703*w disc starting flush at y = 0, cropped off left edge
+        #expect(abs(geo.platterRadius - fullStage.width * 0.703) < 0.5)
+        #expect(abs(geo.platterCenter.y - geo.platterRadius) < 1e-6)
+        #expect(geo.platterCenter.x - geo.platterRadius < 0)
+        #expect(abs(geo.armLength - geo.platterRadius * 1.39) < 1e-6)
+        #expect(geo.pivot.y > 62)
+
+        // Tighter maxDiscBottom caps the portrait disc cleanly above Track Name
+        let capped = VinylTonearmGeometry(
+            stageSize: fullStage,
+            landscape: false,
+            fullDisc: false,
+            mountTopInset: 62,
+            maxDiscBottom: 460
+        )
+        #expect(abs(capped.platterRadius - 230.0) < 1e-6)
+        #expect(abs(capped.platterCenter.y + capped.platterRadius - 460.0) < 1e-6)
+    }
+
+    @Test("LyricsLineResolver swaps primary/secondary cleanly and PosterExpressiveMath carries subText & subAlpha")
+    func posterRomanizationResolutionAndPrepareLines() {
+        let original = [
+            LyricLine(
+                id: 0,
+                timeMs: 1_000,
+                text: "夜に駆ける",
+                background: LyricLine(id: 100, timeMs: 1_500, text: "ほら", alignment: .end)
+            ),
+            LyricLine(id: 1, timeMs: 4_000, text: "Yeah"),
+        ]
+        let romanized = [
+            LyricLine(
+                id: 0,
+                timeMs: 1_000,
+                text: "Yoru ni kakeru",
+                background: LyricLine(id: 100, timeMs: 1_500, text: "Hora", alignment: .end)
+            ),
+            LyricLine(id: 1, timeMs: 4_000, text: "Yeah"),
+        ]
+
+        let noSec = LyricsLineResolver.resolve(original: original, activeSecondary: nil, swap: true)
+        #expect(noSec.primary == original)
+        #expect(noSec.subLines == nil)
+
+        let defRes = LyricsLineResolver.resolve(original: original, activeSecondary: romanized, swap: false)
+        #expect(defRes.primary == original)
+        #expect(defRes.subLines == romanized)
+
+        let swapRes = LyricsLineResolver.resolve(original: original, activeSecondary: romanized, swap: true)
+        #expect(swapRes.primary == romanized)
+        #expect(swapRes.subLines == original)
+
+        let entries = PosterExpressiveMath.prepareLines(
+            lines: defRes.primary,
+            subLines: defRes.subLines,
+            subAlpha: 0.74
+        )
+        #expect(entries.count == 3) // Lead 0, Background 0, Lead 1
+        #expect(entries[0].line.text == "夜に駆ける")
+        #expect(entries[0].subText == "Yoru ni kakeru")
+        #expect(abs(entries[0].subAlpha - 0.74) < 1e-9)
+        #expect(entries[1].isBackground)
+        #expect(entries[1].line.text == "ほら")
+        #expect(entries[1].subText == "Hora")
+        // Identical subText ("Yeah" == "Yeah") must be suppressed
+        #expect(entries[2].line.text == "Yeah")
+        #expect(entries[2].subText == nil)
+    }
+
+    @Test("AppSettings autoRomanizeLyrics & swapTranslatedLyrics default, persist, and round-trip in v1 backups")
+    @MainActor
+    func lyricsRomanizationSettingsPersistenceAndBackup() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord-rom-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteSrc = "rechord.rom.src.\(UUID().uuidString)"
+        let suiteDst = "rechord.rom.dst.\(UUID().uuidString)"
+        let defaultsSrc = UserDefaults(suiteName: suiteSrc) ?? .standard
+        let defaultsDst = UserDefaults(suiteName: suiteDst) ?? .standard
+        defer {
+            defaultsSrc.removePersistentDomain(forName: suiteSrc)
+            defaultsDst.removePersistentDomain(forName: suiteDst)
+        }
+
+        let src = AppSettings(defaults: defaultsSrc)
+        // Fresh-install defaults match Android
+        #expect(src.autoRomanizeLyrics == true)
+        #expect(src.swapTranslatedLyrics == false)
+
+        src.autoRomanizeLyrics = false
+        src.swapTranslatedLyrics = true
+        let reloaded = AppSettings(defaults: defaultsSrc)
+        #expect(reloaded.autoRomanizeLyrics == false)
+        #expect(reloaded.swapTranslatedLyrics == true)
+
+        let stats = ListeningStatsStore(storageURL: tempDir.appendingPathComponent("stats.json"))
+        let exported = ReChordBackupCodec.exportSnapshot(settings: src, stats: stats)
+        let encoded = try ReChordBackupCodec.encode(exported)
+        let decoded = try ReChordBackupCodec.decode(encoded)
+
+        let dst = AppSettings(defaults: defaultsDst)
+        let dstStats = ListeningStatsStore(storageURL: tempDir.appendingPathComponent("dst_stats.json"))
+        _ = ReChordBackupCodec.apply(decoded, to: dst, stats: dstStats)
+        #expect(dst.autoRomanizeLyrics == false)
+        #expect(dst.swapTranslatedLyrics == true)
+    }
+
+    @Test("TapeReelsGeometry matches Android portrait corner/bottom anchors and preserves landscape unclipped transport")
+    func tapeDeckWidenedEndGapsAndUnclippedTransport() {
+        let portraitStage = SkinSize(width: 402, height: 874)
+        let maxBottom = 568.0
+        let portrait = TapeReelsGeometry(stageSize: portraitStage, layout: .portrait, maxBottom: maxBottom)
+        // Supply reel sits flush in the upper-right corner (y = radius, cropped off right edge)
+        #expect(abs(portrait.supply.y - portrait.radius) < 1e-6)
+        #expect(portrait.supply.x + portrait.radius > portraitStage.width)
+        // Take-up reel sits directly above Track Name on the lower-left (bottom == maxBottom, cropped off left edge)
+        #expect(abs((portrait.takeUp.y + portrait.radius) - maxBottom) < 1e-6)
+        #expect(portrait.takeUp.x - portrait.radius < 0)
+        // Reels never overlap each other
+        #expect(portrait.takeUp.distance(to: portrait.supply) >= portrait.radius * 2.04 - 1e-4)
+
+        for mode in [TapeReelLayoutMode.level, .staggered, .cropped] {
+            let size = SkinSize(width: 420, height: 340)
+            let geo = TapeReelsGeometry(stageSize: size, layout: mode)
+            #expect(geo.hasTransport)
+            #expect(geo.takeUp.distance(to: geo.supply) >= geo.radius * 2.0)
+            // Transport pinch roller stays strictly inside bottom edge with margin
+            if let pinch = geo.pinch {
+                #expect(pinch.y + geo.pinchRadius <= size.height - 7.5)
+            }
+            if mode == .level || mode == .staggered {
+                // Whole-reel modes keep positive breathing clearance on both left and right ends
+                #expect(geo.supply.x - geo.radius > 0)
+                #expect(geo.takeUp.x + geo.radius < size.width)
+            }
+        }
+    }
+
+    @Test("QueueBuilder prefers music over videos, deduplicates recordings across IDs, and caps per-artist repetition")
+    func queueBuilderMusicOnlyDedupeAndCaps() {
+        let seed = Song(videoId: "s0", title: "Blinding Lights", artist: "The Weeknd", isVideo: false)
+        let dupVideoSameRecording = Song(videoId: "v0", title: "Blinding Lights (Official Music Video)", artist: "The Weeknd", isVideo: true)
+        let dupReversedArtists = Song(videoId: "a0", title: "Save Your Tears", artist: "Ariana Grande & The Weeknd", isVideo: false)
+        let dupReversedArtists2 = Song(videoId: "a1", title: "Save Your Tears (Official Audio)", artist: "The Weeknd, Ariana Grande", isVideo: false)
+        let otherVideo = Song(videoId: "v1", title: "Starboy (Official Video)", artist: "The Weeknd", isVideo: true)
+        let otherMusic1 = Song(videoId: "m1", title: "After Hours", artist: "Other Artist", isVideo: false)
+        let otherMusic2 = Song(videoId: "m2", title: "Faith", artist: "Other Artist", isVideo: false)
+        let otherMusic3 = Song(videoId: "m3", title: "Hardest To Love", artist: "Other Artist", isVideo: false)
+
+        let built = QueueBuilder.extend(
+            existing: [seed],
+            candidates: [
+                dupVideoSameRecording,
+                dupReversedArtists,
+                dupReversedArtists2,
+                otherVideo,
+                otherMusic1,
+                otherMusic2,
+                otherMusic3,
+            ],
+            limit: 10,
+            preferVideos: false
+        )
+
+        // All videos filtered out when preferVideos == false; same recording deduped; non-seed artist capped at 2
+        #expect(built.allSatisfy { !$0.isVideo })
+        #expect(built.map(\.videoId) == ["a0", "m1", "m2"])
+
+        var state = QueueEngine.startContext(songs: [seed])
+        state = QueueEngine.appendAutoplay(built, in: state)
+        #expect(state.items.count == 4)
+        #expect(state.items[1].queueTier == .autoplay)
+        #expect(state.items[3].queueTier == .autoplay)
+    }
+
+    @Test("PlaybackAudioFormat technicalBadgeText and nerdStatsSummary cover standard, lossless, hi-res, and empty formats")
+    func playbackAudioFormatBadgeAndNerdStats() {
+        let hiRes = PlaybackAudioFormat(
+            codecName: "FLAC",
+            sourceSampleRateHz: 96_000,
+            outputSampleRateHz: 96_000,
+            sourceBitDepth: 24,
+            outputBitDepth: 24,
+            bitrateKbps: 2850,
+            channelCount: 2,
+            routeKind: .usbDAC,
+            outputPortName: "FiiO KA17"
+        )
+        #expect(hiRes.qualityTier() == .hiResLossless)
+        #expect(hiRes.technicalBadgeText == "FLAC · 24-bit · 96 kHz")
+        let hiResStats = hiRes.nerdStatsSummary(fidelityScore: 100)
+        #expect(hiResStats == "FLAC · 24-bit · 96.0 kHz · 2850 kbps · Stereo → FiiO KA17 (100/100)")
+
+        let standardYT = PlaybackAudioFormat(
+            codecName: "AAC",
+            sourceSampleRateHz: 44_100,
+            bitrateKbps: 128,
+            channelCount: 2,
+            routeKind: .speaker,
+            outputPortName: "iPhone Speaker"
+        )
+        #expect(standardYT.qualityTier() == .none)
+        #expect(standardYT.technicalBadgeText == "AAC · 128 kbps")
+        let ytStats = standardYT.nerdStatsSummary()
+        #expect(ytStats == "AAC · 44.1 kHz · 128 kbps · Stereo → iPhone Speaker")
+        #expect(ytStats?.contains("—") == false)
+
+        let empty = PlaybackAudioFormat.empty
+        #expect(empty.qualityTier() == .none)
+        #expect(empty.technicalBadgeText == nil)
+        #expect(empty.nerdStatsSummary() == nil)
     }
 }

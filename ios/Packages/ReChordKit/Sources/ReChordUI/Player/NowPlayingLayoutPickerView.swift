@@ -23,6 +23,7 @@ public struct NowPlayingLayoutPickerView: View {
     @State private var scrolledSkinID: NowPlayingSkin?
     @State private var showVinylEditor = false
     @State private var showTapeEditor = false
+    @State private var showSpeakerEditor = false
 
     public init(
         player: ReChordPlayerEngine,
@@ -186,6 +187,17 @@ public struct NowPlayingLayoutPickerView: View {
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
+        .sheet(isPresented: $showSpeakerEditor) {
+            NavigationStack {
+                SpeakerAppearanceEditorView(
+                    settings: player.settings,
+                    song: player.currentSong,
+                    tintSample: tintSample
+                )
+            }
+            .environment(\.rechordThemePreference, player.settings.preferredTheme)
+            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+        }
     }
 
     private func selectSkin(_ skin: NowPlayingSkin) {
@@ -240,6 +252,7 @@ public struct NowPlayingLayoutPickerView: View {
         case .vinyl: return ReChordL10n.string("layout_vinyl", fallback: "Vinyl")
         case .poster: return ReChordL10n.string("layout_poster", fallback: "Poster")
         case .tapeDeck: return ReChordL10n.string("layout_tape_deck", fallback: "Tape deck")
+        case .speaker: return ReChordL10n.string("layout_speaker", fallback: "Speaker")
         }
     }
 
@@ -268,6 +281,21 @@ public struct NowPlayingLayoutPickerView: View {
                 Label(
                     ReChordL10n.string("tape_deck_appearance", fallback: "Tape deck appearance"),
                     systemImage: "recordingtape"
+                )
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(colors.onBackground)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(colors.surfaceVariant, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        case .speaker:
+            Button {
+                showSpeakerEditor = true
+            } label: {
+                Label(
+                    ReChordL10n.string("speaker_appearance", fallback: "Speaker appearance"),
+                    systemImage: "hifispeaker"
                 )
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(colors.onBackground)
@@ -370,6 +398,8 @@ public struct NowPlayingLayoutPickerView: View {
                 miniPosterPreview(song: song, landscape: landscape)
             case .tapeDeck:
                 miniTapePreview(song: song, landscape: landscape)
+            case .speaker:
+                miniSpeakerPreview(song: song, landscape: landscape)
             }
         }
         .preferredColorScheme(.dark)
@@ -676,6 +706,75 @@ public struct NowPlayingLayoutPickerView: View {
             .frame(maxHeight: .infinity)
 
             miniBottomBar
+        }
+    }
+
+    @ViewBuilder
+    private func miniSpeakerPreview(song: Song, landscape: Bool) -> some View {
+        if landscape {
+            HStack(spacing: 0) {
+                SpeakerSkinView(
+                    song: song,
+                    isPlaying: false,
+                    progress: 0.42,
+                    finish: player.settings.speakerConeFinish,
+                    colorMode: player.settings.speakerColorMode,
+                    customColorHex: player.settings.speakerCustomColorHex,
+                    fullView: player.settings.speakerFullView,
+                    moveWithMusic: false,
+                    reduceAnimation: true,
+                    landscape: true,
+                    tintSample: tintSample,
+                    previewOnly: true,
+                    mountTopInset: 18
+                )
+                .frame(width: 400)
+                miniAlternateInfoColumn(song: song)
+            }
+        } else {
+            ZStack(alignment: .bottom) {
+                SpeakerSkinView(
+                    song: song,
+                    isPlaying: false,
+                    progress: 0.42,
+                    finish: player.settings.speakerConeFinish,
+                    colorMode: player.settings.speakerColorMode,
+                    customColorHex: player.settings.speakerCustomColorHex,
+                    fullView: player.settings.speakerFullView,
+                    moveWithMusic: false,
+                    reduceAnimation: true,
+                    landscape: false,
+                    tintSample: tintSample,
+                    previewOnly: true,
+                    mountTopInset: 24,
+                    maxDiscBottom: 495
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                VStack(spacing: 0) {
+                    HStack(alignment: .bottom, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(song.title)
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                            Text(song.artist)
+                                .font(.system(size: 16))
+                                .foregroundStyle(.white.opacity(0.68))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.bottom, 10)
+
+                        miniVerticalPillRail
+                    }
+                    .padding(.leading, 22)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 12)
+
+                    miniBottomBar
+                }
+            }
         }
     }
 

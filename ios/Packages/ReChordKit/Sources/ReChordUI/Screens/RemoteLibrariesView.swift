@@ -255,7 +255,16 @@ public struct WebDAVBrowserView: View {
             if requested.sourceKind == .webdav,
                requested.videoId.hasPrefix("webdav:"),
                let rawURL = URL(string: String(requested.videoId.dropFirst("webdav:".count))) {
-                return RemoteAudioSource(url: rawURL, headers: headers)
+                let ext = rawURL.pathExtension.uppercased()
+                let codec = ext.isEmpty ? "AAC" : ext
+                return RemoteAudioSource(
+                    url: rawURL,
+                    headers: headers,
+                    codecName: codec,
+                    bitrateKbps: 0,
+                    sourceKind: .webdav,
+                    sourceName: server.name
+                )
             }
             if let previousResolver {
                 return try await previousResolver(requested)

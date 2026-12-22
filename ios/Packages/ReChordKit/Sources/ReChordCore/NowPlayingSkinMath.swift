@@ -111,51 +111,94 @@ public struct VinylTonearmGeometry: Sendable, Equatable {
     /// Rest angle slightly outside the outer rim (progress = -0.08).
     public let restAngleRad: Double
 
-    public init(stageSize: SkinSize, landscape: Bool, fullDisc: Bool) {
+    /// Exact Android `VinylRecord.kt` `RecordGeometry` proportions (`RECORD_WIDTH_FRACTION` / `RECORD_HEIGHT_FRACTION`).
+    public static let recordWidthFraction: Double = 0.703
+    public static let recordHeightFraction: Double = 0.446
+
+    public init(
+        stageSize: SkinSize,
+        landscape: Bool,
+        fullDisc: Bool,
+        mountTopInset: Double = 0,
+        maxDiscBottom: Double? = nil
+    ) {
         let w = max(1, stageSize.width)
         let h = max(1, stageSize.height)
+        let topInset = max(0, mountTopInset)
 
-        if landscape && fullDisc {
-            let r = min(w, h) * 0.43
-            self.platterRadius = r
-            self.platterCenter = SkinPoint(x: w * 0.46, y: h * 0.50)
-        } else if landscape {
-            let r = min(w * 0.56, h * 0.52)
-            self.platterRadius = r
-            self.platterCenter = SkinPoint(x: w * 0.26, y: h * 0.52)
+        let rawRadius: Double
+        if landscape {
+            // Enlarged Android VinylRecord.kt proportions while keeping the entire left rim
+            // cleanly inside the leading safe area so the iOS Dynamic Island never overlaps the disc.
+            rawRadius = fullDisc ? min(h * 0.47, w * 0.44) : min(h * 0.54, w * 0.48)
         } else {
-            // Portrait: large cropped platter anchored toward the left/upper stage like Android VinylRecord.kt
-            let r = min(w * 0.62, h * 0.47)
-            self.platterRadius = r
-            self.platterCenter = SkinPoint(x: w * 0.34, y: h * 0.50)
+            let widthFraction = fullDisc ? 0.405 : Self.recordWidthFraction
+            let base = min(w * widthFraction, h * Self.recordHeightFraction)
+            if let maxDiscBottom, maxDiscBottom > 0 {
+                rawRadius = min(base, maxDiscBottom * 0.5)
+            } else {
+                rawRadius = base
+            }
         }
+        let r = max(1.0, rawRadius)
+        self.platterRadius = r
 
-        self.labelRadius = platterRadius * 0.34
-        self.outerGrooveRadius = platterRadius * 0.91
-        self.innerGrooveRadius = platterRadius * 0.41
+        let unit = r / Self.recordWidthFraction
+        let reach = max(1.0, r * ((landscape || fullDisc) ? 1.24 : 1.39))
+        self.armLength = reach
 
-        // Pivot mounted cleanly in the upper-right corner clearing the platter edge
-        let pivotX = min(w - 30.0, platterCenter.x + platterRadius * 0.96)
-        let pivotY = max(32.0, platterCenter.y - platterRadius * 0.78)
-        self.pivot = SkinPoint(x: pivotX, y: pivotY)
+        // Exact Android VinylRecord.kt RecordGeometry proportions (51.6% album label, 56.5%..95.2% grooves).
+        self.labelRadius = r * 0.516
+        self.outerGrooveRadius = r * 0.952
+        self.innerGrooveRadius = r * 0.565
 
-        // Effective pivot-to-stylus arm length chosen so the stylus sweeps cleanly across the right-lower grooves.
-        let distToCenter = pivot.distance(to: platterCenter)
-        let effectiveArm = max(platterRadius * 0.88, distToCenter * 0.82)
-        self.armLength = effectiveArm
+        if fullDisc {
+            // Whole-disc placement matching Android RecordGeometry `beside` (landscape whole-disc + previews).
+            let center = SkinPoint(
+                x: r + max(4.0, w * 0.015),
+                y: landscape ? h * 0.50 : r
+            )
+            self.platterCenter = center
+            self.pivot = SkinPoint(
+                x: min(center.x + r * 1.09, w - unit * 0.08),
+                y: max(center.y - r * 0.62, max(topInset, 12.0) + unit * 0.08)
+            )
+        } else if landscape {
+            // Enlarged landscape close-up disc: gently cropped vertically while keeping left rim
+            // strictly at x >= 4 pt inside the safe stage (zero Dynamic Island overlap on Left or Right).
+            let pivotY = min(h * 0.34, max(h * 0.14, topInset + unit * 0.088))
+            let pivotPt = SkinPoint(x: w * 0.91, y: pivotY)
+            self.pivot = pivotPt
+            let centerY = h * 0.50
+            let vertical = centerY - pivotY
+            let maxDistance = max(0.0, reach + innerGrooveRadius - r * 0.02)
+            let maxHorizontal = max(0.0, maxDistance * maxDistance - vertical * vertical).squareRoot()
+            let minSafeCenterX = r + 4.0
+            self.platterCenter = SkinPoint(x: max(minSafeCenterX, pivotPt.x - maxHorizontal), y: centerY)
+        } else {
+            // Portrait cropped close-up disc matching Android RecordGeometry:
+            // top edge starts at y = 0 (`center.y = r`), cropped off the left edge, reaching down to `maxDiscBottom`.
+            let pivotY = min(r * 1.6, max(w * 0.125, topInset + unit * 0.088))
+            let pivotPt = SkinPoint(x: w * 0.895, y: pivotY)
+            self.pivot = pivotPt
+            let vertical = r - pivotY
+            let maxDistance = max(0.0, reach + innerGrooveRadius - r * 0.02)
+            let maxHorizontal = max(0.0, maxDistance * maxDistance - vertical * vertical).squareRoot()
+            self.platterCenter = SkinPoint(x: max(w * 0.163, pivotPt.x - maxHorizontal), y: r)
+        }
 
         // Solve circle-circle intersections between the arm arc (center=pivot, r=armLength)
         // and the outer/inner groove circles (center=platterCenter, r=grooveRadius).
         self.outerGrooveAngleRad = Self.stylusAngle(
             pivot: pivot,
-            armLength: effectiveArm,
+            armLength: reach,
             platterCenter: platterCenter,
             grooveRadius: outerGrooveRadius,
             fallback: 1.78
         )
         self.innerGrooveAngleRad = Self.stylusAngle(
             pivot: pivot,
-            armLength: effectiveArm,
+            armLength: reach,
             platterCenter: platterCenter,
             grooveRadius: innerGrooveRadius,
             fallback: 2.34
@@ -261,75 +304,118 @@ public struct PosterRimProjection: Sendable, Equatable {
     public let tangent: SkinPoint
 }
 
-/// Exact quadratic Bézier curved rim geometry for Poster skin (portrait bottom curve & landscape right curve).
+/// Exact cubic Bézier curved rim geometry for the Poster skin (Android `AlternateNowPlaying.kt`
+/// `addPosterMask` / `addPosterSidewaysMask` parity).
+///
+/// Portrait: the cover's bottom edge is a single sloped sweep, lowest at the left and rising steadily
+/// toward the right (`y = 0.95·H − 0.33·curveHeight·x²`), NOT a symmetric U/sag. Progress runs left → right.
+/// Sideways (landscape): the cover's right edge runs from `x = 0.90·W` at the top to `x = 0.66·W`
+/// at the bottom. Progress runs bottom → top, matching Android `PosterSidewaysArc`.
 public struct PosterRimGeometry: Sendable, Equatable {
-    /// Touch tolerance in points matching Android `POSTER_RIM_TOUCH_TOLERANCE_DP = 32.dp`.
+    /// Touch tolerance in points matching Android `POSTER_RIM_TOUCH_TOLERANCE_DP`.
     public static let touchTolerance: Double = 34.0
+    /// Outward gap between the clipped cover edge and the curved seek rim (Android `gap = 9.dp`).
+    public static let seekRimGap: Double = 9.0
+    /// Reserved gutter right of the sideways cover for the rim track, visualizer bars, and thumb.
+    public static let sidewaysGutter: Double = 42.0
+    /// Reference curve height as a fraction of the cover area (Android `curveHeight` ≈ 0.57 · stage − footer).
+    public static let curveHeightFraction: Double = 0.60
+
     public let p0: SkinPoint
-    public let p1: SkinPoint
-    public let p2: SkinPoint
+    public let c1: SkinPoint
+    public let c2: SkinPoint
+    public let p3: SkinPoint
     public let isSideways: Bool
+
+    /// Bottom gap reserved below the portrait cover for the rim track and timestamps
+    /// (Android `seekFooter = 9 + 23 + 4 − coverHeight · 0.05`, min 8).
+    public static func portraitFooter(forHeight height: Double) -> Double {
+        max(8.0, 36.0 - height * 0.05)
+    }
 
     public init(size: SkinSize, sideways: Bool = false) {
         let w = max(1, size.width)
         let h = max(1, size.height)
         self.isSideways = sideways
         if sideways {
-            // Landscape: vertical curved right edge bowing slightly outward (rightward)
-            let arch = min(44.0, w * 0.14)
-            let edgeX = w - arch * 0.55
-            self.p0 = SkinPoint(x: edgeX - arch * 0.45, y: 0)
-            self.p1 = SkinPoint(x: edgeX + arch * 0.55, y: h * 0.5)
-            self.p2 = SkinPoint(x: edgeX - arch * 0.45, y: h)
+            let coverW = max(1, w - Self.sidewaysGutter)
+            let topX = coverW * 0.90
+            let bottomX = coverW * (0.90 - 0.24)
+            // Reverse of Android's top → bottom cubic so progress starts at the bottom.
+            self.p0 = SkinPoint(x: bottomX, y: h)
+            self.c1 = SkinPoint(x: topX - coverW * 0.08, y: h * 2.0 / 3.0)
+            self.c2 = SkinPoint(x: topX, y: h / 3.0)
+            self.p3 = SkinPoint(x: topX, y: 0)
         } else {
-            // Portrait: bottom curved rim bowing softly downward in the center
-            let sag = min(48.0, h * 0.12)
-            let baseY = h - sag * 0.55
-            self.p0 = SkinPoint(x: 0, y: baseY - sag * 0.45)
-            self.p1 = SkinPoint(x: w * 0.5, y: baseY + sag * 0.55)
-            self.p2 = SkinPoint(x: w, y: baseY - sag * 0.45)
+            let areaH = max(1, h - Self.portraitFooter(forHeight: h))
+            let curveHeight = areaH * Self.curveHeightFraction
+            let baseY = areaH * 0.95
+            self.p0 = SkinPoint(x: 0, y: baseY)
+            self.c1 = SkinPoint(x: w / 3.0, y: baseY)
+            self.c2 = SkinPoint(x: w * 2.0 / 3.0, y: baseY - curveHeight * 0.11)
+            self.p3 = SkinPoint(x: w, y: baseY - curveHeight * 0.33)
         }
     }
 
-    /// Evaluates the quadratic Bézier curve at `t` in `[0, 1]`.
+    /// Evaluates the cubic Bézier cover edge curve at `t` in `[0, 1]`.
     public func point(at t: Double) -> SkinPoint {
         let u = max(0, min(1, t))
         let inv = 1.0 - u
+        let a = inv * inv * inv
+        let b = 3.0 * inv * inv * u
+        let c = 3.0 * inv * u * u
+        let d = u * u * u
         return SkinPoint(
-            x: inv * inv * p0.x + 2.0 * inv * u * p1.x + u * u * p2.x,
-            y: inv * inv * p0.y + 2.0 * inv * u * p1.y + u * u * p2.y
+            x: a * p0.x + b * c1.x + c * c2.x + d * p3.x,
+            y: a * p0.y + b * c1.y + c * c2.y + d * p3.y
         )
+    }
+
+    /// Evaluates the curved seek rim point at `t` in `[0, 1]`, offset outward from the cover edge by `gap`
+    /// (Android `PosterArc` `-gap` downward in portrait and `PosterSidewaysArc` `+gap` rightward in landscape).
+    public func seekPoint(at t: Double, gap: Double = PosterRimGeometry.seekRimGap) -> SkinPoint {
+        let base = point(at: t)
+        if isSideways {
+            return SkinPoint(x: base.x + gap, y: base.y)
+        } else {
+            return SkinPoint(x: base.x, y: base.y + gap)
+        }
     }
 
     /// Evaluates the unit tangent vector at `t` in `[0, 1]`.
     public func unitTangent(at t: Double) -> SkinPoint {
         let u = max(0, min(1, t))
-        let tx = 2.0 * (1.0 - u) * (p1.x - p0.x) + 2.0 * u * (p2.x - p1.x)
-        let ty = 2.0 * (1.0 - u) * (p1.y - p0.y) + 2.0 * u * (p2.y - p1.y)
+        let inv = 1.0 - u
+        let tx = 3.0 * (inv * inv * (c1.x - p0.x) + 2.0 * inv * u * (c2.x - c1.x) + u * u * (p3.x - c2.x))
+        let ty = 3.0 * (inv * inv * (c1.y - p0.y) + 2.0 * inv * u * (c2.y - c1.y) + u * u * (p3.y - c2.y))
         let len = max(1e-6, (tx * tx + ty * ty).squareRoot())
         return SkinPoint(x: tx / len, y: ty / len)
     }
 
     /// Outward unit normal pointing away from the artwork (downward in portrait, rightward in landscape).
+    /// Portrait tangent runs left → right and sideways tangent runs bottom → top, so `(-ty, tx)` is outward in both.
     public func outwardNormal(at t: Double) -> SkinPoint {
         let tan = unitTangent(at: t)
-        if isSideways {
-            // Tangent goes top -> bottom (dy > 0), so outward right is (+tan.y, -tan.x)
-            return SkinPoint(x: tan.y, y: -tan.x)
-        } else {
-            // Tangent goes left -> right (dx > 0), so outward down is (-tan.y, +tan.x)
-            return SkinPoint(x: -tan.y, y: tan.x)
-        }
+        return SkinPoint(x: -tan.y, y: tan.x)
     }
 
-    /// Projects a touch point onto the curved rim using coarse sampling + local refinement.
+    /// Projects a touch point onto the curved cover rim using coarse sampling + local refinement.
     public func project(_ target: SkinPoint) -> PosterRimProjection {
+        projectCurve(target, gap: 0.0)
+    }
+
+    /// Projects a touch point onto the offset curved seek rim (matching Android `seekArc.project`).
+    public func projectSeekRim(_ target: SkinPoint, gap: Double = PosterRimGeometry.seekRimGap) -> PosterRimProjection {
+        projectCurve(target, gap: gap)
+    }
+
+    private func projectCurve(_ target: SkinPoint, gap: Double) -> PosterRimProjection {
         let samples = 48
         var bestT = 0.0
         var bestDistSq = Double.greatestFiniteMagnitude
         for i in 0...samples {
             let t = Double(i) / Double(samples)
-            let pt = point(at: t)
+            let pt = gap == 0.0 ? point(at: t) : seekPoint(at: t, gap: gap)
             let dx = pt.x - target.x
             let dy = pt.y - target.y
             let dSq = dx * dx + dy * dy
@@ -343,8 +429,10 @@ public struct PosterRimGeometry: Sendable, Equatable {
         for _ in 0..<6 {
             let leftT = max(0, bestT - step)
             let rightT = min(1, bestT + step)
-            let leftD = point(at: leftT).distance(to: target)
-            let rightD = point(at: rightT).distance(to: target)
+            let leftPt = gap == 0.0 ? point(at: leftT) : seekPoint(at: leftT, gap: gap)
+            let rightPt = gap == 0.0 ? point(at: rightT) : seekPoint(at: rightT, gap: gap)
+            let leftD = leftPt.distance(to: target)
+            let rightD = rightPt.distance(to: target)
             let curD = bestDistSq.squareRoot()
             if leftD < curD && leftD <= rightD {
                 bestT = leftT
@@ -355,7 +443,7 @@ public struct PosterRimGeometry: Sendable, Equatable {
             }
             step *= 0.5
         }
-        let snapped = point(at: bestT)
+        let snapped = gap == 0.0 ? point(at: bestT) : seekPoint(at: bestT, gap: gap)
         return PosterRimProjection(
             progress: bestT,
             distance: bestDistSq.squareRoot(),
@@ -365,17 +453,45 @@ public struct PosterRimGeometry: Sendable, Equatable {
     }
 
     /// Pre-computes evenly distributed rim bar anchors matching Android `buildRimBarAnchors`.
-    public func visualizerAnchors(count: Int, tRange: ClosedRange<Double>? = nil) -> [PosterRimAnchor] {
+    public func visualizerAnchors(
+        count: Int,
+        tRange: ClosedRange<Double>? = nil,
+        seekGap: Double = 0.0
+    ) -> [PosterRimAnchor] {
         guard count > 0 else { return [] }
         let lower = tRange?.lowerBound ?? 0.04
         let upper = tRange?.upperBound ?? 0.96
         let span = max(0.0, upper - lower)
         return (0..<count).map { idx in
             let t = lower + span * (Double(idx) + 0.5) / Double(count)
-            let pt = point(at: t)
+            let pt = seekGap == 0.0 ? point(at: t) : seekPoint(at: t, gap: seekGap)
             let n = outwardNormal(at: t)
             return PosterRimAnchor(x: pt.x, y: pt.y, nx: n.x, ny: n.y)
         }
+    }
+}
+
+/// Pure orientation override state machine for the Now Playing "Rotate player" pill
+/// (Android `AppNowPlayingHost.playerOrientationOverride` parity).
+public enum PlayerOrientationOverride: Sendable, Equatable {
+    /// Follow the device sensor (Android `SCREEN_ORIENTATION_UNSPECIFIED`).
+    case none
+    /// Pinned to either landscape direction (Android `SCREEN_ORIENTATION_SENSOR_LANDSCAPE`).
+    case landscape
+    /// Pinned to upright portrait (Android `SCREEN_ORIENTATION_SENSOR_PORTRAIT`).
+    case portrait
+
+    /// Target override after tapping the Rotate pill from the current layout orientation.
+    public static func toggled(currentlyLandscape: Bool) -> PlayerOrientationOverride {
+        currentlyLandscape ? .portrait : .landscape
+    }
+
+    /// Target geometry to request when resetting an active override back to `.none` on iOS,
+    /// ensuring the window returns upright rather than remaining stranded in landscape when
+    /// switching to Default or closing Now Playing. Returns `nil` when no override was active.
+    public func resetRestoreTarget(deviceIsLandscape: Bool) -> PlayerOrientationOverride? {
+        guard self != .none else { return nil }
+        return deviceIsLandscape ? .landscape : .portrait
     }
 }
 
@@ -442,7 +558,8 @@ public struct TapeReelsGeometry: Sendable, Equatable {
         let w = max(1.0, stageSize.width)
         let h = max(1.0, stageSize.height)
         let landscape = layout != .portrait
-        let bottom = landscape ? h : min(h, (maxBottom ?? (h * 0.96)))
+        let resolvedPortraitBottom = (maxBottom != nil && (maxBottom ?? 0) > 0) ? (maxBottom ?? h) : h
+        let bottom = landscape ? h : min(h, resolvedPortraitBottom)
 
         let r: Double
         let s: SkinPoint
@@ -450,32 +567,46 @@ public struct TapeReelsGeometry: Sendable, Equatable {
 
         switch layout {
         case .level:
-            // Side by side with clear gap; transport runs horizontally underneath both reels.
-            r = max(1.0, min(bottom * 0.33, w * 0.195))
-            let y = bottom * 0.5 - r * 0.24
-            s = SkinPoint(x: w * 0.5 - r * 1.24, y: y)
-            t = SkinPoint(x: w * 0.5 + r * 1.24, y: y)
+            // Enlarged side-by-side whole reels inside horizontal safe bounds; transport runs cleanly underneath.
+            r = max(1.0, min(bottom * 0.34, (w - 16.0) / 4.30))
+            let y = bottom * 0.44
+            s = SkinPoint(x: w * 0.5 - r * 1.12, y: y)
+            t = SkinPoint(x: w * 0.5 + r * 1.12, y: y)
         case .staggered:
-            // Both reels whole on a gentle diagonal, with transport underneath.
-            r = max(1.0, min(bottom * 0.29, w * 0.225))
-            s = SkinPoint(x: w * 0.5 - r, y: bottom * 0.5 - r * 0.65)
-            t = SkinPoint(x: w * 0.5 + r, y: bottom * 0.5 + r * 0.65)
+            // Enlarged whole reels on a gentle diagonal (Android TapeDeck.kt STAGGERED parity), strictly inside safe bounds.
+            r = max(1.0, min(bottom * 0.31, (w - 16.0) / 3.92))
+            s = SkinPoint(x: w * 0.5 - r * 0.94, y: bottom * 0.46 - r * 0.52)
+            t = SkinPoint(x: w * 0.5 + r * 0.94, y: bottom * 0.46 + r * 0.52)
         case .cropped:
-            // Diagonal inside the landscape stage: supply upper-left, take-up lower-right.
-            let cs = SkinPoint(x: w * 0.18, y: bottom * 0.30)
-            let ct = SkinPoint(x: w * 0.62, y: bottom * 0.72)
-            r = max(1.0, min(ct.distance(to: cs) / 2.04, w - ct.x - w * 0.02))
+            // Enlarged diagonal landscape reels matching Android TapeDeck.kt while keeping supply reel >= 4 pt
+            // inside the leading safe edge so iOS Dynamic Island (Landscape Left or Right) NEVER overlaps it.
+            var candR = max(1.0, min(bottom * 0.345, w * 0.315))
+            var cs = SkinPoint.zero
+            var ct = SkinPoint.zero
+            var guardIter = 0
+            while guardIter < 48 {
+                cs = SkinPoint(x: candR + 4.0, y: bottom * 0.31)
+                ct = SkinPoint(x: max(cs.x + candR * 1.25, w - candR - 4.0), y: bottom * 0.66)
+                if ct.distance(to: cs) >= candR * 2.08 || candR <= w * 0.18 {
+                    break
+                }
+                candR *= 0.97
+                guardIter += 1
+            }
+            r = max(1.0, candR)
             s = cs
             t = ct
         case .portrait:
-            // Portrait: supply upper-right, take-up lower-left (matching Android ReelsGeometry PORTRAIT).
+            // Exact Android TapeDeck.kt `ReelLayout.PORTRAIT` parity:
+            // supply reel anchored flush in the upper-right corner (`y = r`),
+            // take-up reel anchored on the lower-left right above the track title (`y = bottom - r`).
             var candR = min(w * 0.40, bottom * 0.50)
             var cs = SkinPoint.zero
             var ct = SkinPoint.zero
             var guardIter = 0
-            while guardIter < 40 {
-                cs = SkinPoint(x: w * 0.80, y: candR + 8.0)
-                ct = SkinPoint(x: w * 0.18, y: bottom - candR - 8.0)
+            while guardIter < 48 {
+                cs = SkinPoint(x: w * 0.80, y: candR)
+                ct = SkinPoint(x: w * 0.18, y: bottom - candR)
                 if ct.distance(to: cs) >= candR * 2.04 || candR <= w * 0.18 {
                     break
                 }
@@ -494,7 +625,7 @@ public struct TapeReelsGeometry: Sendable, Equatable {
         let side: Double = s.x > t.x ? 1.0 : -1.0
         self.supplySide = side
         self.hasTransport = layout != .portrait
-        self.sensorAlong = hasTransport ? 0.26 : 0.22
+        self.sensorAlong = hasTransport ? 0.26 : 0.20
         self.headAlong = 0.62
 
         // Helper matching Android `beside(along, across)` between supply and takeUp
@@ -546,7 +677,7 @@ public struct TapeReelsGeometry: Sendable, Equatable {
             let gRad = r * 0.055
             let cRad = r * 0.032
             let pRad = r * 0.075
-            let runY = s.y + r * 1.30 + rRad
+            let runY = min(bottom - 2.0 * pRad - 14.0, s.y + r * 1.24 + rRad)
             let r0 = SkinPoint(x: s.x, y: runY - rRad)
             let r1 = SkinPoint(x: t.x, y: runY - rRad)
             let gap = SkinPoint(x: (s.x + t.x) * 0.5 + r * 0.40, y: runY)
@@ -570,36 +701,73 @@ public struct TapeReelsGeometry: Sendable, Equatable {
                 TapePathNode(center: r1, radius: rRad),
             ]
 
-        case .staggered, .cropped:
+        case .staggered:
+            // Android TapeDeck.kt STAGGERED: 1 left roller -> capstan gap directly into take-up reel.
             let rRad = r * 0.06
             let gRad = r * 0.055
             let cRad = r * 0.032
             let pRad = r * 0.075
-            // Horizontal transport run sits cleanly beneath supply reel & clears take-up reel
-            let runY = min(h - r * 0.18, max(s.y + r * 1.24, t.y + r * 0.92))
-            let leftX = max(rRad * 2.5, s.x - r * 0.10)
-            let rightX = min(w - rRad * 2.5, t.x + r * 0.72)
-            let r0 = SkinPoint(x: leftX, y: runY - rRad)
-            let r1 = SkinPoint(x: rightX, y: runY - rRad)
-            let gap = SkinPoint(x: leftX + (rightX - leftX) * 0.60, y: runY)
+            let rawCornerY = max(t.y, s.y + r * 1.18 + rRad)
+            let maxCornerY = max(0.0, bottom - rRad - 2.0 * pRad - 14.0)
+            let cornerY = min(rawCornerY, maxCornerY)
+            let runY = cornerY + rRad
+            let firstRoller = SkinPoint(x: max(rRad * 1.6, s.x - r * 0.50), y: cornerY)
+            let gap = SkinPoint(x: t.x - r * 1.12, y: runY)
 
-            self.partUnit = r * (layout == .cropped ? 0.85 : 0.96)
+            self.partUnit = r
             self.rollerRadius = rRad
             self.guideRadius = gRad
             self.capstanRadius = cRad
             self.pinchRadius = pRad
             self.guide = .zero
-            self.rollers = [r0, r1]
+            self.rollers = [firstRoller]
             self.capstanGap = gap
             self.capstan = SkinPoint(x: gap.x, y: gap.y - cRad)
             self.pinch = SkinPoint(x: gap.x, y: gap.y + pRad)
-            self.runStart = SkinPoint(x: leftX, y: runY)
+            self.runStart = SkinPoint(x: firstRoller.x, y: runY)
             self.runEnd = gap
             self.runNormalSign = 1.0
             self.tapeNodes = [
-                TapePathNode(center: r0, radius: rRad),
+                TapePathNode(center: firstRoller, radius: rRad),
                 TapePathNode(center: gap, radius: 0),
-                TapePathNode(center: r1, radius: rRad),
+            ]
+
+        case .cropped:
+            // Android TapeDeck.kt CROPPED: 1 left roller inside x >= margin, scaled partUnit `u`
+            // so the head, capstan, and pinch roller never clip off the bottom edge.
+            let leftRollerX = max(s.x - r * 0.50, r * 0.12)
+            let capstanGapX = t.x - r * 1.12
+            let runLen = max(0.0, capstanGapX - leftRollerX)
+            let verticalSupplyRoom = max(0.0, bottom - s.y - r) / 0.44
+            let verticalTakeUpRoom = max(0.0, bottom - t.y) / 0.26
+            let u = max(0.0, min(r, runLen * 0.95, verticalSupplyRoom, verticalTakeUpRoom))
+            let rRad = u * 0.06
+            let gRad = r * 0.055
+            let cRad = u * 0.032
+            let pRad = u * 0.075
+            let rawCornerY = max(t.y, s.y + r + u * 0.22)
+            let maxCornerY = max(0.0, bottom - rRad - 2.0 * pRad - 14.0)
+            let cornerY = min(rawCornerY, maxCornerY)
+            let runY = cornerY + rRad
+            let firstRoller = SkinPoint(x: leftRollerX, y: cornerY)
+            let gap = SkinPoint(x: capstanGapX, y: runY)
+
+            self.partUnit = u
+            self.rollerRadius = rRad
+            self.guideRadius = gRad
+            self.capstanRadius = cRad
+            self.pinchRadius = pRad
+            self.guide = .zero
+            self.rollers = [firstRoller]
+            self.capstanGap = gap
+            self.capstan = SkinPoint(x: gap.x, y: gap.y - cRad)
+            self.pinch = SkinPoint(x: gap.x, y: gap.y + pRad)
+            self.runStart = SkinPoint(x: leftRollerX, y: runY)
+            self.runEnd = gap
+            self.runNormalSign = 1.0
+            self.tapeNodes = [
+                TapePathNode(center: firstRoller, radius: rRad),
+                TapePathNode(center: gap, radius: 0),
             ]
         }
     }
@@ -646,15 +814,17 @@ public struct TapeReelsGeometry: Sendable, Equatable {
             pts.append(runEnd)
             pts.append(SkinPoint(x: r1.x - rollerRadius * 0.70, y: r1.y - rollerRadius * 0.70))
         } else {
-            // Level / Staggered / Cropped horizontal transport below the reels:
-            // supplyExit -> bottom of roller[0] -> capstanGap -> bottom of roller[1] -> takeUpEntry
-            let r0 = rollers[0]
-            let r1 = rollers[1]
-            pts.append(SkinPoint(x: r0.x, y: r0.y + rollerRadius))
+            // Level (2 rollers) or Staggered/Cropped (1 left roller -> capstanGap -> takeUp):
+            if let r0 = rollers.first {
+                pts.append(SkinPoint(x: r0.x, y: r0.y + rollerRadius))
+            }
             if let gap = capstanGap {
                 pts.append(gap)
             }
-            pts.append(SkinPoint(x: r1.x, y: r1.y + rollerRadius))
+            if rollers.count > 1 {
+                let r1 = rollers[1]
+                pts.append(SkinPoint(x: r1.x, y: r1.y + rollerRadius))
+            }
         }
         pts.append(takeUpEntry)
         return pts
@@ -1382,5 +1552,348 @@ public enum PosterExpressiveMath {
     public static func wordGrowProgress(startMs: Int64, endMs: Int64, timeMs: Int64) -> Double {
         let span = max(520.0, Double(endMs - startMs) * 0.75)
         return smootherstep(Double(timeMs - startMs) / span)
+    }
+}
+
+// MARK: - 5. Speaker Driver Geometry, Arc Scrubber & Spring Physics (Upstream v1.31.0 SpeakerDriver.kt Parity)
+
+/// Seek arc span in degrees clockwise from 12 o'clock.
+public struct SpeakerArc: Sendable, Equatable {
+    public let start: Double
+    public let end: Double
+
+    public var sweep: Double { end - start }
+
+    public init(start: Double, end: Double) {
+        self.start = start
+        self.end = end
+    }
+
+    public static let cropped = SpeakerArc(start: 20.0, end: 165.0)
+    public static let full = SpeakerArc(start: -140.0, end: 140.0)
+
+    public func angle(forProgress progress: Double) -> Double {
+        start + min(1.0, max(0.0, progress)) * sweep
+    }
+
+    /// Maps an angle clockwise from 12 o'clock to `[0, 1]`; touches in the bottom/side gap clamp to the nearer end.
+    public func progress(forAngle angle: Double) -> Double {
+        let gapMiddle = (end + start + 360.0) * 0.5
+        var a = angle
+        while a >= gapMiddle { a -= 360.0 }
+        while a < gapMiddle - 360.0 { a += 360.0 }
+        guard abs(sweep) > 1e-6 else { return 0.0 }
+        return min(1.0, max(0.0, (a - start) / sweep))
+    }
+}
+
+/// Pure geometry & touch projection for the Speaker skin driver (`SpeakerDriver.kt` parity).
+public struct SpeakerDriverGeometry: Sendable, Equatable {
+    public static let screwFraction: Double = 0.962
+    public static let arcFraction: Double = 0.915
+    public static let gasketFraction: Double = 0.885
+    public static let surroundOuterFraction: Double = 0.86
+    public static let coneFraction: Double = 0.72
+    public static let capFraction: Double = 0.33
+    public static let screwAngles: [Double] = [-10, 35, 80, 125, 170, 215, 260, 305]
+    public static let coneTravel: Double = 0.07
+    public static let screenTravel: Double = 0.045
+    public static let fallbackBpm: Double = 118.0
+
+    private static let handleReach: Double = 0.105
+    private static let handleDepth: Double = 0.09
+    private static let handleTouch: Double = 0.05
+
+    private struct HandleRect: Sendable, Equatable {
+        let minX: Double
+        let minY: Double
+        let maxX: Double
+        let maxY: Double
+    }
+
+    public let radius: Double
+    public let center: SkinPoint
+    public let arc: SpeakerArc
+    public let screwTurn: Double
+    private let handleRect: HandleRect?
+
+    public var arcRadius: Double { radius * Self.arcFraction }
+    public var gasketRadius: Double { radius * Self.gasketFraction }
+    public var surroundOuterRadius: Double { radius * Self.surroundOuterFraction }
+    public var coneRadius: Double { radius * Self.coneFraction }
+    public var capRadius: Double { radius * Self.capFraction }
+    public var screwRadius: Double { radius * Self.screwFraction }
+
+    public init(
+        stageSize: SkinSize,
+        mountTopInset: Double = 0,
+        maxDiscBottom: Double? = nil,
+        landscape: Bool = false,
+        whole: Bool = false,
+        centered: Bool = false,
+        full: Bool = false
+    ) {
+        let w = max(1.0, stageSize.width)
+        let h = max(1.0, stageSize.height)
+
+        if centered || landscape {
+            self.handleRect = nil
+        } else {
+            self.handleRect = HandleRect(
+                minX: w * (0.5 - Self.handleReach),
+                minY: 0,
+                maxX: w * (0.5 + Self.handleReach),
+                maxY: mountTopInset + w * Self.handleTouch
+            )
+        }
+
+        let resolvedRadius: Double
+        let resolvedCenter: SkinPoint
+        if centered {
+            resolvedRadius = min(w, h) * 0.46
+            resolvedCenter = SkinPoint(x: w * 0.5, y: h * 0.5)
+        } else if full && !landscape {
+            let top = mountTopInset + w * 0.05
+            let bottom = (maxDiscBottom != nil && (maxDiscBottom ?? 0) > 0) ? (maxDiscBottom ?? h * 0.62) : (h * 0.62)
+            resolvedRadius = max(1.0, min(w * 0.44, (bottom - top) * 0.5))
+            resolvedCenter = SkinPoint(x: w * 0.5, y: top + resolvedRadius)
+        } else {
+            // Reuses VinylTonearmGeometry for exact crop/sizing & landscape Dynamic Island clearance.
+            let record = VinylTonearmGeometry(
+                stageSize: stageSize,
+                landscape: landscape,
+                fullDisc: whole || full,
+                mountTopInset: mountTopInset,
+                maxDiscBottom: maxDiscBottom
+            )
+            resolvedRadius = record.platterRadius
+            resolvedCenter = record.platterCenter
+        }
+
+        self.radius = resolvedRadius
+        self.center = resolvedCenter
+
+        // Compute arc start clear of portrait top pull-handle
+        let rawArcRadius = resolvedRadius * Self.arcFraction
+        func pointAtRaw(_ deg: Double, _ dist: Double) -> SkinPoint {
+            let rad = deg * .pi / 180.0
+            return SkinPoint(x: resolvedCenter.x + sin(rad) * dist, y: resolvedCenter.y - cos(rad) * dist)
+        }
+
+        let clearedStart: Double
+        if centered || full || landscape {
+            clearedStart = SpeakerArc.cropped.start
+        } else {
+            var start = SpeakerArc.cropped.start
+            for angleInt in Int(SpeakerArc.cropped.start)...70 {
+                let pt = pointAtRaw(Double(angleInt), rawArcRadius)
+                let under = abs(pt.x - w * 0.5) < w * Self.handleReach && pt.y < mountTopInset + w * Self.handleDepth
+                if under {
+                    start = Double(angleInt) + 1.0
+                }
+            }
+            clearedStart = start
+        }
+
+        if full && !centered {
+            self.arc = .full
+        } else if clearedStart > SpeakerArc.cropped.start {
+            self.arc = SpeakerArc(start: clearedStart, end: SpeakerArc.cropped.end)
+        } else {
+            self.arc = .cropped
+        }
+
+        if centered || landscape {
+            self.screwTurn = 0.0
+        } else if full {
+            self.screwTurn = -12.5
+        } else {
+            let handlePt = SkinPoint(x: w * 0.5, y: mountTopInset + w * Self.handleTouch * 0.5)
+            let angle = atan2(handlePt.x - resolvedCenter.x, -(handlePt.y - resolvedCenter.y)) * 180.0 / .pi
+            let under = angle - 12.5
+            self.screwTurn = under - 45.0 * floor(under / 45.0 + 0.5)
+        }
+    }
+
+    /// Point at `angle` degrees clockwise from 12 o'clock at `distance` from center.
+    public func point(atAngle angle: Double, distance: Double) -> SkinPoint {
+        let rad = angle * .pi / 180.0
+        return SkinPoint(x: center.x + sin(rad) * distance, y: center.y - cos(rad) * distance)
+    }
+
+    public func knobPoint(progress: Double) -> SkinPoint {
+        point(atAngle: arc.angle(forProgress: progress), distance: arcRadius)
+    }
+
+    /// Angle of `point` in degrees clockwise from 12 o'clock (`-180...180`).
+    public func angle(of point: SkinPoint) -> Double {
+        atan2(point.x - center.x, -(point.y - center.y)) * 180.0 / .pi
+    }
+
+    public func progress(at point: SkinPoint) -> Double {
+        arc.progress(forAngle: angle(of: point))
+    }
+
+    /// True if `point` hits the curved seek arc within `tolerance` pt and outside the pull-handle exclusion zone.
+    public func isOnArc(_ point: SkinPoint, tolerance: Double) -> Bool {
+        if let h = handleRect,
+           point.x >= h.minX && point.x <= h.maxX && point.y >= h.minY && point.y <= h.maxY {
+            return false
+        }
+        let d = point.distance(to: center)
+        guard abs(d - arcRadius) <= tolerance else { return false }
+        let a = angle(of: point)
+        return a >= arc.start - 12.0 && a <= arc.end + 12.0
+    }
+}
+
+/// Damped suspension physics for the Speaker driver cone (matching `SpeakerSpring` in `SpeakerDriver.kt`).
+public struct SpeakerSpringPhysics: Sendable, Equatable {
+    public static let minExcursion: Double = -0.7
+    public static let maxExcursion: Double = 1.4
+    private static let hz: Double = 9.0
+    private static let damping: Double = 0.5
+    private static let kickPush: Double = 1.2
+    private static let kickVelocity: Double = 14.0
+
+    public private(set) var position: Double = 0.0
+    private var velocity: Double = 0.0
+    private var push: Double = 0.0
+    private var draw: Double = 0.0
+
+    public init() {}
+
+    public mutating func kick(strength: Double) {
+        push = min(2.0, push + strength * Self.kickPush)
+        velocity += strength * Self.kickVelocity
+    }
+
+    public mutating func step(dt: Double, rest: Double) {
+        let w = 2.0 * .pi * Self.hz
+        var left = min(0.05, max(0.0, dt))
+        while left > 0 {
+            let h = min(left, 0.004)
+            push *= exp(-h / 0.15)
+            draw += (push - draw) * h / 0.2
+            let target = rest + push - 0.8 * draw
+            velocity += (-w * w * (position - target) - 2.0 * Self.damping * w * velocity) * h
+            position = min(Self.maxExcursion, max(Self.minExcursion, position + velocity * h))
+            left -= h
+        }
+    }
+
+    public var isSettled: Bool {
+        abs(position) < 0.002 && abs(velocity) < 0.02 && push < 0.002 && draw < 0.002
+    }
+
+    public mutating func reset() {
+        position = 0
+        velocity = 0
+        push = 0
+        draw = 0
+    }
+}
+
+/// Secondary looser follower for the center screen inside the speaker cone.
+public struct SpeakerFollowerPhysics: Sendable, Equatable {
+    public private(set) var position: Double = 0.0
+    private var velocity: Double = 0.0
+
+    public init() {}
+
+    public mutating func step(dt: Double, target: Double) {
+        let w = 2.0 * .pi * 5.0
+        var left = min(0.05, max(0.0, dt))
+        while left > 0 {
+            let h = min(left, 0.004)
+            velocity += (w * w * (target - position) - w * velocity) * h
+            position = min(1.6, max(-1.0, position + velocity * h))
+            left -= h
+        }
+    }
+
+    public mutating func reset() {
+        position = 0
+        velocity = 0
+    }
+}
+
+/// Real-time bass envelope & beat onset detector for driving the Speaker cone excursion.
+public struct SpeakerBeatDetector: Sendable, Equatable {
+    private static let quietest: Double = 0.15
+    private var slow: Double = 0
+    private var peak: Double = 0
+    private var average: Double = 0
+    private var level: Double = 0
+    private var last: Double = 0
+    private var sinceKick: Double = 1.0
+
+    public init() {}
+
+    public var sway: Double {
+        1.2 * (level - 0.75 * average)
+    }
+
+    public mutating func feed(heard: Double, dt: Double) -> Double {
+        sinceKick += dt
+        peak = max(heard, peak * exp(-dt / 8.0))
+        let bass = heard / max(peak, Self.quietest)
+        let rise = bass - slow
+        let onset = rise > 0.10 && bass > last && sinceKick >= 0.11
+        slow += rise * (1.0 - exp(-dt / 0.25))
+        average += (bass - average) * (1.0 - exp(-dt / 1.2))
+        level += (bass - level) * (1.0 - exp(-dt / (bass > level ? 0.07 : 0.25)))
+        last = bass
+        guard onset else { return 0.0 }
+        sinceKick = 0.0
+        return min(1.05, (0.35 + 1.4 * rise) * (0.5 + 0.5 * bass * bass))
+    }
+
+    public static func fallbackBreath(seconds: Double) -> Double {
+        let turn = 2.0 * .pi * seconds
+        return 0.13 * sin(turn * 0.7) + 0.06 * sin(turn * 1.9)
+    }
+
+    public static func fallbackBeat(from: Double, to: Double) -> Bool {
+        let period = 60.0 / SpeakerDriverGeometry.fallbackBpm
+        return floor(to / period) > floor(from / period)
+    }
+
+    public static func fallbackKick(seconds: Double) -> Double {
+        Int(floor(seconds * SpeakerDriverGeometry.fallbackBpm / 60.0)) % 2 == 0 ? 1.0 : 0.6
+    }
+}
+
+// MARK: - 6. Inline Music Video Aspect Layout Math (Upstream v1.31.0 MusicVideoLayout.kt Parity)
+
+/// Pure fitting math for inline Music Video containers (Square 1:1 vs Original aspect ratio).
+public enum VideoBoxLayoutMath: Sendable {
+    public static let minAspect: Double = 0.45
+    public static let maxAspect: Double = 2.6
+
+    /// Fits an inline music video container inside `maxWidth` × `maxHeight`:
+    /// - `square == true`: largest 1:1 square that fits (picture crops to fill cleanly).
+    /// - `square == false`: largest box at the video's true original aspect ratio clamped to `[0.45, 2.6]`.
+    public static func computeVideoBoxSize(
+        maxWidth: Double,
+        maxHeight: Double,
+        videoAspect: Double,
+        square: Bool
+    ) -> SkinSize {
+        let w = max(1.0, maxWidth)
+        let h = max(1.0, maxHeight)
+        if square {
+            let side = min(w, h)
+            return SkinSize(width: side, height: side)
+        }
+        let ratio: Double
+        if videoAspect.isFinite && videoAspect > 0 {
+            ratio = min(maxAspect, max(minAspect, videoAspect))
+        } else {
+            ratio = 16.0 / 9.0
+        }
+        let fitW = min(w, h * ratio)
+        let fitH = fitW / ratio
+        return SkinSize(width: fitW, height: fitH)
     }
 }

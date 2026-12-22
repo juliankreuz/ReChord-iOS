@@ -96,10 +96,14 @@ public struct ReChordRootView: View {
                 if isLocalOnly && selectedTab == .home {
                     selectedTab = .local
                 }
+                player.isInListenTogetherParty = listenTogether.isConnected
                 player.onTrackStarted = { [statsStore] song in
                     statsStore.recordPlay(song: song, listenedSeconds: song.durationSeconds ?? 0)
                 }
                 updateIdleTimerPolicy()
+            }
+            .onChange(of: listenTogether.isConnected) { _, inParty in
+                player.isInListenTogetherParty = inParty
             }
             .onChange(of: player.settings.appMode) { _, mode in
                 if mode == .localOnly && selectedTab == .home {

@@ -1028,4 +1028,231 @@ struct ReChordNetworkTests {
         #expect(page2.songs.map(\.videoId) == ["liked_vid_3"])
         #expect(page2.continuationToken == "vllm_page_3")
     }
+
+    @Test("AddonClient negotiates quality against manifest options and never fabricates FLAC when codec is unknown")
+    func addonManifestQualityNegotiationAndHonestCodec() throws {
+        let manifestJSON = Data("""
+        {
+            "id": "demo-source",
+            "name": "Demo Source",
+            "resources": ["search", "stream"],
+            "settings": [
+                {
+                    "id": "quality",
+                    "type": "select",
+                    "default": "lossless",
+                    "options": [
+                        { "value": "lossless", "label": "Lossless" },
+                        { "value": "hires_only", "label": "Hi-Res Only" },
+                        { "value": "high", "label": "High" },
+                        { "value": "low", "label": "Low" }
+                    ]
+                },
+                {
+                    "id": "atmos",
+                    "type": "boolean",
+                    "default": "false"
+                },
+                {
+                    "id": "country",
+                    "type": "select",
+                    "default": "US",
+                    "options": ["US", "GB", "JP"]
+                }
+            ]
+        }
+        """.utf8)
+        let manifest = try JSONDecoder().decode(AddonManifest.self, from: manifestJSON)
+        #expect(manifest.settings.count == 3)
+        #expect(manifest.settings[0].options.map(\.value) == ["lossless", "hires_only", "high", "low"])
+        #expect(manifest.settings[2].options.map(\.value) == ["US", "GB", "JP"])
+
+        // Requesting HI_RES_LOSSLESS picks options.first ("lossless") rather than hardcoded "HI_RES_LOSSLESS" or restrictive "hires_only"
+        let losslessSettings = Dictionary(uniqueKeysWithValues: AddonClient.settingsFor(
+            tier: "HI_RES_LOSSLESS",
+            manifest: manifest,
+            preferredQuality: nil,
+            dolbyAtmos: false
+        ))
+        #expect(losslessSettings["quality"] == "lossless")
+        #expect(losslessSettings["atmos"] == "false")
+        #expect(losslessSettings["country"] == "US")
+
+        // Explicit user preferredQuality matching manifest options is respected
+        let preferredHiRes = Dictionary(uniqueKeysWithValues: AddonClient.settingsFor(
+            tier: "HI_RES_LOSSLESS",
+            manifest: manifest,
+            preferredQuality: "hires_only",
+            dolbyAtmos: false
+        ))
+        #expect(preferredHiRes["quality"] == "hires_only")
+
+        // HIGH / LOW tiers map to matching manifest options
+        let highSettings = Dictionary(uniqueKeysWithValues: AddonClient.settingsFor(tier: "HIGH", manifest: manifest, preferredQuality: nil, dolbyAtmos: false))
+        #expect(highSettings["quality"] == "high")
+
+        let lowSettings = Dictionary(uniqueKeysWithValues: AddonClient.settingsFor(tier: "LOW", manifest: manifest, preferredQuality: nil, dolbyAtmos: false))
+        #expect(lowSettings["quality"] == "low")
+
+        let atmosSettings = Dictionary(uniqueKeysWithValues: AddonClient.settingsFor(tier: "ATMOS", manifest: manifest, preferredQuality: nil, dolbyAtmos: true))
+        #expect(atmosSettings["atmos"] == "true")
+
+        // Honest codec inference: never defaults unknown to "FLAC"
+        let unknownURL = try #require(URL(string: "https://cdn.example.com/stream?id=123"))
+        let genericURL = try #require(URL(string: "https://cdn.example.com/stream"))
+        let m4aURL = try #require(URL(string: "https://cdn.example.com/stream.m4a"))
+        #expect(AddonClient.inferCodecName(codec: nil, mimeType: nil, url: unknownURL) == nil)
+        #expect(AddonClient.inferCodecName(codec: nil, mimeType: "audio/mp4", url: genericURL) == "AAC")
+        #expect(AddonClient.inferCodecName(codec: nil, mimeType: "audio/flac", url: genericURL) == "FLAC")
+        #expect(AddonClient.inferCodecName(codec: "alac", mimeType: nil, url: m4aURL) == "ALAC")
+    }
+
+    @Test("InnerTubeParser parseWatchQueue picks ATV audio counterpart over OMV music video and extracts continuation")
+    func watchQueuePrefersAudioCounterpart() {
+        let omvRenderer: [String: Any] = [
+            "videoId": "vidOMV12345",
+            "title": ["runs": [["text": "Blinding Lights (Official Video)"]]],
+            "longBylineText": ["runs": [["text": "The Weeknd • 850M views • 4:23"]]],
+            "lengthText": ["runs": [["text": "4:23"]]],
+            "navigationEndpoint": [
+                "watchEndpoint": [
+                    "videoId": "vidOMV12345",
+                    "watchEndpointMusicSupportedConfigs": [
+                        "watchEndpointMusicConfig": [
+                            "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let atvRenderer: [String: Any] = [
+            "videoId": "audATV67890",
+            "title": ["runs": [["text": "Blinding Lights"]]],
+            "longBylineText": ["runs": [["text": "The Weeknd • After Hours • 2020"]]],
+            "lengthText": ["runs": [["text": "3:20"]]],
+            "navigationEndpoint": [
+                "watchEndpoint": [
+                    "videoId": "audATV67890",
+                    "watchEndpointMusicSupportedConfigs": [
+                        "watchEndpointMusicConfig": [
+                            "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let standaloneMusicRenderer: [String: Any] = [
+            "videoId": "audATV11111",
+            "title": ["runs": [["text": "Save Your Tears"]]],
+            "longBylineText": ["runs": [["text": "The Weeknd • After Hours • 2020"]]],
+            "lengthText": ["runs": [["text": "3:35"]]],
+            "navigationEndpoint": [
+                "watchEndpoint": [
+                    "videoId": "audATV11111",
+                    "watchEndpointMusicSupportedConfigs": [
+                        "watchEndpointMusicConfig": [
+                            "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let payload: [String: Any] = [
+            "contents": [
+                "singleColumnMusicWatchNextResultsRenderer": [
+                    "tabbedRenderer": [
+                        "watchNextTabbedResultsRenderer": [
+                            "tabs": [[
+                                "tabRenderer": [
+                                    "content": [
+                                        "musicQueueRenderer": [
+                                            "content": [
+                                                "playlistPanelRenderer": [
+                                                    "contents": [
+                                                        [
+                                                            "playlistPanelVideoWrapperRenderer": [
+                                                                "primaryRenderer": [
+                                                                    "playlistPanelVideoRenderer": omvRenderer
+                                                                ],
+                                                                "counterpart": [[
+                                                                    "counterpartRenderer": [
+                                                                        "playlistPanelVideoRenderer": atvRenderer
+                                                                    ]
+                                                                ]]
+                                                            ]
+                                                        ],
+                                                        [
+                                                            "playlistPanelVideoRenderer": standaloneMusicRenderer
+                                                        ]
+                                                    ],
+                                                    "continuations": [[
+                                                        "nextRadioContinuationData": [
+                                                            "continuation": "RADIO_CONT_TOKEN_42"
+                                                        ]
+                                                    ]]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let audioPage = InnerTubeParser.parseWatchQueue(payload, preferAudio: true, preferVideo: false)
+        #expect(audioPage.songs.count == 2)
+        #expect(audioPage.songs[0].videoId == "audATV67890")
+        #expect(audioPage.songs[0].isVideo == false)
+        #expect(audioPage.songs[1].videoId == "audATV11111")
+        #expect(audioPage.songs[1].isVideo == false)
+        #expect(audioPage.continuation == "RADIO_CONT_TOKEN_42")
+
+        // When preferVideo is requested, wrapper keeps the OMV video entry
+        let videoPage = InnerTubeParser.parseWatchQueue(payload, preferAudio: false, preferVideo: true)
+        #expect(videoPage.songs.first?.videoId == "vidOMV12345")
+        #expect(videoPage.songs.first?.isVideo == true)
+    }
+
+    @Test("InnerTubeParser detectIsVideo distinguishes ATV audio from OMV, UGC, and views-subtitle videos")
+    func detectIsVideoClassification() {
+        let atvNode: [String: Any] = [
+            "navigationEndpoint": [
+                "watchEndpoint": [
+                    "watchEndpointMusicSupportedConfigs": [
+                        "watchEndpointMusicConfig": ["musicVideoType": "MUSIC_VIDEO_TYPE_ATV"]
+                    ]
+                ]
+            ]
+        ]
+        let omvNode: [String: Any] = [
+            "navigationEndpoint": [
+                "watchEndpoint": [
+                    "watchEndpointMusicSupportedConfigs": [
+                        "watchEndpointMusicConfig": ["musicVideoType": "MUSIC_VIDEO_TYPE_OMV"]
+                    ]
+                ]
+            ]
+        ]
+        let ugcNode: [String: Any] = [
+            "navigationEndpoint": [
+                "watchEndpoint": [
+                    "watchEndpointMusicSupportedConfigs": [
+                        "watchEndpointMusicConfig": ["musicVideoType": "MUSIC_VIDEO_TYPE_UGC"]
+                    ]
+                ]
+            ]
+        ]
+
+        #expect(InnerTubeParser.detectIsVideo(in: atvNode, subtitle: "Song • Artist • 3:20") == false)
+        #expect(InnerTubeParser.detectIsVideo(in: omvNode, subtitle: "Artist • 3:20") == true)
+        #expect(InnerTubeParser.detectIsVideo(in: ugcNode, subtitle: "Artist • 3:20") == true)
+        #expect(InnerTubeParser.detectIsVideo(in: [:], subtitle: "Video • Artist • 12M views • 4:05") == true)
+        #expect(InnerTubeParser.detectIsVideo(in: [:], subtitle: "Song • Artist • 12M plays • 3:40") == false)
+    }
 }

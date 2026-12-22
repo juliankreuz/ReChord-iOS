@@ -43,16 +43,16 @@ public struct InlineQueuePaneView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, song in
-                            let isCurrent = index == currentIdx
+                List {
+                    ForEach(Array(items.enumerated()), id: \.element.queueEntryId) { index, song in
+                        let isCurrent = index == currentIdx
+                        VStack(alignment: .leading, spacing: 4) {
                             if let header = tierHeader(at: index, items: items, currentIdx: currentIdx) {
                                 Text(header.uppercased())
                                     .font(.system(size: 11, weight: .semibold))
                                     .tracking(0.4)
                                     .foregroundStyle(.white.opacity(0.52))
-                                    .padding(.top, index == 0 ? 4 : 12)
+                                    .padding(.top, index == 0 ? 4 : 10)
                                     .padding(.bottom, 2)
                                     .padding(.horizontal, 4)
                             }
@@ -105,9 +105,19 @@ public struct InlineQueuePaneView: View {
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
                         }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 3, leading: 0, bottom: 3, trailing: 0))
                     }
-                    .padding(.vertical, 8)
+                    .onMove { sourceOffsets, destination in
+                        guard let fromIndex = sourceOffsets.first else { return }
+                        let target = destination > fromIndex ? destination - 1 : destination
+                        player.moveQueueItem(from: fromIndex, to: target)
+                    }
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .scrollIndicators(.hidden)
             }
         }
     }

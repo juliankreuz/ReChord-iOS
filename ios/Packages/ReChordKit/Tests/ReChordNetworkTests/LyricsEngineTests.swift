@@ -135,4 +135,192 @@ struct LyricsEngineTests {
         #expect(result.activeLineIndex(at: 3_900, offsetMs: 200) == 1)
         #expect(result.activeLineIndex(at: 8_100, offsetMs: -250) == 1)
     }
+
+    @Test("LyricsRomanizer detects non-Latin scripts accurately and skips Latin/accented lyrics")
+    func romanizerScriptDetection() {
+        #expect(!LyricsRomanizer.hasNonLatinLetters(["Hello world", "Café naïve łódź tiếng Việt"]))
+        #expect(LyricsRomanizer.hasNonLatinLetters(["夜に駆ける"]))
+        #expect(LyricsRomanizer.hasNonLatinLetters(["사랑해"]))
+        #expect(LyricsRomanizer.hasNonLatinLetters(["Привет мир"]))
+        #expect(LyricsRomanizer.hasNonLatinLetters(["مرحبا"]))
+        #expect(LyricsRomanizer.hasNonLatinLetters(["नमस्ते"]))
+        #expect(LyricsRomanizer.hasNonLatinLetters(["สวัสดี"]))
+    }
+
+    @Test("LyricsRomanizer splitMarked handles standard, Chinese double-open, and non-ASCII digit markers")
+    func romanizerSplitMarked() {
+        let std = "Yoru ni kakeru\n\u{E000}0001\u{E001}\nShizumu you ni"
+        #expect(LyricsRomanizer.splitMarked(std) == ["Yoru ni kakeru", "Shizumu you ni"])
+
+        let chineseVariant = "Ni hao\n\u{E000}0001\u{E000}\nShi jie"
+        #expect(LyricsRomanizer.splitMarked(chineseVariant) == ["Ni hao", "Shi jie"])
+
+        let nonAsciiDigits = "Namaste\n\u{E000}०००१\u{E001}\nDuniya"
+        #expect(LyricsRomanizer.splitMarked(nonAsciiDigits) == ["Namaste", "Duniya"])
+    }
+
+    @Test("LyricsRomanizer flatten, rebuild, and retimeWords preserve section headers, background vocals, and Poster word sweep")
+    func romanizerFlattenRebuildAndRetime() {
+        let original = [
+            LyricLine(id: 0, timeMs: 500, text: "[サビ]"),
+            LyricLine(
+                id: 1,
+                timeMs: 1_000,
+                text: "夜に駆ける",
+                words: [
+                    LyricWord(startMs: 1_000, endMs: 1_800, text: "夜に"),
+                    LyricWord(startMs: 1_900, endMs: 3_000, text: "駆ける"),
+                ],
+                background: LyricLine(
+                    id: 101,
+                    timeMs: 2_500,
+                    text: "ほら",
+                    words: [LyricWord(startMs: 2_500, endMs: 2_900, text: "ほら")],
+                    alignment: .end
+                )
+            ),
+        ]
+
+        let slots = LyricsRomanizer.flatten(original)
+        #expect(slots.count == 3)
+        #expect(slots[0].sectionHeader == true)
+        #expect(slots[0].text == "サビ")
+        #expect(slots[2].background == true)
+
+        let rebuilt = LyricsRomanizer.rebuild(
+            original: original,
+            slots: slots,
+            transformed: ["Sabi", "Yoru ni kakeru", "Hora"]
+        )
+        #expect(rebuilt[0].text == "[Sabi]")
+        #expect(rebuilt[1].text == "Yoru ni kakeru")
+        #expect(rebuilt[1].words.count == 1)
+        #expect(rebuilt[1].words[0].startMs == 1_000)
+        #expect(rebuilt[1].words[0].endMs == 3_000)
+        #expect(rebuilt[1].background?.text == "Hora")
+        #expect(rebuilt[1].background?.words.first?.startMs == 2_500)
+
+        // PosterExpressiveMath.timedWords must split the retimed romanized span across individual words
+        let posterWords = PosterExpressiveMath.timedWords(for: rebuilt[1], nextStartMs: 4_000)
+        #expect(posterWords.map(\.text) == ["Yoru", "ni", "kakeru"])
+        #expect(posterWords.first?.startMs == 1_000)
+        #expect(posterWords.last?.endMs == 3_000)
+    }
+
+    @Test("LyricsRomanizer parses Google dt=rm JSON array and rejects malformed payloads")
+    func romanizerResponseParsing() throws {
+        let json = """
+        [
+          [
+            [null, null, null, "Yoru ni kakeru\\n\\uE0000001\\uE001\\n"],
+            [null, null, null, "Shizumu you ni"]
+          ],
+          null,
+          "ja"
+        ]
+        """
+        let parsed = LyricsRomanizer.parseRomanizationResponse(
+            data: Data(json.utf8),
+            expectedCount: 2,
+            payloadLength: 20
+        )
+        #expect(parsed?.sourceLanguage == "ja")
+        #expect(parsed?.texts == ["Yoru ni kakeru", "Shizumu you ni"])
+
+        // Mismatched slot count must be rejected
+        #expect(LyricsRomanizer.parseRomanizationResponse(
+            data: Data(json.utf8),
+            expectedCount: 3,
+            payloadLength: 20
+        ) == nil)
+    }
+
+    @Test("LyricsStore auto-romanizes non-Latin tracks, honors swap, toggles cleanly, and isolates translation mode")
+    @MainActor
+    func lyricsStoreAutoRomanizeAndToggleStateMachine() async throws {
+        final class MockRomanizer: LyricsRomanizing, @unchecked Sendable {
+            func romanize(trackId: String, lines: [LyricLine], targetLanguageTag: String) async -> LyricsRomanizationResult {
+                guard LyricsRomanizer.hasNonLatinLetters(lines.map(\.text)) else {
+                    return .alreadyRomanized
+                }
+                let mapped = lines.map { line in
+                    LyricLine(
+                        id: line.id,
+                        timeMs: line.timeMs,
+                        text: "Yoru ni kakeru",
+                        words: LyricsRomanizer.retimeWords(source: line, transformed: "Yoru ni kakeru"),
+                        sungUntilMs: line.sungUntilMs,
+                        background: line.background,
+                        alignment: line.alignment
+                    )
+                }
+                return .romanized(lines: mapped, sourceLanguage: "ja", fromCache: false)
+            }
+        }
+
+        let store = LyricsStore(romanizer: MockRomanizer())
+        store.autoRomanizeEnabled = true
+        let jpLine = LyricLine(id: 0, timeMs: 1_000, text: "夜に駆ける")
+        store.seedForTesting(
+            songId: "jp-1",
+            result: LyricsResult(songId: "jp-1", lines: [jpLine], provider: .lrcLib)
+        )
+
+        // Allow async romanization task to settle
+        for _ in 0..<20 where !store.showingRomanization {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(store.showingRomanization)
+        #expect(abs(store.subAlpha - 0.74) < 1e-9)
+
+        let normal = store.resolvedLines(swapped: false)
+        #expect(normal.primary.first?.text == "夜に駆ける")
+        #expect(normal.subLines?.first?.text == "Yoru ni kakeru")
+
+        let swapped = store.resolvedLines(swapped: true)
+        #expect(swapped.primary.first?.text == "Yoru ni kakeru")
+        #expect(swapped.subLines?.first?.text == "夜に駆ける")
+        #expect(store.displayedLines.first?.text == "Yoru ni kakeru")
+
+        // Manual toggle off -> original, then back on -> romanized
+        store.toggleRomanization()
+        #expect(!store.showingRomanization)
+        #expect(store.resolvedLines(swapped: false).subLines == nil)
+
+        store.toggleRomanization()
+        #expect(store.showingRomanization)
+
+        // Switching to translation disables romanization and sets subAlpha = 0.56
+        store.applyTranslatedLines([0: "Racing into the night"])
+        #expect(store.showingTranslation)
+        #expect(!store.showingRomanization)
+        #expect(abs(store.subAlpha - 0.56) < 1e-9)
+        #expect(store.resolvedLines(swapped: false).subLines?.first?.text == "Racing into the night")
+    }
+
+    @Test("LyricsRomanizer on-device fallback produces Japanese Romaji for Kanji+Kana and Latin for Korean/Chinese/Cyrillic")
+    func onDeviceRomanizationFallback() {
+        let jpLines = [
+            LyricLine(id: 0, timeMs: 1_000, text: "夜に駆ける"),
+            LyricLine(id: 1, timeMs: 3_000, text: "永遠"),
+        ]
+        let jpSlots = LyricsRomanizer.flatten(jpLines)
+        let jpOutcome = LyricsRomanizer.romanizeOnDeviceFallback(original: jpLines, slots: jpSlots)
+        guard case .romanized(let romLines, let lang, _) = jpOutcome else {
+            Issue.record("Expected Japanese on-device romanization to succeed")
+            return
+        }
+        #expect(lang == "ja")
+        #expect(romLines[0].text.lowercased().contains("yoru"))
+        #expect(romLines[0].text.lowercased().contains("kakeru"))
+        // Pure-Kanji line in a Japanese song must stay Japanese Romaji ("eien"), not Mandarin Pinyin
+        #expect(romLines[1].text.lowercased().contains("eien"))
+        #expect(!LyricsRomanizer.hasNonLatinLetters(romLines.map(\.text)))
+
+        let ko = LyricsRomanizer.transliterateOnDevice("사랑해", isJapaneseSong: false)
+        #expect(!LyricsRomanizer.hasNonLatinLetters([ko]))
+        let ru = LyricsRomanizer.transliterateOnDevice("Привет мир", isJapaneseSong: false)
+        #expect(ru.lowercased().contains("privet"))
+    }
 }

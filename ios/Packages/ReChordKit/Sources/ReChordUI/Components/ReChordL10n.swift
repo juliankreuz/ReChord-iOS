@@ -78,4 +78,36 @@ public extension ArtworkTintSample {
     var secondary: Color {
         Color(red: secondaryRed, green: secondaryGreen, blue: secondaryBlue)
     }
+
+    var accent: Color {
+        Color(red: accentRed, green: accentGreen, blue: accentBlue)
+    }
+
+    var deep: Color {
+        Color(red: deepRed, green: deepGreen, blue: deepBlue)
+    }
+
+    var blob1: Color {
+        Color(red: blob1Red, green: blob1Green, blue: blob1Blue)
+    }
+
+    var blob2: Color {
+        Color(red: blob2Red, green: blob2Green, blue: blob2Blue)
+    }
+
+    var blob3: Color {
+        Color(red: blob3Red, green: blob3Green, blue: blob3Blue)
+    }
+
+    var blob4: Color {
+        Color(red: blob4Red, green: blob4Green, blue: blob4Blue)
+    }
+
+    var meshBase: Color {
+        Color(red: meshBaseRed, green: meshBaseGreen, blue: meshBaseBlue)
+    }
+
+    var lyricAccent: Color {
+        Color(red: lyricAccentRed, green: lyricAccentGreen, blue: lyricAccentBlue)
+    }
 }

@@ -1,7 +1,7 @@
 // ReChordAudio — Remote HTTPS stream source contract & AVPlayer streaming bridge for online tracks.
-// Keeps local/downloaded tracks on our zero-lock AVAudioEngine bit-perfect path while enabling
+// Keeps local/downloaded/WebM-Opus/Lossless tracks on our zero-lock AVAudioEngine path while enabling
 // instant playback of YouTube Music, JioSaavn, and Open Add-on streams with custom HTTP headers
-// and frame-locked Music Video rendering.
+// and frame-locked Music Video rendering (both on AVPlayer audio and synced to CoreAudio AVAudioEngine).
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import AVFoundation
@@ -12,6 +12,7 @@ import ReChordCore
 public struct RemoteAudioSource: Sendable, Equatable {
     public let url: URL
     public let headers: [String: String]
+    public let mimeType: String?
     public let codecName: String
     public let bitrateKbps: Int
     public let sampleRateHz: Int?
@@ -24,7 +25,8 @@ public struct RemoteAudioSource: Sendable, Equatable {
     public init(
         url: URL,
         headers: [String: String] = [:],
-        codecName: String = "AAC",
+        mimeType: String? = nil,
+        codecName: String = "OPUS",
         bitrateKbps: Int = 128,
         sampleRateHz: Int? = nil,
         bitDepth: Int? = nil,
@@ -35,6 +37,7 @@ public struct RemoteAudioSource: Sendable, Equatable {
     ) {
         self.url = url
         self.headers = headers
+        self.mimeType = mimeType
         self.codecName = codecName
         self.bitrateKbps = bitrateKbps
         self.sampleRateHz = sampleRateHz
@@ -44,11 +47,26 @@ public struct RemoteAudioSource: Sendable, Equatable {
         self.videoURL = videoURL
         self.videoHeaders = videoHeaders
     }
+
+    public var isLossless: Bool {
+        let lower = codecName.lowercased()
+        return ["flac", "alac", "wav", "aiff", "pcm", "dsd"].contains { lower.contains($0) }
+    }
+}
+
+/// Measured audio track format extracted from `AVPlayerItem` once `readyToPlay`.
+struct MeasuredRemoteAudioFormat: Sendable, Equatable {
+    let codecName: String?
+    let sampleRateHz: Int?
+    let bitDepth: Int?
+    let bitrateKbps: Int?
+    let channelCount: Int?
+    let isDolbyAtmos: Bool
 }
 
 /// Manages `AVPlayer` playback for remote HTTP/HTTPS streams with custom `User-Agent`/`Origin`/`Referer`
 /// headers and frame-locked Music Video rendering (either directly from an HLS audio+video master stream
-/// or via a lazily-attached muted secondary video `AVPlayer`).
+/// or via a lazily-attached muted secondary video `AVPlayer` synced to AVPlayer OR external AVAudioEngine clock).
 @MainActor
 final class RemoteStreamPlayer {
     private(set) var audioPlayer: AVPlayer?
@@ -61,14 +79,21 @@ final class RemoteStreamPlayer {
     private var pendingVideoAssetOptions: [String: Any] = [:]
     private var videoSharesAudioPlayer: Bool = false
     private var isVideoVisible: Bool = false
+    private var externalClockSeconds: Double = 0
+    private var externalClockPlaying: Bool = false
 
     var hasVideoTrack: Bool { pendingVideoURL != nil }
     var onTrackEnded: (() -> Void)?
     var onPlaybackError: ((String) -> Void)?
     var onVideoStateChanged: ((_ hasVideo: Bool, _ activePlayer: AVPlayer?) -> Void)?
+    var onMeasuredFormat: ((MeasuredRemoteAudioFormat) -> Void)?
+    private var formatInspectTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
 
     func load(source: RemoteAudioSource, autoPlay: Bool, startAtSeconds: Double? = nil) {
         stop()
+        loadGeneration &+= 1
+        let generation = loadGeneration
 
         var assetOptions: [String: Any] = [:]
         if !source.headers.isEmpty {
@@ -101,11 +126,20 @@ final class RemoteStreamPlayer {
             }
         }
 
-        statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
-            guard observedItem.status == .failed else { return }
-            let message = observedItem.error?.localizedDescription ?? "Unable to open audio stream."
-            Task { @MainActor [weak self] in
-                self?.onPlaybackError?(message)
+        statusObservation = Self.observeItemStatus(item) { [weak self] status, errorMessage in
+            guard let owner = self else { return }
+            if status == .failed {
+                let message = errorMessage ?? "Unable to open audio stream."
+                Task { @MainActor in
+                    guard owner.loadGeneration == generation else { return }
+                    owner.onPlaybackError?(message)
+                }
+            } else if status == .readyToPlay {
+                Task { @MainActor in
+                    guard owner.loadGeneration == generation,
+                          let currentItem = owner.audioPlayer?.currentItem else { return }
+                    owner.inspectMeasuredAudioFormat(for: currentItem)
+                }
             }
         }
 
@@ -122,11 +156,11 @@ final class RemoteStreamPlayer {
         audioPlayer = player
         if let startAtSeconds, startAtSeconds > 0.5 {
             let target = CMTime(seconds: startAtSeconds, preferredTimescale: 600)
-            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                if autoPlay {
-                    Task { @MainActor in
-                        player.play()
-                    }
+            Self.seekPlayer(player, to: target) { [weak self] finished in
+                guard finished, autoPlay, let owner = self else { return }
+                Task { @MainActor in
+                    guard owner.loadGeneration == generation else { return }
+                    owner.audioPlayer?.play()
                 }
             }
         } else if autoPlay {
@@ -142,12 +176,77 @@ final class RemoteStreamPlayer {
     func setVideoVisible(_ visible: Bool) {
         isVideoVisible = visible
         if visible {
-            let audioPlaying = (audioPlayer?.timeControlStatus == .playing)
-                || (audioPlayer?.timeControlStatus == .waitingToPlayAtSpecifiedRate)
-                || ((audioPlayer?.rate ?? 0) > 0)
+            let audioPlaying: Bool
+            if let audioPlayer {
+                audioPlaying = (audioPlayer.timeControlStatus == .playing)
+                    || (audioPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                    || (audioPlayer.rate > 0)
+            } else {
+                audioPlaying = externalClockPlaying
+            }
             attachVideoPlayerIfNeeded(autoPlay: audioPlaying)
         } else {
             detachVideoPlayer()
+        }
+    }
+
+    var hasPendingVideoSource: Bool {
+        pendingVideoURL != nil
+    }
+
+    /// Attaches an on-demand resolved video URL strictly after the user enables Music Video mode
+    /// or selects a Music Video item. Supports both AVPlayer audio and AVAudioEngine (Opus/FLAC) external clock.
+    func attachOnDemandVideo(
+        url: URL,
+        headers: [String: String],
+        externalSeconds: Double? = nil,
+        externalPlaying: Bool? = nil
+    ) {
+        if let externalSeconds { externalClockSeconds = max(0, externalSeconds) }
+        if let externalPlaying { externalClockPlaying = externalPlaying }
+        pendingVideoURL = url
+        pendingVideoAssetOptions = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        videoSharesAudioPlayer = (audioPlayer != nil && url == (audioPlayer?.currentItem?.asset as? AVURLAsset)?.url)
+        if isVideoVisible {
+            let audioPlaying: Bool
+            if let audioPlayer {
+                audioPlaying = (audioPlayer.timeControlStatus == .playing)
+                    || (audioPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                    || (audioPlayer.rate > 0)
+            } else {
+                audioPlaying = externalClockPlaying
+            }
+            attachVideoPlayerIfNeeded(autoPlay: audioPlaying)
+        } else {
+            notifyVideoState()
+        }
+    }
+
+    /// Syncs a muted video player against an external CoreAudio (`AVAudioEngine`) clock when playing WebM Opus or FLAC.
+    func syncVideoToExternalClock(seconds: Double, playing: Bool, forceSeek: Bool = false) {
+        externalClockSeconds = max(0, seconds)
+        externalClockPlaying = playing
+        guard audioPlayer == nil, isVideoVisible, !videoSharesAudioPlayer, let videoPlayer else { return }
+        if !playing {
+            videoPlayer.pause()
+            if forceSeek {
+                let target = CMTime(seconds: externalClockSeconds, preferredTimescale: 600)
+                videoPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+            return
+        }
+        guard videoPlayer.currentItem?.status == .readyToPlay else { return }
+        let videoSec = videoPlayer.currentTime().seconds
+        if forceSeek || !videoSec.isFinite || abs(externalClockSeconds - videoSec) > 0.45 {
+            let target = CMTime(seconds: externalClockSeconds, preferredTimescale: 600)
+            videoPlayer.seek(
+                to: target,
+                toleranceBefore: CMTime(seconds: 0.15, preferredTimescale: 600),
+                toleranceAfter: CMTime(seconds: 0.15, preferredTimescale: 600)
+            )
+        }
+        if videoPlayer.rate == 0 {
+            videoPlayer.play()
         }
     }
 
@@ -212,19 +311,23 @@ final class RemoteStreamPlayer {
     }
 
     func syncVideoToAudio(playing: Bool) {
-        guard isVideoVisible, !videoSharesAudioPlayer, let videoPlayer, let audioPlayer else { return }
-        if playing {
-            let audioTime = audioPlayer.currentTime()
-            if audioTime.isNumeric {
-                videoPlayer.seek(
-                    to: audioTime,
-                    toleranceBefore: CMTime(seconds: 0.2, preferredTimescale: 600),
-                    toleranceAfter: CMTime(seconds: 0.2, preferredTimescale: 600)
-                )
+        guard isVideoVisible, !videoSharesAudioPlayer, let videoPlayer else { return }
+        if let audioPlayer {
+            if playing {
+                let audioTime = audioPlayer.currentTime()
+                if audioTime.isNumeric {
+                    videoPlayer.seek(
+                        to: audioTime,
+                        toleranceBefore: CMTime(seconds: 0.2, preferredTimescale: 600),
+                        toleranceAfter: CMTime(seconds: 0.2, preferredTimescale: 600)
+                    )
+                }
+                videoPlayer.play()
+            } else {
+                videoPlayer.pause()
             }
-            videoPlayer.play()
         } else {
-            videoPlayer.pause()
+            syncVideoToExternalClock(seconds: externalClockSeconds, playing: playing, forceSeek: true)
         }
     }
 
@@ -250,13 +353,18 @@ final class RemoteStreamPlayer {
             vPlayer.automaticallyWaitsToMinimizeStalling = true
 
             videoStatusObservation?.invalidate()
-            videoStatusObservation = vItem.observe(\.status, options: [.new]) { [weak self] item, _ in
-                guard item.status == .readyToPlay else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.isVideoVisible else { return }
-                    let playing = (self.audioPlayer?.timeControlStatus == .playing)
-                        || ((self.audioPlayer?.rate ?? 0) > 0)
-                    self.syncVideoToAudio(playing: playing)
+            let generation = loadGeneration
+            videoStatusObservation = Self.observeItemStatus(vItem) { [weak self] status, _ in
+                guard status == .readyToPlay, let owner = self else { return }
+                Task { @MainActor in
+                    guard owner.loadGeneration == generation, owner.isVideoVisible else { return }
+                    let playing: Bool
+                    if let ap = owner.audioPlayer {
+                        playing = (ap.timeControlStatus == .playing) || (ap.rate > 0)
+                    } else {
+                        playing = owner.externalClockPlaying
+                    }
+                    owner.syncVideoToAudio(playing: playing)
                 }
             }
             videoPlayer = vPlayer
@@ -279,11 +387,75 @@ final class RemoteStreamPlayer {
         notifyVideoState()
     }
 
+    private func inspectMeasuredAudioFormat(for item: AVPlayerItem) {
+        formatInspectTask?.cancel()
+        formatInspectTask = Task { @MainActor [weak self] in
+            guard let self, self.audioPlayer?.currentItem === item else { return }
+            let asset = item.asset
+            guard let audioTracks = try? await asset.loadTracks(withMediaType: .audio),
+                  let track = audioTracks.first else {
+                return
+            }
+            if Task.isCancelled || self.audioPlayer?.currentItem !== item { return }
+
+            let descriptions = (try? await track.load(.formatDescriptions)) ?? []
+            let estimatedRate = (try? await track.load(.estimatedDataRate)) ?? 0
+            if Task.isCancelled || self.audioPlayer?.currentItem !== item { return }
+
+            var codecName: String? = nil
+            var sampleRateHz: Int? = nil
+            var bitDepth: Int? = nil
+            var channelCount: Int? = nil
+            var isDolbyAtmos = false
+
+            if let desc = descriptions.first,
+               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+                let asbd = asbdPtr.pointee
+                if asbd.mSampleRate > 0 {
+                    sampleRateHz = Int(asbd.mSampleRate.rounded())
+                }
+                if asbd.mChannelsPerFrame > 0 {
+                    channelCount = Int(asbd.mChannelsPerFrame)
+                }
+                if asbd.mBitsPerChannel > 0 {
+                    bitDepth = Int(asbd.mBitsPerChannel)
+                }
+                switch asbd.mFormatID {
+                case kAudioFormatFLAC: codecName = "FLAC"
+                case kAudioFormatAppleLossless: codecName = "ALAC"
+                case kAudioFormatLinearPCM: codecName = "PCM"
+                case kAudioFormatEnhancedAC3:
+                    codecName = "EAC3"
+                    isDolbyAtmos = true
+                case kAudioFormatAC3: codecName = "AC3"
+                case kAudioFormatMPEGLayer3: codecName = "MP3"
+                case kAudioFormatOpus: codecName = "OPUS"
+                case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2, kAudioFormatMPEG4AAC_LD:
+                    codecName = "AAC"
+                default: break
+                }
+            }
+
+            let bitrateKbps: Int? = estimatedRate > 0 ? Int((estimatedRate / 1000.0).rounded()) : nil
+            self.onMeasuredFormat?(MeasuredRemoteAudioFormat(
+                codecName: codecName,
+                sampleRateHz: sampleRateHz,
+                bitDepth: bitDepth,
+                bitrateKbps: bitrateKbps,
+                channelCount: channelCount,
+                isDolbyAtmos: isDolbyAtmos
+            ))
+        }
+    }
+
     private func notifyVideoState() {
         onVideoStateChanged?(hasVideoTrack, videoPlayer)
     }
 
     func stop() {
+        loadGeneration &+= 1
+        formatInspectTask?.cancel()
+        formatInspectTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         videoStatusObservation?.invalidate()
@@ -303,11 +475,36 @@ final class RemoteStreamPlayer {
         pendingVideoURL = nil
         pendingVideoAssetOptions = [:]
         videoSharesAudioPlayer = false
+        externalClockSeconds = 0
+        externalClockPlaying = false
         if !shared {
             videoPlayer?.pause()
             videoPlayer?.replaceCurrentItem(with: nil)
         }
         videoPlayer = nil
         notifyVideoState()
+    }
+
+    /// Registers `AVPlayerItem.status` KVO strictly outside `@MainActor` isolation so AVFoundation
+    /// media-queue notifications never trigger Swift 6 main-queue assertions.
+    nonisolated internal static func observeItemStatus(
+        _ item: AVPlayerItem,
+        onStatus: @escaping @Sendable (AVPlayerItem.Status, String?) -> Void
+    ) -> NSKeyValueObservation {
+        item.observe(\.status, options: [.new]) { observedItem, _ in
+            onStatus(observedItem.status, observedItem.error?.localizedDescription)
+        }
+    }
+
+    /// Performs an `AVPlayer.seek` completion callback strictly outside `@MainActor` isolation so
+    /// AVFoundation media-queue seek completions never trigger Swift 6 main-queue assertions.
+    nonisolated internal static func seekPlayer(
+        _ player: AVPlayer,
+        to target: CMTime,
+        onFinished: @escaping @Sendable (Bool) -> Void
+    ) {
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+            onFinished(finished)
+        }
     }
 }

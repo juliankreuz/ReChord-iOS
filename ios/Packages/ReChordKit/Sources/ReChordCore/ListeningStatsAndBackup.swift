@@ -523,7 +523,7 @@ public struct ReChordBackupFile: Codable, Sendable, Equatable {
     public init(
         app: String = ReChordBackupFile.appTag,
         version: Int = ReChordBackupFile.schemaVersion,
-        versionName: String = "1.30.1-ios",
+        versionName: String = ReChordVersion.backupVersionName,
         exportedAt: String = ISO8601DateFormatter().string(from: Date()),
         settings: [String: BackupPrefValue] = [:],
         listening: [ListeningMonthBucket] = []
@@ -623,6 +623,19 @@ public enum ReChordBackupCodec {
         if let hex = settings.tapeDeckCustomColorHex, !hex.isEmpty {
             map["tapeDeckCustomColorHex"] = .string(hex)
         }
+        map["speakerConeFinish"] = .string(settings.speakerConeFinish.rawValue)
+        map["speakerColorMode"] = .string(settings.speakerColorMode.rawValue)
+        if let hex = settings.speakerCustomColorHex, !hex.isEmpty {
+            map["speakerCustomColorHex"] = .string(hex)
+        }
+        map["speakerFullView"] = .bool(settings.speakerFullView)
+        map["speakerMoveWithMusic"] = .bool(settings.speakerMoveWithMusic)
+        map["videoAspectSquare"] = .bool(settings.videoAspectSquare)
+        map["secureDnsMode"] = .string(settings.secureDnsMode.rawValue)
+        if !settings.secureDnsCustomUrl.isEmpty {
+            map["secureDnsCustomUrl"] = .string(settings.secureDnsCustomUrl)
+        }
+        map["discordShowOutputDevice"] = .bool(settings.discordShowOutputDevice)
         map["lyricsStyle"] = .string(settings.lyricsStyle.rawValue)
         map["preferredTheme"] = .string(settings.preferredTheme.rawValue)
         map["hideVolumeBar"] = .bool(settings.hideVolumeBar)
@@ -630,6 +643,8 @@ public enum ReChordBackupCodec {
         map["hideStatusBarInPlayer"] = .bool(settings.hideStatusBarInPlayer)
         map["posterVisualizer"] = .bool(settings.posterVisualizer)
         map["posterInteractiveLyrics"] = .bool(settings.posterInteractiveLyrics)
+        map["autoRomanizeLyrics"] = .bool(settings.autoRomanizeLyrics)
+        map["swapTranslatedLyrics"] = .bool(settings.swapTranslatedLyrics)
         map["tapeDeckWholeReels"] = .bool(settings.tapeDeckWholeReels)
         map["tapeDeckReelsLevel"] = .bool(settings.tapeDeckReelsLevel)
         map["dynamicArtworkTint"] = .bool(settings.dynamicArtworkTint)
@@ -690,6 +705,15 @@ public enum ReChordBackupCodec {
         if let v = s["vinylCustomColorHex"]?.stringValue { settings.vinylCustomColorHex = v }
         if let v = s["tapeDeckFinish"]?.stringValue.flatMap(TapeDeckFinish.init) { settings.tapeDeckFinish = v }
         if let v = s["tapeDeckCustomColorHex"]?.stringValue { settings.tapeDeckCustomColorHex = v }
+        if let v = s["speakerConeFinish"]?.stringValue.flatMap(SpeakerConeFinish.init) { settings.speakerConeFinish = v }
+        if let v = s["speakerColorMode"]?.stringValue.flatMap(SpeakerColorMode.init) { settings.speakerColorMode = v }
+        if let v = s["speakerCustomColorHex"]?.stringValue { settings.speakerCustomColorHex = v }
+        if let v = s["speakerFullView"]?.boolValue { settings.speakerFullView = v }
+        if let v = s["speakerMoveWithMusic"]?.boolValue { settings.speakerMoveWithMusic = v }
+        if let v = s["videoAspectSquare"]?.boolValue { settings.videoAspectSquare = v }
+        if let v = s["secureDnsMode"]?.stringValue { settings.secureDnsMode = SecureDnsMode.fromStored(v) }
+        if let v = s["secureDnsCustomUrl"]?.stringValue { settings.secureDnsCustomUrl = v }
+        if let v = s["discordShowOutputDevice"]?.boolValue { settings.discordShowOutputDevice = v }
         if let v = s["lyricsStyle"]?.stringValue.flatMap(LyricsStyle.init) { settings.lyricsStyle = v }
         if let v = s["preferredTheme"]?.stringValue.flatMap(AppThemePreference.init) { settings.preferredTheme = v }
         if let v = s["hideVolumeBar"]?.boolValue { settings.hideVolumeBar = v }
@@ -697,6 +721,8 @@ public enum ReChordBackupCodec {
         if let v = s["hideStatusBarInPlayer"]?.boolValue { settings.hideStatusBarInPlayer = v }
         if let v = s["posterVisualizer"]?.boolValue { settings.posterVisualizer = v }
         if let v = s["posterInteractiveLyrics"]?.boolValue { settings.posterInteractiveLyrics = v }
+        if let v = s["autoRomanizeLyrics"]?.boolValue { settings.autoRomanizeLyrics = v }
+        if let v = s["swapTranslatedLyrics"]?.boolValue { settings.swapTranslatedLyrics = v }
         if let v = s["tapeDeckWholeReels"]?.boolValue { settings.tapeDeckWholeReels = v }
         if let v = s["tapeDeckReelsLevel"]?.boolValue { settings.tapeDeckReelsLevel = v }
         if let v = s["dynamicArtworkTint"]?.boolValue { settings.dynamicArtworkTint = v }

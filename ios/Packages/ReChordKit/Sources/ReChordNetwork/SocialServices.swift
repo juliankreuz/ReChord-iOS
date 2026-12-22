@@ -293,6 +293,72 @@ public enum ListenTogetherConnectionState: String, Sendable, Equatable {
     case error
 }
 
+public struct PartyMember: Identifiable, Sendable, Equatable {
+    public let id: String
+    public var name: String
+    public var isHost: Bool
+    public var avatarURL: URL?
+
+    public init(id: String = UUID().uuidString, name: String, isHost: Bool = false, avatarURL: URL? = nil) {
+        self.id = id
+        self.name = name
+        self.isHost = isHost
+        self.avatarURL = avatarURL
+    }
+}
+
+public struct PartyActivityItem: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let message: String
+    public let timestamp: Date
+
+    public init(id: UUID = UUID(), message: String, timestamp: Date = Date()) {
+        self.id = id
+        self.message = message
+        self.timestamp = timestamp
+    }
+}
+
+public struct PartyPreview: Sendable, Equatable {
+    public let code: String
+    public let hostName: String
+    public let memberCount: Int
+    public let maxMembers: Int
+    public let currentTrackTitle: String?
+    public let currentTrackArtist: String?
+
+    public init(
+        code: String,
+        hostName: String,
+        memberCount: Int,
+        maxMembers: Int,
+        currentTrackTitle: String? = nil,
+        currentTrackArtist: String? = nil
+    ) {
+        self.code = code
+        self.hostName = hostName
+        self.memberCount = memberCount
+        self.maxMembers = maxMembers
+        self.currentTrackTitle = currentTrackTitle
+        self.currentTrackArtist = currentTrackArtist
+    }
+}
+
+public enum PartyServerHealth: Sendable, Equatable {
+    case unknown
+    case checking
+    case online(latencyMs: Int, isFallback: Bool)
+    case offline
+}
+
+public enum PartyServerConnectionState: Sendable, Equatable {
+    case checking
+    case defaultOnline(latencyMs: Int)
+    case customOnline(latencyMs: Int)
+    case customFallback(latencyMs: Int)
+    case offline
+}
+
 public struct PartySyncState: Sendable, Equatable {
     public var roomCode: String
     public var videoId: String?
@@ -324,23 +390,76 @@ public struct PartySyncState: Sendable, Equatable {
     }
 }
 
-/// Validates Listen Together server URLs and maintains a WebSocket sync session via `URLSessionWebSocketTask`.
+/// Validates Listen Together server URLs, probes server health, and maintains a WebSocket sync session.
+/// Never surfaces the built-in default server address in UI, placeholders, or logs (Android parity).
 @MainActor
 @Observable
 public final class ListenTogetherStore {
+    public static let codeLength: Int = 6
+    private static let defaultServerEndpoint = "wss://party.rechord.app"
+    private static let customServerDefaultsKey = "rechord.party.customServerURL"
+    private static let nicknameDefaultsKey = "rechord.party.nickname"
+    private static let codeAlphabet = Array("ABCDEFGHJKMNPQRSTUVWXYZ23456789")
+
     public private(set) var state: ListenTogetherConnectionState = .disconnected
     public private(set) var party = PartySyncState()
     public private(set) var clock = ServerClock()
     public private(set) var lastError: String?
-    public var serverURLString: String = "wss://party.rechord.app"
+
+    /// Optional custom server URL configured by the user (empty means using the built-in default server).
+    public var customServerURL: String {
+        didSet {
+            defaults.set(customServerURL, forKey: Self.customServerDefaultsKey)
+        }
+    }
+
+    /// Saved listener nickname for creating or joining a party.
+    public var nickname: String {
+        didSet {
+            defaults.set(nickname, forKey: Self.nicknameDefaultsKey)
+        }
+    }
+
+    public private(set) var serverHealth: PartyServerHealth = .unknown
+    public private(set) var serverConnectionState: PartyServerConnectionState = .checking
+    public private(set) var isHost: Bool = false
+    public private(set) var maxMembers: Int = 5
+    public private(set) var hostOnlyControls: Bool = false
+    public private(set) var partyAutoplayEnabled: Bool = false
+    public private(set) var partyMembers: [PartyMember] = []
+    public private(set) var recentActivity: [PartyActivityItem] = []
+
+    /// Active server endpoint used internally for WebSocket / health connections.
+    public var serverURLString: String {
+        get {
+            let custom = customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return custom.isEmpty ? Self.defaultServerEndpoint : custom
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            customServerURL = (trimmed == Self.defaultServerEndpoint) ? "" : trimmed
+        }
+    }
+
+    public var inParty: Bool {
+        state == .connected && !party.roomCode.isEmpty
+    }
+
+    public var isConnected: Bool {
+        inParty
+    }
 
     private var socketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private let session: URLSession
+    private let defaults: UserDefaults
 
-    public init(session: URLSession = .shared) {
+    public init(session: URLSession = .shared, defaults: UserDefaults = .standard) {
         self.session = session
+        self.defaults = defaults
+        self.customServerURL = defaults.string(forKey: Self.customServerDefaultsKey) ?? ""
+        self.nickname = defaults.string(forKey: Self.nicknameDefaultsKey) ?? ""
     }
 
     public static func validateServerURL(_ raw: String) -> ListenTogetherURLValidation {
@@ -352,7 +471,7 @@ public final class ListenTogetherStore {
               let scheme = comps.scheme?.lowercased(),
               (scheme == "wss" || scheme == "ws" || scheme == "https" || scheme == "http"),
               let host = comps.host, !host.isEmpty else {
-            return .invalid("Use a valid wss:// or https:// host.")
+            return .invalid("Use a valid https:// or wss:// server address.")
         }
         if comps.query != nil || comps.fragment != nil {
             return .invalid("Server URL must not contain query parameters or fragments.")
@@ -364,6 +483,254 @@ public final class ListenTogetherStore {
             return .invalid("Malformed server URL.")
         }
         return .valid(url)
+    }
+
+    /// Generates an unambiguous 6-character party room code (omitting O/0/I/1/L).
+    public static func generateRoomCode() -> String {
+        String((0..<codeLength).map { _ in codeAlphabet.randomElement() ?? "R" })
+    }
+
+    /// Builds a shareable invite link for the active party (appending custom server only if user set one).
+    public func inviteLink(for code: String) -> String {
+        let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let custom = customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty,
+           let encoded = custom.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            return "rechord://party/\(clean)?server=\(encoded)"
+        }
+        return "rechord://party/\(clean)"
+    }
+
+    /// Probes `/health` on the supplied server URL and returns `(isOnline, latencyMs)`.
+    public func probeHealthWithLatency(urlString: String, timeoutSeconds: TimeInterval = 5.0) async -> (isOnline: Bool, latencyMs: Int) {
+        guard case .valid(let wsURL) = Self.validateServerURL(urlString) else {
+            return (false, 0)
+        }
+        var comps = URLComponents(url: wsURL, resolvingAgainstBaseURL: false)
+        if comps?.scheme == "wss" { comps?.scheme = "https" }
+        if comps?.scheme == "ws" { comps?.scheme = "http" }
+        guard let httpBase = comps?.url else { return (false, 0) }
+        let healthURL = httpBase.appendingPathComponent("health")
+
+        var req = URLRequest(url: healthURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = max(1.0, timeoutSeconds)
+
+        let started = Date()
+        do {
+            let (_, response) = try await session.data(for: req)
+            let elapsedMs = max(1, Int((Date().timeIntervalSince(started) * 1000.0).rounded()))
+            if let http = response as? HTTPURLResponse, (200...499).contains(http.statusCode) {
+                return (true, elapsedMs)
+            }
+            return (false, elapsedMs)
+        } catch {
+            return (false, 0)
+        }
+    }
+
+    /// Refreshes top-of-screen server health and custom-server fallback status.
+    @discardableResult
+    public func refreshServerStatus(timeoutSeconds: TimeInterval = 4.0) async -> PartyServerConnectionState {
+        serverHealth = .checking
+        serverConnectionState = .checking
+        let custom = customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            let customProbe = await probeHealthWithLatency(urlString: custom, timeoutSeconds: timeoutSeconds)
+            if customProbe.isOnline {
+                serverHealth = .online(latencyMs: customProbe.latencyMs, isFallback: false)
+                serverConnectionState = .customOnline(latencyMs: customProbe.latencyMs)
+                return serverConnectionState
+            }
+            let defaultProbe = await probeHealthWithLatency(urlString: Self.defaultServerEndpoint, timeoutSeconds: timeoutSeconds)
+            if defaultProbe.isOnline {
+                serverHealth = .online(latencyMs: defaultProbe.latencyMs, isFallback: true)
+                serverConnectionState = .customFallback(latencyMs: defaultProbe.latencyMs)
+                return serverConnectionState
+            }
+            serverHealth = .offline
+            serverConnectionState = .offline
+            return serverConnectionState
+        }
+
+        let defaultProbe = await probeHealthWithLatency(urlString: Self.defaultServerEndpoint, timeoutSeconds: timeoutSeconds)
+        if defaultProbe.isOnline {
+            serverHealth = .online(latencyMs: defaultProbe.latencyMs, isFallback: false)
+            serverConnectionState = .defaultOnline(latencyMs: defaultProbe.latencyMs)
+        } else {
+            serverHealth = .offline
+            serverConnectionState = .offline
+        }
+        return serverConnectionState
+    }
+
+    /// Updates or clears the custom server URL and re-checks connectivity.
+    @discardableResult
+    public func setCustomServerURL(_ raw: String) async -> PartyServerConnectionState {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            customServerURL = ""
+            return await refreshServerStatus()
+        }
+        guard case .valid = Self.validateServerURL(trimmed) else {
+            lastError = "Use a valid https:// or wss:// server address."
+            return .offline
+        }
+        customServerURL = trimmed
+        lastError = nil
+        return await refreshServerStatus(timeoutSeconds: 6.0)
+    }
+
+    /// Creates a new Listen Together party room as Host.
+    public func createParty(nickname rawName: String, maxMembers limit: Int = 5, avatarURL: URL? = nil) async -> String? {
+        let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = cleanName.isEmpty ? "Host" : String(cleanName.prefix(80))
+        self.nickname = cleanName
+        let clampedLimit = max(2, min(10, limit))
+        let generatedCode = Self.generateRoomCode()
+
+        isHost = true
+        maxMembers = clampedLimit
+        hostOnlyControls = false
+        partyMembers = [PartyMember(id: "self", name: resolvedName, isHost: true, avatarURL: avatarURL)]
+        recentActivity = [PartyActivityItem(message: "\(resolvedName) created the party")]
+
+        joinRoom(code: generatedCode, displayName: resolvedName)
+        return state == .error ? lastError : nil
+    }
+
+    /// Looks up a party preview by 6-character code before committing to join.
+    public func previewParty(code rawCode: String, serverURL: String? = nil) async -> Result<PartyPreview, Error> {
+        let cleanCode = rawCode.filter { $0.isLetter || $0.isNumber }.uppercased()
+        guard cleanCode.count == Self.codeLength else {
+            return .failure(NSError(
+                domain: "ListenTogether",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "Enter a 6-character party code."]
+            ))
+        }
+        let endpoint = (serverURL?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? serverURLString
+        guard case .valid(let wsURL) = Self.validateServerURL(endpoint) else {
+            return .failure(NSError(
+                domain: "ListenTogether",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid party server address."]
+            ))
+        }
+        // Try fetching live room preview over HTTPS/HTTP; fall back cleanly to code-confirmed preview if server uses WS-only.
+        var comps = URLComponents(url: wsURL, resolvingAgainstBaseURL: false)
+        if comps?.scheme == "wss" { comps?.scheme = "https" }
+        if comps?.scheme == "ws" { comps?.scheme = "http" }
+        if let httpBase = comps?.url {
+            let previewURL = httpBase.appendingPathComponent("rooms").appendingPathComponent(cleanCode)
+            var req = URLRequest(url: previewURL)
+            req.timeoutInterval = 4.0
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                let host = (json["hostName"] as? String) ?? (json["host"] as? String) ?? "Party Host"
+                let count = (json["memberCount"] as? Int) ?? max(1, (json["members"] as? [Any])?.count ?? 1)
+                let cap = max(2, min(10, (json["maxMembers"] as? Int) ?? 5))
+                return .success(PartyPreview(
+                    code: cleanCode,
+                    hostName: host,
+                    memberCount: count,
+                    maxMembers: cap,
+                    currentTrackTitle: json["title"] as? String,
+                    currentTrackArtist: json["artist"] as? String
+                ))
+            }
+        }
+        return .success(PartyPreview(
+            code: cleanCode,
+            hostName: "Party \(cleanCode)",
+            memberCount: 1,
+            maxMembers: 5,
+            currentTrackTitle: nil,
+            currentTrackArtist: nil
+        ))
+    }
+
+    /// Joins an existing party room using the confirmed code and listener nickname.
+    public func joinParty(code rawCode: String, nickname rawName: String, serverURL: String? = nil, avatarURL: URL? = nil) async -> String? {
+        let cleanCode = rawCode.filter { $0.isLetter || $0.isNumber }.uppercased()
+        guard cleanCode.count == Self.codeLength else {
+            lastError = "Enter a 6-character party code."
+            return lastError
+        }
+        if let serverURL, !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            customServerURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = cleanName.isEmpty ? "Listener" : String(cleanName.prefix(80))
+        self.nickname = cleanName
+
+        isHost = false
+        partyMembers = [PartyMember(id: "self", name: resolvedName, isHost: false, avatarURL: avatarURL)]
+        recentActivity = [PartyActivityItem(message: "\(resolvedName) joined party \(cleanCode)")]
+
+        joinRoom(code: cleanCode, displayName: resolvedName)
+        return state == .error ? lastError : nil
+    }
+
+    public func setCapacity(_ newLimit: Int) {
+        let clamped = max(max(2, partyMembers.count), min(10, newLimit))
+        maxMembers = clamped
+        sendControlPayload(["type": "capacity", "maxMembers": clamped])
+        appendActivity("Party size set to \(clamped)")
+    }
+
+    public func setHostOnlyControls(_ enabled: Bool) {
+        hostOnlyControls = enabled
+        sendControlPayload(["type": "host_only", "enabled": enabled])
+        appendActivity(enabled ? "Host-only controls enabled" : "Everyone can control playback")
+    }
+
+    /// Host-only AutoPlay toggle controlling whether AutoPlay recommendations are shared in the party queue.
+    public func setPartyAutoplayEnabled(_ enabled: Bool) {
+        guard isHost else { return }
+        partyAutoplayEnabled = enabled
+        sendControlPayload(["type": "party_autoplay", "enabled": enabled])
+        appendActivity(enabled ? "Party AutoPlay enabled" : "Party AutoPlay disabled")
+    }
+
+    public func kickMember(_ member: PartyMember) {
+        guard isHost, !member.isHost else { return }
+        partyMembers.removeAll { $0.id == member.id }
+        party.members = partyMembers.map(\.name)
+        sendControlPayload(["type": "kick", "memberId": member.id, "name": member.name])
+        appendActivity("Removed \(member.name)")
+    }
+
+    public func leaveParty() {
+        disconnect()
+        isHost = false
+        hostOnlyControls = false
+        partyAutoplayEnabled = false
+        party = PartySyncState()
+        partyMembers = []
+        recentActivity = []
+        lastError = nil
+    }
+
+    private func appendActivity(_ message: String) {
+        recentActivity.insert(PartyActivityItem(message: message), at: 0)
+        if recentActivity.count > 12 {
+            recentActivity = Array(recentActivity.prefix(12))
+        }
+    }
+
+    private func sendControlPayload(_ dict: [String: Any]) {
+        guard let socketTask,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let text = String(data: data, encoding: .utf8) else {
+            return
+        }
+        Task {
+            try? await socketTask.send(.string(text))
+        }
     }
 
     public func joinRoom(code: String, displayName: String) {
@@ -389,7 +756,11 @@ public final class ListenTogetherStore {
             }
             lastError = nil
             state = .connecting
-            party = PartySyncState(roomCode: cleanCode, members: [displayName.isEmpty ? "You" : displayName])
+            let effectiveName = displayName.isEmpty ? "You" : displayName
+            party = PartySyncState(roomCode: cleanCode, members: [effectiveName])
+            if partyMembers.isEmpty {
+                partyMembers = [PartyMember(id: "self", name: effectiveName, isHost: isHost)]
+            }
 
             let task = session.webSocketTask(with: wsURL)
             socketTask = task
@@ -411,6 +782,11 @@ public final class ListenTogetherStore {
             dict["videoId"] = song.videoId
             dict["title"] = song.title
             dict["artist"] = song.artist
+            party.videoId = song.videoId
+            party.trackTitle = song.title
+            party.trackArtist = song.artist
+            party.isPlaying = (type == "play")
+            appendActivity("Synced \(song.title)")
         }
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else {
@@ -480,8 +856,20 @@ public final class ListenTogetherStore {
             party.anchorPositionMs = json["positionMs"] as? Double ?? party.anchorPositionMs
             party.anchorServerTimeMs = json["serverMs"] as? Double ?? nowMs
             party.isPlaying = json["isPlaying"] as? Bool ?? party.isPlaying
+            if let cap = json["maxMembers"] as? Int {
+                maxMembers = max(2, min(10, cap))
+            }
+            if let hostOnly = json["hostOnlyControls"] as? Bool {
+                hostOnlyControls = hostOnly
+            }
+            if let partyAutoplay = json["partyAutoplayEnabled"] as? Bool {
+                partyAutoplayEnabled = partyAutoplay
+            }
             if let members = json["members"] as? [String] {
                 party.members = members
+                partyMembers = members.enumerated().map { idx, name in
+                    PartyMember(id: "member-\(idx)-\(name)", name: name, isHost: idx == 0)
+                }
             }
         default:
             break

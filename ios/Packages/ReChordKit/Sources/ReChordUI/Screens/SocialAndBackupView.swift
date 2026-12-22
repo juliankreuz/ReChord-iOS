@@ -1,11 +1,18 @@
 // ReChordUI — Replay Listening Stats, Listen Together Party, ListenBrainz Scrobbling & Backup/Restore v1.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import ReChordAudio
 import ReChordCore
 import ReChordNetwork
 import SwiftUI
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Replay / Year-in-Review Stats
 
@@ -123,95 +130,1509 @@ public struct ReplayStatsView: View {
     }
 }
 
-// MARK: - Listen Together Party Screen
+// MARK: - Listen Together Party Screen (Android ListenTogetherScreen.kt + Sheets Parity)
+
+private enum PartySheet: Identifiable {
+    case create
+    case joinCode
+    case confirm(PartyPreview, String?)
+    case invite
+
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .joinCode: return "joinCode"
+        case .confirm(let preview, _): return "confirm-\(preview.code)"
+        case .invite: return "invite"
+        }
+    }
+}
 
 public struct ListenTogetherView: View {
     public let store: ListenTogetherStore
     public let player: ReChordPlayerEngine
+    public let avatarURL: URL?
+    public let defaultDisplayName: String?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
-    @State private var roomCode = ""
-    @State private var displayName = ""
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
-    public init(store: ListenTogetherStore, player: ReChordPlayerEngine) {
+    @State private var activeSheet: PartySheet?
+    @State private var showServerEditor = false
+    @State private var copiedRoomCode = false
+
+    public init(
+        store: ListenTogetherStore,
+        player: ReChordPlayerEngine,
+        avatarURL: URL? = nil,
+        defaultDisplayName: String? = nil
+    ) {
         self.store = store
         self.player = player
+        self.avatarURL = avatarURL
+        self.defaultDisplayName = defaultDisplayName
     }
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
+    private var reduceMotion: Bool {
+        systemReduceMotion || player.settings.reduceAnimation
+    }
+
+    private var preferredNickname: String {
+        let saved = store.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !saved.isEmpty { return saved }
+        return defaultDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
     public var body: some View {
-        Form {
-            Section("Status") {
-                LabeledContent("Connection", value: store.state.rawValue.capitalized)
-                if store.clock.sampleCount > 0 {
-                    LabeledContent("Clock RTT", value: "\(Int(store.clock.bestRttMs.rounded())) ms")
-                }
-                if !store.party.roomCode.isEmpty && store.state == .connected {
-                    LabeledContent("Room Code", value: store.party.roomCode)
-                }
-                if let err = store.lastError {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(ReChordPalette.accentRed)
-                }
-            }
-            .listRowBackground(colors.surfaceVariant)
+        ScrollView {
+            VStack(spacing: 0) {
+                serverHealthSection
 
-            Section("Party Room") {
-                TextField("Room Code (e.g. CHORD7)", text: $roomCode)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.characters)
-                    #endif
-                TextField("Display Name", text: $displayName)
-                TextField("Party Server URL", text: Binding(
-                    get: { store.serverURLString },
-                    set: { store.serverURLString = $0 }
-                ))
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.URL)
-                #endif
-
-                if store.state == .connected {
-                    Button("Sync Current Track to Party") {
-                        store.sendPlaybackCommand(
-                            type: player.isPlaying ? "play" : "pause",
-                            positionMs: player.clock.currentTime * 1000.0,
-                            song: player.currentSong
-                        )
-                    }
-                    Button("Leave Party", role: .destructive) {
-                        store.disconnect()
-                    }
+                if store.inParty {
+                    inPartySections
                 } else {
-                    Button("Join / Create Room") {
-                        store.joinRoom(code: roomCode, displayName: displayName)
-                    }
-                    .disabled(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    landingSection
                 }
-            }
-            .listRowBackground(colors.surfaceVariant)
 
-            if !store.party.members.isEmpty && store.state == .connected {
-                Section("Listeners (\(store.party.members.count))") {
-                    ForEach(store.party.members, id: \.self) { member in
-                        Label(member, systemImage: "person.wave.2")
-                    }
-                }
-                .listRowBackground(colors.surfaceVariant)
+                customServerSection
             }
+            .padding(.bottom, 36)
         }
-        .scrollContentBackground(.hidden)
         .background(colors.background.ignoresSafeArea())
         .tint(colors.primary)
         .navigationTitle("Listen Together")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task {
+            await store.refreshServerStatus()
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .create:
+                CreatePartySheet(
+                    store: store,
+                    avatarURL: avatarURL,
+                    initialNickname: preferredNickname,
+                    colors: colors
+                ) {
+                    activeSheet = nil
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(380))
+                        if store.inParty {
+                            activeSheet = .invite
+                        }
+                    }
+                }
+            case .joinCode:
+                JoinPartySheet(
+                    store: store,
+                    colors: colors
+                ) { preview, serverOverride in
+                    activeSheet = .confirm(preview, serverOverride)
+                }
+            case .confirm(let preview, let serverOverride):
+                JoinConfirmSheet(
+                    store: store,
+                    preview: preview,
+                    serverOverride: serverOverride,
+                    avatarURL: avatarURL,
+                    initialNickname: preferredNickname,
+                    colors: colors
+                ) {
+                    activeSheet = nil
+                }
+            case .invite:
+                InviteSheet(
+                    store: store,
+                    colors: colors
+                )
+            }
+        }
+        .sheet(isPresented: $showServerEditor) {
+            PartyServerEditorSheet(store: store, colors: colors)
+        }
     }
+
+    // MARK: - Top Server Health Row
+
+    private var serverHealthSection: some View {
+        ReChordSettingsGroup(topSpacing: 14, colors: colors) {
+            Button {
+                Task { await store.refreshServerStatus() }
+            } label: {
+                PartyServerHealthRow(health: store.serverHealth, colors: colors)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: - Not In Party: Landing View
+
+    private var landingSection: some View {
+        VStack(spacing: 20) {
+            GlowingPartyAvatar(
+                avatarURL: avatarURL,
+                displayName: preferredNickname,
+                reduceMotion: reduceMotion,
+                colors: colors
+            )
+            .padding(.top, 28)
+
+            VStack(spacing: 8) {
+                Text("Listen together")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(colors.onBackground)
+                    .multilineTextAlignment(.center)
+
+                Text("Play the same music in real time with friends.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+
+            if let err = store.lastError, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 13))
+                    .foregroundStyle(ReChordPalette.accentRed)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
+
+            VStack(spacing: 10) {
+                Button {
+                    activeSheet = .create
+                } label: {
+                    Text("Create party")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(colors.onPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .background(
+                            Capsule()
+                                .fill(colors.primary)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    activeSheet = .joinCode
+                } label: {
+                    Text("Join with a code")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(colors.onBackground)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .background(
+                            Capsule()
+                                .fill(colors.surfaceVariant)
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(colors.outline, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 4)
+        }
+        .padding(.bottom, 12)
+    }
+
+    // MARK: - In Party View
+
+    @ViewBuilder
+    private var inPartySections: some View {
+        let spacedCode = store.party.roomCode.map(String.init).joined(separator: " ")
+
+        ReChordSettingsGroup(header: "Party room", colors: colors) {
+            VStack(spacing: 14) {
+                VStack(spacing: 4) {
+                    Text(store.isHost ? "You are hosting" : "Connected to party")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(colors.onSurfaceVariant)
+
+                    Text(spacedCode)
+                        .font(.system(size: 28, weight: .bold, design: .monospaced))
+                        .foregroundStyle(colors.onBackground)
+                        .tracking(2)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                .padding(.top, 4)
+
+                HStack(spacing: 10) {
+                    Button {
+                        copyTextToPasteboard(store.party.roomCode)
+                        copiedRoomCode = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.8))
+                            copiedRoomCode = false
+                        }
+                    } label: {
+                        Label(copiedRoomCode ? "Copied" : "Copy code", systemImage: copiedRoomCode ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(colors.onBackground)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(
+                                Capsule()
+                                    .fill(colors.background.opacity(0.65))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(colors.outline, lineWidth: 0.75)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        activeSheet = .invite
+                    } label: {
+                        Label("Invite", systemImage: "qrcode")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(colors.onPrimary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(
+                                Capsule()
+                                    .fill(colors.primary)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+        }
+
+        ReChordSettingsGroup(header: "Now playing", colors: colors) {
+            let trackTitle = store.party.trackTitle ?? player.currentSong?.title ?? "Nothing playing yet"
+            let trackArtist = store.party.trackArtist ?? player.currentSong?.artist ?? "Start a track to sync with the room"
+            let rttText: String? = store.clock.sampleCount > 0
+                ? "\(Int(store.clock.bestRttMs.rounded())) ms"
+                : nil
+
+            ReChordSettingsRow(
+                icon: store.party.isPlaying ? "waveform" : "music.note",
+                title: trackTitle,
+                subtitle: trackArtist,
+                value: rttText,
+                colors: colors
+            )
+
+            ReChordRowDivider(colors: colors)
+
+            Button {
+                store.sendPlaybackCommand(
+                    type: player.isPlaying ? "play" : "pause",
+                    positionMs: player.clock.currentTime * 1000.0,
+                    song: player.currentSong
+                )
+            } label: {
+                ReChordSettingsRow(
+                    icon: "arrow.triangle.2.circlepath",
+                    title: "Sync current track",
+                    subtitle: player.currentSong == nil ? "Play a song first" : "Broadcast your current track and position",
+                    colors: colors
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(player.currentSong == nil)
+            .opacity(player.currentSong == nil ? 0.5 : 1.0)
+        }
+
+        ReChordSettingsGroup(
+            header: "Listeners (\(store.partyMembers.count) of \(store.maxMembers))",
+            colors: colors
+        ) {
+            if store.isHost {
+                HStack(spacing: 14) {
+                    Image(systemName: "person.3")
+                        .font(.system(size: 17))
+                        .foregroundStyle(colors.onBackground)
+                        .frame(width: 22, height: 22)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Party size")
+                            .font(.system(size: 16))
+                            .foregroundStyle(colors.onBackground)
+                        Text("Up to \(store.maxMembers) listeners")
+                            .font(.system(size: 13))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 12) {
+                        let minCap = max(2, store.partyMembers.count)
+                        Button {
+                            store.setCapacity(store.maxMembers - 1)
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .font(.system(size: 22))
+                                .foregroundStyle(store.maxMembers > minCap ? colors.onBackground : colors.onSurfaceVariant.opacity(0.35))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.maxMembers <= minCap)
+
+                        Text("\(store.maxMembers)")
+                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(colors.onBackground)
+                            .frame(minWidth: 22)
+
+                        Button {
+                            store.setCapacity(store.maxMembers + 1)
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 22))
+                                .foregroundStyle(store.maxMembers < 10 ? colors.onBackground : colors.onSurfaceVariant.opacity(0.35))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.maxMembers >= 10)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                ReChordRowDivider(colors: colors)
+
+                HStack(spacing: 14) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 17))
+                        .foregroundStyle(colors.onBackground)
+                        .frame(width: 22, height: 22)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Host-only controls")
+                            .font(.system(size: 16))
+                            .foregroundStyle(colors.onBackground)
+                        Text("Only you can skip, seek, or change tracks")
+                            .font(.system(size: 13))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("", isOn: Binding(
+                        get: { store.hostOnlyControls },
+                        set: { store.setHostOnlyControls($0) }
+                    ))
+                    .labelsHidden()
+                    .tint(colors.primary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                ReChordRowDivider(colors: colors)
+
+                HStack(spacing: 12) {
+                    Image(systemName: "infinity")
+                        .font(.system(size: 17))
+                        .foregroundStyle(colors.onBackground)
+                        .frame(width: 22, height: 22)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(ReChordL10n.string("party_autoplay", fallback: "Party autoplay"))
+                            .font(.system(size: 16))
+                            .foregroundStyle(colors.onBackground)
+                        Text(ReChordL10n.string(
+                            "party_autoplay_desc",
+                            fallback: "Share autoplay tracks in the party queue when your queue ends"
+                        ))
+                        .font(.system(size: 13))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("", isOn: Binding(
+                        get: { store.partyAutoplayEnabled },
+                        set: { store.setPartyAutoplayEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .tint(colors.primary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                ReChordRowDivider(colors: colors)
+            }
+
+            ForEach(Array(store.partyMembers.enumerated()), id: \.element.id) { idx, member in
+                if idx > 0 {
+                    ReChordRowDivider(colors: colors)
+                }
+                HStack(spacing: 12) {
+                    PartyMemberAvatar(name: member.name, avatarURL: member.avatarURL, colors: colors)
+
+                    Text(member.name)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(colors.onBackground)
+                        .lineLimit(1)
+
+                    if member.isHost {
+                        Text("HOST")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(colors.onPrimary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(colors.primary, in: Capsule())
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if store.isHost && !member.isHost {
+                        Button {
+                            store.kickMember(member)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 19))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove \(member.name)")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+            }
+        }
+
+        if !store.recentActivity.isEmpty {
+            ReChordSettingsGroup(header: "Recent activity", colors: colors) {
+                ForEach(Array(store.recentActivity.prefix(6).enumerated()), id: \.element.id) { idx, item in
+                    if idx > 0 {
+                        ReChordRowDivider(startInset: 16, colors: colors)
+                    }
+                    HStack(spacing: 10) {
+                        Text(item.message)
+                            .font(.system(size: 14))
+                            .foregroundStyle(colors.onBackground)
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        Text(item.timestamp, style: .time)
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                }
+            }
+        }
+
+        ReChordSettingsGroup(colors: colors) {
+            Button(role: .destructive) {
+                store.leaveParty()
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                        .font(.system(size: 18))
+                        .foregroundStyle(ReChordPalette.accentRed)
+                        .frame(width: 22, height: 22)
+                    Text("Leave party")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(ReChordPalette.accentRed)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: - Bottom Custom Server Row (Collapsed; Never Exposes Default URL)
+
+    private var customServerSection: some View {
+        let custom = store.customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let footerText = store.inParty
+            ? "Leave your current party before changing servers."
+            : "Optionally connect to a self-hosted Listen Together server. Leave blank to use the built-in server."
+
+        return ReChordSettingsGroup(
+            header: "Server",
+            footer: footerText,
+            colors: colors
+        ) {
+            Button {
+                showServerEditor = true
+            } label: {
+                VStack(alignment: .leading, spacing: 0) {
+                    ReChordSettingsRow(
+                        icon: "server.rack",
+                        title: "Custom server",
+                        subtitle: custom.isEmpty ? "Using default" : custom,
+                        showChevron: !store.inParty,
+                        colors: colors
+                    )
+
+                    if !custom.isEmpty {
+                        PartyServerConnectionBadge(state: store.serverConnectionState, colors: colors)
+                            .padding(.leading, 52)
+                            .padding(.trailing, 16)
+                            .padding(.bottom, 12)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(store.inParty)
+            .opacity(store.inParty ? 0.55 : 1.0)
+        }
+    }
+}
+
+// MARK: - Listen Together Supporting Components
+
+private struct PartyServerHealthRow: View {
+    let health: PartyServerHealth
+    let colors: ReChordColors
+
+    private var statusTitle: String {
+        switch health {
+        case .unknown, .checking:
+            return "Checking server…"
+        case .online(let latencyMs, let isFallback):
+            return isFallback
+                ? "Online (fallback) · \(latencyMs) ms"
+                : "Online · \(latencyMs) ms"
+        case .offline:
+            return "Offline"
+        }
+    }
+
+    private var dotColor: Color {
+        switch health {
+        case .unknown, .checking:
+            return colors.onSurfaceVariant
+        case .online(_, let isFallback):
+            return isFallback ? Color(red: 1.0, green: 0.62, blue: 0.04) : Color(red: 0.20, green: 0.78, blue: 0.35)
+        case .offline:
+            return ReChordPalette.accentRed
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                if case .checking = health {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 10, height: 10)
+                }
+            }
+            .frame(width: 22, height: 22)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Party server")
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundStyle(colors.onBackground)
+                Text(statusTitle)
+                    .font(.system(size: 13).monospacedDigit())
+                    .foregroundStyle(colors.onSurfaceVariant)
+            }
+
+            Spacer(minLength: 8)
+
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(colors.onSurfaceVariant)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct PartyServerConnectionBadge: View {
+    let state: PartyServerConnectionState
+    let colors: ReChordColors
+
+    private var text: String {
+        switch state {
+        case .checking:
+            return "Checking custom server…"
+        case .defaultOnline(let ms):
+            return "Default server online · \(ms) ms"
+        case .customOnline(let ms):
+            return "Custom server connected · \(ms) ms"
+        case .customFallback(let ms):
+            return "Custom server unreachable — using fallback · \(ms) ms"
+        case .offline:
+            return "Server unreachable"
+        }
+    }
+
+    private var tint: Color {
+        switch state {
+        case .checking:
+            return colors.onSurfaceVariant
+        case .defaultOnline, .customOnline:
+            return Color(red: 0.20, green: 0.78, blue: 0.35)
+        case .customFallback:
+            return Color(red: 1.0, green: 0.62, blue: 0.04)
+        case .offline:
+            return ReChordPalette.accentRed
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(tint)
+                .frame(width: 7, height: 7)
+            Text(text)
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundStyle(colors.onSurfaceVariant)
+                .lineLimit(2)
+        }
+    }
+}
+
+private struct GlowingPartyAvatar: View {
+    let avatarURL: URL?
+    let displayName: String
+    let reduceMotion: Bool
+    let colors: ReChordColors
+
+    @State private var breathing = false
+
+    private var initial: String {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.first.map { String($0).uppercased() } ?? ""
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(colors.primary.opacity(breathing ? 0.14 : 0.05))
+                .frame(width: 118, height: 118)
+                .scaleEffect(breathing ? 1.09 : 0.94)
+
+            Circle()
+                .stroke(colors.primary.opacity(breathing ? 0.28 : 0.12), lineWidth: 1.25)
+                .frame(width: 96, height: 96)
+                .scaleEffect(breathing ? 1.04 : 0.98)
+
+            ZStack {
+                Circle()
+                    .fill(colors.surfaceVariant)
+                if let avatarURL {
+                    AsyncImage(url: avatarURL) { phase in
+                        switch phase {
+                        case .success(let img):
+                            img.resizable().scaledToFill()
+                        default:
+                            fallbackGlyph
+                        }
+                    }
+                } else {
+                    fallbackGlyph
+                }
+            }
+            .frame(width: 78, height: 78)
+            .clipShape(Circle())
+            .overlay(
+                Circle()
+                    .stroke(colors.outline, lineWidth: 1)
+            )
+        }
+        .onAppear {
+            guard !reduceMotion else {
+                breathing = false
+                return
+            }
+            withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
+                breathing = true
+            }
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced {
+                withAnimation(.default) { breathing = false }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var fallbackGlyph: some View {
+        if !initial.isEmpty {
+            Text(initial)
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(colors.onBackground)
+        } else {
+            Image(systemName: "person.2.wave.2.fill")
+                .font(.system(size: 28, weight: .semibold))
+                .foregroundStyle(colors.onBackground)
+        }
+    }
+}
+
+private struct PartyMemberAvatar: View {
+    let name: String
+    let avatarURL: URL?
+    let colors: ReChordColors
+
+    private var initial: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "?"
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(colors.background.opacity(0.75))
+            if let avatarURL {
+                AsyncImage(url: avatarURL) { phase in
+                    switch phase {
+                    case .success(let img):
+                        img.resizable().scaledToFill()
+                    default:
+                        Text(initial)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(colors.onBackground)
+                    }
+                }
+            } else {
+                Text(initial)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(colors.onBackground)
+            }
+        }
+        .frame(width: 32, height: 32)
+        .clipShape(Circle())
+        .overlay(Circle().stroke(colors.outline, lineWidth: 0.75))
+    }
+}
+
+// MARK: - 6-Box Party Code Field (Android PartyCodeField Parity)
+
+private struct PartyCodeField: View {
+    @Binding var code: String
+    let colors: ReChordColors
+    @FocusState private var isFocused: Bool
+
+    private let length = ListenTogetherStore.codeLength
+
+    var body: some View {
+        ZStack {
+            TextField("", text: Binding(
+                get: { code },
+                set: { newValue in
+                    let filtered = newValue
+                        .uppercased()
+                        .filter { $0.isLetter || $0.isNumber }
+                    code = String(filtered.prefix(length))
+                }
+            ))
+            .focused($isFocused)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.characters)
+            .keyboardType(.asciiCapable)
+            #endif
+            .frame(width: 1, height: 1)
+            .opacity(0.01)
+            .allowsHitTesting(false)
+
+            HStack(spacing: 8) {
+                ForEach(0..<length, id: \.self) { index in
+                    let chars = Array(code)
+                    let char = index < chars.count ? String(chars[index]) : ""
+                    let isActive = isFocused && (index == min(chars.count, length - 1))
+
+                    Text(char)
+                        .font(.system(size: 22, weight: .bold, design: .monospaced))
+                        .foregroundStyle(colors.onBackground)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 54)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(colors.surfaceVariant)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(isActive ? colors.primary : colors.outline, lineWidth: isActive ? 1.8 : 0.9)
+                        )
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                isFocused = true
+            }
+        }
+        .onAppear {
+            isFocused = true
+        }
+    }
+}
+
+// MARK: - Create Party Sheet
+
+private struct CreatePartySheet: View {
+    let store: ListenTogetherStore
+    let avatarURL: URL?
+    let initialNickname: String
+    let colors: ReChordColors
+    let onCreated: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var nickname = ""
+    @State private var maxMembers = 5
+    @State private var isCreating = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    PartyMemberAvatar(
+                        name: nickname.isEmpty ? "H" : nickname,
+                        avatarURL: avatarURL,
+                        colors: colors
+                    )
+                    .scaleEffect(1.8)
+                    .frame(width: 64, height: 64)
+                    .padding(.top, 12)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("DISPLAY NAME")
+                            .font(.system(size: 11, weight: .semibold))
+                            .tracking(0.35)
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .padding(.leading, 4)
+
+                        TextField("Your name in the party", text: $nickname)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 16))
+                            .foregroundStyle(colors.onBackground)
+                            .padding(.horizontal, 16)
+                            .frame(height: 48)
+                            .background(
+                                Capsule()
+                                    .fill(colors.surfaceVariant)
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(colors.outline, lineWidth: 0.75)
+                            )
+                    }
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Party size")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(colors.onBackground)
+                            Text("2 to 10 listeners")
+                                .font(.system(size: 13))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                        Spacer()
+                        HStack(spacing: 14) {
+                            Button {
+                                maxMembers = max(2, maxMembers - 1)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(maxMembers > 2 ? colors.onBackground : colors.onSurfaceVariant.opacity(0.35))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(maxMembers <= 2)
+
+                            Text("\(maxMembers)")
+                                .font(.system(size: 17, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(colors.onBackground)
+                                .frame(minWidth: 24)
+
+                            Button {
+                                maxMembers = min(10, maxMembers + 1)
+                            } label: {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(maxMembers < 10 ? colors.onBackground : colors.onSurfaceVariant.opacity(0.35))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(maxMembers >= 10)
+                        }
+                    }
+                    .padding(16)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(colors.surfaceVariant)
+                    )
+
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.system(size: 13))
+                            .foregroundStyle(ReChordPalette.accentRed)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    Button {
+                        isCreating = true
+                        errorMessage = nil
+                        Task {
+                            let err = await store.createParty(
+                                nickname: nickname,
+                                maxMembers: maxMembers,
+                                avatarURL: avatarURL
+                            )
+                            isCreating = false
+                            if let err {
+                                errorMessage = err
+                            } else {
+                                onCreated()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isCreating {
+                                ProgressView()
+                                    .tint(colors.onPrimary)
+                            }
+                            Text("Create party")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .foregroundStyle(colors.onPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .background(Capsule().fill(colors.primary))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isCreating)
+                }
+                .padding(20)
+            }
+            .background(colors.background.ignoresSafeArea())
+            .navigationTitle("Create party")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .onAppear {
+            if nickname.isEmpty {
+                nickname = initialNickname
+            }
+        }
+    }
+}
+
+// MARK: - Join Code Sheet
+
+private struct JoinPartySheet: View {
+    let store: ListenTogetherStore
+    let colors: ReChordColors
+    let onPreviewFound: (PartyPreview, String?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+    @State private var isLookingUp = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Text("Enter the 6-character code shared by the party host.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 8)
+
+                PartyCodeField(code: $code, colors: colors)
+                    .onChange(of: code) { _, _ in
+                        errorMessage = nil
+                    }
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(ReChordPalette.accentRed)
+                        .multilineTextAlignment(.center)
+                }
+
+                Button {
+                    isLookingUp = true
+                    errorMessage = nil
+                    Task {
+                        let result = await store.previewParty(code: code)
+                        isLookingUp = false
+                        switch result {
+                        case .success(let preview):
+                            onPreviewFound(preview, nil)
+                        case .failure(let error):
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isLookingUp {
+                            ProgressView()
+                                .tint(colors.onPrimary)
+                        }
+                        Text("Look up party")
+                            .font(.system(size: 16, weight: .semibold))
+                    }
+                    .foregroundStyle(colors.onPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .background(Capsule().fill(colors.primary))
+                }
+                .buttonStyle(.plain)
+                .disabled(code.count < ListenTogetherStore.codeLength || isLookingUp)
+                .opacity(code.count < ListenTogetherStore.codeLength ? 0.45 : 1.0)
+
+                Spacer()
+            }
+            .padding(20)
+            .background(colors.background.ignoresSafeArea())
+            .navigationTitle("Join party")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+// MARK: - Join Confirmation Sheet
+
+private struct JoinConfirmSheet: View {
+    let store: ListenTogetherStore
+    let preview: PartyPreview
+    let serverOverride: String?
+    let avatarURL: URL?
+    let initialNickname: String
+    let colors: ReChordColors
+    let onJoined: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var nickname = ""
+    @State private var isJoining = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                VStack(spacing: 8) {
+                    Text(preview.code.map(String.init).joined(separator: " "))
+                        .font(.system(size: 24, weight: .bold, design: .monospaced))
+                        .foregroundStyle(colors.onBackground)
+
+                    Text("Hosted by \(preview.hostName)")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(colors.onBackground)
+
+                    Text("\(preview.memberCount) of \(preview.maxMembers) listeners")
+                        .font(.system(size: 13))
+                        .foregroundStyle(colors.onSurfaceVariant)
+
+                    if let title = preview.currentTrackTitle, !title.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 12))
+                            Text([title, preview.currentTrackArtist].compactMap { $0 }.joined(separator: " · "))
+                                .font(.system(size: 13))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .padding(.top, 2)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(16)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(colors.surfaceVariant)
+                )
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("DISPLAY NAME")
+                        .font(.system(size: 11, weight: .semibold))
+                        .tracking(0.35)
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .padding(.leading, 4)
+
+                    TextField("Your name in the party", text: $nickname)
+                        .autocorrectionDisabled()
+                        .font(.system(size: 16))
+                        .foregroundStyle(colors.onBackground)
+                        .padding(.horizontal, 16)
+                        .frame(height: 48)
+                        .background(Capsule().fill(colors.surfaceVariant))
+                        .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
+                }
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(ReChordPalette.accentRed)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Button {
+                    isJoining = true
+                    errorMessage = nil
+                    Task {
+                        let err = await store.joinParty(
+                            code: preview.code,
+                            nickname: nickname,
+                            serverURL: serverOverride,
+                            avatarURL: avatarURL
+                        )
+                        isJoining = false
+                        if let err {
+                            errorMessage = err
+                        } else {
+                            onJoined()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isJoining {
+                            ProgressView()
+                                .tint(colors.onPrimary)
+                        }
+                        Text("Join party")
+                            .font(.system(size: 16, weight: .semibold))
+                    }
+                    .foregroundStyle(colors.onPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .background(Capsule().fill(colors.primary))
+                }
+                .buttonStyle(.plain)
+                .disabled(isJoining)
+
+                Spacer()
+            }
+            .padding(20)
+            .background(colors.background.ignoresSafeArea())
+            .navigationTitle("Confirm party")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .onAppear {
+            if nickname.isEmpty {
+                nickname = initialNickname
+            }
+        }
+    }
+}
+
+// MARK: - Invite Sheet (Code + Crisp CoreImage QR + ShareLink)
+
+private struct InviteSheet: View {
+    let store: ListenTogetherStore
+    let colors: ReChordColors
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    private var code: String { store.party.roomCode }
+    private var inviteLink: String { store.inviteLink(for: code) }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Text(code.map(String.init).joined(separator: " "))
+                    .font(.system(size: 30, weight: .bold, design: .monospaced))
+                    .foregroundStyle(colors.onBackground)
+                    .tracking(2)
+                    .padding(.top, 8)
+
+                if let qrImage = generatePartyQRCodeImage(from: inviteLink) {
+                    qrImage
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 184, height: 184)
+                        .padding(16)
+                        .background(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(Color.white)
+                        )
+                }
+
+                Text("Friends can scan this QR code or enter the 6-character code in ReChord.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+
+                HStack(spacing: 10) {
+                    Button {
+                        copyTextToPasteboard(code)
+                        copied = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.8))
+                            copied = false
+                        }
+                    } label: {
+                        Label(copied ? "Copied" : "Copy code", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(colors.onBackground)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(Capsule().fill(colors.surfaceVariant))
+                            .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+
+                    ShareLink(item: inviteLink) {
+                        Label("Share link", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(colors.onPrimary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(Capsule().fill(colors.primary))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
+            .padding(20)
+            .background(colors.background.ignoresSafeArea())
+            .navigationTitle("Invite friends")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Custom Server Editor Sheet (Android PartyServerEditor.kt Parity)
+
+private struct PartyServerEditorSheet: View {
+    let store: ListenTogetherStore
+    let colors: ReChordColors
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+    @State private var statusMessage: String?
+    @State private var statusIsGood = false
+    @State private var isBusy = false
+
+    private var hasStoredCustomServer: Bool {
+        !store.customServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("Point Listen Together at your own self-hosted party server. Leave empty or remove to use the built-in server.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(colors.onSurfaceVariant)
+
+                // Never prefill or show the built-in default server address here.
+                TextField("https://party.example.com", text: $input)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                    .font(.system(size: 15))
+                    .foregroundStyle(colors.onBackground)
+                    .padding(.horizontal, 14)
+                    .frame(height: 48)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(colors.surfaceVariant)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(colors.outline, lineWidth: 0.75)
+                    )
+                    .onChange(of: input) { _, _ in
+                        statusMessage = nil
+                    }
+
+                if let statusMessage {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(statusIsGood ? Color(red: 0.20, green: 0.78, blue: 0.35) : ReChordPalette.accentRed)
+                            .frame(width: 8, height: 8)
+                        Text(statusMessage)
+                            .font(.system(size: 13).monospacedDigit())
+                            .foregroundStyle(statusIsGood ? colors.onBackground : ReChordPalette.accentRed)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        runTest()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isBusy {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text("Test")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                        .foregroundStyle(colors.onBackground)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .background(Capsule().fill(colors.surfaceVariant))
+                        .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button {
+                        runSave()
+                    } label: {
+                        Text("Save")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(colors.onPrimary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(Capsule().fill(colors.primary))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .opacity(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
+                }
+
+                if hasStoredCustomServer && !store.inParty {
+                    Button(role: .destructive) {
+                        isBusy = true
+                        statusMessage = nil
+                        Task {
+                            _ = await store.setCustomServerURL("")
+                            isBusy = false
+                            dismiss()
+                        }
+                    } label: {
+                        Text("Remove custom server")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(ReChordPalette.accentRed)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                }
+
+                Spacer()
+            }
+            .padding(20)
+            .background(colors.background.ignoresSafeArea())
+            .navigationTitle("Custom server")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .onAppear {
+            input = store.customServerURL
+        }
+    }
+
+    private func runTest() {
+        switch ListenTogetherStore.validateServerURL(input) {
+        case .invalid(let msg):
+            statusMessage = msg
+            statusIsGood = false
+        case .valid:
+            isBusy = true
+            statusMessage = nil
+            Task {
+                let probe = await store.probeHealthWithLatency(urlString: input, timeoutSeconds: 5.0)
+                isBusy = false
+                if probe.isOnline {
+                    statusMessage = "Online · \(probe.latencyMs) ms"
+                    statusIsGood = true
+                } else {
+                    statusMessage = "Offline — could not reach /health"
+                    statusIsGood = false
+                }
+            }
+        }
+    }
+
+    private func runSave() {
+        switch ListenTogetherStore.validateServerURL(input) {
+        case .invalid(let msg):
+            statusMessage = msg
+            statusIsGood = false
+        case .valid:
+            isBusy = true
+            statusMessage = nil
+            Task {
+                _ = await store.setCustomServerURL(input)
+                isBusy = false
+                dismiss()
+            }
+        }
+    }
+}
+
+// MARK: - Cross-Platform Helpers (QR & Pasteboard)
+
+private func generatePartyQRCodeImage(from string: String) -> Image? {
+    let context = CIContext()
+    let filter = CIFilter.qrCodeGenerator()
+    filter.message = Data(string.utf8)
+    filter.correctionLevel = "M"
+    guard let outputImage = filter.outputImage,
+          let cgImage = context.createCGImage(outputImage, from: outputImage.extent) else {
+        return nil
+    }
+    #if canImport(UIKit)
+    return Image(uiImage: UIImage(cgImage: cgImage))
+    #elseif canImport(AppKit)
+    return Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
+    #else
+    return nil
+    #endif
+}
+
+private func copyTextToPasteboard(_ text: String) {
+    #if canImport(UIKit)
+    UIPasteboard.general.string = text
+    #elseif canImport(AppKit)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    #endif
 }
 
 // MARK: - ListenBrainz Scrobbling Screen

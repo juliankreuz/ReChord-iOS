@@ -129,6 +129,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("JavaScriptCore"),
                 .linkedFramework("CryptoKit"),
+                .linkedFramework("NaturalLanguage"),
             ]
         ),
 

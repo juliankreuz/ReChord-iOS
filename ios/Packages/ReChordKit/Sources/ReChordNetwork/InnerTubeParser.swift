@@ -476,6 +476,7 @@ public enum InnerTubeParser {
         if let directVideoId = extractDirectVideoId(from: item) {
             let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
             let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
+            let isVideo = detectIsVideo(in: item, subtitle: subtitleRaw)
             let song = Song(
                 videoId: directVideoId,
                 title: title,
@@ -483,8 +484,9 @@ public enum InnerTubeParser {
                 thumbnailURL: thumbURL,
                 durationSeconds: duration,
                 albumName: albumName,
+                isVideo: isVideo,
                 sourceKind: .youtube,
-                codecName: "AAC"
+                codecName: nil
             )
             return .song(song)
         }
@@ -509,6 +511,7 @@ public enum InnerTubeParser {
         if let videoId = extractVideoId(from: item) ?? extractMPEDVideoId(from: item) {
             let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
             let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
+            let isVideo = detectIsVideo(in: item, subtitle: subtitleRaw)
             let song = Song(
                 videoId: videoId,
                 title: title,
@@ -516,8 +519,9 @@ public enum InnerTubeParser {
                 thumbnailURL: thumbURL,
                 durationSeconds: duration,
                 albumName: albumName,
+                isVideo: isVideo,
                 sourceKind: .youtube,
-                codecName: "AAC"
+                codecName: nil
             )
             return .song(song)
         }
@@ -563,13 +567,15 @@ public enum InnerTubeParser {
         if let videoId = extractVideoId(from: item) ?? extractMPEDVideoId(from: item) {
             let parts = subtitle.components(separatedBy: " • ")
             let artist = extractArtistFromParts(parts)
+            let isVideo = detectIsVideo(in: item, subtitle: subtitle)
             return .song(Song(
                 videoId: videoId,
                 title: title,
                 artist: artist,
                 thumbnailURL: thumbURL,
+                isVideo: isVideo,
                 sourceKind: .youtube,
-                codecName: "AAC"
+                codecName: nil
             ))
         }
 
@@ -585,6 +591,7 @@ public enum InnerTubeParser {
         if let videoId = extractCardVideoId(from: card) {
             let duration = parseDurationText(parts.last)
             let (artist, albumName) = extractArtistAndAlbumFromParts(parts)
+            let isVideo = detectIsVideo(in: card, subtitle: subtitle)
             return .song(Song(
                 videoId: videoId,
                 title: title,
@@ -592,8 +599,9 @@ public enum InnerTubeParser {
                 thumbnailURL: thumbURL,
                 durationSeconds: duration,
                 albumName: albumName,
+                isVideo: isVideo,
                 sourceKind: .youtube,
-                codecName: "AAC"
+                codecName: nil
             ))
         }
 
@@ -1094,5 +1102,249 @@ public enum InnerTubeParser {
                 collectAccountItems(in: element, seen: &seen, out: &out)
             }
         }
+    }
+
+    // MARK: - Watch Queue / Radio Parsing & Music-vs-Video Detection (Android InnertubeParser.kt Parity)
+
+    /// Parses a YouTube Music `youtubei/v1/next` watch queue response (`RDAMVM` radio or playlist watch queue).
+    /// When `preferAudio` is true (default), every `playlistPanelVideoWrapperRenderer` pair resolves to its
+    /// `MUSIC_VIDEO_TYPE_ATV` (catalog song) counterpart instead of the `OMV`/`UGC` music video.
+    public static func parseWatchQueue(
+        _ root: [String: Any],
+        preferAudio: Bool = true,
+        preferVideo: Bool = false
+    ) -> WatchQueuePage {
+        var songs: [Song] = []
+        var seenIds = Set<String>()
+        collectWatchQueueSongs(
+            in: root,
+            preferAudio: preferAudio,
+            preferVideo: preferVideo,
+            seenIds: &seenIds,
+            out: &songs
+        )
+        let continuation = extractWatchQueueContinuation(in: root)
+        return WatchQueuePage(songs: songs, continuation: continuation)
+    }
+
+    /// Detects whether an InnerTube item represents a music video (`OMV`/`UGC`) rather than a catalog audio track (`ATV`).
+    /// Matches Android `InnertubeParser.kt` (commit `88a4dfdb`): checks `watchEndpointMusicConfig.musicVideoType`
+    /// first, then falls back to `"views"` in subtitle/byline.
+    public static func detectIsVideo(in item: [String: Any], subtitle: String) -> Bool {
+        if let videoType = extractMusicVideoType(in: item) {
+            if videoType == "MUSIC_VIDEO_TYPE_ATV" {
+                return false
+            }
+            if videoType == "MUSIC_VIDEO_TYPE_OMV"
+                || videoType == "MUSIC_VIDEO_TYPE_UGC"
+                || videoType == "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC" {
+                return true
+            }
+        }
+        let lowerSub = subtitle.lowercased()
+        let parts = lowerSub.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
+        if parts.contains(where: { $0.contains("views") || $0 == "video" }) {
+            return true
+        }
+        return false
+    }
+
+    private static func extractMusicVideoType(in node: Any) -> String? {
+        if let dict = node as? [String: Any] {
+            if let direct = dict["musicVideoType"] as? String, !direct.isEmpty {
+                return direct
+            }
+            // Check canonical watchEndpoint paths first to avoid walking unrelated menu endpoints
+            if let nav = dict["navigationEndpoint"] as? [String: Any],
+               let type = extractWatchConfigVideoType(from: nav) {
+                return type
+            }
+            if let onTap = dict["onTap"] as? [String: Any],
+               let type = extractWatchConfigVideoType(from: onTap) {
+                return type
+            }
+            if let overlay = dict["overlay"] as? [String: Any],
+               let type = extractMusicVideoType(in: overlay) {
+                return type
+            }
+            if let flex = dict["flexColumns"] as? [Any] {
+                for col in flex {
+                    if let type = extractMusicVideoType(in: col) {
+                        return type
+                    }
+                }
+            }
+            if let watch = dict["watchEndpoint"] as? [String: Any],
+               let type = extractWatchConfigVideoType(from: ["watchEndpoint": watch]) {
+                return type
+            }
+            if let playBtn = dict["musicPlayButtonRenderer"] as? [String: Any],
+               let ep = playBtn["playNavigationEndpoint"] as? [String: Any],
+               let type = extractWatchConfigVideoType(from: ep) {
+                return type
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                if let type = extractMusicVideoType(in: element) {
+                    return type
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractWatchConfigVideoType(from endpoint: [String: Any]) -> String? {
+        guard let watch = endpoint["watchEndpoint"] as? [String: Any],
+              let configs = watch["watchEndpointMusicSupportedConfigs"] as? [String: Any],
+              let musicConfig = configs["watchEndpointMusicConfig"] as? [String: Any],
+              let videoType = musicConfig["musicVideoType"] as? String,
+              !videoType.isEmpty else {
+            return nil
+        }
+        return videoType
+    }
+
+    private static func collectWatchQueueSongs(
+        in node: Any,
+        preferAudio: Bool,
+        preferVideo: Bool,
+        seenIds: inout Set<String>,
+        out: inout [Song]
+    ) {
+        if let dict = node as? [String: Any] {
+            if let wrapper = dict["playlistPanelVideoWrapperRenderer"] as? [String: Any] {
+                if let song = parseWatchWrapper(wrapper, preferAudio: preferAudio, preferVideo: preferVideo),
+                   seenIds.insert(song.videoId).inserted {
+                    out.append(song)
+                }
+                return
+            }
+            if let panelVideo = dict["playlistPanelVideoRenderer"] as? [String: Any] {
+                if let song = parsePanelVideoRenderer(panelVideo),
+                   seenIds.insert(song.videoId).inserted {
+                    out.append(song)
+                }
+                return
+            }
+            for value in dict.values {
+                collectWatchQueueSongs(
+                    in: value,
+                    preferAudio: preferAudio,
+                    preferVideo: preferVideo,
+                    seenIds: &seenIds,
+                    out: &out
+                )
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                collectWatchQueueSongs(
+                    in: element,
+                    preferAudio: preferAudio,
+                    preferVideo: preferVideo,
+                    seenIds: &seenIds,
+                    out: &out
+                )
+            }
+        }
+    }
+
+    private static func parseWatchWrapper(
+        _ wrapper: [String: Any],
+        preferAudio: Bool,
+        preferVideo: Bool
+    ) -> Song? {
+        let primaryDict = (wrapper["primaryRenderer"] as? [String: Any])?["playlistPanelVideoRenderer"] as? [String: Any]
+        let primary = primaryDict.flatMap(parsePanelVideoRenderer)
+
+        var counterparts: [Song] = []
+        if let list = wrapper["counterpart"] as? [[String: Any]] {
+            for entry in list {
+                if let cpRenderer = (entry["counterpartRenderer"] as? [String: Any])?["playlistPanelVideoRenderer"] as? [String: Any],
+                   let cpSong = parsePanelVideoRenderer(cpRenderer) {
+                    counterparts.append(cpSong)
+                }
+            }
+        }
+
+        if preferAudio {
+            if let primary, !primary.isVideo { return primary }
+            if let audioCounterpart = counterparts.first(where: { !$0.isVideo }) {
+                return audioCounterpart
+            }
+            return primary ?? counterparts.first
+        }
+
+        if preferVideo {
+            if let primary, primary.isVideo { return primary }
+            if let videoCounterpart = counterparts.first(where: { $0.isVideo }) {
+                return videoCounterpart
+            }
+            return primary ?? counterparts.first
+        }
+
+        return primary ?? counterparts.first
+    }
+
+    private static func parsePanelVideoRenderer(_ renderer: [String: Any]) -> Song? {
+        let videoId = (renderer["videoId"] as? String)
+            ?? ((renderer["navigationEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any])?["videoId"] as? String
+        guard let videoId, !videoId.isEmpty else { return nil }
+        guard let title = runsText(renderer["title"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else { return nil }
+
+        let longByline = runsText(renderer["longBylineText"]) ?? runsText(renderer["shortBylineText"]) ?? ""
+        let bylineParts = longByline.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
+        let (artist, albumName) = extractArtistAndAlbumFromParts(bylineParts, fallbackArtist: nil)
+        let duration = parseDurationText(runsText(renderer["lengthText"]))
+        let thumbURL = extractBestThumbnailURL(renderer["thumbnail"])
+        let isVideo = detectIsVideo(in: renderer, subtitle: longByline)
+
+        return Song(
+            videoId: videoId,
+            title: title,
+            artist: artist,
+            thumbnailURL: thumbURL,
+            durationSeconds: duration,
+            albumName: albumName,
+            isVideo: isVideo,
+            sourceKind: .youtube,
+            codecName: nil
+        )
+    }
+
+    private static func extractWatchQueueContinuation(in node: Any) -> String? {
+        if let dict = node as? [String: Any] {
+            if let radio = dict["nextRadioContinuationData"] as? [String: Any],
+               let token = radio["continuation"] as? String, !token.isEmpty {
+                return token
+            }
+            if let next = dict["nextContinuationData"] as? [String: Any],
+               let token = next["continuation"] as? String, !token.isEmpty {
+                return token
+            }
+            for value in dict.values {
+                if let token = extractWatchQueueContinuation(in: value) {
+                    return token
+                }
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                if let token = extractWatchQueueContinuation(in: element) {
+                    return token
+                }
+            }
+        }
+        return nil
+    }
+}
+
+/// Parsed page from YouTube Music `youtubei/v1/next` watch queue / radio response.
+public struct WatchQueuePage: Sendable, Equatable {
+    public let songs: [Song]
+    public let continuation: String?
+
+    public init(songs: [Song] = [], continuation: String? = nil) {
+        self.songs = songs
+        self.continuation = continuation
     }
 }

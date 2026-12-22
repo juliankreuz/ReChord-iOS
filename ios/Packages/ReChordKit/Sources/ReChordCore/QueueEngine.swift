@@ -4,6 +4,18 @@
 
 import Foundation
 
+/// Queue persistence & lookahead window constants matching upstream ReChord v1.31.0 `QueueWindow.kt`.
+public enum QueueWindowConstants: Sendable {
+    /// Target number of upcoming tracks kept ahead of the active track in queue window / persistence.
+    public static let windowAhead: Int = 50
+    /// Low-water threshold at which the playback engine refills upcoming context tracks.
+    public static let lowWater: Int = 25
+    /// Maximum upcoming tracks shared with a Listen Together party (excluding the currently playing track).
+    public static let maxPartyUpcomingQueue: Int = 25
+    /// Total maximum published party queue size (current track + upcoming).
+    public static let maxPublishedPartyQueue: Int = 1 + maxPartyUpcomingQueue
+}
+
 /// Immutable snapshot of the active playback queue.
 public struct QueueState: Sendable, Equatable {
     public var items: [Song]
@@ -220,5 +232,148 @@ public enum QueueEngine {
             }
         }
         return next
+    }
+
+    /// Appends music-only Autoplay tracks at the end of the queue as `.autoplay` tier.
+    public static func appendAutoplay(_ songs: [Song], in state: QueueState) -> QueueState {
+        guard !songs.isEmpty else { return state }
+        var next = state
+        let stampedSongs = songs.map { stamped($0, tier: .autoplay) }
+        next.items.append(contentsOf: stampedSongs)
+        if next.currentIndex == nil, !next.items.isEmpty {
+            next.currentIndex = 0
+        }
+        return next
+    }
+}
+
+/// Pure, deterministic radio / autoplay queue filter matching Android `QueueBuilder.kt`.
+/// Keeps music tracks (`!isVideo`) ahead of videos, deduplicates audio/video cuts of the
+/// same recording, and caps per-artist repetition so stations stay varied.
+public enum QueueBuilder {
+    /// Maximum tracks by any non-seed artist in a single batch.
+    public static let perArtistLimit = 2
+    /// Maximum tracks by the seed track's artist in a single batch.
+    public static let seedArtistLimit = 4
+    /// Minimum videos needed before a video-seeded station stays video-only.
+    public static let minVideoStation = 3
+
+    /// Android `Autoplay.takesVideos(seed)` parity:
+    /// A queue/station continues with music videos ONLY when the seed track itself is a user-selected
+    /// music video (`seed.isVideo`), "Prefer music-only version" (`preferAudioOnly`) is OFF, and the
+    /// listener is not inside a Listen Together party.
+    public static func takesVideos(
+        seed: Song,
+        preferAudioOnly: Bool,
+        inParty: Bool = false
+    ) -> Bool {
+        seed.isVideo && !preferAudioOnly && !inParty
+    }
+
+    /// Returns up to `limit` songs from `candidates` worth appending after `existing`:
+    /// music-only (`!isVideo`) unless `preferVideos` is true, deduplicated by recording,
+    /// and capped per artist.
+    public static func extend(
+        existing: [Song],
+        candidates: [Song],
+        limit: Int,
+        preferVideos: Bool = false
+    ) -> [Song] {
+        guard limit > 0, !candidates.isEmpty else { return [] }
+        var taken = existing
+        var perArtist: [String: Int] = [:]
+        let seedArtists = existing.last.map { artistSet($0.artist) } ?? []
+        var out: [Song] = []
+        out.reserveCapacity(min(limit, candidates.count))
+
+        let songsOnly = candidates.filter { !$0.isVideo }
+        let videosOnly = candidates.filter { $0.isVideo }
+        let ordered: [Song]
+        if preferVideos && videosOnly.count >= minVideoStation {
+            ordered = videosOnly
+        } else if preferVideos {
+            ordered = candidates
+        } else {
+            ordered = songsOnly.isEmpty ? candidates : songsOnly
+        }
+
+        for candidate in ordered {
+            if out.count >= limit { break }
+            if taken.contains(where: { isSameRecording($0, candidate) }) { continue }
+
+            let artists = artistSet(candidate.artist)
+            if let key = artists.min() {
+                let cap = artists.contains(where: { seedArtists.contains($0) })
+                    ? seedArtistLimit
+                    : perArtistLimit
+                let played = perArtist[key] ?? 0
+                if played >= cap { continue }
+                perArtist[key] = played + 1
+            }
+
+            taken.append(candidate)
+            out.append(candidate)
+        }
+        return out
+    }
+
+    /// Whether two songs represent the same recording (catches audio/video pairs with different IDs).
+    public static func isSameRecording(_ a: Song, _ b: Song) -> Bool {
+        if a.videoId == b.videoId { return true }
+        let title = normalisedTitle(a.title)
+        if title.isEmpty || title != normalisedTitle(b.title) { return false }
+        let left = artistSet(a.artist)
+        let right = artistSet(b.artist)
+        return left.isEmpty || right.isEmpty || left.contains(where: { right.contains($0) })
+    }
+
+    /// Normalises upload noise (`Official Video`, `(From "...")`, `[4K]`) while keeping remix/cover tags.
+    public static func normalisedTitle(_ raw: String) -> String {
+        var s = raw.lowercased()
+        if let pipeRange = s.range(of: " | ") {
+            s = String(s[..<pipeRange.lowerBound])
+        }
+        s = replaceRegex(noisePattern, in: s, with: " ")
+        s = replaceRegex(punctuationPattern, in: s, with: " ")
+        s = replaceRegex(spacesPattern, in: s, with: " ")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Splits artist billing into a canonical set so billing order does not matter.
+    public static func artistSet(_ raw: String) -> Set<String> {
+        let cleaned = replaceRegex(topicPattern, in: raw.lowercased(), with: " ")
+        let parts = splitArtists(cleaned)
+        var result = Set<String>()
+        for part in parts {
+            let norm = replaceRegex(spacesPattern, in: replaceRegex(punctuationPattern, in: part, with: " "), with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !norm.isEmpty {
+                result.insert(norm)
+            }
+        }
+        return result
+    }
+
+    private static let noisePattern =
+        #"\((?:official|lyric|lyrics|lyrical|audio|video|visuali[sz]er|full song|hd|4k)[^)]*\)|\(from[^)]*\)|\[[^\]]*\]|\b(?:official (?:video|audio|music video)|lyrical video|full video|4k video)\b"#
+    private static let topicPattern = #"\s*-\s*topic\b"#
+    private static let punctuationPattern = #"[^\p{L}\p{N}]+"#
+    private static let spacesPattern = #"\s+"#
+    private static let artistSeparators = [",", "&", "·", "•", ";", " feat", " ft.", " ft ", " x ", " with "]
+
+    private static func splitArtists(_ input: String) -> [String] {
+        var chunks = [input]
+        for sep in artistSeparators {
+            chunks = chunks.flatMap { $0.components(separatedBy: sep) }
+        }
+        return chunks
+    }
+
+    private static func replaceRegex(_ pattern: String, in input: String, with replacement: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return input
+        }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: replacement)
     }
 }

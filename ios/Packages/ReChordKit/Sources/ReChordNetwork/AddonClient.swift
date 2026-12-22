@@ -5,6 +5,7 @@
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import Foundation
+import OSLog
 import ReChordCore
 
 public struct AddonConfig: Codable, Sendable, Hashable, Identifiable {
@@ -29,22 +30,78 @@ public struct AddonConfig: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
+public struct AddonSettingOption: Decodable, Sendable, Equatable {
+    public let value: String
+    public let label: String?
+
+    enum CodingKeys: String, CodingKey {
+        case value, id, label, name
+    }
+
+    public init(value: String, label: String? = nil) {
+        self.value = value
+        self.label = label
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer() {
+            if let s = try? single.decode(String.self) {
+                self.value = s
+                self.label = nil
+                return
+            }
+            if let i = try? single.decode(Int.self) {
+                self.value = String(i)
+                self.label = nil
+                return
+            }
+            if let b = try? single.decode(Bool.self) {
+                self.value = b ? "true" : "false"
+                self.label = nil
+                return
+            }
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let v = try? c.decode(String.self, forKey: .value) {
+            self.value = v
+        } else if let v = try? c.decode(Int.self, forKey: .value) {
+            self.value = String(v)
+        } else if let v = try? c.decode(Bool.self, forKey: .value) {
+            self.value = v ? "true" : "false"
+        } else if let id = try? c.decode(String.self, forKey: .id) {
+            self.value = id
+        } else {
+            self.value = ""
+        }
+        self.label = (try? c.decode(String.self, forKey: .label))
+            ?? (try? c.decode(String.self, forKey: .name))
+    }
+}
+
 public struct AddonSetting: Decodable, Sendable, Equatable {
     public let id: String
     public let type: String?
     public let label: String?
     public let defaultValue: String?
+    public let options: [AddonSettingOption]
 
     enum CodingKeys: String, CodingKey {
-        case id, key, type, label, name
+        case id, key, type, label, name, options, choices
         case defaultValue = "default"
     }
 
-    public init(id: String, type: String? = nil, label: String? = nil, defaultValue: String? = nil) {
+    public init(
+        id: String,
+        type: String? = nil,
+        label: String? = nil,
+        defaultValue: String? = nil,
+        options: [AddonSettingOption] = []
+    ) {
         self.id = id
         self.type = type
         self.label = label
         self.defaultValue = defaultValue
+        self.options = options
     }
 
     public init(from decoder: Decoder) throws {
@@ -66,6 +123,10 @@ public struct AddonSetting: Decodable, Sendable, Equatable {
         } else {
             defaultValue = nil
         }
+        let decodedOptions = (try? c.decode([AddonSettingOption].self, forKey: .options))
+            ?? (try? c.decode([AddonSettingOption].self, forKey: .choices))
+            ?? []
+        options = decodedOptions.filter { !$0.value.isEmpty }
     }
 }
 
@@ -407,6 +468,7 @@ public enum AddonError: Error, LocalizedError, Sendable {
 
 /// Actor-isolated client for one Open HTTP Add-on server.
 public actor AddonClient {
+    private static let logger = Logger(subsystem: "com.rechord.app", category: "AddonClient")
     public let baseURL: String
     private let preferredQuality: String?
     private let session: URLSession
@@ -421,8 +483,8 @@ public actor AddonClient {
             self.session = session
         } else {
             let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 8
-            config.timeoutIntervalForResource = 12
+            config.timeoutIntervalForRequest = 12
+            config.timeoutIntervalForResource = 18
             self.session = URLSession(configuration: config)
         }
     }
@@ -493,10 +555,13 @@ public actor AddonClient {
         guard var components = URLComponents(string: "\(baseURL)/search") else {
             throw AddonError.invalidBaseURL
         }
-        var items = [
-            URLQueryItem(name: "q", value: trimmed),
-            URLQueryItem(name: "quality", value: effectiveQuality),
-        ]
+        let negotiatedParams = Self.settingsFor(
+            tier: tier,
+            manifest: manifest,
+            preferredQuality: preferredQuality,
+            dolbyAtmos: tier.uppercased() == "ATMOS"
+        )
+        var items = [URLQueryItem(name: "q", value: trimmed)]
         if manifest?.searchMetadata == true {
             if let title, !title.isEmpty {
                 items.append(URLQueryItem(name: "title", value: title))
@@ -505,11 +570,8 @@ public actor AddonClient {
                 items.append(URLQueryItem(name: "artist", value: artist))
             }
         }
-        for setting in manifest?.settings ?? [] {
-            if !setting.id.isEmpty, let def = setting.defaultValue, !def.isEmpty,
-               !items.contains(where: { $0.name == setting.id }) {
-                items.append(URLQueryItem(name: setting.id, value: def))
-            }
+        for (key, value) in negotiatedParams where !items.contains(where: { $0.name == key }) {
+            items.append(URLQueryItem(name: key, value: value))
         }
         components.queryItems = items
         guard let url = components.url else { throw AddonError.invalidBaseURL }
@@ -530,7 +592,11 @@ public actor AddonClient {
                 durationSeconds: track.duration,
                 albumName: track.album,
                 sourceKind: .addon,
-                codecName: Self.inferCodecName(codec: track.format, quality: track.quality, mimeType: nil, url: track.streamURL.flatMap(URL.init(string:))),
+                codecName: Self.inferCodecName(
+                    codec: track.format,
+                    mimeType: nil,
+                    url: track.streamURL.flatMap(URL.init(string:))
+                ),
                 sampleRateHz: track.sampleRate,
                 bitDepth: track.bitDepth,
                 bitrateKbps: track.bitrateKbps
@@ -548,15 +614,13 @@ public actor AddonClient {
               var components = URLComponents(string: "\(baseURL)/stream/\(encodedId)") else {
             throw AddonError.invalidBaseURL
         }
-        let effectiveQuality = preferredQuality ?? tier
-        var items = [URLQueryItem(name: "quality", value: effectiveQuality)]
-        for setting in manifest?.settings ?? [] {
-            if !setting.id.isEmpty, let def = setting.defaultValue, !def.isEmpty,
-               !items.contains(where: { $0.name == setting.id }) {
-                items.append(URLQueryItem(name: setting.id, value: def))
-            }
-        }
-        components.queryItems = items
+        let negotiatedParams = Self.settingsFor(
+            tier: tier,
+            manifest: manifest,
+            preferredQuality: preferredQuality,
+            dolbyAtmos: tier.uppercased() == "ATMOS"
+        )
+        components.queryItems = negotiatedParams.map { URLQueryItem(name: $0.0, value: $0.1) }
         guard let url = components.url else { throw AddonError.invalidBaseURL }
 
         let response: AddonStreamResponse = try await getJSON(url: url)
@@ -571,27 +635,16 @@ public actor AddonClient {
             throw AddonError.invalidBaseURL
         }
 
-        let codecName = Self.inferCodecName(
-            codec: response.codec ?? response.container,
-            quality: response.quality ?? effectiveQuality,
-            mimeType: response.mimeType,
-            url: streamURL
-        )
-        let isLossless = Self.isLosslessCodec(codecName)
-        let bitDepth = response.bitDepth ?? (isLossless ? (Self.inferBitDepth(quality: response.quality ?? effectiveQuality)) : nil)
-        let sampleRate = response.sampleRate ?? (isLossless ? 44_100 : 48_000)
-        let bitrate = response.bitrateKbps ?? (isLossless ? 1411 : 320)
-
-        return ResolvedStream(
-            url: streamURL,
-            headers: response.headers ?? [:],
-            mimeType: response.mimeType ?? (isLossless ? "audio/flac" : "audio/mp4"),
-            codecName: codecName,
-            bitrateKbps: bitrate,
-            sampleRateHz: sampleRate,
-            bitDepth: bitDepth,
-            sourceKind: .addon,
-            sourceName: addonName ?? manifest?.name
+        let headers = response.headers ?? [:]
+        return try await buildVerifiedResolvedStream(
+            streamURL: streamURL,
+            headers: headers,
+            declaredCodec: response.codec ?? response.container,
+            declaredMimeType: response.mimeType,
+            declaredSampleRate: response.sampleRate,
+            declaredBitDepth: response.bitDepth,
+            declaredBitrateKbps: response.bitrateKbps,
+            addonName: addonName ?? manifest?.name
         )
     }
 
@@ -645,19 +698,18 @@ public actor AddonClient {
                let inlineURL = URL(string: inlineStr),
                let scheme = inlineURL.scheme?.lowercased(),
                (scheme == "http" || scheme == "https") {
-                let codec = Self.inferCodecName(codec: track.format, quality: track.quality ?? tier, mimeType: nil, url: inlineURL)
-                let lossless = Self.isLosslessCodec(codec)
-                return ResolvedStream(
-                    url: inlineURL,
+                if let verified = try? await buildVerifiedResolvedStream(
+                    streamURL: inlineURL,
                     headers: [:],
-                    mimeType: lossless ? "audio/flac" : "audio/mp4",
-                    codecName: codec,
-                    bitrateKbps: track.bitrateKbps ?? (lossless ? 1411 : 320),
-                    sampleRateHz: track.sampleRate ?? (lossless ? 44_100 : 48_000),
-                    bitDepth: track.bitDepth ?? (lossless ? Self.inferBitDepth(quality: track.quality ?? tier) : nil),
-                    sourceKind: .addon,
-                    sourceName: addonName
-                )
+                    declaredCodec: track.format,
+                    declaredMimeType: nil,
+                    declaredSampleRate: track.sampleRate,
+                    declaredBitDepth: track.bitDepth,
+                    declaredBitrateKbps: track.bitrateKbps,
+                    addonName: addonName
+                ) {
+                    return verified
+                }
             }
 
             // Standard path: /stream/{id}
@@ -666,6 +718,203 @@ public actor AddonClient {
             }
         }
         return nil
+    }
+
+    // MARK: - Stream Byte Verification & Format Negotiation
+
+    /// Probes the first 64 KB of an addon stream URL so codec, bit depth, and sample rate reflect
+    /// the real delivered audio bytes rather than requested quality tiers (never fakes lossless).
+    private func buildVerifiedResolvedStream(
+        streamURL: URL,
+        headers: [String: String],
+        declaredCodec: String?,
+        declaredMimeType: String?,
+        declaredSampleRate: Int?,
+        declaredBitDepth: Int?,
+        declaredBitrateKbps: Int?,
+        addonName: String?
+    ) async throws -> ResolvedStream {
+        let probed = await probeStreamBytes(url: streamURL, headers: headers)
+        if probed.rejectedAsNonAudio {
+            throw AddonError.serverError("Add-on returned a non-audio stream response.")
+        }
+
+        let probeFormat = probed.format
+        let effectiveMime = probed.contentType ?? declaredMimeType
+        let inferredCodec = Self.inferCodecName(
+            codec: declaredCodec,
+            mimeType: effectiveMime,
+            url: streamURL
+        )
+        // Byte-level probe always wins over server JSON hints; never fabricate "FLAC" when unverified.
+        let codecName = probeFormat?.codecName ?? inferredCodec ?? "AAC"
+        let isLossless = probeFormat?.isLossless ?? Self.isLosslessCodec(codecName)
+
+        let sampleRate = probeFormat?.sampleRateHz ?? declaredSampleRate
+        let bitDepth: Int? = isLossless ? (probeFormat?.bitDepth ?? declaredBitDepth) : nil
+        let bitrate = declaredBitrateKbps ?? 0
+
+        var effectiveHeaders = headers
+        if !effectiveHeaders.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) {
+            effectiveHeaders["User-Agent"] = Self.userAgent
+        }
+
+        return ResolvedStream(
+            url: streamURL,
+            headers: effectiveHeaders,
+            mimeType: effectiveMime ?? Self.defaultMimeType(forCodec: codecName),
+            codecName: codecName,
+            bitrateKbps: bitrate,
+            sampleRateHz: sampleRate,
+            bitDepth: bitDepth,
+            sourceKind: .addon,
+            sourceName: addonName
+        )
+    }
+
+    private struct StreamProbeResult {
+        let format: ProbedAudioFormat?
+        let contentType: String?
+        let rejectedAsNonAudio: Bool
+    }
+
+    private func probeStreamBytes(url: URL, headers: [String: String]) async -> StreamProbeResult {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 6
+        request.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        for (k, v) in headers {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+        do {
+            let (data, response) = try await session.data(for: request)
+            let http = response as? HTTPURLResponse
+            let ct = http?.value(forHTTPHeaderField: "Content-Type")
+            if let status = http?.statusCode, !(200...299).contains(status) {
+                return StreamProbeResult(format: nil, contentType: ct, rejectedAsNonAudio: status >= 400)
+            }
+            let format = StreamFormatProbe.probe(data: data, contentType: ct, url: url)
+            if format == nil, let lowerCT = ct?.lowercased(),
+               (lowerCT.contains("text/html") || lowerCT.contains("application/json") || lowerCT.contains("text/plain")) {
+                return StreamProbeResult(format: nil, contentType: ct, rejectedAsNonAudio: true)
+            }
+            return StreamProbeResult(format: format, contentType: ct, rejectedAsNonAudio: false)
+        } catch {
+            // Network timeout/probe error: don't blindly mark as rejected (let playback transport try or fail cleanly)
+            return StreamProbeResult(format: nil, contentType: nil, rejectedAsNonAudio: false)
+        }
+    }
+
+    /// Negotiates addon query parameters matching Android `AddonClient.settingsFor(...)`.
+    /// Declared manifest defaults go first; then `quality` is matched against the addon's own option list;
+    /// finally `atmos` is pinned to the user's Dolby Atmos preference.
+    static func settingsFor(
+        tier: String,
+        manifest: AddonManifest?,
+        preferredQuality: String? = nil,
+        dolbyAtmos: Bool = false
+    ) -> [(String, String)] {
+        let declared = manifest?.settings ?? []
+        var orderedKeys: [String] = []
+        var params: [String: String] = [:]
+
+        func setParam(_ key: String, _ value: String) {
+            if params[key] == nil {
+                orderedKeys.append(key)
+            }
+            params[key] = value
+        }
+
+        for setting in declared {
+            let key = setting.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            if let def = setting.defaultValue, !def.isEmpty {
+                setParam(key, def)
+            }
+        }
+
+        let normalizedTier = tier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !normalizedTier.isEmpty {
+            let qualitySetting = declared.first { $0.id.lowercased() == "quality" }
+            let optionValues: [String] = {
+                let fromSetting = qualitySetting?.options.map(\.value).filter { !$0.isEmpty } ?? []
+                if !fromSetting.isEmpty { return fromSetting }
+                return manifest?.qualityOptions.filter { !$0.isEmpty } ?? []
+            }()
+
+            let upperTier = normalizedTier.uppercased()
+            let wantsBestLossless = (upperTier == "LOSSLESS" || upperTier == "HI_RES_LOSSLESS")
+            let picked = preferredQuality?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validPicked = (picked?.isEmpty == false) ? picked : nil
+
+            let chosen: String?
+            if !wantsBestLossless {
+                chosen = matchTier(upperTier, options: optionValues)
+            } else if manifest == nil {
+                chosen = validPicked
+            } else if let validPicked,
+                      let exact = optionValues.first(where: { $0.caseInsensitiveCompare(validPicked) == .orderedSame }) {
+                chosen = exact
+            } else {
+                // Best-effort top tier: prefer first option listed by manifest (matches Android AddonClient.kt:251)
+                chosen = optionValues.first
+            }
+
+            setParam("quality", chosen ?? normalizedTier)
+        }
+
+        let atmosSetting = declared.first { $0.id.lowercased() == "atmos" }
+        let atmosOffWords: Set<String> = ["false", "off", "never", "no", "none", "stereo", "0"]
+        if !dolbyAtmos {
+            if let atmosSetting {
+                let opts = atmosSetting.options.map(\.value)
+                let defaultLower = atmosSetting.defaultValue?.lowercased() ?? ""
+                let offOpt = opts.first { atmosOffWords.contains($0.lowercased()) }
+                    ?? (atmosOffWords.contains(defaultLower) ? atmosSetting.defaultValue : nil)
+                    ?? ((defaultLower == "true" || atmosSetting.type?.lowercased() == "boolean") ? "false" : "never")
+                setParam("atmos", offOpt)
+            } else {
+                params.removeValue(forKey: "atmos")
+                orderedKeys.removeAll { $0 == "atmos" }
+            }
+        } else if let atmosSetting {
+            let current = params["atmos"]
+            if current == nil || atmosOffWords.contains(current?.lowercased() ?? "") {
+                let opts = atmosSetting.options.map(\.value)
+                let onOpt = opts.first { $0.caseInsensitiveCompare("auto") == .orderedSame }
+                    ?? opts.first { !atmosOffWords.contains($0.lowercased()) }
+                    ?? (current?.lowercased() == "false" ? "true" : "auto")
+                setParam("atmos", onOpt)
+            }
+        } else {
+            setParam("atmos", "auto")
+        }
+
+        return orderedKeys.compactMap { key in
+            guard let val = params[key] else { return nil }
+            return (key, val)
+        }
+    }
+
+    private static func matchTier(_ tier: String, options: [String]) -> String? {
+        guard !options.isEmpty else { return nil }
+        if let exact = options.first(where: { $0.caseInsensitiveCompare(tier) == .orderedSame }) {
+            return exact
+        }
+        let wanted: [String]
+        switch tier.uppercased() {
+        case "ATMOS":
+            wanted = ["atmos", "dolby", "spatial", "immersive"]
+        case "LOW":
+            wanted = ["low", "standard", "normal", "96", "128", "aac"]
+        default:
+            wanted = ["high", "320", "mp3", "aac", "medium"]
+        }
+        return options.first { opt in
+            let lower = opt.lowercased()
+            return wanted.contains { lower.contains($0) }
+        } ?? options.first
     }
 
     // MARK: - Codec & Format Helpers
@@ -682,24 +931,26 @@ public actor AddonClient {
         )
     }
 
-    static func inferCodecName(codec: String?, quality: String?, mimeType: String?, url: URL?) -> String {
-        let candidates = [codec, mimeType, url?.pathExtension, quality]
+    /// Infers codec strictly from explicit codec/container/MIME/extension signals — never from requested quality tier,
+    /// and never defaults unknown streams to `"FLAC"`.
+    static func inferCodecName(codec: String?, mimeType: String?, url: URL?) -> String? {
+        let candidates = [codec, mimeType, url?.pathExtension]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
         for raw in candidates {
             if raw.contains("flac") { return "FLAC" }
             if raw.contains("alac") { return "ALAC" }
             if raw.contains("wav") || raw.contains("pcm") { return "WAV" }
-            if raw.contains("aiff") { return "AIFF" }
-            if raw.contains("dsd") || raw.contains("dsf") { return "DSD" }
-            if raw.contains("ec-3") || raw.contains("eac3") || raw.contains("atmos") { return "ATMOS" }
+            if raw.contains("aiff") || raw.contains("aif") { return "AIFF" }
+            if raw.contains("dsd") || raw.contains("dsf") || raw.contains("dff") { return "DSD" }
+            if raw.contains("ec-3") || raw.contains("eac3") || raw.contains("atmos") || raw.contains("ac-4") { return "EAC3" }
+            if raw.contains("ac-3") || raw.contains("ac3") { return "AC3" }
             if raw.contains("opus") { return "OPUS" }
             if raw.contains("mp3") || raw.contains("mpeg") { return "MP3" }
-            if raw.contains("aac") || raw.contains("mp4a") || raw.contains("m4a") { return "AAC" }
+            if raw.contains("aac") || raw.contains("mp4a") || raw.contains("mp4") || raw.contains("m4a") { return "AAC" }
             if raw.contains("ogg") || raw.contains("vorbis") { return "OGG" }
-            if raw.contains("lossless") || raw.contains("hi_res") || raw.contains("hires") { return "FLAC" }
         }
-        return "FLAC"
+        return nil
     }
 
     private static func isLosslessCodec(_ codec: String) -> Bool {
@@ -707,15 +958,21 @@ public actor AddonClient {
         return ["flac", "alac", "wav", "aiff", "pcm", "dsd"].contains { lower.contains($0) }
     }
 
-    private static func inferBitDepth(quality: String?) -> Int {
-        let q = (quality ?? "").lowercased()
-        if q.contains("24") || q.contains("hi_res") || q.contains("hires") || q.contains("hi-res") {
-            return 24
+    private static func defaultMimeType(forCodec codec: String) -> String {
+        switch codec.uppercased() {
+        case "FLAC": return "audio/flac"
+        case "WAV": return "audio/wav"
+        case "AIFF": return "audio/aiff"
+        case "MP3": return "audio/mpeg"
+        case "OPUS": return "audio/opus"
+        case "OGG": return "audio/ogg"
+        default: return "audio/mp4"
         }
-        return 16
     }
 
     // MARK: - Rate-Limit Aware HTTP GET
+
+    static var userAgent: String { ReChordVersion.userAgent }
 
     private func getJSON<T: Decodable>(url: URL) async throws -> T {
         if Date() < quietUntil {
@@ -723,7 +980,7 @@ public actor AddonClient {
         }
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("ReChord-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse {

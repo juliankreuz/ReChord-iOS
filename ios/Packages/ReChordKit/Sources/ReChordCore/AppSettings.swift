@@ -38,6 +38,9 @@ public final class AppSettings {
     public var discordArtworkSource: String {
         didSet { defaults.set(discordArtworkSource, forKey: Keys.discordArtworkSource) }
     }
+    public var discordShowOutputDevice: Bool {
+        didSet { defaults.set(discordShowOutputDevice, forKey: Keys.discordShowOutputDevice) }
+    }
 
     // MARK: - Audio Quality & Sources
     public var directSourceStream: Bool {
@@ -240,6 +243,30 @@ public final class AppSettings {
             }
         }
     }
+    public var speakerConeFinish: SpeakerConeFinish {
+        didSet { defaults.set(speakerConeFinish.rawValue, forKey: Keys.speakerConeFinish) }
+    }
+    public var speakerColorMode: SpeakerColorMode {
+        didSet { defaults.set(speakerColorMode.rawValue, forKey: Keys.speakerColorMode) }
+    }
+    public var speakerCustomColorHex: String? {
+        didSet {
+            if let hex = speakerCustomColorHex, !hex.isEmpty {
+                defaults.set(hex, forKey: Keys.speakerCustomColorHex)
+            } else {
+                defaults.removeObject(forKey: Keys.speakerCustomColorHex)
+            }
+        }
+    }
+    public var speakerFullView: Bool {
+        didSet { defaults.set(speakerFullView, forKey: Keys.speakerFullView) }
+    }
+    public var speakerMoveWithMusic: Bool {
+        didSet { defaults.set(speakerMoveWithMusic, forKey: Keys.speakerMoveWithMusic) }
+    }
+    public var videoAspectSquare: Bool {
+        didSet { defaults.set(videoAspectSquare, forKey: Keys.videoAspectSquare) }
+    }
     public var lyricsStyle: LyricsStyle {
         didSet { defaults.set(lyricsStyle.rawValue, forKey: Keys.lyricsStyle) }
     }
@@ -254,6 +281,12 @@ public final class AppSettings {
     }
     public var posterInteractiveLyrics: Bool {
         didSet { defaults.set(posterInteractiveLyrics, forKey: Keys.posterInteractiveLyrics) }
+    }
+    public var autoRomanizeLyrics: Bool {
+        didSet { defaults.set(autoRomanizeLyrics, forKey: Keys.autoRomanizeLyrics) }
+    }
+    public var swapTranslatedLyrics: Bool {
+        didSet { defaults.set(swapTranslatedLyrics, forKey: Keys.swapTranslatedLyrics) }
     }
     public var preferredTheme: AppThemePreference {
         didSet { defaults.set(preferredTheme.rawValue, forKey: Keys.preferredTheme) }
@@ -350,6 +383,12 @@ public final class AppSettings {
     public var hapticFeedback: Bool {
         didSet { defaults.set(hapticFeedback, forKey: Keys.hapticFeedback) }
     }
+    public var secureDnsMode: SecureDnsMode {
+        didSet { defaults.set(secureDnsMode.rawValue, forKey: Keys.secureDnsMode) }
+    }
+    public var secureDnsCustomUrl: String {
+        didSet { defaults.set(secureDnsCustomUrl, forKey: Keys.secureDnsCustomUrl) }
+    }
     public var appLanguageCode: String {
         didSet { defaults.set(appLanguageCode, forKey: Keys.appLanguageCode) }
     }
@@ -396,6 +435,7 @@ public final class AppSettings {
         self.discordStatus = defaults.string(forKey: Keys.discordStatus) ?? "online"
         self.discordActivityKind = defaults.string(forKey: Keys.discordActivityKind) ?? "listening"
         self.discordArtworkSource = defaults.string(forKey: Keys.discordArtworkSource) ?? "auto"
+        self.discordShowOutputDevice = defaults.object(forKey: Keys.discordShowOutputDevice) as? Bool ?? true
 
         let savedDirect = defaults.object(forKey: Keys.directSourceStream) as? Bool
         let savedSeamless = defaults.object(forKey: Keys.seamlessQualityUpgrade) as? Bool
@@ -463,11 +503,19 @@ public final class AppSettings {
         self.vinylCustomColorHex = defaults.string(forKey: Keys.vinylCustomColorHex)
         self.tapeDeckFinish = defaults.string(forKey: Keys.tapeDeckFinish).flatMap(TapeDeckFinish.init) ?? .brushedSilver
         self.tapeDeckCustomColorHex = defaults.string(forKey: Keys.tapeDeckCustomColorHex)
+        self.speakerConeFinish = defaults.string(forKey: Keys.speakerConeFinish).flatMap(SpeakerConeFinish.init) ?? .paper
+        self.speakerColorMode = defaults.string(forKey: Keys.speakerColorMode).flatMap(SpeakerColorMode.init) ?? .graphite
+        self.speakerCustomColorHex = defaults.string(forKey: Keys.speakerCustomColorHex)
+        self.speakerFullView = defaults.object(forKey: Keys.speakerFullView) as? Bool ?? false
+        self.speakerMoveWithMusic = defaults.object(forKey: Keys.speakerMoveWithMusic) as? Bool ?? true
+        self.videoAspectSquare = defaults.object(forKey: Keys.videoAspectSquare) as? Bool ?? false
         self.lyricsStyle = defaults.string(forKey: Keys.lyricsStyle).flatMap(LyricsStyle.init) ?? .default
         self.syncedLyricsEnabled = defaults.object(forKey: Keys.syncedLyricsEnabled) as? Bool ?? true
         self.hideLyricsPreview = defaults.object(forKey: Keys.hideLyricsPreview) as? Bool ?? false
         self.blurUnfocusedLyrics = defaults.object(forKey: Keys.blurUnfocusedLyrics) as? Bool ?? true
         self.posterInteractiveLyrics = defaults.object(forKey: Keys.posterInteractiveLyrics) as? Bool ?? true
+        self.autoRomanizeLyrics = defaults.object(forKey: Keys.autoRomanizeLyrics) as? Bool ?? true
+        self.swapTranslatedLyrics = defaults.object(forKey: Keys.swapTranslatedLyrics) as? Bool ?? false
         self.preferredTheme = defaults.string(forKey: Keys.preferredTheme).flatMap(AppThemePreference.init) ?? .system
         self.hideVolumeBar = defaults.object(forKey: Keys.hideVolumeBar) as? Bool ?? false
         self.showTotalDuration = defaults.object(forKey: Keys.showTotalDuration) as? Bool ?? false
@@ -507,6 +555,8 @@ public final class AppSettings {
         self.hideSongStatus = defaults.object(forKey: Keys.hideSongStatus) as? Bool ?? false
         self.showNerdStats = defaults.object(forKey: Keys.showNerdStats) as? Bool ?? false
         self.hapticFeedback = defaults.object(forKey: Keys.hapticFeedback) as? Bool ?? true
+        self.secureDnsMode = SecureDnsMode.fromStored(defaults.string(forKey: Keys.secureDnsMode))
+        self.secureDnsCustomUrl = defaults.string(forKey: Keys.secureDnsCustomUrl) ?? ""
         self.appLanguageCode = defaults.string(forKey: Keys.appLanguageCode) ?? "system"
 
         self.likedSongsSort = Self.loadCodable(defaults, forKey: Keys.likedSongsSort)
@@ -679,6 +729,7 @@ public final class AppSettings {
         static let discordStatus = "rechord.discord.status"
         static let discordActivityKind = "rechord.discord.activityKind"
         static let discordArtworkSource = "rechord.discord.artworkSource"
+        static let discordShowOutputDevice = "rechord.discord.showOutputDevice"
 
         static let directSourceStream = "rechord.sources.directSourceStream"
         static let seamlessQualityUpgrade = "rechord.sources.seamlessQualityUpgrade"
@@ -733,11 +784,19 @@ public final class AppSettings {
         static let vinylCustomColorHex = "rechord.ui.vinylCustomColorHex"
         static let tapeDeckFinish = "rechord.ui.tapeDeckFinish"
         static let tapeDeckCustomColorHex = "rechord.ui.tapeDeckCustomColorHex"
+        static let speakerConeFinish = "rechord.ui.speakerConeFinish"
+        static let speakerColorMode = "rechord.ui.speakerColorMode"
+        static let speakerCustomColorHex = "rechord.ui.speakerCustomColorHex"
+        static let speakerFullView = "rechord.ui.speakerFullView"
+        static let speakerMoveWithMusic = "rechord.ui.speakerMoveWithMusic"
+        static let videoAspectSquare = "rechord.ui.videoAspectSquare"
         static let lyricsStyle = "rechord.ui.lyricsStyle"
         static let syncedLyricsEnabled = "rechord.ui.syncedLyricsEnabled"
         static let hideLyricsPreview = "rechord.ui.hideLyricsPreview"
         static let blurUnfocusedLyrics = "rechord.ui.blurUnfocusedLyrics"
         static let posterInteractiveLyrics = "rechord.ui.posterInteractiveLyrics"
+        static let autoRomanizeLyrics = "rechord.ui.autoRomanizeLyrics"
+        static let swapTranslatedLyrics = "rechord.ui.swapTranslatedLyrics"
         static let preferredTheme = "rechord.ui.preferredTheme"
         static let hideVolumeBar = "rechord.ui.hideVolumeBar"
         static let showTotalDuration = "rechord.ui.showTotalDuration"
@@ -771,6 +830,8 @@ public final class AppSettings {
         static let hideSongStatus = "rechord.misc.hideSongStatus"
         static let showNerdStats = "rechord.misc.showNerdStats"
         static let hapticFeedback = "rechord.misc.hapticFeedback"
+        static let secureDnsMode = "rechord.misc.secureDnsMode"
+        static let secureDnsCustomUrl = "rechord.misc.secureDnsCustomUrl"
         static let appLanguageCode = "rechord.lang.code"
 
         static let likedSongsSort = "rechord.sort.likedSongs"

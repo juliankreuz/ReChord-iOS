@@ -232,6 +232,278 @@ public struct VinylAppearanceEditorView: View {
     }
 }
 
+// MARK: - Speaker Appearance Editor (Upstream v1.31.0 SpeakerAppearanceEditor.kt Parity)
+
+public struct SpeakerAppearanceEditorView: View {
+    public let settings: AppSettings
+    public let song: Song?
+    public let tintSample: ArtworkTintSample
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+    @State private var customHexDraft: String = ""
+
+    private let customPresets: [(name: String, hex: String)] = [
+        ("Graphite", "5E5F70"),
+        ("Slate", "3B4657"),
+        ("Burgundy", "6D1E2E"),
+        ("Forest", "1F4E3D"),
+        ("Copper", "9C5B38"),
+        ("Sand", "9E8D74"),
+        ("Cobalt", "254175"),
+        ("Charcoal", "26272E"),
+    ]
+
+    public init(settings: AppSettings, song: Song? = nil, tintSample: ArtworkTintSample = .neutral) {
+        self.settings = settings
+        self.song = song
+        self.tintSample = tintSample
+    }
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    public var body: some View {
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height * 1.15
+            Group {
+                if isLandscape {
+                    HStack(spacing: 18) {
+                        showcaseCard(landscape: true)
+                            .frame(width: geo.size.width * 0.45)
+                        ScrollView {
+                            controlsColumn
+                                .padding(.vertical, 12)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 18) {
+                            showcaseCard(landscape: false)
+                                .frame(height: 245)
+                            controlsColumn
+                        }
+                        .padding(16)
+                    }
+                }
+            }
+            .background(colors.background.ignoresSafeArea())
+        }
+        .navigationTitle(ReChordL10n.string("speaker_appearance", fallback: "Speaker appearance"))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .onAppear {
+            customHexDraft = settings.speakerCustomColorHex ?? ""
+        }
+    }
+
+    private func showcaseCard(landscape: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        return ZStack {
+            LinearGradient(
+                colors: [tintSample.primary.opacity(0.75), Color(white: 0.06)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            SpeakerSkinView(
+                song: song,
+                isPlaying: true,
+                progress: 0.42,
+                finish: settings.speakerConeFinish,
+                colorMode: settings.speakerColorMode,
+                customColorHex: settings.speakerCustomColorHex,
+                fullView: settings.speakerFullView,
+                moveWithMusic: settings.speakerMoveWithMusic,
+                reduceAnimation: settings.reduceAnimation,
+                landscape: landscape,
+                tintSample: tintSample,
+                previewOnly: true,
+                centeredPreview: true
+            )
+        }
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(colors.outline.opacity(0.6), lineWidth: 0.75))
+    }
+
+    private var controlsColumn: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // Cone texture selector: Paper / Woven / Aluminum
+            VStack(alignment: .leading, spacing: 10) {
+                Text(ReChordL10n.string("speaker_cone_finish", fallback: "Cone material"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                HStack(spacing: 10) {
+                    ForEach(SpeakerConeFinish.allCases) { finish in
+                        let selected = settings.speakerConeFinish == finish
+                        Button {
+                            ReChordHaptics.tick(enabled: settings.hapticFeedback)
+                            settings.speakerConeFinish = finish
+                        } label: {
+                            VStack(spacing: 6) {
+                                Image(systemName: iconName(for: finish))
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .frame(height: 20)
+                                    .foregroundStyle(selected ? colors.onPrimary : colors.onBackground)
+                                Text(finishLabel(for: finish))
+                                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .foregroundStyle(selected ? colors.onPrimary : colors.onBackground)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, minHeight: 68)
+                            .background(
+                                selected ? colors.primary : colors.surfaceVariant,
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(selected ? colors.primary : colors.outline.opacity(0.4), lineWidth: selected ? 1.6 : 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Color mode selector: Graphite / Album / Custom
+            VStack(alignment: .leading, spacing: 10) {
+                Text(ReChordL10n.string("speaker_color", fallback: "Speaker color"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                Picker("", selection: Binding(
+                    get: { settings.speakerColorMode },
+                    set: {
+                        ReChordHaptics.tick(enabled: settings.hapticFeedback)
+                        settings.speakerColorMode = $0
+                    }
+                )) {
+                    Text(ReChordL10n.string("speaker_color_graphite", fallback: "Graphite"))
+                        .tag(SpeakerColorMode.graphite)
+                    Text(ReChordL10n.string("vinyl_album", fallback: "Album"))
+                        .tag(SpeakerColorMode.album)
+                    Text(ReChordL10n.string("vinyl_custom", fallback: "Custom"))
+                        .tag(SpeakerColorMode.custom)
+                }
+                .pickerStyle(.segmented)
+
+                if settings.speakerColorMode == .custom {
+                    VStack(alignment: .leading, spacing: 12) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 42), spacing: 10)], spacing: 10) {
+                            ForEach(customPresets, id: \.hex) { preset in
+                                let selected = settings.speakerCustomColorHex?.uppercased() == preset.hex
+                                Button {
+                                    ReChordHaptics.tick(enabled: settings.hapticFeedback)
+                                    customHexDraft = preset.hex
+                                    settings.speakerCustomColorHex = preset.hex
+                                } label: {
+                                    Circle()
+                                        .fill(Color(hexString: preset.hex) ?? .gray)
+                                        .frame(width: 38, height: 38)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(selected ? colors.primary : .white.opacity(0.25), lineWidth: selected ? 2.5 : 1.0)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(preset.name)
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            Text("#")
+                                .font(.system(size: 15, weight: .semibold).monospaced())
+                                .foregroundStyle(colors.onSurfaceVariant)
+                            TextField("RRGGBB", text: $customHexDraft)
+                                .font(.system(size: 14.5, weight: .medium).monospaced())
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.characters)
+                                #endif
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            Button(ReChordL10n.string("artwork_apply", fallback: "Apply")) {
+                                let cleaned = customHexDraft
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .replacingOccurrences(of: "#", with: "")
+                                    .uppercased()
+                                if Color(hexString: cleaned) != nil {
+                                    settings.speakerCustomColorHex = cleaned
+                                }
+                            }
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(colors.onPrimary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(colors.primary, in: Capsule())
+                        }
+                    }
+                    .padding(12)
+                    .background(colors.surfaceVariant.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            }
+
+            // Full speaker view + Move with music toggles
+            VStack(spacing: 12) {
+                Toggle(isOn: Binding(
+                    get: { settings.speakerFullView },
+                    set: { settings.speakerFullView = $0 }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(ReChordL10n.string("speaker_show_whole", fallback: "Show the whole speaker"))
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(colors.onBackground)
+                        Text(ReChordL10n.string("speaker_show_whole_subtitle", fallback: "Fit all of it on screen instead of a close-up"))
+                            .font(.caption)
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                }
+                .tint(colors.primary)
+
+                Divider()
+
+                Toggle(isOn: Binding(
+                    get: { settings.speakerMoveWithMusic },
+                    set: { settings.speakerMoveWithMusic = $0 }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(ReChordL10n.string("speaker_move_with_music", fallback: "Move with music"))
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(colors.onBackground)
+                        Text(ReChordL10n.string("speaker_move_with_music_subtitle", fallback: "Pulse the speaker cone in time with the bass"))
+                            .font(.caption)
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                }
+                .tint(colors.primary)
+            }
+            .padding(14)
+            .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+    }
+
+    private func iconName(for finish: SpeakerConeFinish) -> String {
+        switch finish {
+        case .paper: return "circle.circle"
+        case .woven: return "square.grid.3x3"
+        case .aluminum: return "sparkles"
+        }
+    }
+
+    private func finishLabel(for finish: SpeakerConeFinish) -> String {
+        switch finish {
+        case .paper: return ReChordL10n.string("speaker_finish_paper", fallback: "Paper")
+        case .woven: return ReChordL10n.string("speaker_finish_woven", fallback: "Woven")
+        case .aluminum: return ReChordL10n.string("tape_deck_finish_aluminum", fallback: "Aluminum")
+        }
+    }
+}
+
 // MARK: - Tape Deck Appearance Editor (Android TapeDeckAppearanceEditor.kt Parity)
 
 public struct TapeDeckAppearanceEditorView: View {

@@ -62,6 +62,7 @@ public final class OnlineMusicStore {
     public private(set) var isLoadingMoreLikedSongs: Bool = false
     public private(set) var isLoadingLibrary: Bool = false
     public private(set) var libraryError: String?
+    public private(set) var playlistMembership = PlaylistMembershipIndex()
 
     /// Active profile avatar URL for the top-right account button (prefers live `account_menu`, falls back to cached saved profile).
     public var activeAvatarURL: URL? {
@@ -1108,7 +1109,8 @@ public final class OnlineMusicStore {
         for song: Song,
         directSourceStream: Bool = true,
         qualityTier: String = "LOSSLESS",
-        inParty: Bool = false
+        inParty: Bool = false,
+        preferAudioOnly: Bool = false
     ) async throws -> ResolvedStream {
         // 1. Offline downloaded copy always wins (zero network, CoreAudio AVAudioEngine path)
         if let downloaded = downloads.localSong(for: song.videoId), let localURL = downloaded.localURL {
@@ -1143,26 +1145,58 @@ public final class OnlineMusicStore {
             throw AddonError.invalidBaseURL
 
         default:
-            // Direct Source Stream: when enabled and at least one addon is active, query addons in priority order
-            // with TrackMatcher + bounded timeout before falling back seamlessly to YouTube Music.
+            // User-selected music video (when Prefer Music-Only is OFF) stays on its exact video upload
+            // instead of being swapped to an audio-only add-on or catalog ATV track (Android parity).
+            let keepAsMusicVideo = song.isVideo && !preferAudioOnly
+            // Direct Source Stream: prioritize enabled add-ons for lossless output ahead of YouTube Music Opus
+            // whenever playing an audio track outside a Listen Together party.
             let activeAddons = addons.filter(\.enabled)
-            if directSourceStream && !inParty && !activeAddons.isEmpty {
+            if directSourceStream && !inParty && !keepAsMusicVideo && !activeAddons.isEmpty {
                 if let direct = await resolveFromEnabledAddons(
                     for: song,
                     addons: activeAddons,
                     qualityTier: qualityTier,
-                    timeoutSeconds: 8
+                    timeoutSeconds: 18
                 ) {
                     return direct
                 }
             }
-            return try await resolveYouTubeFallback(for: song)
+            return try await resolveYouTubeFallback(
+                for: song,
+                includeVideo: keepAsMusicVideo,
+                preferAudioOnly: preferAudioOnly,
+                preferOpus: true
+            )
         }
     }
 
-    /// Direct YouTube Music stream resolution bypassing addons (used as fallback if an addon stream fails to load).
-    public func resolveYouTubeFallback(for song: Song) async throws -> ResolvedStream {
-        let base = try await streamResolver.resolve(videoId: song.videoId)
+    /// YouTube Music stream resolution matching Android StreamResolver & MusicOnlyPlayback parity:
+    /// - Always prefers Opus (`itag 251` WebM/Opus or `itag 774` MP4/Opus) ahead of AAC.
+    /// - Audio tracks (`!song.isVideo`) resolve audio-only Opus without fetching video renditions.
+    /// - Music videos (`song.isVideo`) stay as their selected video ONLY when `preferAudioOnly == false`
+    ///   (user explicitly picked a music video on a playlist or in a video-seeded queue). When
+    ///   `preferAudioOnly == true`, swaps to the paired `MUSIC_VIDEO_TYPE_ATV` catalog audio track first.
+    public func resolveYouTubeFallback(
+        for song: Song,
+        includeVideo: Bool = false,
+        preferAudioOnly: Bool = false,
+        preferOpus: Bool = true
+    ) async throws -> ResolvedStream {
+        var targetVideoId = song.videoId
+        let shouldSwapToCatalogAudio = song.isVideo && preferAudioOnly && !includeVideo
+        if shouldSwapToCatalogAudio,
+           let page = try? await innerTube.watchRadioQueue(seedVideoId: song.videoId, preferAudio: true),
+           let pairedAudio = page.songs.first,
+           !pairedAudio.isVideo,
+           pairedAudio.videoId != song.videoId,
+           QueueBuilder.isSameRecording(song, pairedAudio) {
+            targetVideoId = pairedAudio.videoId
+        }
+        let base = try await streamResolver.resolve(
+            videoId: targetVideoId,
+            includeVideo: includeVideo,
+            preferOpus: preferOpus
+        )
         return ResolvedStream(
             url: base.url,
             headers: base.headers,
@@ -1180,15 +1214,95 @@ public final class OnlineMusicStore {
         )
     }
 
-    /// Background addon lookup used by Seamless Quality Upgrade mode while YouTube audio is already playing.
-    public func resolveAddonUpgrade(for song: Song, qualityTier: String = "LOSSLESS") async -> ResolvedStream? {
+    /// Last-resort MP4/AAC YouTube fallback if a progressive WebM/Opus stream fails to decode on a track.
+    public func resolveYouTubeMP4Fallback(
+        for song: Song,
+        includeVideo: Bool = false,
+        preferAudioOnly: Bool = false
+    ) async throws -> ResolvedStream {
+        try await resolveYouTubeFallback(
+            for: song,
+            includeVideo: includeVideo,
+            preferAudioOnly: preferAudioOnly,
+            preferOpus: false
+        )
+    }
+
+    /// On-demand video stream lookup used strictly when the user turns Music Video mode ON.
+    public func resolveVideoStream(for song: Song) async -> (url: URL, headers: [String: String])? {
+        guard song.sourceKind == .youtube else { return nil }
+        return await streamResolver.resolveVideoOnly(videoId: song.videoId)
+    }
+
+    /// Fetches a YouTube Music radio / autoplay queue seeded by `seed` using `RDAMVM` +
+    /// `playlistPanelVideoWrapperRenderer` + `QueueBuilder.extend` (Android `Autoplay.takesVideos` parity).
+    /// - Audio seeds ALWAYS prefer catalog audio tracks (`!isVideo`).
+    /// - User-selected music video seeds (`seed.isVideo && !preferAudioOnly && !inParty`) continue with music videos.
+    public func fetchRadioQueue(
+        for seed: Song,
+        existingQueue: [Song] = [],
+        limit: Int = 25,
+        preferAudioOnly: Bool = false,
+        inParty: Bool = false
+    ) async -> [Song] {
+        guard seed.sourceKind != .local else { return [] }
+        let baseline = existingQueue.isEmpty ? [seed] : existingQueue
+        let wantVideos = QueueBuilder.takesVideos(
+            seed: seed,
+            preferAudioOnly: preferAudioOnly,
+            inParty: inParty
+        )
+
+        if let page = try? await innerTube.watchRadioQueue(seedVideoId: seed.videoId, preferAudio: !wantVideos),
+           !page.songs.isEmpty {
+            let extended = QueueBuilder.extend(
+                existing: baseline,
+                candidates: page.songs,
+                limit: limit,
+                preferVideos: wantVideos
+            )
+            if !extended.isEmpty {
+                return extended
+            }
+        }
+
+        // Fallback: YouTube Music Songs-filtered search, respecting audio vs video preference.
+        let query = "\(seed.artist) \(seed.title)".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        let searchHits = await search(query: query, scope: .youtube)
+        return QueueBuilder.extend(
+            existing: baseline,
+            candidates: searchHits,
+            limit: limit,
+            preferVideos: wantVideos
+        )
+    }
+
+    /// Resolves a YouTube Music playlist via `next` (`isAudioOnly: true`) so editorial video rows
+    /// are paired directly with their catalog `MUSIC_VIDEO_TYPE_ATV` audio counterparts (Android `playlistAsAudio` parity).
+    public func fetchPlaylistAsAudio(playlistId: String) async -> [Song] {
+        guard let page = try? await innerTube.watchPlaylistAsAudio(playlistId: playlistId) else {
+            return []
+        }
+        return page.songs
+    }
+
+    /// Background addon lookup used by Seamless Quality Upgrade mode while YouTube Opus audio is already playing.
+    /// Prioritizes enabled add-ons for lossless output on audio tracks; skips user-selected music videos and parties.
+    public func resolveAddonUpgrade(
+        for song: Song,
+        qualityTier: String = "LOSSLESS",
+        inParty: Bool = false,
+        preferAudioOnly: Bool = false
+    ) async -> ResolvedStream? {
         let activeAddons = addons.filter(\.enabled)
-        guard song.sourceKind == .youtube, !activeAddons.isEmpty else { return nil }
+        let keepAsMusicVideo = song.isVideo && !preferAudioOnly
+        guard song.sourceKind == .youtube, !inParty, !keepAsMusicVideo, !activeAddons.isEmpty else { return nil }
         return await resolveFromEnabledAddons(
             for: song,
             addons: activeAddons,
             qualityTier: qualityTier,
-            timeoutSeconds: 10
+            timeoutSeconds: 20
         )
     }
 
@@ -1397,5 +1511,68 @@ public final class OnlineMusicStore {
         if let data = try? JSONEncoder().encode(addons) {
             defaults.set(data, forKey: Self.addonsKey)
         }
+    }
+
+    // MARK: - Online Playlist Management & Membership Index (Upstream v1.31.0 Parity)
+
+    /// Returns user playlists currently loaded in the signed-in YouTube Music library (excluding Liked Music `VLLM`).
+    public var userEditablePlaylists: [BrowseCollection] {
+        guard let shelf = libraryShelves.first(where: { $0.id == "FEmusic_liked_playlists" }) else {
+            return []
+        }
+        return shelf.items.compactMap { item -> BrowseCollection? in
+            guard case .collection(let col) = item else { return nil }
+            let id = col.browseId
+            guard id != "VLLM", id != "VL_LM", id != "VLSE", !id.isEmpty else { return nil }
+            return col
+        }
+    }
+
+    /// Updates the local membership index whenever a playlist's track list is fetched.
+    public func recordPlaylistMembership(playlistId: String, songs: [Song]) {
+        let canonical = InnerTubeClient.canonicalPlaylistId(playlistId)
+        playlistMembership.updateServerSnapshot(
+            playlistId: canonical,
+            videoIds: Set(songs.map(\.videoId))
+        )
+    }
+
+    /// Adds one or more tracks to a YouTube Music playlist and records optimistic pending membership.
+    public func addSongsToOnlinePlaylist(playlistId: String, songs: [Song]) async throws {
+        let canonical = InnerTubeClient.canonicalPlaylistId(playlistId)
+        let videoIds = songs.map(\.videoId).filter { !$0.isEmpty }
+        guard !canonical.isEmpty, !videoIds.isEmpty else { return }
+        try await innerTube.addSongsToPlaylist(playlistId: canonical, videoIds: videoIds)
+        playlistMembership.recordMutation(playlistId: canonical, videoIds: videoIds, kind: .add)
+    }
+
+    /// Removes a track from a YouTube Music playlist and updates optimistic pending membership.
+    public func removeSongFromOnlinePlaylist(playlistId: String, song: Song) async throws {
+        let canonical = InnerTubeClient.canonicalPlaylistId(playlistId)
+        guard !canonical.isEmpty, !song.videoId.isEmpty else { return }
+        try await innerTube.removeSongFromPlaylist(
+            playlistId: canonical,
+            videoId: song.videoId,
+            setVideoId: song.setVideoId
+        )
+        playlistMembership.recordMutation(playlistId: canonical, videoIds: [song.videoId], kind: .remove)
+    }
+
+    /// Renames a user-owned YouTube Music playlist and refreshes the Library shelves.
+    public func renameOnlinePlaylist(playlistId: String, title: String, description: String? = nil) async throws {
+        try await innerTube.renamePlaylist(playlistId: playlistId, title: title, description: description)
+        await loadLibrary(force: true)
+    }
+
+    /// Deletes a user-owned YouTube Music playlist and refreshes the Library shelves.
+    public func deleteOnlinePlaylist(playlistId: String) async throws {
+        try await innerTube.deletePlaylist(playlistId: playlistId)
+        await loadLibrary(force: true)
+    }
+
+    /// Uploads a custom square cover image to a user-owned YouTube Music playlist and refreshes Library.
+    public func uploadOnlinePlaylistCover(playlistId: String, jpegData: Data) async throws {
+        try await innerTube.uploadPlaylistCover(playlistId: playlistId, imageData: jpegData, mimeType: "image/jpeg")
+        await loadLibrary(force: true)
     }
 }

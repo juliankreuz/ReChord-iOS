@@ -115,6 +115,67 @@ public enum TrackMatcher: Sendable {
         return youtubeTypeLabels.contains(first) ? "" : first
     }
 
+    /// Whether `artist` carries a usable artist credit rather than a blank or placeholder label.
+    public static func hasKnownArtist(_ artist: String) -> Bool {
+        let normalized = normalize(artist).trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized.isEmpty || unknownArtists.contains(normalized) || youtubeTypeLabels.contains(normalized) {
+            return false
+        }
+        return !artistNames(artist).isEmpty
+    }
+
+    /// Picks the best official audio/video counterpart for `target` from `candidates`.
+    /// Rejects unknown-artist targets, wrong versions, mismatched artists, and extreme duration
+    /// mismatches (`<60s` vs `>=120s`, or `>3x` ratio).
+    public static func bestOfficialCounterpart(candidates: [Candidate], target: Target) -> Candidate? {
+        let wanted = parseTitle(target.title, artist: target.artist)
+        guard !wanted.core.isEmpty, hasKnownArtist(target.artist) else { return nil }
+
+        let scored: [(Candidate, Int)] = candidates.compactMap { candidate in
+            let got = parseTitle(candidate.title, artist: candidate.artist)
+            let coreMatches = wanted.core == got.core
+                || romajiOf(wanted.core) == romajiOf(got.core)
+                || isCrossScriptTranslationMatch(wanted, got)
+            guard coreMatches else { return nil }
+
+            let albumMarks = albumVersionMarkers(candidate.albumName)
+            let effectiveVersions = got.versions
+                .union(albumMarks.intersection(noVocalTakes))
+                .union(albumMarks.intersection(wanted.versions))
+            guard wanted.versions == effectiveVersions else { return nil }
+
+            guard sharesArtist(wanted: target.artist, got: candidate.artist),
+                  let artistPts = artistScore(wanted: target.artist, got: candidate.artist) else {
+                return nil
+            }
+
+            if let expectedSec = target.durationSeconds, expectedSec > 0,
+               let actualSec = candidate.durationSeconds, actualSec > 0 {
+                if (actualSec < 60 && expectedSec >= 120) || (expectedSec < 60 && actualSec >= 120) {
+                    return nil
+                }
+                if max(expectedSec, actualSec) > min(expectedSec, actualSec) * 3 {
+                    return nil
+                }
+            }
+
+            let durationPts: Int
+            if let expectedSec = target.durationSeconds, expectedSec > 0 {
+                if let actualSec = candidate.durationSeconds, actualSec > 0 {
+                    durationPts = -abs(expectedSec - actualSec)
+                } else {
+                    durationPts = -120
+                }
+            } else {
+                durationPts = 0
+            }
+
+            return (candidate, artistPts * 1_000 + durationPts)
+        }
+
+        return scored.max { lhs, rhs in lhs.1 < rhs.1 }?.0
+    }
+
     // MARK: - Ranking & Scoring
 
     /// Returns the best matching candidate for `target`, or `nil` if none qualifies.
@@ -160,12 +221,13 @@ public enum TrackMatcher: Sendable {
         let got = parseTitle(candidate.title, artist: candidate.artist)
         guard !wanted.core.isEmpty, !got.core.isEmpty else { return nil }
 
-        // 1. Core title identity check
+        // 1. Core title identity check (strict exact, katakana/hiragana romaji, or cross-script translation;
+        //    loose substring containment is deliberately forbidden so distinct titles never cross-match).
         let titlePoints: Int
         if wanted.core == got.core {
             titlePoints = 100
-        } else if isGuardedContainment(wanted.core, got.core) {
-            titlePoints = 78
+        } else if romajiOf(wanted.core) == romajiOf(got.core) {
+            titlePoints = 92
         } else if isCrossScriptTranslationMatch(wanted, got) {
             titlePoints = 85
         } else {
@@ -305,6 +367,7 @@ public enum TrackMatcher: Sendable {
     }
 
     public static func sharesArtist(wanted: String, got: String) -> Bool {
+        guard hasKnownArtist(wanted), hasKnownArtist(got) else { return false }
         let wantNames = artistNames(wanted)
         let gotNames = artistNames(got)
         guard !wantNames.isEmpty, !gotNames.isEmpty else { return false }
@@ -497,11 +560,16 @@ public enum TrackMatcher: Sendable {
         return (1900...2099).contains(year)
     }
 
-    private static func isGuardedContainment(_ a: String, _ b: String) -> Bool {
-        let shorter = min(a.count, b.count)
-        let longer = max(a.count, b.count)
-        guard shorter >= 5, Double(shorter) / Double(longer) >= 0.78 else { return false }
-        return a.contains(b) || b.contains(a)
+    /// Converts Hiragana/Katakana to Latin romaji so kana and romaji titles match across catalogues
+    /// (e.g. `"カノン"` vs `"Kanon"`), leaving kanji unchanged.
+    private static func romajiOf(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { (0x3040...0x30FF).contains($0.value) }) else {
+            return text
+        }
+        let mutable = NSMutableString(string: text)
+        CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
+        CFStringTransform(mutable, nil, kCFStringTransformStripCombiningMarks, false)
+        return alnumOnly((mutable as String).lowercased())
     }
 
     private static func isCrossScriptTranslationMatch(_ wanted: TitleParts, _ got: TitleParts) -> Bool {
@@ -579,6 +647,10 @@ public enum TrackMatcher: Sendable {
 
     private static let youtubeTypeLabels: Set<String> = [
         "musica", "video", "song", "album", "artista", "artist"
+    ]
+
+    private static let unknownArtists: Set<String> = [
+        "unknown artist", "unknown", "various artists", "various"
     ]
 
     private static let noiseWords: Set<String> = [

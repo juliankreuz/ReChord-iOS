@@ -43,8 +43,15 @@ public final class NowPlayingBridge {
     public func configureRemoteCommands(_ handlers: RemoteCommandHandlers) {
         guard !isConfigured else { return }
         isConfigured = true
-        let center = MPRemoteCommandCenter.shared()
+        Self.registerRemoteCommands(on: MPRemoteCommandCenter.shared(), handlers: handlers)
+    }
 
+    /// Registers `MPRemoteCommandCenter` target blocks strictly outside `@MainActor` isolation so
+    /// MediaRemote XPC callbacks delivered off the main thread never trigger Swift 6 queue assertions.
+    nonisolated internal static func registerRemoteCommands(
+        on center: MPRemoteCommandCenter,
+        handlers: RemoteCommandHandlers
+    ) {
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { _ in
             Task { @MainActor in handlers.play() }
@@ -111,9 +118,17 @@ public final class NowPlayingBridge {
         }
         #if canImport(UIKit)
         if let artworkData, let image = UIImage(data: artworkData) {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            info[MPMediaItemPropertyArtwork] = Self.makeArtwork(image: image)
         }
         #endif
         infoCenter.nowPlayingInfo = info
     }
+
+    #if canImport(UIKit)
+    /// Builds `MPMediaItemArtwork` strictly outside `@MainActor` isolation so Lock Screen / Control
+    /// Center artwork requests on background XPC threads never trigger Swift 6 queue assertions.
+    nonisolated internal static func makeArtwork(image: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+    }
+    #endif
 }

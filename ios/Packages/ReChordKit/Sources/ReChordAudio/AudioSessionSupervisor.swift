@@ -113,16 +113,29 @@ public final class AudioSessionSupervisor {
             }
         )
 
-        volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
-            guard let newVolume = change.newValue else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.refreshRouteSnapshot()
-                self.onEvent?(.volumeChanged(newVolume))
+        volumeObservation = Self.observeOutputVolume(on: session) { [weak self] newVolume in
+            guard let supervisor = self else { return }
+            Task { @MainActor in
+                supervisor.refreshRouteSnapshot()
+                supervisor.onEvent?(.volumeChanged(newVolume))
             }
         }
         #endif
     }
+
+    #if os(iOS)
+    /// Registers `AVAudioSession.outputVolume` KVO strictly outside `@MainActor` isolation so
+    /// CoreAudio/mediaserverd background KVO callbacks never trigger a Swift 6 main-queue assertion.
+    nonisolated internal static func observeOutputVolume(
+        on session: AVAudioSession,
+        onChange: @escaping @Sendable (Float) -> Void
+    ) -> NSKeyValueObservation {
+        session.observe(\.outputVolume, options: [.new]) { _, change in
+            guard let newVolume = change.newValue else { return }
+            onChange(newVolume)
+        }
+    }
+    #endif
 
     public func stopObserving() {
         #if os(iOS)

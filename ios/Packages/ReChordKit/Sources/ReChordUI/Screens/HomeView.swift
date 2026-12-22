@@ -1482,6 +1482,26 @@ struct BrowseCollectionDetailView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var infoSong: Song?
+    @State private var playlistTitleOverride: String?
+    @State private var showRenameAlert = false
+    @State private var renameDraft = ""
+    @State private var showDeleteConfirm = false
+    @State private var showChangeCover = false
+    @State private var statusBanner: String?
+    @Environment(\.dismiss) private var dismiss
+
+    private var effectiveTitle: String {
+        playlistTitleOverride ?? collection.title
+    }
+
+    private var isEditableOnlinePlaylist: Bool {
+        collection.kind == .playlist
+            && online.isSignedInToYouTube
+            && online.userEditablePlaylists.contains(where: {
+                InnerTubeClient.canonicalPlaylistId($0.browseId)
+                    == InnerTubeClient.canonicalPlaylistId(collection.browseId)
+            })
+    }
 
     private var displayedSongs: [Song] {
         userAppliedSort ? sortedSongs : songs
@@ -1511,7 +1531,7 @@ struct BrowseCollectionDetailView: View {
                     .shadow(color: .black.opacity(0.28), radius: 16, y: 8)
 
                     VStack(spacing: 4) {
-                        Text(collection.title)
+                        Text(effectiveTitle)
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(colors.onBackground)
                             .multilineTextAlignment(.center)
@@ -1520,6 +1540,12 @@ struct BrowseCollectionDetailView: View {
                                 .font(.system(size: 15))
                                 .foregroundStyle(colors.onSurfaceVariant)
                                 .multilineTextAlignment(.center)
+                        }
+                        if let statusBanner {
+                            Text(statusBanner)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .padding(.top, 2)
                         }
                     }
 
@@ -1618,7 +1644,7 @@ struct BrowseCollectionDetailView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle(collection.title)
+        .navigationTitle(effectiveTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -1640,9 +1666,90 @@ struct BrowseCollectionDetailView: View {
                     )
                 }
             }
+            if isEditableOnlinePlaylist {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button {
+                            showChangeCover = true
+                        } label: {
+                            Label(
+                                ReChordL10n.string("change_cover", fallback: "Change cover"),
+                                systemImage: "photo.badge.plus"
+                            )
+                        }
+                        Button {
+                            renameDraft = effectiveTitle
+                            showRenameAlert = true
+                        } label: {
+                            Label(
+                                ReChordL10n.string("rename_playlist", fallback: "Rename playlist"),
+                                systemImage: "pencil"
+                            )
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            showDeleteConfirm = true
+                        } label: {
+                            Label(
+                                ReChordL10n.string("delete_playlist", fallback: "Delete playlist"),
+                                systemImage: "trash"
+                            )
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(colors.onBackground)
+                    }
+                    .accessibilityLabel("Playlist options")
+                }
+            }
         }
         .sheet(item: $infoSong) { song in
             SongInfoSheet(song: song)
+        }
+        .sheet(isPresented: $showChangeCover) {
+            SquareCropSheet(playlistTitle: effectiveTitle) { jpegData in
+                try await online.uploadOnlinePlaylistCover(
+                    playlistId: collection.browseId,
+                    jpegData: jpegData
+                )
+                statusBanner = ReChordL10n.string("cover_updated", fallback: "Cover updated")
+            }
+        }
+        .alert(ReChordL10n.string("rename_playlist", fallback: "Rename playlist"), isPresented: $showRenameAlert) {
+            TextField("Playlist title", text: $renameDraft)
+            Button(ReChordL10n.string("save", fallback: "Save")) {
+                let nextTitle = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !nextTitle.isEmpty else { return }
+                Task {
+                    do {
+                        try await online.renameOnlinePlaylist(
+                            playlistId: collection.browseId,
+                            title: nextTitle
+                        )
+                        playlistTitleOverride = nextTitle
+                        statusBanner = "Renamed playlist"
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        }
+        .alert(ReChordL10n.string("delete_playlist", fallback: "Delete playlist"), isPresented: $showDeleteConfirm) {
+            Button(ReChordL10n.string("delete", fallback: "Delete"), role: .destructive) {
+                Task {
+                    do {
+                        try await online.deleteOnlinePlaylist(playlistId: collection.browseId)
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        } message: {
+            Text("Delete \"\(effectiveTitle)\" from YouTube Music? This cannot be undone.")
         }
         .task {
             isLoading = true
@@ -1654,6 +1761,9 @@ struct BrowseCollectionDetailView: View {
                         if case .song(let s) = item { return s }
                         return nil
                     }
+                }
+                if collection.kind == .playlist {
+                    online.recordPlaylistMembership(playlistId: collection.browseId, songs: songs)
                 }
                 recomputeSort()
             } catch {

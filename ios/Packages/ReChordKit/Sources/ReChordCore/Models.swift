@@ -17,6 +17,17 @@ public enum QueueTier: String, Codable, Sendable, Hashable, CaseIterable {
     public var isManualQueue: Bool {
         self == .userQueue || self == .appendQueue
     }
+
+    /// Songs queued on purpose (`userQueue` / `appendQueue`) are always shared with the party.
+    /// Personal album/playlist context tails (`context`) stay out of the party queue.
+    /// Host-supplied `autoplay` suggestions are shared while party AutoPlay is enabled.
+    public func isSharedInParty(partyAutoplayEnabled: Bool = false) -> Bool {
+        switch self {
+        case .userQueue, .appendQueue: return true
+        case .autoplay: return partyAutoplayEnabled
+        case .context: return false
+        }
+    }
 }
 
 /// Identity of one occurrence in a live queue, independent of timeline index.
@@ -223,12 +234,13 @@ public enum RepeatMode: String, Codable, Sendable, CaseIterable {
     }
 }
 
-/// The 4 Now Playing skins supported across ReChord.
+/// The 5 Now Playing skins supported across ReChord.
 public enum NowPlayingSkin: String, Codable, Sendable, CaseIterable, Identifiable {
     case `default`
     case vinyl
     case poster
     case tapeDeck
+    case speaker
 
     public var id: String { rawValue }
 
@@ -238,6 +250,51 @@ public enum NowPlayingSkin: String, Codable, Sendable, CaseIterable, Identifiabl
         case .vinyl: return "Vinyl"
         case .poster: return "Poster"
         case .tapeDeck: return "Tape Deck"
+        case .speaker: return "Speaker"
+        }
+    }
+
+    /// True for deck-style skins built on the turntable/deck frame (Vinyl, Tape Deck, Speaker).
+    public var isDeck: Bool {
+        self == .vinyl || self == .tapeDeck || self == .speaker
+    }
+
+    /// True for deck skins that stay put on swipe and run an in-place track change animation.
+    public var holdsStillOnSwipe: Bool {
+        self == .tapeDeck || self == .speaker
+    }
+}
+
+/// Speaker driver cone surface textures matching upstream ReChord v1.31.0 `SpeakerConeFinish`.
+public enum SpeakerConeFinish: String, Codable, Sendable, CaseIterable, Identifiable {
+    case paper
+    case woven
+    case aluminum
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .paper: return "Paper"
+        case .woven: return "Woven"
+        case .aluminum: return "Aluminum"
+        }
+    }
+}
+
+/// Speaker chassis & cone color modes matching upstream ReChord v1.31.0 `SpeakerColorMode`.
+public enum SpeakerColorMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case graphite
+    case album
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .graphite: return "Graphite"
+        case .album: return "Album"
+        case .custom: return "Custom"
         }
     }
 }
@@ -260,6 +317,7 @@ public enum VinylFinish: String, Codable, Sendable, CaseIterable, Identifiable {
     case silverChrome
     case copperBronze
     case artworkMatched
+    case pictureDisc
 
     public var id: String { rawValue }
 
@@ -281,6 +339,7 @@ public enum VinylFinish: String, Codable, Sendable, CaseIterable, Identifiable {
         case .silverChrome: return "Silver Chrome"
         case .copperBronze: return "Copper Bronze"
         case .artworkMatched: return "Artwork Matched"
+        case .pictureDisc: return "Picture Disc"
         }
     }
 }
@@ -352,6 +411,16 @@ public enum AudioRouteKind: String, Codable, Sendable, Hashable {
     }
 }
 
+/// User-facing audio quality tier aligned with Android `LosslessOrStats` / `NerdStats.kt`.
+public enum AudioQualityTier: String, Sendable, Equatable {
+    case upgrading
+    case hiResLossless
+    case lossless
+    case dolbyAtmos
+    case highQuality
+    case none
+}
+
 /// Snapshot of the currently negotiated audio pipeline format.
 public struct PlaybackAudioFormat: Sendable, Equatable {
     public let codecName: String?
@@ -366,6 +435,9 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
     public let systemOutputVolume: Float
     public let isDSD: Bool
     public let isDoPActive: Bool
+    public let isDolbyAtmos: Bool
+
+    public static let empty = PlaybackAudioFormat()
 
     public init(
         codecName: String? = nil,
@@ -379,7 +451,8 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
         outputPortName: String = "iPhone Speaker",
         systemOutputVolume: Float = 1.0,
         isDSD: Bool = false,
-        isDoPActive: Bool = false
+        isDoPActive: Bool = false,
+        isDolbyAtmos: Bool = false
     ) {
         self.codecName = codecName
         self.sourceSampleRateHz = sourceSampleRateHz
@@ -393,6 +466,7 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
         self.systemOutputVolume = systemOutputVolume
         self.isDSD = isDSD
         self.isDoPActive = isDoPActive
+        self.isDolbyAtmos = isDolbyAtmos
     }
 
     public var isLossless: Bool {
@@ -407,6 +481,29 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
         let rate = sourceSampleRateHz ?? 0
         let bits = sourceBitDepth ?? 0
         return rate > 48_000 || bits > 16
+    }
+
+    /// True when the active stream is Dolby Atmos / E-AC-3 JOC.
+    public var isSpatialDolbyAtmos: Bool {
+        if isDolbyAtmos { return true }
+        guard let codec = codecName?.lowercased() else { return false }
+        return codec.contains("atmos") || codec.contains("ec-3") || codec.contains("eac3") || codec.contains("ac-4")
+    }
+
+    /// True for high-bitrate lossy streams (>= 256 kbps), matching Android `NerdStats.isHiQuality`.
+    public var isHiQuality: Bool {
+        guard !isLossless && !isSpatialDolbyAtmos else { return false }
+        return (bitrateKbps ?? 0) >= 256
+    }
+
+    /// Resolves the badge tier displayed on all Now Playing layouts (Android `LosslessOrStats` parity).
+    public func qualityTier(isUpgrading: Bool = false) -> AudioQualityTier {
+        if isUpgrading { return .upgrading }
+        if isLossless && isHiRes { return .hiResLossless }
+        if isLossless { return .lossless }
+        if isSpatialDolbyAtmos { return .dolbyAtmos }
+        if isHiQuality { return .highQuality }
+        return .none
     }
 
     /// Concise live format summary for Now Playing pill and Audio Pipeline sheet.
@@ -436,6 +533,30 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
             }
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// Clean single-line technical stream summary matching Android `NerdStats.Snapshot.describe()`,
+    /// omitting unknown placeholders so `"PCM · — / —"` never appears.
+    public func nerdStatsSummary(fidelityScore: Int? = nil) -> String? {
+        guard let codec = codecName?.trimmingCharacters(in: .whitespacesAndNewlines), !codec.isEmpty else {
+            return nil
+        }
+        var parts: [String] = [codec.uppercased()]
+        if let bits = sourceBitDepth, bits > 0 {
+            parts.append("\(bits)-bit")
+        }
+        if let rate = sourceSampleRateHz, rate > 0 {
+            parts.append(String(format: "%.1f kHz", Double(rate) / 1000.0))
+        }
+        if let kbps = bitrateKbps, kbps > 0 {
+            parts.append("\(kbps) kbps")
+        }
+        parts.append(channelCount == 1 ? "Mono" : (channelCount > 2 ? "\(channelCount)ch" : "Stereo"))
+        let base = parts.joined(separator: " · ")
+        if let fidelityScore {
+            return "\(base) → \(outputPortName) (\(fidelityScore)/100)"
+        }
+        return "\(base) → \(outputPortName)"
     }
 }
 

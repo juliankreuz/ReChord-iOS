@@ -4,6 +4,7 @@
 // All credentials/tokens live exclusively in KeychainStore.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
+import AuthenticationServices
 import ReChordCore
 import ReChordNetwork
 import SwiftUI
@@ -330,11 +331,12 @@ public struct AccountAndIntegrationsSettingsView: View {
 
     private func refreshIntegrationStates() async {
         async let sp = SpotifyAccountStore.shared.isConnected()
-        async let dc = DiscordAccountStore.shared.hasToken()
+        async let dcLegacy = DiscordAccountStore.shared.hasToken()
+        async let dcOAuth = DiscordOAuthClient.shared.loadTokens()
         async let lb = ListenBrainzClient.shared.hasSavedToken()
-        let (spotify, discord, listenBrainz) = await (sp, dc, lb)
+        let (spotify, discordLegacy, discordOAuth, listenBrainz) = await (sp, dcLegacy, dcOAuth, lb)
         isSpotifyConnected = spotify
-        isDiscordConnected = discord
+        isDiscordConnected = (discordOAuth != nil) || discordLegacy
         hasListenBrainzToken = listenBrainz
         if online.isSignedInToYouTube && online.currentAccount == nil {
             await online.loadAccount()
@@ -444,10 +446,12 @@ public struct DiscordSettingsView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.webAuthenticationSession) private var webAuthenticationSession
 
     @State private var tokenInput = ""
-    @State private var isConnected = false
-    @State private var isVerifying = false
+    @State private var showManualTokenEntry = false
+    @State private var authMode: DiscordAuthMode = .disconnected
+    @State private var isAuthenticating = false
     @State private var statusMessage: String?
 
     public init(settings: AppSettings, onStatusChanged: ((Bool) -> Void)? = nil) {
@@ -457,6 +461,10 @@ public struct DiscordSettingsView: View {
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    private var isConnected: Bool {
+        authMode == .oauth || authMode == .legacyToken
     }
 
     private let statusOptions: [(id: String, label: String)] = [
@@ -483,28 +491,75 @@ public struct DiscordSettingsView: View {
     public var body: some View {
         ScrollView {
             VStack(spacing: 0) {
+                if authMode == .sessionExpired {
+                    ReChordSettingsGroup(
+                        header: ReChordL10n.string("discord_session_expired_title", fallback: "Session Expired"),
+                        footer: "Reconnect with Discord OAuth2 to resume sharing your live listening activity.",
+                        topSpacing: 16,
+                        colors: colors
+                    ) {
+                        Button {
+                            signInWithOAuth()
+                        } label: {
+                            ReChordSettingsRow(
+                                icon: "arrow.triangle.2.circlepath",
+                                title: ReChordL10n.string("discord_reconnect", fallback: "Reconnect with Discord"),
+                                subtitle: isAuthenticating ? "Opening Discord…" : "Sign in securely via OAuth2 PKCE",
+                                showChevron: true,
+                                colors: colors
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isAuthenticating)
+                    }
+                }
+
                 if isConnected {
+                    if authMode == .legacyToken {
+                        ReChordSettingsGroup(
+                            header: "Upgrade Connection",
+                            footer: "You are connected with a legacy manual token. Reconnect with Discord OAuth2 for safer automatic refresh.",
+                            topSpacing: 16,
+                            colors: colors
+                        ) {
+                            Button {
+                                signInWithOAuth()
+                            } label: {
+                                ReChordSettingsRow(
+                                    icon: "lock.shield",
+                                    title: ReChordL10n.string("discord_reconnect", fallback: "Reconnect with Discord"),
+                                    subtitle: isAuthenticating ? "Opening Discord…" : "Switch to official OAuth2 PKCE",
+                                    showChevron: true,
+                                    colors: colors
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isAuthenticating)
+                        }
+                    }
+
                     ReChordSettingsGroup(
                         header: "Account",
-                        footer: "Your Discord token is encrypted in iOS Keychain and never stored in backups.",
-                        topSpacing: 16,
+                        footer: "Your Discord credentials are encrypted in iOS Keychain and never stored in backups.",
+                        topSpacing: authMode == .legacyToken ? 20 : 16,
                         colors: colors
                     ) {
                         ReChordSettingsRow(
                             icon: "checkmark.seal",
                             title: settings.discordUsername.isEmpty ? "Discord Connected" : settings.discordUsername,
                             subtitle: settings.discordRpcEnabled ? "Rich Presence active" : "Rich Presence paused",
-                            badge: "Keychain",
+                            badge: authMode == .oauth ? "OAuth2" : "Keychain",
                             colors: colors
                         )
                         ReChordRowDivider(startInset: 0, colors: colors)
                         Button {
                             Task {
+                                await DiscordOAuthClient.shared.clearTokens()
                                 await DiscordAccountStore.shared.setToken(nil)
                                 settings.discordRpcEnabled = false
                                 settings.discordUsername = ""
                                 tokenInput = ""
-                                isConnected = false
+                                authMode = .disconnected
                                 statusMessage = "Disconnected from Discord."
                                 onStatusChanged?(false)
                             }
@@ -535,6 +590,20 @@ public struct DiscordSettingsView: View {
                             isOn: Binding(
                                 get: { settings.discordRpcEnabled },
                                 set: { settings.discordRpcEnabled = $0 }
+                            ),
+                            colors: colors
+                        )
+                        ReChordRowDivider(colors: colors)
+                        ReChordSettingsToggleRow(
+                            icon: "hifispeaker",
+                            title: ReChordL10n.string("discord_show_output_device", fallback: "Show output device"),
+                            subtitle: ReChordL10n.string(
+                                "discord_show_output_device_desc",
+                                fallback: "Include active headphones, DAC, or speaker route in presence"
+                            ),
+                            isOn: Binding(
+                                get: { settings.discordShowOutputDevice },
+                                set: { settings.discordShowOutputDevice = $0 }
                             ),
                             colors: colors
                         )
@@ -572,49 +641,90 @@ public struct DiscordSettingsView: View {
                 } else {
                     ReChordSettingsGroup(
                         header: "Connect Discord",
-                        footer: "Paste your Discord token to enable Rich Presence. Stored exclusively in iOS Keychain.",
-                        topSpacing: 16,
+                        footer: "Sign in via Discord OAuth2 PKCE. Tokens are stored exclusively in iOS Keychain and never included in backups.",
+                        topSpacing: authMode == .sessionExpired ? 20 : 16,
                         colors: colors
                     ) {
                         VStack(alignment: .leading, spacing: 12) {
-                            SecureField("Discord User Token", text: $tokenInput)
-                                #if os(iOS)
-                                #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
-                                #endif
-                                .autocorrectionDisabled()
-                                .font(.system(size: 15))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(colors.background.opacity(0.6))
-                                )
-
                             Button {
-                                connectDiscord()
+                                signInWithOAuth()
                             } label: {
-                                HStack {
-                                    if isVerifying {
+                                HStack(spacing: 8) {
+                                    if isAuthenticating {
                                         ProgressView()
                                             .controlSize(.small)
                                             .tint(colors.onPrimary)
+                                    } else {
+                                        Image(systemName: "person.badge.key")
+                                            .font(.system(size: 15, weight: .semibold))
                                     }
-                                    Text(isVerifying ? "Verifying…" : "Connect Discord")
-                                        .font(.system(size: 15, weight: .semibold))
+                                    Text(
+                                        isAuthenticating
+                                            ? "Connecting…"
+                                            : ReChordL10n.string("discord_sign_in", fallback: "Sign in with Discord")
+                                    )
+                                    .font(.system(size: 15, weight: .semibold))
                                 }
                                 .foregroundStyle(colors.onPrimary)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
+                                .padding(.vertical, 12)
                                 .background(
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .fill(colors.primary)
                                 )
                             }
                             .buttonStyle(.plain)
-                            .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isVerifying)
-                            .opacity(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1.0)
+                            .disabled(isAuthenticating)
+
+                            Button {
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    showManualTokenEntry.toggle()
+                                }
+                            } label: {
+                                HStack {
+                                    Text(showManualTokenEntry ? "Hide Advanced Token Login" : "Advanced: Legacy User Token")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                    Spacer()
+                                    Image(systemName: showManualTokenEntry ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                }
+                                .padding(.top, 4)
+                            }
+                            .buttonStyle(.plain)
+
+                            if showManualTokenEntry {
+                                SecureField("Discord User Token", text: $tokenInput)
+                                    #if os(iOS)
+                                    .textInputAutocapitalization(.never)
+                                    #endif
+                                    .autocorrectionDisabled()
+                                    .font(.system(size: 15))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(colors.background.opacity(0.6))
+                                    )
+
+                                Button {
+                                    connectLegacyToken()
+                                } label: {
+                                    Text(isAuthenticating ? "Verifying…" : "Verify & Connect Token")
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundStyle(colors.onBackground)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(colors.surfaceContainerHigh)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAuthenticating)
+                                .opacity(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1.0)
+                            }
                         }
                         .padding(16)
                     }
@@ -637,30 +747,103 @@ public struct DiscordSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .task {
-            let has = await DiscordAccountStore.shared.hasToken()
-            isConnected = has
-            onStatusChanged?(has)
+            await loadConnectionState()
         }
     }
 
-    private func connectDiscord() {
-        let trimmed = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        isVerifying = true
+    private func loadConnectionState() async {
+        if let tokens = await DiscordOAuthClient.shared.loadTokens() {
+            if tokens.isExpired() {
+                if let refresh = tokens.refreshToken, !refresh.isEmpty {
+                    let outcome = await DiscordOAuthClient.shared.refreshAccessToken(refreshToken: refresh)
+                    switch outcome {
+                    case .refreshed:
+                        authMode = .oauth
+                        onStatusChanged?(true)
+                        return
+                    case .revoked:
+                        authMode = .sessionExpired
+                        onStatusChanged?(false)
+                        return
+                    case .transientFailure:
+                        authMode = .oauth
+                        onStatusChanged?(true)
+                        return
+                    }
+                } else {
+                    authMode = .sessionExpired
+                    onStatusChanged?(false)
+                    return
+                }
+            } else {
+                authMode = .oauth
+                onStatusChanged?(true)
+                return
+            }
+        }
+        let hasLegacy = await DiscordAccountStore.shared.hasToken()
+        authMode = hasLegacy ? .legacyToken : .disconnected
+        onStatusChanged?(hasLegacy)
+    }
+
+    private func signInWithOAuth() {
+        guard let session = DiscordOAuthClient.startAuthorizationSession() else {
+            statusMessage = "Could not build Discord authorization URL."
+            return
+        }
+        isAuthenticating = true
         statusMessage = nil
         Task {
+            defer { isAuthenticating = false }
+            do {
+                let callbackURL = try await webAuthenticationSession.authenticate(
+                    using: session.authorizeURL,
+                    callbackURLScheme: DiscordApplication.redirectScheme
+                )
+                switch DiscordOAuthClient.parseCallback(url: callbackURL, expectedState: session.state) {
+                case .code(let code):
+                    let tokens = try await DiscordOAuthClient.shared.exchangeCode(
+                        code: code,
+                        codeVerifier: session.codeVerifier,
+                        redirectURI: session.redirectURI
+                    )
+                    let profile = try await DiscordOAuthClient.shared.fetchUserProfile(accessToken: tokens.accessToken)
+                    await DiscordAccountStore.shared.setToken(nil)
+                    settings.discordUsername = profile.displayName
+                    settings.discordRpcEnabled = true
+                    authMode = .oauth
+                    statusMessage = "Connected as \(profile.displayName)."
+                    onStatusChanged?(true)
+                case .invalidState:
+                    statusMessage = "Discord sign-in state mismatch. Please try again."
+                case .error(let msg):
+                    statusMessage = "Discord sign-in failed: \(msg)"
+                }
+            } catch ASWebAuthenticationSessionError.canceledLogin {
+                statusMessage = nil
+            } catch {
+                statusMessage = "Discord sign-in failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func connectLegacyToken() {
+        let trimmed = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isAuthenticating = true
+        statusMessage = nil
+        Task {
+            defer { isAuthenticating = false }
             do {
                 let username = try await DiscordAccountStore.shared.verifyToken(trimmed)
                 await DiscordAccountStore.shared.setToken(trimmed)
                 settings.discordUsername = username
                 settings.discordRpcEnabled = true
-                isConnected = true
-                isVerifying = false
+                authMode = .legacyToken
                 statusMessage = "Connected as \(username)."
                 onStatusChanged?(true)
             } catch {
                 // Save only if verified — fail closed on invalid token
-                isVerifying = false
                 statusMessage = "Could not verify Discord token. Check the token and try again."
             }
         }

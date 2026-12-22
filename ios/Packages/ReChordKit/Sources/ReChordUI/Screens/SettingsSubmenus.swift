@@ -534,11 +534,177 @@ struct MiscellaneousSettingsSubmenu: View {
                         colors: colors
                     )
                 }
+
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("network", fallback: "Network"),
+                    footer: ReChordL10n.string(
+                        "secure_dns_footer",
+                        fallback: "Encrypts DNS lookups over HTTPS inside ReChord without changing system settings. Local and LAN addresses stay on system DNS."
+                    ),
+                    colors: colors
+                ) {
+                    NavigationLink {
+                        SecureDnsSettingsView(settings: settings)
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "lock.shield",
+                            title: ReChordL10n.string("secure_dns", fallback: "Secure DNS"),
+                            subtitle: settings.secureDnsMode == .off
+                                ? "DNS-over-HTTPS"
+                                : (settings.secureDnsMode == .custom && !settings.secureDnsCustomUrl.isEmpty
+                                    ? settings.secureDnsCustomUrl
+                                    : (settings.secureDnsMode.endpointURLString ?? settings.secureDnsMode.displayName)),
+                            value: settings.secureDnsMode.displayName,
+                            showChevron: true,
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .padding(.bottom, 24)
         }
         .background(colors.background.ignoresSafeArea())
         .navigationTitle("Miscellaneous")
+    }
+}
+
+// MARK: - Secure DNS (DNS-over-HTTPS) Settings (Upstream v1.31.0 Parity)
+
+struct SecureDnsSettingsView: View {
+    let settings: AppSettings
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+    @State private var customUrlDraft: String = ""
+    @State private var validationError: String?
+
+    var body: some View {
+        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+        ScrollView {
+            VStack(spacing: 0) {
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("secure_dns_provider", fallback: "DNS-over-HTTPS Provider"),
+                    footer: "Applies encrypted DNS resolution natively via Apple Network.framework without requiring a VPN profile.",
+                    topSpacing: 16,
+                    colors: colors
+                ) {
+                    ForEach(Array(SecureDnsMode.allCases.enumerated()), id: \.element.id) { idx, mode in
+                        if idx > 0 {
+                            ReChordRowDivider(startInset: 16, colors: colors)
+                        }
+                        Button {
+                            selectMode(mode)
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mode.displayName)
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(colors.onBackground)
+                                    if let endpoint = mode.endpointURLString {
+                                        Text(endpoint)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(colors.onSurfaceVariant)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                if settings.secureDnsMode == mode {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(colors.primary)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if settings.secureDnsMode == .custom {
+                    ReChordSettingsGroup(
+                        header: ReChordL10n.string("secure_dns_custom_url_label", fallback: "DNS-over-HTTPS URL"),
+                        footer: "Must be a valid HTTPS URL (for example, https://dns.example.com/dns-query).",
+                        colors: colors
+                    ) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            TextField("https://dns.example.com/dns-query", text: $customUrlDraft)
+                                .font(.system(size: 15))
+                                .foregroundStyle(colors.onBackground)
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.URL)
+                                #endif
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(colors.background.opacity(0.6))
+                                )
+
+                            Button {
+                                applyCustomURL()
+                            } label: {
+                                Text(ReChordL10n.string("apply", fallback: "Apply"))
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(colors.onPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(colors.primary)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            if let validationError {
+                                Text(validationError)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(ReChordPalette.accentRed)
+                            }
+                        }
+                        .padding(16)
+                    }
+                }
+            }
+            .padding(.bottom, 24)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle(ReChordL10n.string("secure_dns", fallback: "Secure DNS"))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .onAppear {
+            customUrlDraft = settings.secureDnsCustomUrl
+        }
+    }
+
+    private func selectMode(_ mode: SecureDnsMode) {
+        validationError = nil
+        settings.secureDnsMode = mode
+        if mode != .custom {
+            SecureDnsManager.shared.apply(mode: mode, customUrl: settings.secureDnsCustomUrl)
+        } else if let normalized = SecureDnsConfig.normalizeCustomURL(customUrlDraft) {
+            settings.secureDnsCustomUrl = normalized.absoluteString
+            SecureDnsManager.shared.apply(mode: .custom, customUrl: normalized.absoluteString)
+        }
+    }
+
+    private func applyCustomURL() {
+        guard let normalized = SecureDnsConfig.normalizeCustomURL(customUrlDraft) else {
+            validationError = ReChordL10n.string(
+                "secure_dns_custom_url_invalid",
+                fallback: "Enter a valid https:// URL without credentials"
+            )
+            return
+        }
+        validationError = nil
+        customUrlDraft = normalized.absoluteString
+        settings.secureDnsCustomUrl = normalized.absoluteString
+        settings.secureDnsMode = .custom
+        SecureDnsManager.shared.apply(mode: .custom, customUrl: normalized.absoluteString)
     }
 }
 
@@ -554,7 +720,7 @@ struct DiagnosticsSettingsSubmenu: View {
         let fmt = player.activeFormat
         let score = player.fidelityAssessment
         return """
-        ReChord Unofficial 1.30.1 (iOS)
+        \(ReChordVersion.displayLabel) (iOS)
         App Mode: \(player.settings.appMode.displayName)
         Skin: \(player.settings.nowPlayingSkin.displayName) · Theme: \(player.settings.preferredTheme.displayName)
         Active Track: \(player.currentSong?.title ?? "None") — \(player.currentSong?.artist ?? "—")

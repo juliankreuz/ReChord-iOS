@@ -533,6 +533,78 @@ public actor InnerTubeClient {
         return InnerTubeParser.parseAccount(json)
     }
 
+    // MARK: - Watch Queue / Radio Endpoints (Android Innertube.kt Parity)
+
+    /// Fetches the YouTube Music `RDAMVM` audio-only radio watch queue seeded by `videoId`.
+    public func next(videoId: String) async throws -> [String: Any] {
+        try await postMusic(
+            endpoint: "next",
+            bodyExtras: [
+                "videoId": videoId,
+                "playlistId": "RDAMVM\(videoId)",
+                "isAudioOnly": true,
+            ]
+        )
+    }
+
+    /// Fetches a YouTube Music watch queue started from a playlist (radio, mix, or editorial playlist)
+    /// with `isAudioOnly: true` so YouTube Music pairs videos with their catalog `ATV` song counterparts.
+    public func nextPlaylist(
+        playlistId: String,
+        videoId: String? = nil,
+        params: String? = nil
+    ) async throws -> [String: Any] {
+        var extras: [String: Any] = [
+            "playlistId": playlistId,
+            "isAudioOnly": true,
+        ]
+        if let videoId, !videoId.isEmpty {
+            extras["videoId"] = videoId
+        }
+        if let params, !params.isEmpty {
+            extras["params"] = params
+        }
+        return try await postMusic(endpoint: "next", bodyExtras: extras)
+    }
+
+    /// Fetches the next continuation page of a watch queue.
+    public func nextQueuePage(continuation token: String) async throws -> [String: Any] {
+        try await postMusic(
+            endpoint: "next",
+            queryItems: [
+                URLQueryItem(name: "ctoken", value: token),
+                URLQueryItem(name: "continuation", value: token),
+                URLQueryItem(name: "type", value: "next"),
+            ],
+            bodyExtras: ["continuation": token]
+        )
+    }
+
+    /// High-level helper returning the parsed music-first `RDAMVM` watch queue page for a seed track.
+    public func watchRadioQueue(
+        seedVideoId: String,
+        continuation: String? = nil,
+        preferAudio: Bool = true
+    ) async throws -> WatchQueuePage {
+        let json: [String: Any]
+        if let continuation, !continuation.isEmpty {
+            json = try await nextQueuePage(continuation: continuation)
+        } else {
+            json = try await nextPlaylist(playlistId: "RDAMVM\(seedVideoId)", videoId: seedVideoId)
+        }
+        return InnerTubeParser.parseWatchQueue(json, preferAudio: preferAudio, preferVideo: !preferAudio)
+    }
+
+    /// High-level helper returning a playlist's tracks resolved through `next` as catalog audio (`ATV`) where paired.
+    public func watchPlaylistAsAudio(
+        playlistId: String,
+        videoId: String? = nil,
+        params: String? = nil
+    ) async throws -> WatchQueuePage {
+        let json = try await nextPlaylist(playlistId: playlistId, videoId: videoId, params: params)
+        return InnerTubeParser.parseWatchQueue(json, preferAudio: true, preferVideo: false)
+    }
+
     /// Lists Personal + Brand YouTube channels available under the current Google cookie via InnerTube.
     public func accountsList() async throws -> [YouTubeAccountChannel] {
         guard isSignedIn else { return [] }
@@ -878,6 +950,197 @@ public actor InnerTubeClient {
             ]
         )
         return json["playlistId"] as? String
+    }
+
+    /// Normalizes a YouTube Music playlist ID by stripping any leading `VL` browse prefix.
+    public static func canonicalPlaylistId(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("VL"), trimmed.count > 2 {
+            return String(trimmed.dropFirst(2))
+        }
+        return trimmed
+    }
+
+    /// Executes one or more YouTube Music `browse/edit_playlist` actions.
+    @discardableResult
+    public func editPlaylist(playlistId: String, actions: [[String: Any]]) async throws -> [String: Any] {
+        guard isSignedIn else { throw InnerTubeError.sessionExpired }
+        let cleanId = Self.canonicalPlaylistId(playlistId)
+        guard !cleanId.isEmpty, !actions.isEmpty else { return [:] }
+        return try await postMusic(
+            endpoint: "browse/edit_playlist",
+            bodyExtras: [
+                "playlistId": cleanId,
+                "actions": actions,
+            ]
+        )
+    }
+
+    /// Adds one or more YouTube video IDs to a user playlist (`ACTION_ADD_VIDEO`).
+    public func addSongsToPlaylist(playlistId: String, videoIds: [String]) async throws {
+        let cleanIds = videoIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cleanIds.isEmpty else { return }
+        let actions: [[String: Any]] = cleanIds.map { vid in
+            [
+                "action": "ACTION_ADD_VIDEO",
+                "addedVideoId": vid,
+                "dedupeOption": "DEDUPE_OPTION_SKIP",
+            ]
+        }
+        _ = try await editPlaylist(playlistId: playlistId, actions: actions)
+    }
+
+    /// Removes a track from a user playlist (`ACTION_REMOVE_VIDEO`).
+    public func removeSongFromPlaylist(playlistId: String, videoId: String, setVideoId: String?) async throws {
+        var action: [String: Any] = [
+            "action": "ACTION_REMOVE_VIDEO",
+            "removedVideoId": videoId,
+        ]
+        if let setVideoId, !setVideoId.isEmpty {
+            action["setVideoId"] = setVideoId
+        }
+        _ = try await editPlaylist(playlistId: playlistId, actions: [action])
+    }
+
+    /// Renames a user playlist and optionally updates its description.
+    public func renamePlaylist(playlistId: String, title: String, description: String? = nil) async throws {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return }
+        var actions: [[String: Any]] = [
+            ["action": "ACTION_SET_PLAYLIST_NAME", "playlistName": trimmedTitle],
+        ]
+        if let description {
+            actions.append(["action": "ACTION_SET_PLAYLIST_DESCRIPTION", "playlistDescription": description])
+        }
+        _ = try await editPlaylist(playlistId: playlistId, actions: actions)
+    }
+
+    /// Deletes a user-owned YouTube Music playlist.
+    public func deletePlaylist(playlistId: String) async throws {
+        guard isSignedIn else { throw InnerTubeError.sessionExpired }
+        let cleanId = Self.canonicalPlaylistId(playlistId)
+        guard !cleanId.isEmpty else { return }
+        _ = try await postMusic(
+            endpoint: "playlist/delete",
+            bodyExtras: ["playlistId": cleanId]
+        )
+    }
+
+    /// Builds the InnerTube `ACTION_SET_CUSTOM_THUMBNAIL` payload for a Scotty blob ID.
+    public nonisolated static func buildSetCustomThumbnailAction(blobId: String) -> [String: Any] {
+        [
+            "action": "ACTION_SET_CUSTOM_THUMBNAIL",
+            "addedCustomThumbnail": [
+                "imageKey": [
+                    "type": "PLAYLIST_IMAGE_TYPE_CUSTOM_THUMBNAIL",
+                    "name": "studio_square_thumbnail",
+                ],
+                "playlistScottyEncryptedBlobId": blobId,
+            ],
+        ]
+    }
+
+    /// Extracts the encrypted Scotty blob ID from YouTube Music's upload response body.
+    public nonisolated static func parseScottyBlobId(_ rawBody: String) -> String? {
+        var trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(")]}'") {
+            trimmed = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("<"),
+              let data = trimmed.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let top = (json["encryptedBlobId"] as? String) ?? (json["playlistScottyEncryptedBlobId"] as? String),
+           !top.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return top
+        }
+        if let nested = json["data"] as? [String: Any],
+           let inner = (nested["encryptedBlobId"] as? String) ?? (nested["playlistScottyEncryptedBlobId"] as? String),
+           !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return inner
+        }
+        return nil
+    }
+
+    /// Verifies that a Scotty resumable upload redirect URL stays strictly on HTTPS `*.youtube.com` / `*.google.com`.
+    public nonisolated static func isAllowedUploadUrl(_ rawURL: String) -> Bool {
+        guard let url = URL(string: rawURL),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return host == "youtube.com" || host.hasSuffix(".youtube.com")
+            || host == "google.com" || host.hasSuffix(".google.com")
+    }
+
+    /// Uploads a square JPEG/PNG cover image via YouTube Music's Scotty resumable endpoint and binds it to `playlistId`.
+    public func uploadPlaylistCover(
+        playlistId: String,
+        imageData: Data,
+        mimeType: String = "image/jpeg"
+    ) async throws {
+        guard isSignedIn, let cookie else { throw InnerTubeError.sessionExpired }
+        guard !imageData.isEmpty else { throw InnerTubeError.unplayable("Cover image data is empty.") }
+
+        let startURLString = "\(PlayerClientProfile.musicOrigin)/playlist_image_upload/playlist_custom_thumbnail"
+        guard let startURL = URL(string: startURLString) else { throw InnerTubeError.invalidURL }
+
+        func makeUploadRequest(url: URL) -> URLRequest {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 30
+            req.setValue(PlayerClientProfile.musicOrigin, forHTTPHeaderField: "Origin")
+            req.setValue(PlayerClientProfile.musicOrigin, forHTTPHeaderField: "X-Origin")
+            req.setValue("\(PlayerClientProfile.musicOrigin)/", forHTTPHeaderField: "Referer")
+            req.setValue(PlayerClientProfile.webRemix.clientId, forHTTPHeaderField: "X-YouTube-Client-Name")
+            req.setValue(webRemixVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+            if let visitorData { req.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id") }
+            applyAuthHeaders(
+                to: &req,
+                cookie: cookie,
+                origin: PlayerClientProfile.musicOrigin,
+                includeDelegatedScope: true
+            )
+            return req
+        }
+
+        // Step 1: Initiate Scotty resumable upload session
+        var startReq = makeUploadRequest(url: startURL)
+        startReq.setValue("start", forHTTPHeaderField: "X-Goog-Upload-Command")
+        startReq.setValue("resumable", forHTTPHeaderField: "X-Goog-Upload-Protocol")
+        startReq.setValue(String(imageData.count), forHTTPHeaderField: "X-Goog-Upload-Header-Content-Length")
+        startReq.setValue(mimeType, forHTTPHeaderField: "X-Goog-Upload-Header-Content-Type")
+
+        let (_, startResp) = try await session.data(for: startReq)
+        guard let startHTTP = startResp as? HTTPURLResponse,
+              (200...299).contains(startHTTP.statusCode),
+              let uploadURLRaw = startHTTP.value(forHTTPHeaderField: "X-Goog-Upload-URL"),
+              Self.isAllowedUploadUrl(uploadURLRaw),
+              let uploadURL = URL(string: uploadURLRaw) else {
+            throw InnerTubeError.unplayable("YouTube Music couldn't update this cover. Your account may need verification.")
+        }
+
+        // Step 2: Upload bytes and finalize
+        var finalizeReq = makeUploadRequest(url: uploadURL)
+        finalizeReq.setValue("upload, finalize", forHTTPHeaderField: "X-Goog-Upload-Command")
+        finalizeReq.setValue("0", forHTTPHeaderField: "X-Goog-Upload-Offset")
+        finalizeReq.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+        finalizeReq.httpBody = imageData
+
+        let (finalizeData, finalizeResp) = try await session.data(for: finalizeReq)
+        guard let finalizeHTTP = finalizeResp as? HTTPURLResponse,
+              (200...299).contains(finalizeHTTP.statusCode),
+              let bodyText = String(data: finalizeData, encoding: .utf8),
+              let blobId = Self.parseScottyBlobId(bodyText) else {
+            throw InnerTubeError.invalidJSON
+        }
+
+        // Step 3: Commit custom thumbnail to playlist
+        _ = try await editPlaylist(
+            playlistId: playlistId,
+            actions: [Self.buildSetCustomThumbnailAction(blobId: blobId)]
+        )
     }
 
     public func browse(browseId: String, params: String? = nil) async throws -> BrowsePage {

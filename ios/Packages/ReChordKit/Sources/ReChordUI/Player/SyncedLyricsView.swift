@@ -74,14 +74,16 @@ public struct AnimatedLyricsDots: View {
 public struct SyncedLyricsView: View {
     public let player: ReChordPlayerEngine
     public let store: LyricsStore
+    public let accentColor: Color
 
     @State private var showOffsetControls = false
     @State private var showShareSheet = false
     @State private var userScrollCooldownUntil: Date = .distantPast
 
-    public init(player: ReChordPlayerEngine, store: LyricsStore) {
+    public init(player: ReChordPlayerEngine, store: LyricsStore, accentColor: Color = .white) {
         self.player = player
         self.store = store
+        self.accentColor = accentColor
     }
 
     public var body: some View {
@@ -93,19 +95,22 @@ public struct SyncedLyricsView: View {
                     AnimatedLyricsDots(
                         dotSize: 9,
                         spacing: 8,
-                        tint: .white,
+                        tint: accentColor,
                         reduceAnimation: player.settings.reduceAnimation || player.settings.highPerformanceMode
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let result = store.result, !result.lines.isEmpty {
+                    let resolved = store.resolvedLines(swapped: player.settings.swapTranslatedLyrics)
                     IsolatedSyncedLyricsScroller(
                         player: player,
                         result: result,
+                        primaryLines: resolved.primary,
+                        subLines: resolved.subLines,
+                        subAlpha: store.subAlpha,
                         offsetMs: store.offsetMs,
                         style: player.settings.lyricsStyle,
+                        accentColor: accentColor,
                         blurUnfocused: player.settings.blurUnfocusedLyrics,
-                        showTranslation: store.showTranslation,
-                        translatedLines: store.translatedLines,
                         reduceAnimation: player.settings.reduceAnimation || player.settings.highPerformanceMode,
                         userScrollCooldownUntil: $userScrollCooldownUntil
                     )
@@ -113,13 +118,13 @@ public struct SyncedLyricsView: View {
                     VStack(spacing: 10) {
                         Image(systemName: "quote.bubble")
                             .font(.largeTitle)
-                            .foregroundStyle(.white.opacity(0.55))
+                            .foregroundStyle(accentColor.opacity(0.55))
                         Text("No Lyrics Found")
                             .font(.headline)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(accentColor)
                         Text("Try switching providers or check your connection.")
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.60))
+                            .foregroundStyle(accentColor.opacity(0.60))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -132,8 +137,9 @@ public struct SyncedLyricsView: View {
         }
         .animation(.snappy, value: showOffsetControls)
         .sheet(isPresented: $showShareSheet) {
-            if let song = player.currentSong, let result = store.result {
-                LyricsShareCardSheet(song: song, lines: result.lines)
+            if let song = player.currentSong, store.result != nil {
+                let shareLines = store.resolvedLines(swapped: player.settings.swapTranslatedLyrics).primary
+                LyricsShareCardSheet(song: song, lines: shareLines)
             }
         }
     }
@@ -187,6 +193,8 @@ public struct SyncedLyricsView: View {
             .buttonStyle(.plain)
 
             Spacer()
+
+            LyricsRomanizationButton(store: store, hapticEnabled: player.settings.hapticFeedback)
 
             #if canImport(Translation)
             LyricsTranslationButton(store: store)
@@ -262,11 +270,13 @@ public struct SyncedLyricsView: View {
 private struct IsolatedSyncedLyricsScroller: View {
     let player: ReChordPlayerEngine
     let result: LyricsResult
+    let primaryLines: [LyricLine]
+    let subLines: [LyricLine]?
+    let subAlpha: Double
     let offsetMs: Int64
     let style: LyricsStyle
+    let accentColor: Color
     let blurUnfocused: Bool
-    let showTranslation: Bool
-    let translatedLines: [Int: String]
     let reduceAnimation: Bool
     @Binding var userScrollCooldownUntil: Date
 
@@ -281,9 +291,11 @@ private struct IsolatedSyncedLyricsScroller: View {
                 LazyVStack(alignment: .leading, spacing: style == .plain ? 12 : 20) {
                     Color.clear.frame(height: 36)
 
-                    ForEach(result.lines) { line in
+                    ForEach(Array(primaryLines.enumerated()), id: \.element.id) { index, line in
                         let isActive = activeIdx == line.id
                         let isPast = (activeIdx ?? -1) > line.id
+                        let rawSub = (subLines != nil && index < (subLines?.count ?? 0)) ? subLines?[index].text : nil
+                        let subText = (rawSub != nil && !(rawSub?.isEmpty ?? true) && rawSub != line.text) ? rawSub : nil
 
                         LyricLineRow(
                             line: line,
@@ -291,8 +303,10 @@ private struct IsolatedSyncedLyricsScroller: View {
                             isPast: isPast,
                             adjustedPositionMs: positionMs + offsetMs,
                             style: style,
+                            accentColor: accentColor,
                             blurUnfocused: blurUnfocused,
-                            translatedText: showTranslation ? translatedLines[line.id] : nil,
+                            subText: subText,
+                            subAlpha: subAlpha,
                             reduceAnimation: reduceAnimation
                         ) {
                             player.seek(to: Double(max(0, line.timeMs - offsetMs)) / 1_000.0)
@@ -331,8 +345,10 @@ private struct LyricLineRow: View {
     let isPast: Bool
     let adjustedPositionMs: Int64
     let style: LyricsStyle
+    let accentColor: Color
     let blurUnfocused: Bool
-    let translatedText: String?
+    let subText: String?
+    let subAlpha: Double
     let reduceAnimation: Bool
     let onTap: () -> Void
 
@@ -348,7 +364,12 @@ private struct LyricLineRow: View {
             VStack(alignment: horizontalAlignment, spacing: 4) {
                 if line.isGap {
                     if isActive {
-                        InstrumentalPulseDots(positionMs: adjustedPositionMs, startMs: line.timeMs, endMs: line.endMs)
+                        InstrumentalPulseDots(
+                            positionMs: adjustedPositionMs,
+                            startMs: line.timeMs,
+                            endMs: line.endMs,
+                            accentColor: accentColor
+                        )
                     } else {
                         EmptyView()
                     }
@@ -359,14 +380,14 @@ private struct LyricLineRow: View {
                     if let bg = line.background {
                         Text(bg.text)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white.opacity(isActive ? 0.72 : 0.32))
+                            .foregroundStyle(accentColor.opacity(isActive ? 0.72 : 0.32))
                             .multilineTextAlignment(isTrailing ? .trailing : .leading)
                     }
 
-                    if let translatedText, !translatedText.isEmpty {
-                        Text(translatedText)
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(isActive ? 0.78 : 0.36))
+                    if let subText, !subText.isEmpty {
+                        Text(subText)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(accentColor.opacity(isActive ? max(0.74, subAlpha) : subAlpha * 0.62))
                             .multilineTextAlignment(isTrailing ? .trailing : .leading)
                     }
                 }
@@ -390,7 +411,7 @@ private struct LyricLineRow: View {
         } else {
             Text(line.text)
                 .font(style == .plain ? .body.weight(isActive ? .bold : .regular) : .title2.weight(.bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(accentColor)
         }
     }
 
@@ -403,18 +424,18 @@ private struct LyricLineRow: View {
 
             if sungCount > 0 {
                 var lit = AttributedString(String(chars.prefix(sungCount)))
-                lit.foregroundColor = .white
+                lit.foregroundColor = accentColor
                 composed.append(lit)
             }
             if sungCount < chars.count {
                 let isMidWord = frac > 0 && frac < 1
                 var rest = AttributedString(String(chars.dropFirst(sungCount)))
-                rest.foregroundColor = .white.opacity(isMidWord ? 0.65 : 0.38)
+                rest.foregroundColor = accentColor.opacity(isMidWord ? 0.65 : 0.38)
                 composed.append(rest)
             }
             if idx + 1 < line.words.count {
                 var space = AttributedString(" ")
-                space.foregroundColor = .white.opacity(frac >= 1 ? 1.0 : 0.38)
+                space.foregroundColor = accentColor.opacity(frac >= 1 ? 1.0 : 0.38)
                 composed.append(space)
             }
         }
@@ -450,6 +471,7 @@ private struct InstrumentalPulseDots: View {
     let positionMs: Int64
     let startMs: Int64
     let endMs: Int64
+    let accentColor: Color
 
     var body: some View {
         let total = max(1, Double(endMs - startMs))
@@ -459,7 +481,7 @@ private struct InstrumentalPulseDots: View {
                 let threshold = Double(idx + 1) / 3.0
                 let lit = progress >= threshold - 0.25
                 Circle()
-                    .fill(.white.opacity(lit ? 0.95 : 0.28))
+                    .fill(accentColor.opacity(lit ? 0.95 : 0.28))
                     .frame(width: lit ? 10 : 8, height: lit ? 10 : 8)
             }
         }
@@ -639,6 +661,51 @@ public struct LyricsShareCardSheet: View {
     }
 }
 
+private struct LyricsRomanizationButton: View {
+    let store: LyricsStore
+    let hapticEnabled: Bool
+
+    private var isLoading: Bool {
+        store.romanizationState == .loading
+    }
+
+    private var isActive: Bool {
+        store.showingRomanization || isLoading
+    }
+
+    private var isUnavailable: Bool {
+        store.result == nil || store.romanizationState == .alreadyRomanized
+    }
+
+    var body: some View {
+        Button {
+            ReChordHaptics.tap(enabled: hapticEnabled)
+            store.toggleRomanization()
+        } label: {
+            Group {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.black)
+                } else {
+                    Text("Aa")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(isActive ? .black : .white.opacity(isUnavailable ? 0.42 : 1.0))
+                }
+            }
+            .frame(width: 32, height: 28)
+            .background(isActive ? Color.white : Color.white.opacity(0.13), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.result == nil || isLoading)
+        .accessibilityLabel(
+            store.showingRomanization
+                ? ReChordL10n.string("show_original_lyrics", fallback: "Show original lyrics")
+                : ReChordL10n.string("romanize_lyrics", fallback: "Romanize lyrics")
+        )
+    }
+}
+
 #if canImport(Translation)
 private struct LyricsTranslationButton: View {
     let store: LyricsStore
@@ -674,8 +741,7 @@ private struct LyricsTranslationButton: View {
             let box = UncheckedTranslationBox(session: session)
             do {
                 let mapped = try await Self.translateBatch(box: box, items: items)
-                store.translatedLines = mapped
-                store.showTranslation = !mapped.isEmpty
+                store.applyTranslatedLines(mapped)
             } catch {
                 store.showTranslation = false
             }

@@ -709,10 +709,13 @@ public struct NowPlayingContextMenuOverlay: View {
     private func startRadio(for seed: Song) {
         if let online, seed.sourceKind != .local {
             Task {
-                let query = "\(seed.artist) \(seed.title)"
-                let related = await online.search(query: query, scope: .youtube)
-                let filtered = related.filter { $0.videoId != seed.videoId }
-                player.playCollection([seed] + filtered, startIndex: 0, shuffle: false)
+                let related = await online.fetchRadioQueue(
+                    for: seed,
+                    limit: 25,
+                    preferAudioOnly: player.settings.preferAudioOnly,
+                    inParty: player.isInListenTogetherParty
+                )
+                player.playCollection([seed] + related, startIndex: 0, shuffle: false)
             }
         } else {
             player.playCollection([seed], startIndex: 0, shuffle: false)

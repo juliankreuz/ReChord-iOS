@@ -108,6 +108,7 @@ public struct SongActionsMenuItems: View {
     public var onOpenAudioPipeline: (() -> Void)?
     public var onRemoveFromQueue: (() -> Void)?
     public var onRemoveFromHistory: (() -> Void)?
+    public var onAddToPlaylist: (() -> Void)?
     public var onEditTags: (() -> Void)?
     public var onOpenAlbum: (() -> Void)?
     public var onOpenArtist: (() -> Void)?
@@ -129,6 +130,7 @@ public struct SongActionsMenuItems: View {
         onOpenAudioPipeline: (() -> Void)? = nil,
         onRemoveFromQueue: (() -> Void)? = nil,
         onRemoveFromHistory: (() -> Void)? = nil,
+        onAddToPlaylist: (() -> Void)? = nil,
         onEditTags: (() -> Void)? = nil,
         onOpenAlbum: (() -> Void)? = nil,
         onOpenArtist: (() -> Void)? = nil,
@@ -149,6 +151,7 @@ public struct SongActionsMenuItems: View {
         self.onOpenAudioPipeline = onOpenAudioPipeline
         self.onRemoveFromQueue = onRemoveFromQueue
         self.onRemoveFromHistory = onRemoveFromHistory
+        self.onAddToPlaylist = onAddToPlaylist
         self.onEditTags = onEditTags
         self.onOpenAlbum = onOpenAlbum
         self.onOpenArtist = onOpenArtist
@@ -255,6 +258,15 @@ public struct SongActionsMenuItems: View {
             }
         }
 
+        if let onAddToPlaylist, online != nil, song.sourceKind != .local {
+            Button(action: onAddToPlaylist) {
+                Label(
+                    ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
+                    systemImage: "text.badge.plus"
+                )
+            }
+        }
+
         if let online, song.sourceKind != .local {
             let downloaded = online.downloads.localSong(for: song.videoId) != nil
             if downloaded {
@@ -349,6 +361,7 @@ public struct SongActionsMenuItems: View {
         case .vinyl: return "opticaldisc"
         case .poster: return "photo"
         case .tapeDeck: return "recordingtape"
+        case .speaker: return "hifispeaker"
         }
     }
 }
@@ -366,6 +379,7 @@ public struct SongRowOverflowButton: View {
     public var onOpenAlbum: (() -> Void)?
     public var onOpenArtist: (() -> Void)?
     public var onOpenSongInfo: (() -> Void)?
+    @State private var showPlaylistPicker = false
 
     public init(
         song: Song,
@@ -403,6 +417,7 @@ public struct SongRowOverflowButton: View {
                 isNowPlayingContext: false,
                 onRemoveFromQueue: onRemoveFromQueue,
                 onRemoveFromHistory: onRemoveFromHistory,
+                onAddToPlaylist: (online != nil && song.sourceKind != .local) ? { showPlaylistPicker = true } : nil,
                 onEditTags: onEditTags,
                 onOpenAlbum: onOpenAlbum,
                 onOpenArtist: onOpenArtist,
@@ -417,6 +432,11 @@ public struct SongRowOverflowButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("More actions for \(song.title)")
+        .sheet(isPresented: $showPlaylistPicker) {
+            if let online {
+                PlaylistPickerSheet(songs: [song], online: online)
+            }
+        }
     }
 }
 
@@ -675,7 +695,7 @@ public func copyPlaybackDiagnosticLog(player: ReChordPlayerEngine) {
     let fmt = player.activeFormat
     let assessment = player.fidelityAssessment
     let lines = [
-        "ReChord iOS Diagnostic Snapshot (1.30.1)",
+        "ReChord iOS Diagnostic Snapshot (\(ReChordVersion.marketingVersion))",
         "Track: \(songTitle) — \(artist) [\(source)]",
         "Codec: \(fmt.codecName ?? "Unknown") · Source: \(fmt.sourceSampleRateHz ?? 0) Hz / \(fmt.sourceBitDepth ?? 0)-bit",
         "Output: \(fmt.outputPortName) (\(fmt.routeKind.displayName)) @ \(fmt.outputSampleRateHz ?? 0) Hz",

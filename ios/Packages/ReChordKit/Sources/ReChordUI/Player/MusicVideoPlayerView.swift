@@ -71,11 +71,22 @@ public struct MusicVideoPlayerView: UIViewRepresentable {
             Task { @MainActor [weak self] in
                 self?.onReadyForDisplayChange?(initialReady)
             }
-            observation = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] observed, _ in
-                let ready = observed.isReadyForDisplay
-                Task { @MainActor [weak self] in
-                    self?.onReadyForDisplayChange?(ready)
+            observation = Self.observeReadyForDisplay(on: layer) { [weak self] ready in
+                guard let coordinator = self else { return }
+                Task { @MainActor in
+                    coordinator.onReadyForDisplayChange?(ready)
                 }
+            }
+        }
+
+        /// Registers `AVPlayerLayer.isReadyForDisplay` KVO strictly outside `@MainActor` isolation so
+        /// AVFoundation/CoreAnimation background notifications never trigger Swift 6 queue assertions.
+        nonisolated private static func observeReadyForDisplay(
+            on layer: AVPlayerLayer,
+            onChange: @escaping @Sendable (Bool) -> Void
+        ) -> NSKeyValueObservation {
+            layer.observe(\.isReadyForDisplay, options: [.new]) { observed, _ in
+                onChange(observed.isReadyForDisplay)
             }
         }
 

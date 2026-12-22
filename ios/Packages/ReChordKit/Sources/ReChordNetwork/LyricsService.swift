@@ -97,8 +97,33 @@ public actor LyricsService {
             return local
         }
 
+        if let primary = await fetchOnlineWaterfall(for: song) {
+            return primary
+        }
+
+        // Secondary karaoke fallback: only activates when the primary strict lookup misses
+        // AND the title explicitly identifies a karaoke / backing track upload.
+        let fallbacks = LyricsQueryHelper.karaokeFallbackQueries(title: song.title, artist: song.artist)
+        for pair in fallbacks {
+            let synthetic = Song(
+                videoId: song.videoId,
+                title: pair.title,
+                artist: pair.artist,
+                durationSeconds: song.durationSeconds,
+                albumName: nil,
+                sourceKind: song.sourceKind
+            )
+            if let hit = await fetchOnlineWaterfall(for: synthetic, skipVideoIdLookup: true) {
+                return LyricsResult(songId: song.id, lines: hit.lines, provider: hit.provider)
+            }
+        }
+        return nil
+    }
+
+    private func fetchOnlineWaterfall(for song: Song, skipVideoIdLookup: Bool = false) async -> LyricsResult? {
         // 1. BetterLyrics (Apple TTML word/syllable-synced)
-        if let better = await fetchBetterLyrics(for: song), better.isWordSynced {
+        let better = await fetchBetterLyrics(for: song)
+        if let better, better.isWordSynced {
             return better
         }
 
@@ -108,7 +133,7 @@ public actor LyricsService {
         }
 
         // 3. SimpMusic (exact YouTube videoId lookup, richSync/synced)
-        if let simp = await fetchSimpMusic(for: song), simp.isSynced {
+        if !skipVideoIdLookup, let simp = await fetchSimpMusic(for: song), simp.isSynced {
             return simp
         }
 
@@ -118,7 +143,7 @@ public actor LyricsService {
         }
 
         // 5. Non-word-synced BetterLyrics fallback if any
-        return await fetchBetterLyrics(for: song)
+        return better
     }
 
     // MARK: - Provider 1: Local .lrc Sidecar
@@ -140,8 +165,8 @@ public actor LyricsService {
     private func fetchBetterLyrics(for song: Song) async -> LyricsResult? {
         guard var components = URLComponents(string: Self.betterLyricsBase) else { return nil }
         var items = [
-            URLQueryItem(name: "s", value: song.title),
-            URLQueryItem(name: "a", value: song.artist),
+            URLQueryItem(name: "s", value: LyricsQueryHelper.forLyricsSearch(song.title)),
+            URLQueryItem(name: "a", value: LyricsQueryHelper.artistForLyricsSearch(song.artist)),
         ]
         if let dur = song.durationSeconds, dur > 0 {
             items.append(URLQueryItem(name: "d", value: String(Int(dur))))
@@ -188,8 +213,8 @@ public actor LyricsService {
         guard var comps = URLComponents(string: "\(host)/v2/lyrics/get") else { return nil }
         let secs = (song.durationSeconds ?? 0) > 0 ? Int(song.durationSeconds ?? 0) : -1
         var items = [
-            URLQueryItem(name: "title", value: song.title),
-            URLQueryItem(name: "artist", value: song.artist),
+            URLQueryItem(name: "title", value: LyricsQueryHelper.forLyricsSearch(song.title)),
+            URLQueryItem(name: "artist", value: LyricsQueryHelper.artistForLyricsSearch(song.artist)),
             URLQueryItem(name: "duration", value: String(secs)),
         ]
         if let album = song.albumName, !album.isEmpty {
@@ -353,8 +378,8 @@ public actor LyricsService {
         // Direct exact get first
         if var comps = URLComponents(string: "\(Self.lrcLibBase)/get") {
             var items = [
-                URLQueryItem(name: "track_name", value: song.title),
-                URLQueryItem(name: "artist_name", value: song.artist),
+                URLQueryItem(name: "track_name", value: LyricsQueryHelper.forLyricsSearch(song.title)),
+                URLQueryItem(name: "artist_name", value: LyricsQueryHelper.artistForLyricsSearch(song.artist)),
             ]
             if let album = song.albumName, !album.isEmpty {
                 items.append(URLQueryItem(name: "album_name", value: album))
@@ -454,26 +479,136 @@ public final class LyricsStore {
     public private(set) var offsetMs: Int64 = 0
     public var preferredProvider: LyricsProviderKind = .auto
     public var translatedLines: [Int: String] = [:]
-    public var showTranslation: Bool = false
+    public var displayMode: LyricsDisplayMode = .original
+    public private(set) var romanizationState: LyricsRomanizationState = .idle
+    public var autoRomanizeEnabled: Bool = true
+    public var targetLanguageTag: String = Locale.current.identifier
+
+    public var showTranslation: Bool {
+        get { displayMode == .translated }
+        set {
+            if newValue {
+                romanizationTask?.cancel()
+                if romanizationState == .loading {
+                    romanizationState = .idle
+                }
+                displayMode = .translated
+            } else if displayMode == .translated {
+                displayMode = .original
+            }
+        }
+    }
+
+    public var showingRomanization: Bool {
+        displayMode == .romanized
+    }
+
+    public var showingTranslation: Bool {
+        displayMode == .translated
+    }
+
+    /// Exact Android sub-line opacity: `0.74` for romanization pronunciation, `0.56` for translation.
+    public var subAlpha: Double {
+        showingRomanization ? 0.74 : 0.56
+    }
+
+    /// Active secondary lyric track (romanized or translated), aligned 1:1 with `result.lines`.
+    public var activeSecondaryLines: [LyricLine]? {
+        switch displayMode {
+        case .original:
+            return nil
+        case .romanized:
+            if case .ready(let lines) = romanizationState {
+                return lines
+            }
+            return nil
+        case .translated:
+            guard let original = result?.lines, !translatedLines.isEmpty else { return nil }
+            return original.map { line in
+                let mappedText = translatedLines[line.id] ?? line.text
+                return LyricLine(
+                    id: line.id,
+                    timeMs: line.timeMs,
+                    text: mappedText,
+                    words: LyricsRomanizer.retimeWords(source: line, transformed: mappedText),
+                    sungUntilMs: line.sungUntilMs,
+                    background: line.background,
+                    alignment: line.alignment
+                )
+            }
+        }
+    }
+
+    /// Primary & secondary lines for Poster, Full Lyrics, and Share Cards (matching Android `resolveLyricsLines`).
+    public func resolvedLines(swapped: Bool) -> (primary: [LyricLine], subLines: [LyricLine]?) {
+        LyricsLineResolver.resolve(
+            original: result?.lines ?? [],
+            activeSecondary: activeSecondaryLines,
+            swap: swapped
+        )
+    }
+
+    /// Displayed lines for compact inline strip & plain Poster fallback (active secondary or original).
+    public var displayedLines: [LyricLine] {
+        activeSecondaryLines ?? (result?.lines ?? [])
+    }
+
+    /// Convenience `LyricsResult` carrying `displayedLines` for inline lyric strips.
+    public var displayedResult: LyricsResult? {
+        guard let result else { return nil }
+        guard let secondary = activeSecondaryLines else { return result }
+        return LyricsResult(songId: result.songId, lines: secondary, provider: result.provider)
+    }
 
     private let service: LyricsService
+    private let romanizer: any LyricsRomanizing
     private var loadTask: Task<Void, Never>?
+    private var romanizationTask: Task<Void, Never>?
 
-    public init(service: LyricsService = .shared) {
+    public init(
+        service: LyricsService = .shared,
+        romanizer: any LyricsRomanizing = LyricsRomanizer.shared
+    ) {
         self.service = service
+        self.romanizer = romanizer
+    }
+
+    public func setAutoRomanize(_ enabled: Bool, targetLanguageTag: String? = nil) {
+        autoRomanizeEnabled = enabled
+        if let targetLanguageTag, !targetLanguageTag.isEmpty {
+            self.targetLanguageTag = targetLanguageTag
+        }
+        guard enabled,
+              displayMode == .original,
+              romanizationState == .idle,
+              let songId = currentSongId,
+              let lines = result?.lines,
+              !lines.isEmpty
+        else { return }
+        startAutoRomanization(songId: songId, lines: lines)
     }
 
     public func loadIfNeeded(for song: Song?) {
         guard let song else {
             loadTask?.cancel()
+            romanizationTask?.cancel()
             currentSongId = nil
             result = nil
             translatedLines = [:]
+            displayMode = .original
+            romanizationState = .idle
             offsetMs = 0
             isLoading = false
             return
         }
         if currentSongId == song.id && (result != nil || isLoading) {
+            if autoRomanizeEnabled,
+               displayMode == .original,
+               romanizationState == .idle,
+               let lines = result?.lines,
+               !lines.isEmpty {
+                startAutoRomanization(songId: song.id, lines: lines)
+            }
             return
         }
         reload(for: song)
@@ -481,10 +616,13 @@ public final class LyricsStore {
 
     public func reload(for song: Song) {
         loadTask?.cancel()
+        romanizationTask?.cancel()
         currentSongId = song.id
         offsetMs = LyricsService.savedOffsetMs(forSongId: song.id)
         result = nil
         translatedLines = [:]
+        displayMode = .original
+        romanizationState = .idle
         isLoading = true
 
         let provider = preferredProvider
@@ -493,6 +631,112 @@ public final class LyricsStore {
             guard !Task.isCancelled, self.currentSongId == song.id else { return }
             self.result = fetched
             self.isLoading = false
+            if self.autoRomanizeEnabled,
+               self.displayMode == .original,
+               self.romanizationState == .idle,
+               let lines = fetched?.lines,
+               !lines.isEmpty {
+                self.startAutoRomanization(songId: song.id, lines: lines)
+            }
+        }
+    }
+
+    /// Manually toggles romanization on/off (matches Android `toggleRomanization`).
+    public func toggleRomanization() {
+        switch romanizationState {
+        case .ready:
+            displayMode = showingRomanization ? .original : .romanized
+        case .loading, .alreadyRomanized:
+            break
+        case .idle:
+            guard let songId = currentSongId,
+                  let lines = result?.lines,
+                  !lines.isEmpty
+            else { return }
+            romanizationTask?.cancel()
+            romanizationState = .loading
+            let target = targetLanguageTag
+            let romanizer = self.romanizer
+            romanizationTask = Task {
+                let outcome = await romanizer.romanize(
+                    trackId: songId,
+                    lines: lines,
+                    targetLanguageTag: target
+                )
+                guard !Task.isCancelled,
+                      self.currentSongId == songId,
+                      self.result?.lines == lines
+                else { return }
+                switch outcome {
+                case .romanized(let romanizedLines, _, _):
+                    self.romanizationState = .ready(romanizedLines)
+                    self.displayMode = .romanized
+                case .alreadyRomanized:
+                    self.romanizationState = .alreadyRomanized
+                case .unavailable:
+                    self.romanizationState = .idle
+                }
+            }
+        }
+    }
+
+    /// Applies translated lines and switches display mode to `.translated`, cancelling pending romanization.
+    public func applyTranslatedLines(_ mapped: [Int: String]) {
+        romanizationTask?.cancel()
+        if romanizationState == .loading {
+            romanizationState = .idle
+        }
+        translatedLines = mapped
+        displayMode = mapped.isEmpty ? .original : .translated
+    }
+
+    private func startAutoRomanization(songId: String, lines: [LyricLine]) {
+        guard romanizationState == .idle else { return }
+        romanizationTask?.cancel()
+        romanizationState = .loading
+        let target = targetLanguageTag
+        let romanizer = self.romanizer
+        romanizationTask = Task {
+            let outcome = await romanizer.romanize(
+                trackId: songId,
+                lines: lines,
+                targetLanguageTag: target
+            )
+            guard self.currentSongId == songId, self.result?.lines == lines else { return }
+            if Task.isCancelled {
+                if self.romanizationState == .loading {
+                    self.romanizationState = .idle
+                }
+                return
+            }
+            switch outcome {
+            case .romanized(let romanizedLines, _, _):
+                self.romanizationState = .ready(romanizedLines)
+                if self.displayMode == .original {
+                    self.displayMode = .romanized
+                }
+            case .alreadyRomanized:
+                self.romanizationState = .alreadyRomanized
+            case .unavailable:
+                if self.romanizationState == .loading {
+                    self.romanizationState = .idle
+                }
+            }
+        }
+    }
+
+    /// Test-only helper to inject a preloaded `LyricsResult` deterministically.
+    public func seedForTesting(songId: String, result: LyricsResult) {
+        loadTask?.cancel()
+        romanizationTask?.cancel()
+        currentSongId = songId
+        self.result = result
+        isLoading = false
+        translatedLines = [:]
+        displayMode = .original
+        romanizationState = .idle
+        if autoRomanizeEnabled, !result.lines.isEmpty {
+            startAutoRomanization(songId: songId, lines: result.lines)
         }
     }
 

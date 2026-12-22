@@ -736,18 +736,32 @@ public struct AddonsSettingsView: View {
 public struct DownloadsLibraryView: View {
     public let player: ReChordPlayerEngine
     public let downloads: DownloadStore
+    public let online: OnlineMusicStore?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var sortedSongs: [Song] = []
     @State private var availableSortFields: [LibrarySortField] = [.dateAdded]
+    @State private var isSelecting = false
+    @State private var selectedVideoIds: Set<String> = []
+    @State private var showBulkPlaylistPicker = false
+    @State private var bulkToastMessage: String?
 
-    public init(player: ReChordPlayerEngine, downloads: DownloadStore) {
+    public init(
+        player: ReChordPlayerEngine,
+        downloads: DownloadStore,
+        online: OnlineMusicStore? = nil
+    ) {
         self.player = player
         self.downloads = downloads
+        self.online = online
     }
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    private var selectedSongs: [Song] {
+        sortedSongs.filter { selectedVideoIds.contains($0.videoId) }
     }
 
     private func recomputeSort() {
@@ -759,6 +773,8 @@ public struct DownloadsLibraryView: View {
             by: option,
             ignoreArticles: player.settings.localIgnoreArticles
         )
+        let validIds = Set(sortedSongs.map(\.videoId))
+        selectedVideoIds = selectedVideoIds.intersection(validIds)
     }
 
     public var body: some View {
@@ -768,6 +784,15 @@ public struct DownloadsLibraryView: View {
                 LabeledContent("Storage Used", value: ByteCountFormatter.string(fromByteCount: downloads.totalStorageBytes, countStyle: .file))
             }
             .listRowBackground(colors.surfaceVariant)
+
+            if let bulkToastMessage {
+                Section {
+                    Text(bulkToastMessage)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(colors.onBackground)
+                }
+                .listRowBackground(colors.surfaceVariant)
+            }
 
             if sortedSongs.isEmpty {
                 ContentUnavailableView(
@@ -779,10 +804,24 @@ public struct DownloadsLibraryView: View {
             } else {
                 Section("Downloaded Tracks") {
                     ForEach(Array(sortedSongs.enumerated()), id: \.element.id) { index, song in
+                        let isSelected = selectedVideoIds.contains(song.videoId)
                         Button {
-                            player.playCollection(sortedSongs, startIndex: index)
+                            if isSelecting {
+                                if isSelected {
+                                    selectedVideoIds.remove(song.videoId)
+                                } else {
+                                    selectedVideoIds.insert(song.videoId)
+                                }
+                            } else {
+                                player.playCollection(sortedSongs, startIndex: index)
+                            }
                         } label: {
                             HStack(spacing: 12) {
+                                if isSelecting {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 20))
+                                        .foregroundStyle(isSelected ? colors.primary : colors.onSurfaceVariant)
+                                }
                                 SongArtworkView(song: song, size: 44, cornerRadius: 8)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(song.title)
@@ -795,9 +834,11 @@ public struct DownloadsLibraryView: View {
                                         .lineLimit(1)
                                 }
                                 Spacer()
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(ReChordPalette.verifiedGreen)
-                                    .font(.caption)
+                                if !isSelecting {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(ReChordPalette.verifiedGreen)
+                                        .font(.caption)
+                                }
                             }
                         }
                         .buttonStyle(.plain)
@@ -817,16 +858,70 @@ public struct DownloadsLibraryView: View {
         .navigationTitle("Downloads")
         .toolbar {
             if !sortedSongs.isEmpty {
-                ToolbarItem(placement: .primaryAction) {
-                    LibrarySortMenuButton(
-                        scope: .downloads,
-                        availableFields: availableSortFields,
-                        selection: Binding(
-                            get: { player.settings.downloadsSort },
-                            set: { player.settings.downloadsSort = $0 }
-                        ),
-                        colors: colors
-                    )
+                if online != nil {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(isSelecting ? "Done" : "Select") {
+                            isSelecting.toggle()
+                            if !isSelecting {
+                                selectedVideoIds.removeAll()
+                            }
+                        }
+                    }
+                }
+                if !isSelecting {
+                    ToolbarItem(placement: .primaryAction) {
+                        LibrarySortMenuButton(
+                            scope: .downloads,
+                            availableFields: availableSortFields,
+                            selection: Binding(
+                                get: { player.settings.downloadsSort },
+                                set: { player.settings.downloadsSort = $0 }
+                            ),
+                            colors: colors
+                        )
+                    }
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if isSelecting, !selectedSongs.isEmpty, online != nil {
+                HStack(spacing: 12) {
+                    Text("\(selectedSongs.count) selected")
+                        .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(colors.onBackground)
+                    Spacer()
+                    Button {
+                        showBulkPlaylistPicker = true
+                    } label: {
+                        Label(
+                            ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
+                            systemImage: "text.badge.plus"
+                        )
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(colors.onPrimary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(colors.primary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .top) {
+                    Rectangle().fill(colors.outline).frame(height: 0.5)
+                }
+            }
+        }
+        .sheet(isPresented: $showBulkPlaylistPicker) {
+            if let online {
+                PlaylistPickerSheet(
+                    songs: selectedSongs,
+                    online: online
+                ) { message in
+                    bulkToastMessage = message
+                    isSelecting = false
+                    selectedVideoIds.removeAll()
                 }
             }
         }

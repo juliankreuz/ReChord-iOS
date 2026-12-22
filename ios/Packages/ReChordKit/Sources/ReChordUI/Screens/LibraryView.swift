@@ -333,7 +333,7 @@ public struct LibraryView: View {
         return VStack(spacing: 0) {
             if showDownloads {
                 NavigationLink {
-                    DownloadsLibraryView(player: player, downloads: online.downloads)
+                    DownloadsLibraryView(player: player, downloads: online.downloads, online: online)
                 } label: {
                     libraryLinkRow(
                         icon: "arrow.down.circle",

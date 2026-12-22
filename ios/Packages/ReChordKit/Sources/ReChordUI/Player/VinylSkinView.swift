@@ -35,11 +35,14 @@ private final class VinylSpinDriver {
 public struct VinylSkinView: View {
     public let song: Song?
     public let isPlaying: Bool
+    public let isBuffering: Bool
     public let finish: VinylFinish
     public let reduceAnimation: Bool
     public let wholeDisc: Bool
     public let customColorHex: String?
     public let landscape: Bool
+    public let mountTopInset: CGFloat
+    public let maxDiscBottom: CGFloat?
     public let tintSample: ArtworkTintSample
     public let clock: PlaybackClock?
     public let hapticEnabled: Bool
@@ -61,11 +64,14 @@ public struct VinylSkinView: View {
     public init(
         song: Song?,
         isPlaying: Bool,
+        isBuffering: Bool = false,
         finish: VinylFinish,
         reduceAnimation: Bool,
         wholeDisc: Bool = false,
         customColorHex: String? = nil,
         landscape: Bool = false,
+        mountTopInset: CGFloat = 0,
+        maxDiscBottom: CGFloat? = nil,
         tintSample: ArtworkTintSample = .neutral,
         clock: PlaybackClock? = nil,
         hapticEnabled: Bool = true,
@@ -76,11 +82,14 @@ public struct VinylSkinView: View {
     ) {
         self.song = song
         self.isPlaying = isPlaying
+        self.isBuffering = isBuffering
         self.finish = finish
         self.reduceAnimation = reduceAnimation
         self.wholeDisc = wholeDisc
         self.customColorHex = customColorHex
         self.landscape = landscape
+        self.mountTopInset = max(0, mountTopInset)
+        self.maxDiscBottom = maxDiscBottom
         self.tintSample = tintSample
         self.clock = clock
         self.hapticEnabled = hapticEnabled
@@ -107,11 +116,15 @@ public struct VinylSkinView: View {
         clock?.duration ?? song?.durationSeconds ?? 0
     }
 
-    /// Arm lift factor: 1.0 when scrubbing or lifted for track change, 0.42 when paused, 0.0 when seated & playing.
+    private var deckActivelyPlaying: Bool {
+        isPlaying && !isBuffering
+    }
+
+    /// Arm lift factor: 1.0 when scrubbing or lifted for track change, 0.42 when paused/buffering, 0.0 when seated & playing.
     private var armLiftFactor: Double {
         if !recordLanded || swipeState.isSwiping { return 1.0 }
         if isScrubbing { return 1.0 }
-        if !isPlaying { return 0.42 }
+        if !deckActivelyPlaying { return 0.42 }
         return 0.0
     }
 
@@ -129,12 +142,14 @@ public struct VinylSkinView: View {
             let geometry = VinylTonearmGeometry(
                 stageSize: SkinSize(width: Double(size.width), height: Double(size.height)),
                 landscape: landscape,
-                fullDisc: wholeDisc
+                fullDisc: wholeDisc,
+                mountTopInset: Double(mountTopInset),
+                maxDiscBottom: maxDiscBottom.map { Double($0) }
             )
             let platterCenter = CGPoint(x: geometry.platterCenter.x, y: geometry.platterCenter.y)
             let platterRadius = CGFloat(geometry.platterRadius)
             let labelDiameter = CGFloat(geometry.labelRadius * 2.0)
-            let pauseTimeline = scenePhase != .active || reduceAnimation || (!isPlaying && !spinDriver.isMoving)
+            let pauseTimeline = scenePhase != .active || reduceAnimation || (!deckActivelyPlaying && !spinDriver.isMoving)
 
             // Disc lift/slide during horizontal track swipe
             let swipeLift = abs(swipeState.progress)
@@ -146,7 +161,7 @@ public struct VinylSkinView: View {
                 TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: pauseTimeline)) { timeline in
                     let angleDeg = spinDriver.advance(
                         now: timeline.date.timeIntervalSinceReferenceDate,
-                        isPlaying: isPlaying && recordLanded && !swipeState.isSwiping,
+                        isPlaying: deckActivelyPlaying && recordLanded && !swipeState.isSwiping,
                         isScrubbing: isScrubbing,
                         reduceAnimation: reduceAnimation
                     )
@@ -160,50 +175,88 @@ public struct VinylSkinView: View {
                             .offset(x: 4, y: 12 + CGFloat(swipeLift) * 8)
 
                         // Rotating vinyl body + micro-grooves + finish textures
-                        Canvas { ctx, canvasSize in
-                            let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
-                            drawRotatingDisc(ctx: &ctx, center: c, radius: platterRadius, palette: palette, finish: finish)
-                        }
-                        .frame(width: platterRadius * 2, height: platterRadius * 2)
-                        .rotationEffect(.degrees(angleDeg))
+                        if finish == .pictureDisc {
+                            // Picture Disc: full-bleed rotating album artwork across the entire platter (Android VinylRecord.kt parity)
+                            ZStack {
+                                SongArtworkView(
+                                    song: song,
+                                    size: platterRadius * 2,
+                                    cornerRadius: platterRadius,
+                                    placeholderSymbol: "music.note",
+                                    showBorder: false,
+                                    preservePreviousDuringLoad: true
+                                )
+                                .clipShape(Circle())
 
-                        // Rotating center artwork label
-                        ZStack {
-                            SongArtworkView(
-                                song: song,
-                                size: labelDiameter,
-                                cornerRadius: labelDiameter * 0.5,
-                                placeholderSymbol: "music.note",
-                                showBorder: false,
-                                preservePreviousDuringLoad: true
-                            )
-                            .clipShape(Circle())
-                            .overlay(
+                                Canvas { ctx, canvasSize in
+                                    let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                                    drawPictureDiscGrooves(ctx: &ctx, center: c, radius: platterRadius)
+                                }
+                                .frame(width: platterRadius * 2, height: platterRadius * 2)
+
                                 Circle()
-                                    .strokeBorder(.black.opacity(0.32), lineWidth: 1.2)
-                            )
+                                    .fill(Color(white: 0.08))
+                                    .frame(width: max(8, platterRadius * 0.068), height: max(8, platterRadius * 0.068))
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(
+                                                LinearGradient(
+                                                    colors: [.white.opacity(0.55), .black.opacity(0.6)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1.2
+                                            )
+                                    )
+                            }
+                            .frame(width: platterRadius * 2, height: platterRadius * 2)
+                            .rotationEffect(.degrees(angleDeg))
+                        } else {
+                            Canvas { ctx, canvasSize in
+                                let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                                drawRotatingDisc(ctx: &ctx, center: c, radius: platterRadius, palette: palette, finish: finish)
+                            }
+                            .frame(width: platterRadius * 2, height: platterRadius * 2)
+                            .rotationEffect(.degrees(angleDeg))
 
-                            // Label ring highlight + metal center spindle hole
-                            Circle()
-                                .strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
-                                .frame(width: labelDiameter * 0.94, height: labelDiameter * 0.94)
-
-                            Circle()
-                                .fill(Color(white: 0.08))
-                                .frame(width: max(8, platterRadius * 0.068), height: max(8, platterRadius * 0.068))
+                            // Rotating center artwork label (51.6% platter radius matching Android VinylRecord.kt)
+                            ZStack {
+                                SongArtworkView(
+                                    song: song,
+                                    size: labelDiameter,
+                                    cornerRadius: labelDiameter * 0.5,
+                                    placeholderSymbol: "music.note",
+                                    showBorder: false,
+                                    preservePreviousDuringLoad: true
+                                )
+                                .clipShape(Circle())
                                 .overlay(
                                     Circle()
-                                        .strokeBorder(
-                                            LinearGradient(
-                                                colors: [.white.opacity(0.55), .black.opacity(0.6)],
-                                                startPoint: .topLeading,
-                                                endPoint: .bottomTrailing
-                                            ),
-                                            lineWidth: 1.2
-                                        )
+                                        .strokeBorder(.black.opacity(0.32), lineWidth: 1.2)
                                 )
+
+                                // Label ring highlight + metal center spindle hole
+                                Circle()
+                                    .strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
+                                    .frame(width: labelDiameter * 0.94, height: labelDiameter * 0.94)
+
+                                Circle()
+                                    .fill(Color(white: 0.08))
+                                    .frame(width: max(8, platterRadius * 0.068), height: max(8, platterRadius * 0.068))
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(
+                                                LinearGradient(
+                                                    colors: [.white.opacity(0.55), .black.opacity(0.6)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1.2
+                                            )
+                                    )
+                            }
+                            .rotationEffect(.degrees(angleDeg))
                         }
-                        .rotationEffect(.degrees(angleDeg))
 
                         // STATIONARY overhead specular reflection (physically fixed in screen space!)
                         Canvas { ctx, canvasSize in
@@ -303,13 +356,20 @@ public struct VinylSkinView: View {
             )
         }
         .task(id: song?.id) {
+            swipeState = TrackSwipeState()
+            isScrubbing = false
+            activeScrubClaimed = nil
             guard !previewOnly else { return }
             // Brief tonearm clear & re-seat + 3s seek-arc peek on track change
             if !reduceAnimation {
                 recordLanded = false
                 armTripProgress = 0.0
                 try? await Task.sleep(for: .milliseconds(90))
-                guard !Task.isCancelled else { return }
+                if Task.isCancelled {
+                    recordLanded = true
+                    armTripProgress = 1.0
+                    return
+                }
                 recordLanded = true
                 withAnimation(.easeInOut(duration: 0.26)) {
                     armTripProgress = 1.0
@@ -355,8 +415,8 @@ public struct VinylSkinView: View {
             ctx.drawLayer { layer in
                 layer.clip(to: discPath)
                 let frostTint = finish == .frostedIce ? Color.white.opacity(0.14) : Color.white.opacity(0.06)
-                for i in 0..<18 {
-                    let frac = 0.38 + CGFloat(i) * 0.032
+                for i in 0..<14 {
+                    let frac = 0.55 + CGFloat(i) * 0.029
                     let r = radius * frac
                     let ring = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
                     layer.stroke(ring, with: .color(frostTint), lineWidth: 1.8)
@@ -377,7 +437,7 @@ public struct VinylSkinView: View {
                 for i in 0..<46 {
                     let seed = Double(i)
                     let angle = (seed * 2.399963229728653) // golden angle distribution
-                    let radialFrac = 0.38 + (fmod(seed * 0.6180339887, 1.0)) * 0.56
+                    let radialFrac = 0.55 + (fmod(seed * 0.6180339887, 1.0)) * 0.40
                     let r = radius * CGFloat(radialFrac)
                     let px = center.x + cos(angle) * r
                     let py = center.y + sin(angle) * r
@@ -391,14 +451,14 @@ public struct VinylSkinView: View {
             }
         }
 
-        // Concentric micro-grooves + track band breaks (matching real 12" LP pressings)
-        let grooveCount = 46
-        let innerR = radius * 0.37
+        // Concentric micro-grooves + track band breaks (matching Android VinylRecord.kt 55%..95.5% groove band)
+        let grooveCount = 38
+        let innerR = radius * 0.55
         let outerR = radius * 0.955
         for i in 0..<grooveCount {
             let t = CGFloat(i) / CGFloat(grooveCount - 1)
             let r = innerR + (outerR - innerR) * t
-            let isBandGap = (i == 11 || i == 23 || i == 34)
+            let isBandGap = (i == 9 || i == 19 || i == 29)
             let alpha: Double = isBandGap ? 0.34 : (i % 2 == 0 ? 0.20 : 0.10)
             let lineW: CGFloat = isBandGap ? 1.15 : 0.55
             let ring = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
@@ -406,7 +466,7 @@ public struct VinylSkinView: View {
         }
 
         // Subtle phase reference mark near run-out groove so rotation is unmistakably perceptible even on black vinyl
-        let markR = radius * 0.39
+        let markR = radius * 0.538
         let markAngle = 0.45
         let mx = center.x + cos(markAngle) * markR
         let my = center.y + sin(markAngle) * markR
@@ -414,6 +474,22 @@ public struct VinylSkinView: View {
             Path(ellipseIn: CGRect(x: mx - 1.4, y: my - 1.4, width: 2.8, height: 2.8)),
             with: .color(palette.accent.opacity(0.32))
         )
+    }
+
+    private func drawPictureDiscGrooves(
+        ctx: inout GraphicsContext,
+        center: CGPoint,
+        radius: CGFloat
+    ) {
+        let grooveCount = 34
+        let innerR = radius * 0.55
+        let outerR = radius * 0.955
+        for i in 0..<grooveCount {
+            let t = CGFloat(i) / CGFloat(grooveCount - 1)
+            let r = innerR + (outerR - innerR) * t
+            let ring = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+            ctx.stroke(ring, with: .color(.white.opacity(i % 2 == 0 ? 0.10 : 0.05)), lineWidth: 0.55)
+        }
     }
 
     // MARK: - Stationary Specular Lighting (Screen-Space Fixed)
@@ -793,7 +869,7 @@ public struct VinylFinishPalette: Sendable {
                 sheen: .white.opacity(0.36),
                 accent: Color(red: 0.82, green: 0.54, blue: 0.36)
             )
-        case .artworkMatched:
+        case .artworkMatched, .pictureDisc:
             let base = tintSample.primary
             return VinylFinishPalette(
                 base: base,

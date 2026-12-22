@@ -8,6 +8,7 @@
 
 import ReChordAudio
 import ReChordCore
+import ReChordLibrary
 import SwiftUI
 
 /// Reference-type frame-rate accumulator so 60Hz reel inertia never rebuilds SwiftUI view trees.
@@ -48,12 +49,15 @@ private final class TapeSpinDriver {
 public struct TapeDeckSkinView: View {
     public let song: Song?
     public let isPlaying: Bool
+    public let isBuffering: Bool
     public let finish: TapeDeckFinish
     public let customColorHex: String?
     public let reduceAnimation: Bool
     public let wholeReels: Bool
     public let reelsLevel: Bool
     public let landscape: Bool
+    public let maxBottom: CGFloat?
+    public let tintSample: ArtworkTintSample?
     public let clock: PlaybackClock?
     public let hapticEnabled: Bool
     public let previewOnly: Bool
@@ -72,12 +76,15 @@ public struct TapeDeckSkinView: View {
     public init(
         song: Song?,
         isPlaying: Bool,
+        isBuffering: Bool = false,
         finish: TapeDeckFinish,
         customColorHex: String? = nil,
         reduceAnimation: Bool,
         wholeReels: Bool = false,
         reelsLevel: Bool = false,
         landscape: Bool = false,
+        maxBottom: CGFloat? = nil,
+        tintSample: ArtworkTintSample? = nil,
         clock: PlaybackClock? = nil,
         hapticEnabled: Bool = true,
         previewOnly: Bool = false,
@@ -87,18 +94,25 @@ public struct TapeDeckSkinView: View {
     ) {
         self.song = song
         self.isPlaying = isPlaying
+        self.isBuffering = isBuffering
         self.finish = finish
         self.customColorHex = customColorHex
         self.reduceAnimation = reduceAnimation
         self.wholeReels = wholeReels
         self.reelsLevel = reelsLevel
         self.landscape = landscape
+        self.maxBottom = maxBottom
+        self.tintSample = tintSample
         self.clock = clock
         self.hapticEnabled = hapticEnabled
         self.previewOnly = previewOnly
         self.onSeek = onSeek
         self.onSkipNext = onSkipNext
         self.onSkipPrevious = onSkipPrevious
+    }
+
+    private var deckActivelyPlaying: Bool {
+        isPlaying && !isBuffering
     }
 
     private var isScrubbing: Bool { scrubSession != nil }
@@ -126,70 +140,107 @@ public struct TapeDeckSkinView: View {
             )
             let geometry = TapeReelsGeometry(
                 stageSize: SkinSize(width: Double(size.width), height: Double(size.height)),
-                layout: layoutMode
+                layout: layoutMode,
+                maxBottom: maxBottom.map { Double($0) }
             )
-            let pauseTimeline = scenePhase != .active || reduceAnimation || (!isPlaying && !spinDriver.isMoving && !isScrubbing)
+            let pauseTimeline = scenePhase != .active || reduceAnimation || (!deckActivelyPlaying && !spinDriver.isMoving && !isScrubbing)
 
             ZStack(alignment: .topLeading) {
                 TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: pauseTimeline)) { timeline in
                     let state = spinDriver.advance(
                         now: timeline.date.timeIntervalSinceReferenceDate,
-                        isPlaying: isPlaying && !swipeState.isSwiping,
+                        isPlaying: deckActivelyPlaying && !swipeState.isSwiping,
                         isScrubbing: isScrubbing,
                         progress: effectiveProgress,
                         geometry: geometry,
                         reduceAnimation: reduceAnimation
                     )
 
-                    Canvas { ctx, canvasSize in
-                        // Z-Layer 1: Subtle deck chassis plate markings & spindle wells
-                        drawChassisDetails(ctx: &ctx, size: canvasSize, geometry: geometry)
+                    let supplyCenter = CGPoint(x: geometry.supply.x, y: geometry.supply.y)
+                    let hubDiameter = max(24, CGFloat(geometry.hubRadius * 2.0))
 
-                        // Z-Layer 2: Reel drop shadows, dark backplates, and magnetic oxide tape packs
-                        drawReelPack(
-                            ctx: &ctx,
-                            center: CGPoint(x: geometry.supply.x, y: geometry.supply.y),
-                            radius: CGFloat(geometry.radius),
-                            hubRadius: CGFloat(geometry.hubRadius),
-                            packRadius: CGFloat(geometry.packRadius(fraction: 1.0 - effectiveProgress))
-                        )
-                        drawReelPack(
-                            ctx: &ctx,
-                            center: CGPoint(x: geometry.takeUp.x, y: geometry.takeUp.y),
-                            radius: CGFloat(geometry.radius),
-                            hubRadius: CGFloat(geometry.hubRadius),
-                            packRadius: CGFloat(geometry.packRadius(fraction: effectiveProgress))
-                        )
+                    ZStack(alignment: .topLeading) {
+                        // Lower Deck Layers (1–4): Chassis, tape packs, tape ribbon, and machined metallic flanges
+                        Canvas { ctx, canvasSize in
+                            // Z-Layer 1: Subtle deck chassis plate markings & spindle wells
+                            drawChassisDetails(ctx: &ctx, size: canvasSize, geometry: geometry)
 
-                        // Z-Layer 3: True circle-tangent magnetic tape ribbon emerging from between the reel flanges
-                        drawTapeRibbon(ctx: &ctx, geometry: geometry, progress: effectiveProgress)
+                            // Z-Layer 2: Reel drop shadows, dark backplates, and magnetic oxide tape packs
+                            drawReelPack(
+                                ctx: &ctx,
+                                center: supplyCenter,
+                                radius: CGFloat(geometry.radius),
+                                hubRadius: CGFloat(geometry.hubRadius),
+                                packRadius: CGFloat(geometry.packRadius(fraction: 1.0 - effectiveProgress))
+                            )
+                            drawReelPack(
+                                ctx: &ctx,
+                                center: CGPoint(x: geometry.takeUp.x, y: geometry.takeUp.y),
+                                radius: CGFloat(geometry.radius),
+                                hubRadius: CGFloat(geometry.hubRadius),
+                                packRadius: CGFloat(geometry.packRadius(fraction: effectiveProgress))
+                            )
 
-                        // Z-Layer 4: Front machined 3-spoke NAB metallic flanges + hub clamps ON TOP of tape ribbon
-                        drawReelFlange(
-                            ctx: &ctx,
-                            center: CGPoint(x: geometry.supply.x, y: geometry.supply.y),
-                            radius: CGFloat(geometry.radius),
-                            hubRadius: CGFloat(geometry.hubRadius),
-                            angleDeg: state.supplyAngleDeg,
-                            palette: palette
-                        )
-                        drawReelFlange(
-                            ctx: &ctx,
-                            center: CGPoint(x: geometry.takeUp.x, y: geometry.takeUp.y),
-                            radius: CGFloat(geometry.radius),
-                            hubRadius: CGFloat(geometry.hubRadius),
-                            angleDeg: state.takeUpAngleDeg,
-                            palette: palette
-                        )
+                            // Z-Layer 3: True circle-tangent magnetic tape ribbon emerging from between the reel flanges
+                            drawTapeRibbon(ctx: &ctx, geometry: geometry, progress: effectiveProgress)
 
-                        // Z-Layer 5: Transport hardware ON TOP of reels/tape so shadows never clip hardware
-                        drawTransportHardware(
-                            ctx: &ctx,
-                            geometry: geometry,
-                            rollerAngleDeg: state.rollerAngleDeg,
-                            headEngage: headEngaged,
-                            isPlaying: isPlaying
-                        )
+                            // Z-Layer 4: Front machined 3-spoke NAB metallic flanges + hub clamps ON TOP of tape ribbon
+                            drawReelFlange(
+                                ctx: &ctx,
+                                center: supplyCenter,
+                                radius: CGFloat(geometry.radius),
+                                hubRadius: CGFloat(geometry.hubRadius),
+                                angleDeg: state.supplyAngleDeg,
+                                palette: palette
+                            )
+                            drawReelFlange(
+                                ctx: &ctx,
+                                center: CGPoint(x: geometry.takeUp.x, y: geometry.takeUp.y),
+                                radius: CGFloat(geometry.radius),
+                                hubRadius: CGFloat(geometry.hubRadius),
+                                angleDeg: state.takeUpAngleDeg,
+                                palette: palette
+                            )
+                        }
+
+                        // Z-Layer 4.5: Spinning circular album art hub on the Supply Reel (Android TapeDeck.kt parity!)
+                        if song != nil {
+                            SongArtworkView(
+                                song: song,
+                                size: hubDiameter,
+                                cornerRadius: hubDiameter * 0.5,
+                                placeholderSymbol: "music.note",
+                                showsPlaceholderSymbol: false,
+                                placeholderColor: tintSample?.primary ?? Color(white: 0.14),
+                                showBorder: false,
+                                preservePreviousDuringLoad: true
+                            )
+                            .frame(width: hubDiameter, height: hubDiameter)
+                            .clipShape(Circle())
+                            .rotationEffect(.degrees(state.supplyAngleDeg))
+                            .position(supplyCenter)
+                            .allowsHitTesting(false)
+                        }
+
+                        // Z-Layer 5: Supply hub glossy bezel + rotating 3-prong spindle lock + Transport hardware ON TOP
+                        Canvas { ctx, _ in
+                            if song != nil {
+                                drawSupplyArtworkHubOverlay(
+                                    ctx: &ctx,
+                                    center: supplyCenter,
+                                    hubRadius: CGFloat(geometry.hubRadius),
+                                    angleDeg: state.supplyAngleDeg
+                                )
+                            }
+                            drawTransportHardware(
+                                ctx: &ctx,
+                                geometry: geometry,
+                                rollerAngleDeg: state.rollerAngleDeg,
+                                headEngage: headEngaged,
+                                isPlaying: isPlaying
+                            )
+                        }
+                        .allowsHitTesting(false)
                     }
                     .scaleEffect(reloadScale)
                     .offset(x: swipeState.offsetX * 0.45)
@@ -281,9 +332,9 @@ public struct TapeDeckSkinView: View {
             )
         }
         .onAppear {
-            headEngaged = isPlaying ? 1.0 : 0.0
+            headEngaged = deckActivelyPlaying ? 1.0 : 0.0
         }
-        .onChange(of: isPlaying) { _, playing in
+        .onChange(of: deckActivelyPlaying) { _, playing in
             if reduceAnimation {
                 headEngaged = playing ? 1.0 : 0.0
             } else {
@@ -293,10 +344,19 @@ public struct TapeDeckSkinView: View {
             }
         }
         .task(id: song?.id) {
-            guard !previewOnly, !reduceAnimation else { return }
+            swipeState = TrackSwipeState()
+            scrubSession = nil
+            gestureClaimedForScrub = nil
+            guard !previewOnly, !reduceAnimation else {
+                reloadScale = 1.0
+                return
+            }
             withAnimation(.easeOut(duration: 0.14)) { reloadScale = 0.965 }
             try? await Task.sleep(for: .milliseconds(130))
-            guard !Task.isCancelled else { return }
+            if Task.isCancelled {
+                reloadScale = 1.0
+                return
+            }
             withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) { reloadScale = 1.0 }
         }
     }
@@ -473,6 +533,66 @@ public struct TapeDeckSkinView: View {
         let spRect = CGRect(x: center.x - spindleR, y: center.y - spindleR, width: spindleR * 2, height: spindleR * 2)
         ctx.fill(Path(ellipseIn: spRect), with: .color(Color(white: 0.05)))
         ctx.stroke(Path(ellipseIn: spRect), with: .color(.white.opacity(0.32)), lineWidth: 1.0)
+    }
+
+    /// Draws the glossy metallic bezel and rotating 3-prong NAB spindle lock over the supply reel album art
+    /// so the cover sits physically recessed inside the reel hub (Android `TapeDeck.kt` parity).
+    private func drawSupplyArtworkHubOverlay(
+        ctx: inout GraphicsContext,
+        center: CGPoint,
+        hubRadius: CGFloat,
+        angleDeg: Double
+    ) {
+        let angleRad = angleDeg * .pi / 180.0
+        let hubRect = CGRect(x: center.x - hubRadius, y: center.y - hubRadius, width: hubRadius * 2, height: hubRadius * 2)
+
+        // Subtle overhead specular wash over hub artwork
+        ctx.fill(
+            Path(ellipseIn: hubRect),
+            with: .radialGradient(
+                Gradient(stops: [
+                    .init(color: .white.opacity(0.14), location: 0.0),
+                    .init(color: .clear, location: 0.52),
+                    .init(color: .black.opacity(0.28), location: 1.0),
+                ]),
+                center: CGPoint(x: center.x - hubRadius * 0.24, y: center.y - hubRadius * 0.24),
+                startRadius: 1,
+                endRadius: hubRadius
+            )
+        )
+
+        // Crisp machined outer bezel ring around artwork label
+        ctx.stroke(Path(ellipseIn: hubRect), with: .color(.black.opacity(0.42)), lineWidth: 2.0)
+        ctx.stroke(Path(ellipseIn: hubRect.insetBy(dx: 0.9, dy: 0.9)), with: .color(.white.opacity(0.34)), lineWidth: 0.9)
+
+        // Rotating 3-prong NAB metal spindle in the center (matches Android TapeDeck.kt)
+        let spindleR = max(5.0, hubRadius * 0.23)
+        let prongLength = spindleR * 1.42
+        let prongWidth = max(2.2, spindleR * 0.34)
+        for p in 0..<3 {
+            let a = angleRad + Double(p) * (2.0 * .pi / 3.0)
+            var prong = Path(roundedRect: CGRect(x: 0, y: -prongWidth * 0.5, width: prongLength, height: prongWidth), cornerRadius: prongWidth * 0.4)
+            let t = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: a)
+            prong = prong.applying(t)
+            ctx.fill(prong, with: .color(Color(white: 0.78)))
+            ctx.stroke(prong, with: .color(.black.opacity(0.45)), lineWidth: 0.6)
+        }
+
+        let spRect = CGRect(x: center.x - spindleR, y: center.y - spindleR, width: spindleR * 2, height: spindleR * 2)
+        ctx.fill(
+            Path(ellipseIn: spRect),
+            with: .radialGradient(
+                Gradient(colors: [Color(white: 0.86), Color(white: 0.38), Color(white: 0.14)]),
+                center: CGPoint(x: center.x - spindleR * 0.25, y: center.y - spindleR * 0.25),
+                startRadius: 0.5,
+                endRadius: spindleR
+            )
+        )
+        ctx.stroke(Path(ellipseIn: spRect), with: .color(.black.opacity(0.55)), lineWidth: 0.9)
+
+        let innerHoleR = max(2.2, spindleR * 0.42)
+        let innerRect = CGRect(x: center.x - innerHoleR, y: center.y - innerHoleR, width: innerHoleR * 2, height: innerHoleR * 2)
+        ctx.fill(Path(ellipseIn: innerRect), with: .color(Color(white: 0.06)))
     }
 
     // MARK: - Z-Layer 3: Magnetic Tape Ribbon

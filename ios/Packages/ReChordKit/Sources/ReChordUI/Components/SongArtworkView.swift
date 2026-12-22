@@ -73,8 +73,8 @@ public struct SongArtworkView: View {
     }
 
     private var targetPixels: Int {
-        let base = size ?? 360
-        return max(96, min(1024, Int((base * 2.5).rounded())))
+        guard let size else { return 1024 }
+        return max(96, min(1024, Int((size * 2.5).rounded())))
     }
 
     private var requestKey: String {
@@ -88,10 +88,12 @@ public struct SongArtworkView: View {
                 .fill(placeholderColor ?? Color.secondary.opacity(0.14))
 
             if let image {
-                Image(decorative: image, scale: 1.0)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Color.clear
+                    .overlay {
+                        Image(decorative: image, scale: 1.0)
+                            .resizable()
+                            .scaledToFill()
+                    }
                     .clipped()
                     .id(loadedKey)
                     .transition(.opacity)

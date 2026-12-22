@@ -1,12 +1,15 @@
-// ReChordNetwork — Multi-client YouTube Music stream resolver with byte-range verification & TTL cache.
+// ReChordNetwork — Multi-client YouTube Music stream resolver with Opus priority, byte-range verification & TTL cache.
+// Mirrors Android StreamResolver.kt: always prefers Opus (`audio/webm; codecs="opus"` itag 251 &
+// `audio/mp4; codecs="opus"` itag 774) before AAC/HLS fallback, and never probes video streams
+// unless explicitly requested (user-selected Music Video or Music Video mode active).
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import Foundation
 import ReChordCore
 
 /// Resolves YouTube Music `videoId` values into verified, directly playable audio (and optional video) URLs.
-/// Tries native visionOS / iOS / Android VR / Android Music / Web Remix clients in priority order and probes each
-/// candidate URL with a tiny byte-range GET before caching or returning it to the audio engine.
+/// Prioritizes Opus-capable Android/Web clients (`androidVR`, `androidMusic`, `webRemix`) ahead of Apple clients
+/// so YouTube Music audio always plays in Opus when available, falling back cleanly to AAC/HLS only when needed.
 public actor StreamResolver {
     public static let shared = StreamResolver()
 
@@ -18,12 +21,24 @@ public actor StreamResolver {
     private let probeSession: URLSession
     private var cache: [String: ResolvedStream] = [:]
     private var inFlight: [String: Task<ResolvedStream, Error>] = [:]
+
+    /// Client order aligned with Android InnerTubeX: Opus-capable adaptive clients first, Apple HLS/MP4 clients as fallback.
     private let clientOrder: [PlayerClientProfile] = [
-        .visionOS,
-        .ios,
         .androidVR,
         .androidMusic,
+        .webRemix,
+        .visionOS,
+        .ios,
         .iosRecent,
+    ]
+
+    /// Fallback client order when explicitly requesting MP4/AAC/HLS (e.g. if a WebM Opus stream fails to open).
+    private let appleFallbackClientOrder: [PlayerClientProfile] = [
+        .visionOS,
+        .ios,
+        .iosRecent,
+        .androidVR,
+        .androidMusic,
         .webRemix,
     ]
 
@@ -43,38 +58,91 @@ public actor StreamResolver {
         cache.removeAll()
     }
 
-    /// Resolves and verifies the best playable audio (and optional verified video) stream for `videoId`.
+    /// Resolves and verifies the best playable audio stream for `videoId`.
+    /// By default (`includeVideo == false`, `preferOpus == true`), resolves **audio-only Opus** formats first
+    /// (itag 251 WebM/Opus or itag 774 MP4/Opus) and never fetches or probes video streams during normal music playback.
     public func resolve(
         videoId: String,
         maxKbps: Int = Int.max,
-        poToken: String? = nil
+        poToken: String? = nil,
+        includeVideo: Bool = false,
+        preferOpus: Bool = true
     ) async throws -> ResolvedStream {
-        if let cached = cache[videoId], !cached.isExpired {
+        let cacheKey = preferOpus ? videoId : "\(videoId):mp4"
+        if let cached = cache[cacheKey], !cached.isExpired, (!includeVideo || cached.videoURL != nil) {
             return cached
         }
-        if let existing = inFlight[videoId] {
+        if !includeVideo, let existing = inFlight[cacheKey] {
             return try await existing.value
         }
 
         let task = Task<ResolvedStream, Error> {
-            try await performResolution(videoId: videoId, maxKbps: maxKbps, poToken: poToken)
+            try await performResolution(
+                videoId: videoId,
+                maxKbps: maxKbps,
+                poToken: poToken,
+                includeVideo: includeVideo,
+                preferOpus: preferOpus
+            )
         }
-        inFlight[videoId] = task
-        defer { inFlight[videoId] = nil }
+        if !includeVideo {
+            inFlight[cacheKey] = task
+        }
+        defer {
+            if !includeVideo {
+                inFlight[cacheKey] = nil
+            }
+        }
 
         let resolved = try await task.value
-        cache[videoId] = resolved
+        cache[cacheKey] = resolved
         return resolved
+    }
+
+    /// On-demand video-only resolver called exclusively when the user explicitly selects a Music Video
+    /// or turns Music Video mode ON. Never invoked during normal audio playback.
+    public func resolveVideoOnly(
+        videoId: String,
+        poToken: String? = nil
+    ) async -> (url: URL, headers: [String: String])? {
+        if let cached = cache[videoId], !cached.isExpired, let videoURL = cached.videoURL {
+            return (videoURL, cached.videoHeaders ?? cached.headers)
+        }
+        // Prefer Apple-native HLS/MP4 video clients first for smooth AVPlayerLayer video playback.
+        for profile in appleFallbackClientOrder {
+            guard let rawData = try? await innerTube.playerData(videoId: videoId, profile: profile, poToken: poToken),
+                  let json = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any],
+                  let streamingData = json["streamingData"] as? [String: Any] else {
+                continue
+            }
+            let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
+            let muxed = streamingData["formats"] as? [[String: Any]] ?? []
+            let allFormats = adaptive + muxed
+            let hlsURL = (streamingData["hlsManifestUrl"] as? String).flatMap(URL.init(string:))
+            let profileHeaders = profile.mediaHeaders()
+            if let verified = await resolveVerifiedVideo(
+                hlsURL: hlsURL,
+                hlsHeaders: profileHeaders,
+                formats: allFormats
+            ) {
+                return verified
+            }
+        }
+        return nil
     }
 
     private func performResolution(
         videoId: String,
         maxKbps: Int,
-        poToken: String?
+        poToken: String?,
+        includeVideo: Bool,
+        preferOpus: Bool
     ) async throws -> ResolvedStream {
         var lastError: Error = InnerTubeError.unplayable("No playable audio streams found for \(videoId).")
+        let profiles = preferOpus ? clientOrder : appleFallbackClientOrder
+        var deferredFallback: ResolvedStream? = nil
 
-        for profile in clientOrder {
+        for profile in profiles {
             do {
                 let rawData = try await innerTube.playerData(videoId: videoId, profile: profile, poToken: poToken)
                 guard let json = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any] else {
@@ -94,21 +162,32 @@ public actor StreamResolver {
                 let muxed = streamingData["formats"] as? [[String: Any]] ?? []
                 let allFormats = adaptive + muxed
 
-                let candidates = selectBestAudioCandidates(from: allFormats, maxKbps: maxKbps)
+                let candidates = Self.selectBestAudioCandidates(
+                    from: allFormats,
+                    maxKbps: maxKbps,
+                    preferOpus: preferOpus
+                )
                 let hlsURL = (streamingData["hlsManifestUrl"] as? String).flatMap(URL.init(string:))
                 let profileHeaders = profile.mediaHeaders()
 
                 for candidate in candidates {
+                    // When preferring Opus, if a client only offers AAC, save the first verified AAC as a fallback
+                    // while giving the remaining Opus-capable clients a chance to deliver real Opus first.
+                    if preferOpus && !candidate.isOpus && deferredFallback != nil {
+                        continue
+                    }
                     let mintingClient = PlayerClientProfile.forStreamURL(candidate.url)
                     let headers = mintingClient.mediaHeaders()
                     let effectiveLength = candidate.contentLength ?? Self.extractContentLength(from: candidate.url)
                     if await probeStreamURL(candidate.url, contentLength: effectiveLength, headers: headers) {
-                        let verifiedVideo = await resolveVerifiedVideo(
-                            hlsURL: hlsURL,
-                            hlsHeaders: profileHeaders,
-                            formats: allFormats
-                        )
-                        return ResolvedStream(
+                        let verifiedVideo: (url: URL, headers: [String: String])? = includeVideo
+                            ? await resolveVerifiedVideo(
+                                hlsURL: hlsURL,
+                                hlsHeaders: profileHeaders,
+                                formats: allFormats
+                            )
+                            : nil
+                        let stream = ResolvedStream(
                             url: candidate.url,
                             headers: headers,
                             mimeType: candidate.mimeType,
@@ -121,23 +200,29 @@ public actor StreamResolver {
                             videoURL: verifiedVideo?.url,
                             videoHeaders: verifiedVideo?.headers
                         )
+                        if !preferOpus || candidate.isOpus {
+                            return stream
+                        }
+                        deferredFallback = stream
+                        break
                     }
                 }
 
-                // Native Apple AVPlayer fallback: if adaptive MP4 formats didn't pass probe, try HLS manifest.
-                // YouTube's visionOS / iOS HLS master playlists carry both audio and video variants, so when
-                // the HLS playlist includes video renditions we pass `videoURL = hlsURL` and RemoteStreamPlayer
-                // renders directly from the active audioPlayer with zero extra network requests or 403 failures.
-                if let hlsURL {
+                // Native Apple AVPlayer HLS fallback (only used if adaptive streams didn't deliver Opus/MP4).
+                if deferredFallback == nil, let hlsURL {
                     let hlsProbe = await probeHLSManifest(hlsURL, headers: profileHeaders)
                     if hlsProbe.playable {
                         let videoChoice: (url: URL, headers: [String: String])?
-                        if hlsProbe.hasVideo {
-                            videoChoice = (hlsURL, profileHeaders)
+                        if includeVideo {
+                            if hlsProbe.hasVideo {
+                                videoChoice = (hlsURL, profileHeaders)
+                            } else {
+                                videoChoice = await resolveVerifiedMP4Video(from: allFormats)
+                            }
                         } else {
-                            videoChoice = await resolveVerifiedMP4Video(from: allFormats)
+                            videoChoice = nil
                         }
-                        return ResolvedStream(
+                        let hlsStream = ResolvedStream(
                             url: hlsURL,
                             headers: profileHeaders,
                             mimeType: "application/vnd.apple.mpegurl",
@@ -150,6 +235,10 @@ public actor StreamResolver {
                             videoURL: videoChoice?.url,
                             videoHeaders: videoChoice?.headers
                         )
+                        if !preferOpus {
+                            return hlsStream
+                        }
+                        deferredFallback = hlsStream
                     }
                 }
             } catch {
@@ -157,20 +246,32 @@ public actor StreamResolver {
             }
         }
 
+        if let fallback = deferredFallback {
+            return fallback
+        }
         throw lastError
     }
 
-    private struct AudioCandidate {
+    internal struct AudioCandidate: Sendable, Equatable {
         let url: URL
         let mimeType: String
         let codecName: String
         let bitrateKbps: Int
         let sampleRateHz: Int?
         let contentLength: Int64?
+        let isOpus: Bool
         let isMP4Native: Bool
     }
 
-    private func selectBestAudioCandidates(from formats: [[String: Any]], maxKbps: Int) -> [AudioCandidate] {
+    /// Selects and ranks playable audio candidates matching Android StreamResolver priority:
+    /// - When `preferOpus == true` (default): Opus streams (`audio/mp4; codecs="opus"` itag 774 and
+    ///   `audio/webm; codecs="opus"` itag 251) ALWAYS rank ahead of AAC, ordered by highest bitrate within ceiling.
+    /// - When `preferOpus == false`: MP4/AAC native streams rank first (used strictly as fallback if WebM Opus fails).
+    internal static func selectBestAudioCandidates(
+        from formats: [[String: Any]],
+        maxKbps: Int,
+        preferOpus: Bool = true
+    ) -> [AudioCandidate] {
         var candidates: [AudioCandidate] = []
         for fmt in formats {
             guard let rawURL = fmt["url"] as? String,
@@ -184,16 +285,28 @@ public actor StreamResolver {
             let sampleRate = (fmt["audioSampleRate"] as? String).flatMap(Int.init)
             let contentLength = (fmt["contentLength"] as? String).flatMap(Int64.init)
             let lowerMime = mimeType.lowercased()
+            let itag = fmt["itag"] as? Int
+            let isOpus = lowerMime.contains("opus") || itag == 251 || itag == 250 || itag == 249 || itag == 774
             let isMP4 = lowerMime.contains("audio/mp4") || lowerMime.contains("mp4a")
-            let codecName = isMP4 ? "AAC" : (lowerMime.contains("opus") ? "OPUS" : "AUDIO")
+            let codecName: String
+            if isOpus {
+                codecName = "OPUS"
+            } else if isMP4 {
+                codecName = "AAC"
+            } else if lowerMime.contains("vorbis") {
+                codecName = "VORBIS"
+            } else {
+                codecName = "AUDIO"
+            }
 
             candidates.append(AudioCandidate(
                 url: url,
                 mimeType: mimeType,
                 codecName: codecName,
                 bitrateKbps: kbps,
-                sampleRateHz: sampleRate,
+                sampleRateHz: sampleRate ?? (isOpus ? 48_000 : nil),
                 contentLength: contentLength,
+                isOpus: isOpus,
                 isMP4Native: isMP4
             ))
         }
@@ -201,15 +314,29 @@ public actor StreamResolver {
         let withinCeiling = candidates.filter { $0.bitrateKbps <= maxKbps }
         let pool = withinCeiling.isEmpty ? candidates : withinCeiling
 
-        // Prefer native CoreAudio MP4/AAC first (zero transcode, guaranteed AVPlayer & AVAudioFile support),
-        // then highest bitrate within ceiling.
-        let mp4Only = pool.filter { $0.isMP4Native }
-        let finalPool = mp4Only.isEmpty ? pool : mp4Only
-        return finalPool.sorted { lhs, rhs in
-            if lhs.isMP4Native != rhs.isMP4Native {
-                return lhs.isMP4Native
+        if preferOpus {
+            return pool.sorted { lhs, rhs in
+                if lhs.isOpus != rhs.isOpus {
+                    return lhs.isOpus
+                }
+                if lhs.bitrateKbps != rhs.bitrateKbps {
+                    return lhs.bitrateKbps > rhs.bitrateKbps
+                }
+                // Tie-break same-bitrate Opus: MP4/Opus (itag 774) and WebM/Opus (itag 251) both work cleanly
+                if lhs.isMP4Native != rhs.isMP4Native {
+                    return lhs.isMP4Native
+                }
+                return false
             }
-            return lhs.bitrateKbps > rhs.bitrateKbps
+        } else {
+            let mp4Only = pool.filter { $0.isMP4Native && !$0.isOpus }
+            let finalPool = mp4Only.isEmpty ? pool : mp4Only
+            return finalPool.sorted { lhs, rhs in
+                if lhs.isMP4Native != rhs.isMP4Native {
+                    return lhs.isMP4Native
+                }
+                return lhs.bitrateKbps > rhs.bitrateKbps
+            }
         }
     }
 
@@ -298,7 +425,7 @@ public actor StreamResolver {
     }
 
     /// Probes past YouTube's 1 MiB auth boundary (when applicable) and verifies `audio/*` Content-Type
-    /// so URLs that 403 mid-stream (e.g. un-PoTokened ANDROID_VR/IOS) are rejected before reaching AVPlayer.
+    /// so URLs that 403 mid-stream (e.g. un-PoTokened ANDROID_VR/IOS) are rejected before reaching playback.
     private func probeStreamURL(_ url: URL, contentLength: Int64?, headers: [String: String]) async -> Bool {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"

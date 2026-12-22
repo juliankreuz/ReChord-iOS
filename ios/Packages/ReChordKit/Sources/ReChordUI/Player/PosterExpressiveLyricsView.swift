@@ -28,6 +28,9 @@ public struct PosterExpressiveLyricsView: View {
     public let tintSample: ArtworkTintSample?
     public let clock: PlaybackClock
     public let lyrics: LyricsResult
+    public let subLines: [LyricLine]?
+    public let subAlpha: Double
+    public let displayedLines: [LyricLine]?
     public let offsetMs: Int64
     public let isPlaying: Bool
     public let interactive: Bool
@@ -45,6 +48,9 @@ public struct PosterExpressiveLyricsView: View {
         tintSample: ArtworkTintSample? = nil,
         clock: PlaybackClock,
         lyrics: LyricsResult,
+        subLines: [LyricLine]? = nil,
+        subAlpha: Double = 0.56,
+        displayedLines: [LyricLine]? = nil,
         offsetMs: Int64 = 0,
         isPlaying: Bool = true,
         interactive: Bool = true,
@@ -59,6 +65,9 @@ public struct PosterExpressiveLyricsView: View {
         self.tintSample = tintSample
         self.clock = clock
         self.lyrics = lyrics
+        self.subLines = subLines
+        self.subAlpha = subAlpha
+        self.displayedLines = displayedLines
         self.offsetMs = offsetMs
         self.isPlaying = isPlaying
         self.interactive = interactive
@@ -82,7 +91,11 @@ public struct PosterExpressiveLyricsView: View {
     }
 
     public var body: some View {
-        let entries = PosterExpressiveMath.prepareLines(lines: lyrics.lines)
+        let entries = PosterExpressiveMath.prepareLines(
+            lines: lyrics.lines,
+            subLines: subLines,
+            subAlpha: subAlpha
+        )
         let timed = entries.contains { $0.line.timeMs > 0 || $0.line.isWordSynced || $0.line.sungUntilMs != nil }
 
         GeometryReader { geo in
@@ -143,6 +156,7 @@ public struct PosterExpressiveLyricsView: View {
         let current = entries[min(activeIdx, entries.count - 1)]
         let next = (activeIdx + 1 < entries.count) ? entries[activeIdx + 1] : nil
         let fontSize = min(30, max(18, maxBase * 0.45))
+        let subFontSize = min(18, max(13, fontSize * 0.56))
 
         VStack(alignment: .leading, spacing: 6) {
             Text(current.line.text)
@@ -152,12 +166,22 @@ public struct PosterExpressiveLyricsView: View {
                 .lineLimit(3)
                 .frame(maxWidth: stageWidth, alignment: .leading)
 
-            if let next {
-                Text(next.line.text)
-                    .font(.system(size: max(14, fontSize * 0.65), weight: .semibold))
-                    .foregroundStyle(inkColor.opacity(0.46))
+            if let subText = current.subText, !subText.isEmpty {
+                Text(subText)
+                    .font(.system(size: subFontSize, weight: .semibold))
+                    .tracking(-subFontSize * 0.02)
+                    .foregroundStyle(inkColor.opacity(current.subAlpha))
                     .lineLimit(2)
                     .frame(maxWidth: stageWidth, alignment: .leading)
+            }
+
+            if let next {
+                Text(next.line.text)
+                    .font(.system(size: max(14, fontSize * 0.62), weight: .semibold))
+                    .foregroundStyle(inkColor.opacity(0.42))
+                    .lineLimit(2)
+                    .frame(maxWidth: stageWidth, alignment: .leading)
+                    .padding(.top, current.subText == nil ? 0 : 2)
             }
         }
         .frame(width: stageWidth, height: stageHeight, alignment: .center)
@@ -333,6 +357,7 @@ private struct PosterTimedStage: View {
             PosterMeasuredLayout.measureLine(
                 words: model.timedWords[idx],
                 subText: entries[idx].subText,
+                subAlpha: entries[idx].subAlpha,
                 maxBase: maxBaseSize,
                 maxWidth: Double(stageSize.width),
                 maxHeight: Double(stageSize.height),
@@ -412,8 +437,9 @@ private struct PosterTimedStage: View {
                 enterAt: model.enterAts[idx],
                 exitAt: model.exitAts[idx],
                 nowMs: nowMs,
+                isPlaying: isPlaying,
                 color: inkColor,
-                dimAlpha: 0.32,
+                dimAlpha: layout.subText != nil ? 0.46 : 0.32,
                 reduceMotion: reduceMotion,
                 reduceBlur: reduceBlur
             )
@@ -439,6 +465,7 @@ private struct PosterAnimatedLineBlock: View {
     let enterAt: Int64
     let exitAt: Int64?
     let nowMs: Int64
+    let isPlaying: Bool
     let color: Color
     let dimAlpha: Double
     let reduceMotion: Bool
@@ -447,18 +474,23 @@ private struct PosterAnimatedLineBlock: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             ForEach(Array(layout.cells.enumerated()), id: \.offset) { order, cell in
-                let enter = PosterExpressiveMath.wordEnterProgress(
+                let rawEnter = PosterExpressiveMath.wordEnterProgress(
                     order: order,
                     timeMs: nowMs,
                     enterAt: enterAt,
                     reduceMotion: reduceMotion
                 )
-                let exit = PosterExpressiveMath.wordExitProgress(
+                let rawExit = PosterExpressiveMath.wordExitProgress(
                     order: order,
                     timeMs: nowMs,
                     exitAt: exitAt,
                     reduceMotion: reduceMotion
                 )
+                // When paused on an entered line, settle enter/exit cleanly so the top primary script
+                // never freezes half-entered with heavy blur while the sub-line underneath looks sharp.
+                let settledPaused = !isPlaying && nowMs >= enterAt && (exitAt == nil || nowMs < (exitAt ?? Int64.max))
+                let enter = settledPaused ? 1.0 : rawEnter
+                let exit = settledPaused ? 0.0 : rawExit
                 let alpha = max(0.0, min(1.0, enter * (1.0 - exit)))
 
                 if alpha > 0.005 {
@@ -519,29 +551,34 @@ private struct PosterAnimatedLineBlock: View {
 
             if let subText = layout.subText, !subText.isEmpty {
                 let subOrder = layout.cells.count
-                let enter = PosterExpressiveMath.wordEnterProgress(
+                let rawEnter = PosterExpressiveMath.wordEnterProgress(
                     order: subOrder,
                     timeMs: nowMs,
                     enterAt: enterAt,
                     reduceMotion: reduceMotion
                 )
-                let exit = PosterExpressiveMath.wordExitProgress(
+                let rawExit = PosterExpressiveMath.wordExitProgress(
                     order: subOrder,
                     timeMs: nowMs,
                     exitAt: exitAt,
                     reduceMotion: reduceMotion
                 )
-                let alpha = max(0.0, min(1.0, enter * (1.0 - exit))) * 0.56
+                let settledPaused = !isPlaying && nowMs >= enterAt && (exitAt == nil || nowMs < (exitAt ?? Int64.max))
+                let enter = settledPaused ? 1.0 : rawEnter
+                let exit = settledPaused ? 0.0 : rawExit
+                let alpha = max(0.0, min(1.0, enter * (1.0 - exit))) * layout.subAlpha
                 let dy = (1.0 - enter) * 14.0 - exit * exit * 18.0
+                let subX = subOffsetX(for: layout)
                 if alpha > 0.005 {
                     Text(subText)
                         .font(.system(size: layout.subFontSize, weight: .semibold))
                         .tracking(-layout.subFontSize * 0.02)
                         .foregroundStyle(color.opacity(alpha))
                         .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(textAlign(for: layout.side))
                         .frame(width: layout.fitWidth, alignment: frameAlign(for: layout.side))
-                        .offset(y: layout.subY + dy)
+                        .offset(x: subX, y: layout.subY + dy)
                 }
             }
         }
@@ -560,10 +597,19 @@ private struct PosterAnimatedLineBlock: View {
                 .foregroundStyle(color.opacity(dimAlpha))
 
             // Lit horizontal sweep layer + soft vocal glow
-            if through > 0.001 {
+            if through >= 0.999 {
+                baseText
+                    .foregroundStyle(color)
+                    .shadow(
+                        color: glowStrength > 0.04 ? color.opacity(0.60 * glowStrength) : .clear,
+                        radius: glowStrength > 0.04 ? cell.fontSize * 0.13 : 0,
+                        x: 0,
+                        y: 0
+                    )
+            } else if through > 0.001 {
                 let feather = 0.14
-                let stopA = max(0.0, min(1.0, through * (1.0 + feather) - feather))
-                let stopB = max(stopA + 0.001, min(1.0, through * (1.0 + feather)))
+                let stopA = max(0.0, min(0.999, through * (1.0 + feather) - feather))
+                let stopB = min(1.0, max(stopA + 0.001, through * (1.0 + feather)))
                 baseText
                     .foregroundStyle(color)
                     .shadow(
@@ -585,6 +631,14 @@ private struct PosterAnimatedLineBlock: View {
                         )
                     )
             }
+        }
+    }
+
+    private func subOffsetX(for layout: PosterMeasuredLayout) -> Double {
+        switch layout.side {
+        case .left: return 0.0
+        case .center: return max(0.0, (layout.maxWidth - layout.fitWidth) * 0.5)
+        case .right: return max(0.0, layout.maxWidth - layout.fitWidth)
         }
     }
 
@@ -731,9 +785,11 @@ private struct PosterMeasuredLayout {
     let cells: [PosterWordFrame]
     let totalHeight: Double
     let subText: String?
+    let subAlpha: Double
     let subFontSize: Double
     let subY: Double
     let fitWidth: Double
+    let maxWidth: Double
     let side: PosterLineSide
 
     @MainActor
@@ -755,6 +811,7 @@ private struct PosterMeasuredLayout {
             words: timed,
             scales: scales,
             subText: nil,
+            subAlpha: 0.56,
             maxBase: maxBase,
             maxWidth: maxWidth,
             maxHeight: maxHeight,
@@ -769,19 +826,22 @@ private struct PosterMeasuredLayout {
     static func measureLine(
         words: [PosterTimedWord],
         subText: String?,
+        subAlpha: Double = 0.56,
         maxBase: Double,
         maxWidth: Double,
         maxHeight: Double,
         side: PosterLineSide
     ) -> PosterMeasuredLayout {
         let wordSig = words.map { "\($0.text)@\($0.startMs)-\($0.endMs)" }.joined(separator: "\u{1F}")
-        let key = "L|\(Int(maxWidth.rounded()))x\(Int(maxHeight.rounded()))|\(Int(maxBase.rounded()))|\(side)|\(wordSig)|\(subText ?? "")"
+        let alphaKey = Int((subAlpha * 100.0).rounded())
+        let key = "L|\(Int(maxWidth.rounded()))x\(Int(maxHeight.rounded()))|\(Int(maxBase.rounded()))|\(side)|\(alphaKey)|\(wordSig)|\(subText ?? "")"
         if let hit = layoutCache[key] { return hit }
         let scales = PosterExpressiveMath.wordScales(for: words.map(\.text))
         let measured = measureCore(
             words: words,
             scales: scales,
             subText: subText,
+            subAlpha: subAlpha,
             maxBase: maxBase,
             maxWidth: maxWidth,
             maxHeight: maxHeight,
@@ -804,6 +864,7 @@ private struct PosterMeasuredLayout {
         words: [PosterTimedWord],
         scales: [Double],
         subText: String?,
+        subAlpha: Double,
         maxBase: Double,
         maxWidth: Double,
         maxHeight: Double,
@@ -811,11 +872,21 @@ private struct PosterMeasuredLayout {
         spaceFactor: Double
     ) -> PosterMeasuredLayout {
         guard !words.isEmpty else {
-            return PosterMeasuredLayout(cells: [], totalHeight: 0, subText: nil, subFontSize: 13, subY: 0, fitWidth: maxWidth, side: side)
+            return PosterMeasuredLayout(
+                cells: [],
+                totalHeight: 0,
+                subText: nil,
+                subAlpha: subAlpha,
+                subFontSize: 13,
+                subY: 0,
+                fitWidth: maxWidth,
+                maxWidth: maxWidth,
+                side: side
+            )
         }
 
         let fitWidth = max(1.0, maxWidth * 0.94)
-        let subGap = 6.0
+        let subGap = 8.0
         let minBase = min(maxBase, 12.0)
 
         struct FitCandidate {
@@ -824,15 +895,21 @@ private struct PosterMeasuredLayout {
             let rows: [Int]
             let space: Double
             let subSize: Double
-            let subHeight: Double
+            let subTextHeight: Double
             let fits: Bool
         }
 
         func evaluate(_ candidateBase: Double) -> FitCandidate {
             let space = candidateBase * spaceFactor
             let subSize = max(min(13.0, candidateBase * 0.65), min(22.0, candidateBase * 0.32))
-            let subHeight: Double = (subText?.isEmpty == false) ? (subSize * 1.22 * 2.0 + subGap) : 0.0
-            let heightBudget = max(maxHeight * 0.60, maxHeight - subHeight)
+            let subTextHeight: Double
+            if let subText, !subText.isEmpty {
+                subTextHeight = measureSubText(subText, fontSize: subSize, maxWidth: fitWidth)
+            } else {
+                subTextHeight = 0.0
+            }
+            let subReserve = subTextHeight > 0 ? (subTextHeight + subGap) : 0.0
+            let heightBudget = max(maxHeight * 0.60, maxHeight - subReserve)
 
             let sizes: [(w: Double, h: Double)] = words.enumerated().map { idx, word in
                 let fontSize = candidateBase * scales[idx]
@@ -866,7 +943,7 @@ private struct PosterMeasuredLayout {
                 rows: rows,
                 space: space,
                 subSize: subSize,
-                subHeight: subHeight,
+                subTextHeight: subTextHeight,
                 fits: widest <= fitWidth && totalH <= heightBudget
             )
         }
@@ -956,16 +1033,52 @@ private struct PosterMeasuredLayout {
         }
 
         let subY = bottomY + subGap
-        let finalHeight = (subText?.isEmpty == false) ? (subY + chosen.subHeight) : bottomY
+        let finalHeight = chosen.subTextHeight > 0 ? (subY + chosen.subTextHeight) : bottomY
         return PosterMeasuredLayout(
             cells: frames,
             totalHeight: finalHeight,
             subText: subText,
+            subAlpha: subAlpha,
             subFontSize: chosen.subSize,
             subY: subY,
             fitWidth: fitWidth,
+            maxWidth: maxWidth,
             side: side
         )
+    }
+
+    private static func measureSubText(_ text: String, fontSize: Double, maxWidth: Double) -> Double {
+        let tracking = -fontSize * 0.02
+        let lineHeight = fontSize * 1.22
+        #if os(iOS)
+        let font = UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .kern: CGFloat(tracking),
+        ]
+        let rect = (text as NSString).boundingRect(
+            with: CGSize(width: CGFloat(max(1.0, maxWidth)), height: CGFloat(lineHeight * 2.0 + 4.0)),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs,
+            context: nil
+        )
+        return min(lineHeight * 2.0, max(lineHeight, ceil(Double(rect.height))))
+        #elseif os(macOS)
+        let font = NSFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .kern: CGFloat(tracking),
+        ]
+        let rect = (text as NSString).boundingRect(
+            with: CGSize(width: CGFloat(max(1.0, maxWidth)), height: CGFloat(lineHeight * 2.0 + 4.0)),
+            options: [.usesLineFragmentOrigin],
+            attributes: attrs
+        )
+        return min(lineHeight * 2.0, max(lineHeight, ceil(Double(rect.height))))
+        #else
+        let estLines = max(1.0, min(2.0, ceil((Double(text.count) * fontSize * 0.52) / max(1.0, maxWidth))))
+        return estLines * lineHeight
+        #endif
     }
 
     private static func measureBoldWord(_ word: String, fontSize: Double) -> (w: Double, h: Double) {
