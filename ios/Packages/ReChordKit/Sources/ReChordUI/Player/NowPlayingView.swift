@@ -1365,7 +1365,7 @@ public struct NowPlayingView: View {
             SpeakerSkinView(
                 song: player.currentSong,
                 isPlaying: player.isPlaying,
-                progress: player.clock.duration > 0 ? min(1.0, max(0.0, player.clock.currentTime / player.clock.duration)) : 0,
+                clock: player.clock,
                 finish: player.settings.speakerConeFinish,
                 colorMode: player.settings.speakerColorMode,
                 customColorHex: player.settings.speakerCustomColorHex,
@@ -1381,7 +1381,8 @@ public struct NowPlayingView: View {
                 sampleBassEnergy: { [weak player] in
                     player?.sampleBassEnergy() ?? 0
                 },
-                onSeekProgress: { frac in
+                onSeekProgress: { [weak player] frac in
+                    guard let player else { return }
                     let dur = player.clock.duration
                     if dur > 0 {
                         player.seek(to: dur * frac)

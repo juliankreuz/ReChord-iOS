@@ -76,10 +76,71 @@ struct V131ParityTests {
         #expect(abs(spring.position) < 0.05)
 
         var follower = SpeakerFollowerPhysics()
+        #expect(follower.isSettled)
         follower.step(dt: 1.0 / 60.0, target: 0.8)
         #expect(follower.position > 0 && follower.position < 0.8)
+        #expect(!follower.isSettled)
+        for _ in 0..<240 {
+            follower.step(dt: 1.0 / 60.0, target: 0.0)
+        }
+        #expect(follower.isSettled)
         follower.reset()
         #expect(follower.position == 0)
+        #expect(follower.isSettled)
+    }
+
+    @Test("SpeakerPaletteRGB blends deterministically across Paper, Woven, Aluminum and all color modes")
+    func speakerPaletteRGBResolution() {
+        let albumTint = SpeakerRGB(r: 0.85, g: 0.20, b: 0.35)
+        let paperGraphite = SpeakerPaletteRGB.resolve(
+            finish: .paper,
+            colorMode: .graphite,
+            customColorHex: nil,
+            albumPrimaryRGB: albumTint
+        )
+        let wovenGraphite = SpeakerPaletteRGB.resolve(
+            finish: .woven,
+            colorMode: .graphite,
+            customColorHex: nil,
+            albumPrimaryRGB: albumTint
+        )
+        let aluminumGraphite = SpeakerPaletteRGB.resolve(
+            finish: .aluminum,
+            colorMode: .graphite,
+            customColorHex: nil,
+            albumPrimaryRGB: albumTint
+        )
+        // Distinct cone colors across all 3 finishes
+        #expect(paperGraphite.cone != wovenGraphite.cone)
+        #expect(wovenGraphite.cone != aluminumGraphite.cone)
+        #expect(aluminumGraphite.cone.r > paperGraphite.cone.r)
+
+        // Album mode actually blends album primary tint (never snaps to endpoint)
+        let paperAlbum = SpeakerPaletteRGB.resolve(
+            finish: .paper,
+            colorMode: .album,
+            customColorHex: nil,
+            albumPrimaryRGB: albumTint
+        )
+        #expect(paperAlbum.cone.r > 0.5 && paperAlbum.cone.r < albumTint.r)
+        #expect(paperAlbum.cone.quantizedRGB24 != paperGraphite.cone.quantizedRGB24)
+
+        // Custom hex parses valid #RRGGBB and falls back safely on invalid input
+        let customValid = SpeakerPaletteRGB.resolve(
+            finish: .paper,
+            colorMode: .custom,
+            customColorHex: "#FF8000",
+            albumPrimaryRGB: albumTint
+        )
+        #expect(customValid.cone.quantizedRGB24 == 0xFF8000)
+
+        let customInvalid = SpeakerPaletteRGB.resolve(
+            finish: .paper,
+            colorMode: .custom,
+            customColorHex: "not-a-hex",
+            albumPrimaryRGB: albumTint
+        )
+        #expect(customInvalid == paperGraphite)
     }
 
     // MARK: - VideoBoxLayoutMath

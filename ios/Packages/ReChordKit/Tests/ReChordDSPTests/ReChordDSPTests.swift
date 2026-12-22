@@ -107,6 +107,32 @@ struct ReChordDSPTests {
         #expect(peakBand > 0.25)
     }
 
+    @Test("SpectrumAnalyzer.computeBassEnergy detects sub-bass tone without allocation and stays bounded")
+    func spectrumAnalyzerBassEnergy() throws {
+        let analyzer = SpectrumAnalyzer(fftSize: 1024, bandCount: 32)
+        let frames = 2048
+
+        // Silence produces near-zero bass energy
+        let silence = Array(repeating: Float(0), count: frames)
+        try silence.withUnsafeBufferPointer { ptr in
+            let base = try #require(ptr.baseAddress)
+            analyzer.pushPlanar(left: base, right: base, frameCount: frames)
+        }
+        let silentBass = analyzer.computeBassEnergy()
+        #expect(silentBass >= 0 && silentBass < 0.05)
+
+        // 80 Hz kick/sub-bass sine produces strong normalized bass energy in [0...1]
+        let bassTone = (0..<frames).map { i in
+            sinf(2.0 * .pi * 80.0 * Float(i) / 48_000.0) * 0.85
+        }
+        try bassTone.withUnsafeBufferPointer { ptr in
+            let base = try #require(ptr.baseAddress)
+            analyzer.pushPlanar(left: base, right: base, frameCount: frames)
+        }
+        let activeBass = analyzer.computeBassEnergy()
+        #expect(activeBass > 0.25 && activeBass <= 1.0)
+    }
+
     @Test("C++17 native/analyzer resampler and TrackAnalyzer analyze synthetic 120 BPM track")
     func nativeAnalyzerDetects120BPM() async {
         let sampleRate = 22_050.0

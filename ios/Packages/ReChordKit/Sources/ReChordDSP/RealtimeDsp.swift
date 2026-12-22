@@ -102,6 +102,9 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
 
     private let log2n: vDSP_Length
     private let fftSetup: FFTSetup?
+    private let bandBinRanges: [(start: Int, end: Int)]
+    private let bassBandCount: Int
+    private let bassBinLimit: Int
     private var window: [Float]
     private var timeBuffer: [Float]
     private var realBuffer: [Float]
@@ -116,6 +119,26 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
         self.log2n = vDSP_Length(round(log2(Double(clampedFFT))))
         self.fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
 
+        // Precompute log-frequency bin ranges once (avoids 64+ exp() calls per UI frame).
+        let half = clampedFFT / 2
+        let minBin = 1
+        let maxBin = max(minBin + 1, half - 1)
+        let logMin = log(Double(minBin))
+        let logMax = log(Double(maxBin))
+        var ranges: [(start: Int, end: Int)] = []
+        ranges.reserveCapacity(self.bandCount)
+        for b in 0..<self.bandCount {
+            let f0 = Double(b) / Double(self.bandCount)
+            let f1 = Double(b + 1) / Double(self.bandCount)
+            let start = max(minBin, min(maxBin - 1, Int(exp(logMin + (logMax - logMin) * f0))))
+            let end = max(start + 1, min(maxBin, Int(exp(logMin + (logMax - logMin) * f1))))
+            ranges.append((start: start, end: end))
+        }
+        self.bandBinRanges = ranges
+        self.bassBandCount = min(5, self.bandCount)
+        let lastBassEnd = self.bassBandCount > 0 ? ranges[self.bassBandCount - 1].end : min(half, 8)
+        self.bassBinLimit = min(half, max(1, lastBassEnd))
+
         guard let handle = rechord_spectrum_create(clampedFFT * 4) else {
             preconditionFailure("Failed to allocate ReChordSpectrumTap")
         }
@@ -124,9 +147,9 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
         vDSP_hann_window(&self.window, vDSP_Length(clampedFFT), Int32(vDSP_HANN_NORM))
 
         self.timeBuffer = Array(repeating: 0, count: clampedFFT)
-        self.realBuffer = Array(repeating: 0, count: clampedFFT / 2)
-        self.imagBuffer = Array(repeating: 0, count: clampedFFT / 2)
-        self.magnitudes = Array(repeating: 0, count: clampedFFT / 2)
+        self.realBuffer = Array(repeating: 0, count: half)
+        self.imagBuffer = Array(repeating: 0, count: half)
+        self.magnitudes = Array(repeating: 0, count: half)
         self.smoothedBands = Array(repeating: 0, count: self.bandCount)
     }
 
@@ -143,18 +166,19 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
         rechord_spectrum_push_planar(tapHandle, left, right, frameCount)
     }
 
-    /// Computes normalized logarithmic frequency bands `[0...1]` on the UI/timer thread at <= 60 Hz.
-    public func computeBands() -> [Float] {
-        guard let setup = fftSetup else { return smoothedBands }
+    @inline(__always)
+    private func runForwardFFT(magnitudeBinCount: Int) -> Bool {
+        guard let setup = fftSetup else { return false }
         let copied = timeBuffer.withUnsafeMutableBufferPointer { dst in
             rechord_spectrum_copy_latest(tapHandle, dst.baseAddress, fftSize)
         }
-        guard copied == fftSize else { return smoothedBands }
+        guard copied == fftSize else { return false }
 
         // Apply Hann window
         vDSP_vmul(timeBuffer, 1, window, 1, &timeBuffer, 1, vDSP_Length(fftSize))
 
         let half = fftSize / 2
+        let magCount = min(half, max(1, magnitudeBinCount))
         realBuffer.withUnsafeMutableBufferPointer { realPtr in
             imagBuffer.withUnsafeMutableBufferPointer { imagPtr in
                 guard let realBase = realPtr.baseAddress,
@@ -167,32 +191,53 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
                     }
                 }
                 vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
-                vDSP_zvmags(&split, 1, &magnitudes, 1, vDSP_Length(half))
+                vDSP_zvmags(&split, 1, &magnitudes, 1, vDSP_Length(magCount))
             }
         }
+        return true
+    }
 
-        // Log-frequency bin grouping into `bandCount` normalized bars with smooth decay
-        let minBin = 1
-        let maxBin = max(minBin + 1, half - 1)
-        let logMin = log(Double(minBin))
-        let logMax = log(Double(maxBin))
+    @inline(__always)
+    private func updateBand(at index: Int) -> Float {
+        let range = bandBinRanges[index]
+        var peak: Float = 0
+        let invN = 1.0 / Float(fftSize)
+        for bin in range.start..<range.end {
+            let mag = sqrt(magnitudes[bin]) * invN
+            if mag > peak { peak = mag }
+        }
+        let db = 20.0 * log10(max(peak, 1e-5))
+        let normalized = max(0, min(1, (db + 60.0) / 54.0))
+        let prev = smoothedBands[index]
+        let next = normalized > prev ? (prev + (normalized - prev) * 0.65) : (prev * 0.84)
+        smoothedBands[index] = next
+        return next
+    }
 
+    /// Computes normalized logarithmic frequency bands `[0...1]` on the UI/timer thread at <= 60 Hz.
+    public func computeBands() -> [Float] {
+        guard runForwardFFT(magnitudeBinCount: fftSize / 2) else { return smoothedBands }
         for b in 0..<bandCount {
-            let f0 = Double(b) / Double(bandCount)
-            let f1 = Double(b + 1) / Double(bandCount)
-            let start = max(minBin, min(maxBin - 1, Int(exp(logMin + (logMax - logMin) * f0))))
-            let end = max(start + 1, min(maxBin, Int(exp(logMin + (logMax - logMin) * f1))))
-            var peak: Float = 0
-            for bin in start..<end {
-                let mag = sqrt(magnitudes[bin]) / Float(fftSize)
-                if mag > peak { peak = mag }
-            }
-            let db = 20.0 * log10(max(peak, 1e-5))
-            let normalized = max(0, min(1, (db + 60.0) / 54.0))
-            let prev = smoothedBands[b]
-            smoothedBands[b] = normalized > prev ? (prev + (normalized - prev) * 0.65) : (prev * 0.84)
+            _ = updateBand(at: b)
         }
         return smoothedBands
+    }
+
+    /// Zero-allocation scalar sub-bass/kick band energy `[0...1]` (~40 Hz – 220 Hz) for the Speaker skin.
+    /// Computes only the lowest 5 bass bands and avoids `[Float]` array copying at 60 Hz.
+    public func computeBassEnergy() -> Float {
+        guard bassBandCount >= 5 else { return 0 }
+        if runForwardFFT(magnitudeBinCount: bassBinLimit) {
+            for b in 0..<bassBandCount {
+                _ = updateBand(at: b)
+            }
+        }
+        let weighted = smoothedBands[0] * 0.30
+            + smoothedBands[1] * 0.28
+            + smoothedBands[2] * 0.22
+            + smoothedBands[3] * 0.12
+            + smoothedBands[4] * 0.08
+        return min(1.0, max(0.0, weighted))
     }
 }
 

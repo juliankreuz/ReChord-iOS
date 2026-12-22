@@ -1812,9 +1812,105 @@ public struct SpeakerFollowerPhysics: Sendable, Equatable {
         }
     }
 
+    public var isSettled: Bool {
+        abs(position) < 0.002 && abs(velocity) < 0.02
+    }
+
     public mutating func reset() {
         position = 0
         velocity = 0
+    }
+}
+
+/// Pure RGB color triple (zero UIKit/SwiftUI allocation) for deterministic Speaker palette math & cache keys.
+public struct SpeakerRGB: Sendable, Equatable, Hashable {
+    public let r: Double
+    public let g: Double
+    public let b: Double
+
+    public init(r: Double, g: Double, b: Double) {
+        self.r = min(1.0, max(0.0, r))
+        self.g = min(1.0, max(0.0, g))
+        self.b = min(1.0, max(0.0, b))
+    }
+
+    public func blended(with other: SpeakerRGB, fraction: Double) -> SpeakerRGB {
+        let t = min(1.0, max(0.0, fraction))
+        return SpeakerRGB(
+            r: r + (other.r - r) * t,
+            g: g + (other.g - g) * t,
+            b: b + (other.b - b) * t
+        )
+    }
+
+    /// Quantized 24-bit sRGB key for deterministic texture cache hashing without floating-point drift.
+    public var quantizedRGB24: UInt32 {
+        let ri = UInt32((r * 255.0).rounded()) & 0xFF
+        let gi = UInt32((g * 255.0).rounded()) & 0xFF
+        let bi = UInt32((b * 255.0).rounded()) & 0xFF
+        return (ri << 16) | (gi << 8) | bi
+    }
+
+    public static func parseHex(_ hex: String?) -> SpeakerRGB? {
+        guard let raw = hex?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let cleaned = raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
+        guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else {
+            return nil
+        }
+        return SpeakerRGB(
+            r: Double((value >> 16) & 0xFF) / 255.0,
+            g: Double((value >> 8) & 0xFF) / 255.0,
+            b: Double(value & 0xFF) / 255.0
+        )
+    }
+}
+
+/// Pure RGB palette math for the Speaker driver (`SpeakerDriver.kt` parity, zero `UIColor` allocations).
+public struct SpeakerPaletteRGB: Sendable, Equatable, Hashable {
+    public let frameLight: SpeakerRGB
+    public let frameDark: SpeakerRGB
+    public let surround: SpeakerRGB
+    public let cone: SpeakerRGB
+    public let coneDeep: SpeakerRGB
+    public let screw: SpeakerRGB
+
+    public static func resolve(
+        finish: SpeakerConeFinish,
+        colorMode: SpeakerColorMode,
+        customColorHex: String?,
+        albumPrimaryRGB: SpeakerRGB
+    ) -> SpeakerPaletteRGB {
+        let baseGraphite = SpeakerRGB(r: 0.369, g: 0.373, b: 0.439) // #5E5F70
+        let tone: SpeakerRGB
+        switch colorMode {
+        case .graphite:
+            tone = baseGraphite
+        case .album:
+            tone = SpeakerRGB(r: 0.227, g: 0.231, b: 0.282).blended(with: albumPrimaryRGB, fraction: 0.60)
+        case .custom:
+            tone = SpeakerRGB.parseHex(customColorHex) ?? baseGraphite
+        }
+
+        let coneColor: SpeakerRGB
+        switch finish {
+        case .aluminum:
+            coneColor = SpeakerRGB(r: 0.663, g: 0.671, b: 0.714).blended(with: tone, fraction: 0.35)
+        case .woven:
+            coneColor = SpeakerRGB(r: 0.235, g: 0.239, b: 0.282).blended(with: tone, fraction: 0.55)
+        case .paper:
+            coneColor = tone
+        }
+
+        return SpeakerPaletteRGB(
+            frameLight: SpeakerRGB(r: 0.231, g: 0.235, b: 0.290).blended(with: tone, fraction: 0.22),
+            frameDark: SpeakerRGB(r: 0.110, g: 0.114, b: 0.145).blended(with: tone, fraction: 0.10),
+            surround: SpeakerRGB(r: 0.090, g: 0.094, b: 0.122).blended(with: tone, fraction: 0.10),
+            cone: coneColor,
+            coneDeep: coneColor.blended(with: SpeakerRGB(r: 0.082, g: 0.086, b: 0.110), fraction: 0.45),
+            screw: SpeakerRGB(r: 0.557, g: 0.565, b: 0.612)
+        )
     }
 }
 

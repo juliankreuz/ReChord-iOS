@@ -106,6 +106,7 @@ public final class ReChordPlayerEngine {
 
     private var usingRemoteTransport: Bool = false
     private var videoDisplayRequested: Bool = false
+    private var spectrumRequested: Bool = false
     private var hasAttemptedFallbackForCurrentTrack: Bool = false
     private var activeProgressiveStream: ProgressiveLosslessStream?
     private var activeWebMOpusStream: ProgressiveWebMOpusStream?
@@ -389,6 +390,7 @@ public final class ReChordPlayerEngine {
             }
         } else {
             remotePlayer.setVideoVisible(videoDisplayRequested)
+            renderState.setSpectrumEnabled(spectrumRequested && !settings.purePathBitPerfect)
             if isPlaying {
                 refreshClockImmediately()
                 startClockLoop()
@@ -434,20 +436,17 @@ public final class ReChordPlayerEngine {
 
     /// Enables or disables real-time spectrum sample capture (disabled during Pure Path / background).
     public func setSpectrumActive(_ active: Bool) {
+        spectrumRequested = active
         renderState.setSpectrumEnabled(active && isAppForeground && !settings.purePathBitPerfect)
     }
 
-    /// Samples the live sub-bass/kick band energy `[0...1]` lock-free from `SpectrumAnalyzer`
+    /// Samples the live sub-bass/kick band energy `[0...1]` lock-free and allocation-free from `SpectrumAnalyzer`
     /// for driving the Speaker skin cone excursion (returns `0` when paused, Pure Path, or remote AVPlayer).
     public func sampleBassEnergy() -> Float {
         guard isPlaying, isAppForeground, !usingRemoteTransport, !settings.purePathBitPerfect else {
             return 0
         }
-        let bands = renderState.spectrum.computeBands()
-        guard bands.count >= 5 else { return 0 }
-        // Bins 0...4 cover ~40 Hz – 220 Hz kick/sub-bass region.
-        let weighted = bands[0] * 0.30 + bands[1] * 0.28 + bands[2] * 0.22 + bands[3] * 0.12 + bands[4] * 0.08
-        return min(1.0, max(0.0, weighted))
+        return renderState.spectrum.computeBassEnergy()
     }
 
     public func pause() {
@@ -573,6 +572,7 @@ public final class ReChordPlayerEngine {
         usingRemoteTransport = false
         remotePlayer.stop()
         renderState.setPlaying(false)
+        spectrumRequested = false
         renderState.setSpectrumEnabled(false)
         renderState.ring.reset()
         teardownEngine()
@@ -688,6 +688,7 @@ public final class ReChordPlayerEngine {
             }
         }()
         renderState.eq.apply(enabled: eqOn, curve: curve, replayGainDb: rgDb)
+        renderState.setSpectrumEnabled(spectrumRequested && isAppForeground && !bypass)
         recomputeFidelity()
     }
 
