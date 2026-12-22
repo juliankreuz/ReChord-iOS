@@ -1,19 +1,24 @@
 # ReChord iOS Audio, Video & C++17 DSP Rules
 
-Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `AudioFidelity`, and `MusicVideoPlayerView`. Read alongside [AGENTS.md](../AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `AudioFidelity`, `StreamFormatProbe`, and `MusicVideoPlayerView`. Read alongside [AGENTS.md](../AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Ownership & Thread Boundaries
 - **Main / Control Thread (`@MainActor` / control callers):** `ReChordPlayerEngine`, `PlaybackClock`, `NowPlayingBridge`, `AudioSessionSupervisor` event delivery, queue mutations (`QueueEngine`), and EQ parameter updates (`rechord_eq_update` hands off atomically to the audio thread).
-- **Background / Async Actors:** `StreamResolver`, `TrackAnalyzer` (offline analysis), `AudioTrackDecoder`, network stream probing, and artwork extraction. Never block the main thread on URL probing, decoding, or file I/O.
+- **Background / Async Actors:** `StreamResolver`, `StreamFormatProbe`, `TrackAnalyzer` (offline analysis), `AudioTrackDecoder`, `RemoteLosslessStreamer`, `WebMOpusStreamer`, network stream probing, and artwork extraction. Never block the main thread on URL probing, decoding, or file I/O.
 - **Real-Time Audio / DSP Thread (Hard):** All `*_process`, `*_read`, and `*_write` functions inside `ReChordLoopMixC` (`rechord_dsp_rt.h`), `AudioRingBuffer`, `RealtimeEqualizer`, and `AVAudioEngine` render callbacks must be strictly:
   - **Lock-free** (no mutexes, `os_unfair_lock`, `DispatchQueue.sync`, or actor awaits).
   - **Allocation-free** (no `malloc`/`new`, Swift array/string growth, or Objective-C messaging).
   - **Non-blocking** (no disk I/O, network I/O, logging I/O, or sleeps).
+- **Bass-Reactive Telemetry (`sampleBassEnergy()`):** `ReChordPlayerEngine.sampleBassEnergy()` feeds the **Speaker** Now Playing skin (`SpeakerSkinView`) from lock-free spectrum/FFT snapshots on the UI display loop—never add locks, allocations, or UI coupling inside real-time audio callbacks.
 
 ## Playback & Audio Session Discipline
 - **Dual-Deck Engine (`ReChordPlayerEngine`):** Keep gapless transitions, crossfade, AutoMix (`AutoMixPlanner` / `LoopMixRendererBridge`), and Seamless Quality Upgrade coordinated cleanly without retiring active audio prematurely or letting a spare/retired deck overwrite live playback metadata or `AudioOutputStatus`.
 - **Direct Source Stream vs. Seamless Quality Upgrade:** Keep these paths distinct. Local file playback must stay isolated from online quality-upgrade races and must never flash online quality badges before the active track's decoded format is confirmed.
-- **Queue, Repeat & Autoplay:** Preserve queue order, manual reorder, Shuffle/Play intent, and paused state through `QueueEngine`. Keep Repeat (`Off` / `All` / `One`) independent from Autoplay—never hide or suppress Autoplay solely because Repeat All is enabled.
+- **Remote Streaming Paths (`RemoteStreamPlayer`, `RemoteLosslessStreamer`, `WebMOpusStreamer`, `StreamFormatProbe`):**
+  - Use `StreamFormatProbe` (`ReChordCore`) to classify containers and formats deterministically before routing.
+  - Route remote lossless HTTP/FLAC/ALAC streams through `RemoteLosslessStreamer` and WebM/Opus streams (e.g., itag 251) through `WebMOpusStreamer` (EBML/SimpleBlock demuxer + CoreAudio `kAudioFormatOpus` decoder), sending `ReChordVersion.userAgent` on outbound requests.
+  - Keep `AVPlayer`-based HLS/MP4 playback in `RemoteStreamPlayer` cleanly isolated from off-main-thread KVO/seek callbacks (zero Swift 6 actor-queue traps).
+- **Queue, Repeat & Autoplay:** Preserve queue order, manual reorder (including upward/downward drag-to-reorder), Shuffle/Play intent, and paused state through `QueueEngine`. Keep Repeat (`Off` / `All` / `One`) independent from Autoplay—never hide or suppress Autoplay solely because Repeat All is enabled.
 - **Audio Route & Interruption Safety (`AudioSessionSupervisor`):**
   - Track route snapshots (`AudioRouteSnapshot`) and interruption/route-change events (`AudioSessionEvent`) deterministically.
   - Honor play/pause intent across route changes; handle Bluetooth disconnect by pausing cleanly instead of blasting speaker audio.
@@ -47,6 +52,6 @@ Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `Aud
 
 ## Audio Tests to Run
 When modifying `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, or `ReChordLoopMixC`, run:
-- `ReChordAudioTests`
+- `ReChordAudioTests` (includes `WebMOpusStreamerTests`)
 - `ReChordDSPTests` (includes `Phase4Tests`)
-- `ReChordCoreTests` (for `Equalizer`, `AudioFidelity`, `QueueEngine`)
+- `ReChordCoreTests` (for `Equalizer`, `AudioFidelity`, `QueueEngine`, `StreamFormatProbe`)

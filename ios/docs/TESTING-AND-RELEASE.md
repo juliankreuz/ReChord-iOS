@@ -5,13 +5,13 @@ Standard verification order, review policy, Simulator checks, and distribution w
 ## Test Stack (`Packages/ReChordKit/Tests/`)
 All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, and free of flaky network dependencies.
 
-| Test Target | Covers |
-| | |
-| `ReChordCoreTests` | `AppSettings`, `QueueEngine`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySortEngine`, `LyricsParser`, `ReChordBackupCodec` |
-| `ReChordDSPTests` | `DsdEngine`, `RealtimeDsp`, `AutoMixEngine`, `TrackAnalyzer`, `Phase4Tests` |
-| `ReChordLibraryTests` | `CueSheetParser`, `PlaylistParser`, `LocalLibraryScanner`, `AudioTagEditor` (`TagEditorTests`), `ArtworkCache` |
-| `ReChordAudioTests` | `ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState` |
-| `ReChordNetworkTests` | `InnerTubeParser`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`, `LyricsService` (`LyricsEngineTests`), `WebDAVClient` (`WebDAVTests`), `SocialServices` (`Phase5Tests`) |
+| Test Target | Test Files & Coverage |
+| --- | --- |
+| `ReChordCoreTests` | `ReChordCoreTests` (`AppSettings`, `QueueEngine`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySortEngine`, `LyricsParser`, `ReChordBackupCodec`), `LandscapeSkinsAndVideoQueueTests` (landscape skin clearance, video queue parity), `V131ParityTests` (`ReChordVersion`, `SecureDnsConfig`, Speaker physics/geometry, `VideoBoxLayoutMath`, `TrackMatcher`, `LyricsQueryHelper`, v1.31.0 backup round-trip) |
+| `ReChordDSPTests` | `ReChordDSPTests` (`DsdEngine`, `RealtimeDsp`, `AutoMixEngine`, `TrackAnalyzer`), `Phase4Tests` |
+| `ReChordLibraryTests` | `ReChordLibraryTests` (`CueSheetParser`, `PlaylistParser`, `LocalLibraryScanner`, `ArtworkCache`), `TagEditorTests` (`AudioTagEditor`), `DynamicPaletteTests`, `TolerantFlacParserTests` (`TolerantFlacMetadataParser` ID3v2/CRC-8) |
+| `ReChordAudioTests` | `ReChordAudioTests` (`ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState`, `RemoteStreamPlayer`), `WebMOpusStreamerTests` (EBML/SimpleBlock demuxer, OpusHead, CoreAudio `kAudioFormatOpus`) |
+| `ReChordNetworkTests` | `ReChordNetworkTests` (`InnerTubeParser`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`), `LyricsEngineTests` (`LyricsService`, `LyricsRomanizer`), `OpusAndPartyTests`, `Phase5Tests` (`SocialServices`), `SearchCardArtistTests`, `V131NetworkParityTests` (`DiscordOAuthClient`, `PlaylistMembershipIndex`, `InnerTubeClient` XSSI/Scotty cover parsing, `SecureDnsManager`), `WebDAVTests` (`WebDAVClient`) |
 
 *(There is currently no `XCUIAutomation` UI test target; UI behavior is verified via Simulator inspection.)*
 
@@ -32,13 +32,13 @@ Complete all 3 checks before reporting user-facing work done:
    - Monochrome palette accuracy (zero invented purple/violet/indigo or unstyled stock blue tints) across Light, Dark, and AMOLED.
    - Exact tab order (`Home · Library · Local · Search`, or `Local · Library · Search` in `Local Only`), no Settings bottom tab.
    - Alignment, padding, overlap, Dynamic Type, safe-area / Dynamic Island / landscape clearance.
-   - Real local **and** remote album artwork loading across Home, Library, Local, Search, MiniPlayer, Queue, and all 4 Now Playing skins (**Default**, **Vinyl**, **Poster**, **Tape Deck**).
-   - Live **Music Video** frames when switching modes on video-capable streams.
-   - Settings hub + submenus + Equalizer + Audio Pipeline + `SongActionsMenu` ordering.
-2. **Logical:** Verify pure logic invariants via SwiftPM tests, plus live toggles (`Online & Local` ↔ `Local Only`, `reduceDynamicBlur`, `reduceAnimation`, Light/Dark/AMOLED, Repeat vs Autoplay, skin switching, offline/reconnect handling, background audio controls).
+   - Real local **and** remote album artwork loading across Home, Library, Local, Search, MiniPlayer, Queue, and all 5 Now Playing skins (**Default**, **Vinyl**, **Poster**, **Tape Deck**, **Speaker**).
+   - Live **Music Video** frames (portrait/landscape square vs. original toggle) when switching modes on video-capable streams.
+   - Settings hub + submenus (including **Account & Integrations → Discord**, **Appearance → Speaker appearance**, and **Miscellaneous → Secure DNS**) + Equalizer + Audio Pipeline + `SongActionsMenu` ordering.
+2. **Logical:** Verify pure logic invariants via SwiftPM tests, plus live toggles (`Online & Local` ↔ `Local Only`, `reduceDynamicBlur`, `reduceAnimation`, Light/Dark/AMOLED, Repeat vs Autoplay, skin switching across all 5 skins, Secure DNS mode switching, portrait/landscape rotation, offline/reconnect handling, background audio controls).
 3. **Logs:** Inspect Xcode console output (`GetConsoleOutput`) / Simulator logs for zero crashes, zero Swift concurrency/data-race warnings, zero `-6680` pixel buffer failures, zero uncaught decoding errors, and zero leaked secrets or URLs.
 
-State explicitly in the walkthrough what was **not** tested on physical hardware (e.g., external USB DACs, hardware CoreAudio rate switching, AirPlay speakers, cellular handoff, lock-screen backgrounding over extended sessions).
+State explicitly in the walkthrough what was **not** tested on physical hardware (e.g., external USB DACs, hardware CoreAudio rate switching, AirPlay speakers, cellular handoff, live Discord OAuth2 browser redirect, live YouTube Music cover upload, live DoH traffic on Wi-Fi/cellular, lock-screen backgrounding over extended sessions).
 
 ## Distribution & Release Checklist
 
@@ -60,9 +60,9 @@ Run:
 ./scripts/publish-testflight.sh <APPLE_TEAM_ID> [BUNDLE_ID] [BUILD_NUMBER]
 ```
 Verify before uploading:
-- `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` are bumped appropriately.
+- `MARKETING_VERSION` (`1.31.0`) and `CURRENT_PROJECT_VERSION` are bumped appropriately and match `ReChordVersion`.
 - Intended `IPHONEOS_DEPLOYMENT_TARGET` (`18.0`) is confirmed across project and app targets.
-- `App/PrivacyInfo.xcprivacy`, `App/Info.plist`, and `ITSAppUsesNonExemptEncryption` match the shipped features.
+- `App/PrivacyInfo.xcprivacy`, `App/Info.plist` (including `rechord-auth` URL scheme), and `ITSAppUsesNonExemptEncryption` match the shipped features.
 - Release notes follow the plain-English, customer-first standard in repo-root [../docs/RECHORD-STANDARDS.md](../../docs/RECHORD-STANDARDS.md).
 
 ## Git & Commit Hygiene
