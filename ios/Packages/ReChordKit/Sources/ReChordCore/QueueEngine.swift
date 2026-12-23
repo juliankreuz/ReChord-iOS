@@ -49,6 +49,11 @@ public struct QueueState: Sendable, Equatable {
         return items[nextIdx]
     }
 
+    public var previousSong: Song? {
+        guard let prevIdx = previousIndex(), items.indices.contains(prevIdx) else { return nil }
+        return items[prevIdx]
+    }
+
     public func nextIndex(manual: Bool) -> Int? {
         guard let idx = currentIndex, !items.isEmpty else { return nil }
         if !manual && repeatMode == .one {

@@ -741,6 +741,8 @@ public struct DownloadsLibraryView: View {
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var sortedSongs: [Song] = []
     @State private var availableSortFields: [LibrarySortField] = [.dateAdded]
+    @State private var searchQuery = ""
+    @State private var infoSong: Song?
     @State private var isSelecting = false
     @State private var selectedVideoIds: Set<String> = []
     @State private var showBulkPlaylistPicker = false
@@ -760,8 +762,18 @@ public struct DownloadsLibraryView: View {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
+    private var filteredSongs: [Song] {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return sortedSongs }
+        return sortedSongs.filter {
+            $0.title.localizedCaseInsensitiveContains(trimmed)
+                || $0.artist.localizedCaseInsensitiveContains(trimmed)
+                || ($0.albumName?.localizedCaseInsensitiveContains(trimmed) ?? false)
+        }
+    }
+
     private var selectedSongs: [Song] {
-        sortedSongs.filter { selectedVideoIds.contains($0.videoId) }
+        filteredSongs.filter { selectedVideoIds.contains($0.videoId) }
     }
 
     private func recomputeSort() {
@@ -801,51 +813,102 @@ public struct DownloadsLibraryView: View {
                     description: Text("Swipe any track in Home or Search to save it for offline lossless playback.")
                 )
                 .listRowBackground(Color.clear)
+            } else if filteredSongs.isEmpty {
+                ContentUnavailableView(
+                    "No Matching Downloads",
+                    systemImage: "magnifyingglass",
+                    description: Text("Try a different track, artist, or album name.")
+                )
+                .listRowBackground(Color.clear)
             } else {
-                Section("Downloaded Tracks") {
-                    ForEach(Array(sortedSongs.enumerated()), id: \.element.id) { index, song in
-                        let isSelected = selectedVideoIds.contains(song.videoId)
-                        Button {
-                            if isSelecting {
-                                if isSelected {
-                                    selectedVideoIds.remove(song.videoId)
-                                } else {
-                                    selectedVideoIds.insert(song.videoId)
-                                }
-                            } else {
-                                player.playCollection(sortedSongs, startIndex: index)
+                if !isSelecting {
+                    Section {
+                        HStack(spacing: 12) {
+                            Button {
+                                player.playCollection(filteredSongs, startIndex: 0, shuffle: false)
+                            } label: {
+                                Label("Play", systemImage: "play.fill")
                             }
-                        } label: {
-                            HStack(spacing: 12) {
+                            .buttonStyle(ReChordActionButtonStyle(prominent: true))
+
+                            Button {
+                                player.playCollection(filteredSongs, startIndex: 0, shuffle: true)
+                            } label: {
+                                Label("Shuffle", systemImage: "shuffle")
+                            }
+                            .buttonStyle(ReChordActionButtonStyle(prominent: false))
+                        }
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    }
+                    .listRowBackground(Color.clear)
+                }
+
+                Section("Downloaded Tracks") {
+                    ForEach(Array(filteredSongs.enumerated()), id: \.element.id) { index, song in
+                        let isSelected = selectedVideoIds.contains(song.videoId)
+                        HStack(spacing: 12) {
+                            Button {
                                 if isSelecting {
-                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 20))
-                                        .foregroundStyle(isSelected ? colors.primary : colors.onSurfaceVariant)
+                                    if isSelected {
+                                        selectedVideoIds.remove(song.videoId)
+                                    } else {
+                                        selectedVideoIds.insert(song.videoId)
+                                    }
+                                } else {
+                                    player.playCollection(filteredSongs, startIndex: index)
                                 }
-                                SongArtworkView(song: song, size: 44, cornerRadius: 8)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(song.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(colors.onBackground)
-                                        .lineLimit(1)
-                                    Text(song.artist)
-                                        .font(.caption)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    if isSelecting {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 20))
+                                            .foregroundStyle(isSelected ? colors.primary : colors.onSurfaceVariant)
+                                    }
+                                    SongArtworkView(song: song, size: 44, cornerRadius: 8)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(song.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(colors.onBackground)
+                                            .lineLimit(1)
+                                        Text(song.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(colors.onSurfaceVariant)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 8)
+                                    if !isSelecting {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(ReChordPalette.verifiedGreen)
+                                            .font(.caption)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if !isSelecting {
+                                Menu {
+                                    SongActionsMenuItems(
+                                        song: song,
+                                        player: player,
+                                        online: online,
+                                        onOpenSongInfo: { infoSong = song }
+                                    )
+                                } label: {
+                                    Image(systemName: "ellipsis")
+                                        .font(.system(size: 14, weight: .medium))
                                         .foregroundStyle(colors.onSurfaceVariant)
-                                        .lineLimit(1)
+                                        .frame(width: 30, height: 32)
+                                        .contentShape(Rectangle())
                                 }
-                                Spacer()
-                                if !isSelecting {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(ReChordPalette.verifiedGreen)
-                                        .font(.caption)
-                                }
+                                .buttonStyle(.plain)
                             }
                         }
-                        .buttonStyle(.plain)
                     }
                     .onDelete { offsets in
+                        let visible = filteredSongs
                         for idx in offsets {
-                            downloads.deleteDownload(videoId: sortedSongs[idx].videoId)
+                            downloads.deleteDownload(videoId: visible[idx].videoId)
                         }
                     }
                 }
@@ -855,6 +918,7 @@ public struct DownloadsLibraryView: View {
         .scrollContentBackground(.hidden)
         .background(colors.background.ignoresSafeArea())
         .tint(colors.primary)
+        .searchable(text: $searchQuery, prompt: "Search Downloads")
         .navigationTitle("Downloads")
         .toolbar {
             if !sortedSongs.isEmpty {
@@ -924,6 +988,9 @@ public struct DownloadsLibraryView: View {
                     selectedVideoIds.removeAll()
                 }
             }
+        }
+        .sheet(item: $infoSong) { song in
+            SongInfoSheet(song: song)
         }
         .onAppear { recomputeSort() }
         .onChange(of: downloads.records.count) { _, _ in recomputeSort() }

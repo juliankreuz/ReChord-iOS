@@ -20,7 +20,7 @@ import UIKit
 
 @MainActor
 public final class VinylTextureCache: NSObject {
-    public static let shared = VinylTextureCache(maxEntries: 4)
+    public static let shared = VinylTextureCache(maxEntries: 6)
 
     struct CachedDisc {
         let image: CGImage
@@ -29,8 +29,7 @@ public final class VinylTextureCache: NSObject {
 
     private struct DiscKey: Hashable {
         let finish: VinylFinish
-        let radiusHalfPt: Int
-        let scaleQuarter: Int
+        let isLargeBucket: Bool
         let baseRGBA: UInt32
         let innerRGBA: UInt32
         let edgeRGBA: UInt32
@@ -43,7 +42,7 @@ public final class VinylTextureCache: NSObject {
     private var entries: [DiscKey: CachedDisc] = [:]
     private var order: [DiscKey] = []
 
-    init(maxEntries: Int = 4) {
+    init(maxEntries: Int = 6) {
         self.maxEntries = max(1, maxEntries)
         super.init()
         #if canImport(UIKit)
@@ -82,6 +81,9 @@ public final class VinylTextureCache: NSObject {
     ) -> CachedDisc? {
         guard radius > 4 else { return nil }
         let clampedScale = max(1.0, min(3.0, scale))
+        let isLargeBucket = radius >= 120.0
+        let canonicalRadius: CGFloat = isLargeBucket ? 260.0 : 88.0
+        let maxPixelSide = isLargeBucket ? 1200 : 384
         let env = EnvironmentValues()
         let baseR = palette.base.resolve(in: env)
         let innerR = palette.innerBase.resolve(in: env)
@@ -91,8 +93,7 @@ public final class VinylTextureCache: NSObject {
 
         let key = DiscKey(
             finish: finish,
-            radiusHalfPt: Int((radius * 2.0).rounded()),
-            scaleQuarter: Int((clampedScale * 4.0).rounded()),
+            isLargeBucket: isLargeBucket,
             baseRGBA: Self.pack(baseR),
             innerRGBA: Self.pack(innerR),
             edgeRGBA: Self.pack(edgeR),
@@ -109,8 +110,9 @@ public final class VinylTextureCache: NSObject {
         }
         guard let image = Self.renderDisc(
             finish: finish,
-            radius: radius,
+            radius: canonicalRadius,
             scale: clampedScale,
+            maxPixelSide: maxPixelSide,
             base: baseR,
             inner: innerR,
             edge: edgeR,
@@ -120,7 +122,8 @@ public final class VinylTextureCache: NSObject {
         ) else {
             return nil
         }
-        let cached = CachedDisc(image: image, scale: clampedScale)
+        let actualScale = CGFloat(image.width) / (canonicalRadius * 2.0)
+        let cached = CachedDisc(image: image, scale: max(1.0, actualScale))
         entries[key] = cached
         order.append(key)
         while order.count > maxEntries {
@@ -151,6 +154,7 @@ public final class VinylTextureCache: NSObject {
         finish: VinylFinish,
         radius: CGFloat,
         scale: CGFloat,
+        maxPixelSide: Int,
         base: Color.Resolved,
         inner: Color.Resolved,
         edge: Color.Resolved,
@@ -159,7 +163,7 @@ public final class VinylTextureCache: NSObject {
         pictureGroovesOnly: Bool
     ) -> CGImage? {
         let sidePt = radius * 2.0
-        let pixelSide = max(32, min(1536, Int((sidePt * scale).rounded(.up))))
+        let pixelSide = max(32, min(maxPixelSide, Int((sidePt * scale).rounded(.up))))
         let actualScale = CGFloat(pixelSide) / sidePt
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let cg = CGContext(
@@ -321,8 +325,155 @@ private final class VinylSpinDriver {
     }
 }
 
+/// Reference-type vsync-locked swap controller for 4-beat physical Vinyl disc choreography.
+/// Reconciles `song?.id` synchronously during `body` evaluation (eliminating Frame-0 center flashes)
+/// and samples `VinylDiscSwapTimeline` inside the single native-vsync `TimelineView`.
+@MainActor
+private final class VinylSwapDriver {
+    var lastObservedSong: Song?
+    var cachedPreviousSongId: String?
+    var cachedNextSongId: String?
+    var pendingSkipDirection: Int = 0
+    var pendingDragReleaseNorm: Double?
+    var lastConsumedSkipNonce: UInt64 = 0
+
+    var activeTimeline: VinylDiscSwapTimeline?
+    var activeStartTime: TimeInterval = 0
+    var outgoingSong: Song?
+    var outgoingFrozenAngle: Double = 0
+    var outgoingArmProgress: Double = 0
+    var lastObservedArmProgress: Double = 0
+    private var finishNotified: Bool = true
+
+    var isActive: Bool {
+        activeTimeline != nil
+    }
+
+    func recordSkipSignal(direction: Int, nonce: UInt64) {
+        if direction != 0 && nonce != lastConsumedSkipNonce {
+            pendingSkipDirection = direction
+            pendingDragReleaseNorm = nil
+        }
+    }
+
+    func recordInteractiveSwipe(direction: Int, normalizedOffset: Double) {
+        pendingSkipDirection = direction
+        pendingDragReleaseNorm = normalizedOffset
+    }
+
+    func updateNeighbors(previousId: String?, nextId: String?) {
+        if !isActive {
+            cachedPreviousSongId = previousId
+            cachedNextSongId = nextId
+        }
+    }
+
+    /// Synchronously reconciles a song change on Frame 0 before any pixels are rendered.
+    /// Returns `true` when a new animated swap started on this evaluation.
+    @discardableResult
+    func reconcileIfNeeded(
+        song: Song?,
+        previousSongId: String?,
+        nextSongId: String?,
+        skipSignalDirection: Int,
+        skipSignalNonce: UInt64,
+        currentPlatterAngle: Double,
+        currentArmProgress: Double,
+        initialArmLift: Double,
+        reduceAnimation: Bool,
+        previewOnly: Bool,
+        now: TimeInterval
+    ) -> Bool {
+        if lastObservedSong == nil {
+            lastObservedSong = song
+            cachedPreviousSongId = previousSongId
+            cachedNextSongId = nextSongId
+            lastObservedArmProgress = currentArmProgress
+            return false
+        }
+
+        if lastObservedSong?.id == song?.id {
+            if !isActive {
+                cachedPreviousSongId = previousSongId
+                cachedNextSongId = nextSongId
+                lastObservedArmProgress = currentArmProgress
+            }
+            return false
+        }
+
+        let previousTrack = lastObservedSong
+        let newTrack = song
+        var expectedDir = pendingSkipDirection
+        if expectedDir == 0, skipSignalNonce != lastConsumedSkipNonce, skipSignalDirection != 0 {
+            expectedDir = skipSignalDirection
+            lastConsumedSkipNonce = skipSignalNonce
+        } else if skipSignalNonce != lastConsumedSkipNonce {
+            lastConsumedSkipNonce = skipSignalNonce
+        }
+        let releasedDragNorm = pendingDragReleaseNorm
+        pendingSkipDirection = 0
+        pendingDragReleaseNorm = nil
+
+        let resolvedDirection: Int = {
+            if expectedDir != 0 { return expectedDir }
+            if let newId = newTrack?.id {
+                if let nextId = cachedNextSongId, newId == nextId { return -1 }
+                if let prevId = cachedPreviousSongId, newId == prevId { return 1 }
+            }
+            return 0
+        }()
+
+        let capturedArmProgress = lastObservedArmProgress
+        lastObservedSong = newTrack
+        cachedPreviousSongId = previousSongId
+        cachedNextSongId = nextSongId
+        lastObservedArmProgress = currentArmProgress
+
+        guard !previewOnly, !reduceAnimation, let outgoing = previousTrack, newTrack != nil else {
+            activeTimeline = nil
+            outgoingSong = nil
+            finishNotified = true
+            return false
+        }
+
+        outgoingSong = resolvedDirection != 0 ? outgoing : nil
+        outgoingFrozenAngle = currentPlatterAngle
+        outgoingArmProgress = capturedArmProgress
+        activeTimeline = VinylDiscSwapTimeline(
+            direction: resolvedDirection,
+            initialDragNorm: releasedDragNorm,
+            initialArmLift: initialArmLift
+        )
+        activeStartTime = now
+        finishNotified = false
+        return true
+    }
+
+    func sample(at now: TimeInterval) -> VinylDiscSwapTimeline.Frame? {
+        guard let timeline = activeTimeline else { return nil }
+        return timeline.sample(elapsed: max(0.0, now - activeStartTime))
+    }
+
+    /// Fires once when the 4-beat swap finishes so `VinylSkinView` can spin up the motor and peek the seek arc.
+    func consumeFinishIfNeeded(at now: TimeInterval) -> Bool {
+        guard let timeline = activeTimeline,
+              (now - activeStartTime) >= timeline.totalDuration,
+              !finishNotified else {
+            return false
+        }
+        finishNotified = true
+        activeTimeline = nil
+        outgoingSong = nil
+        return true
+    }
+}
+
 public struct VinylSkinView: View {
     public let song: Song?
+    public let previousSong: Song?
+    public let nextSong: Song?
+    public let skipSignalDirection: Int
+    public let skipSignalNonce: UInt64
     public let isPlaying: Bool
     public let isBuffering: Bool
     public let finish: VinylFinish
@@ -343,17 +494,23 @@ public struct VinylSkinView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
     @State private var spinDriver = VinylSpinDriver()
+    @State private var swapDriver = VinylSwapDriver()
     @State private var isCoasting = false
     @State private var isScrubbing = false
     @State private var scrubProgress: Double = 0
     @State private var activeScrubClaimed: Bool? = nil
     @State private var seekArcPeekAlpha: Double = 0
-    @State private var recordLanded: Bool = true
+    @State private var seekArcPeekTask: Task<Void, Never>? = nil
     @State private var swipeState = TrackSwipeState()
-    @State private var armTripProgress: Double = 1.0
+    @State private var stageWidthForSwipe: CGFloat = 390
+    @State private var swapFinishNonce: UInt64 = 0
 
     public init(
         song: Song?,
+        previousSong: Song? = nil,
+        nextSong: Song? = nil,
+        skipSignalDirection: Int = 0,
+        skipSignalNonce: UInt64 = 0,
         isPlaying: Bool,
         isBuffering: Bool = false,
         finish: VinylFinish,
@@ -372,6 +529,10 @@ public struct VinylSkinView: View {
         onSkipPrevious: (() -> Void)? = nil
     ) {
         self.song = song
+        self.previousSong = previousSong
+        self.nextSong = nextSong
+        self.skipSignalDirection = skipSignalDirection
+        self.skipSignalNonce = skipSignalNonce
         self.isPlaying = isPlaying
         self.isBuffering = isBuffering
         self.finish = finish
@@ -411,24 +572,48 @@ public struct VinylSkinView: View {
         isPlaying && !isBuffering
     }
 
-    /// Arm lift factor: 1.0 when scrubbing or lifted for track change, 0.42 when paused/buffering, 0.0 when seated & playing.
-    private var armLiftFactor: Double {
-        if !recordLanded || swipeState.isSwiping { return 1.0 }
-        if isScrubbing { return 1.0 }
+    private var restingArmLiftFactor: Double {
+        if swipeState.isSwiping || isScrubbing { return 1.0 }
         if !deckActivelyPlaying { return 0.42 }
         return 0.0
     }
 
-    /// Displayed arm progress combining actual playback progress with record-landed rest-edge clearance.
-    private var displayedArmProgress: Double {
-        let target = effectiveProgress
-        if armTripProgress >= 0.999 { return target }
-        let restEdge = -0.10
-        return restEdge + (target - restEdge) * armTripProgress
+    private func interactiveSwipeNorm(stageWidth: CGFloat) -> Double {
+        guard swipeState.isSwiping else { return 0 }
+        let travel = max(180.0, Double(stageWidth) * (landscape ? 0.85 : 0.78))
+        return max(-1.0, min(1.0, Double(swipeState.offsetX) / travel))
+    }
+
+    private var adjacentPrewarmKey: String {
+        "\(previousSong?.id ?? "")|\(nextSong?.id ?? "")|\(previewOnly)"
     }
 
     public var body: some View {
-        GeometryReader { geo in
+        // Reconcile song changes synchronously on Frame 0 so the outgoing disc remains seated at
+        // center for Beat 1 without a 1-frame flash of the incoming disc or placeholder.
+        let startedSwap = swapDriver.reconcileIfNeeded(
+            song: song,
+            previousSongId: previousSong?.id,
+            nextSongId: nextSong?.id,
+            skipSignalDirection: skipSignalDirection,
+            skipSignalNonce: skipSignalNonce,
+            currentPlatterAngle: spinDriver.physics.angleDegrees,
+            currentArmProgress: effectiveProgress,
+            initialArmLift: restingArmLiftFactor,
+            reduceAnimation: reduceAnimation,
+            previewOnly: previewOnly,
+            now: Date.timeIntervalSinceReferenceDate
+        )
+        if startedSwap {
+            spinDriver.physics.angleDegrees = 0
+            spinDriver.physics.angularVelocityDegPerSec = 0
+            spinDriver.lastTimestamp = nil
+        }
+
+        let _ = swapFinishNonce
+        let resolvedPalette = palette
+
+        return GeometryReader { geo in
             let size = geo.size
             let geometry = VinylTonearmGeometry(
                 stageSize: SkinSize(width: Double(size.width), height: Double(size.height)),
@@ -440,8 +625,6 @@ public struct VinylSkinView: View {
             let platterCenter = CGPoint(x: geometry.platterCenter.x, y: geometry.platterCenter.y)
             let platterRadius = CGFloat(geometry.platterRadius)
             let labelDiameter = CGFloat(geometry.labelRadius * 2.0)
-            let pauseTimeline = previewOnly || scenePhase != .active || reduceAnimation || (!deckActivelyPlaying && !isCoasting && !isScrubbing)
-            let resolvedPalette = palette
             let cachedDisc = VinylTextureCache.shared.discTexture(
                 finish: finish,
                 radius: platterRadius,
@@ -449,172 +632,34 @@ public struct VinylSkinView: View {
                 palette: resolvedPalette,
                 pictureGroovesOnly: finish == .pictureDisc
             )
-
-            // Disc lift/slide during horizontal track swipe
-            let swipeLift = abs(swipeState.progress)
-            let discOffsetX = swipeState.offsetX * 0.95
-            let discLiftScale = 1.0 + CGFloat(swipeLift) * 0.03
-            let shadowDiameter = platterRadius * (2.28 + CGFloat(swipeLift) * 0.14)
+            let swapActiveAtBuild = swapDriver.isActive
+            let canSpinAtBuild = deckActivelyPlaying && !swipeState.isSwiping && !swapActiveAtBuild
+            let pauseTimeline = previewOnly || scenePhase != .active || reduceAnimation
+                || (!canSpinAtBuild && !isCoasting && !isScrubbing && !swapActiveAtBuild)
 
             ZStack(alignment: .topLeading) {
-                // 0. Baked Radial Platter Drop Shadow (outside TimelineView; zero per-frame GPU blur!)
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            stops: [
-                                .init(color: .black.opacity(0.56), location: 0.68),
-                                .init(color: .black.opacity(0.26), location: 0.85),
-                                .init(color: .clear, location: 1.0),
-                            ],
-                            center: .center,
-                            startRadius: 0,
-                            endRadius: shadowDiameter * 0.5
-                        )
-                    )
-                    .frame(width: shadowDiameter, height: shadowDiameter)
-                    .scaleEffect(discLiftScale)
-                    .position(x: platterCenter.x + 4, y: platterCenter.y + 12 + CGFloat(swipeLift) * 8)
-                    .offset(x: discOffsetX)
-                    .allowsHitTesting(false)
-
-                // 1. Rotating Platter + Pre-Rasterized Grooves + Label
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: pauseTimeline)) { timeline in
-                    let angleDeg = spinDriver.advance(
+                // Single native-vsync TimelineView driving BOTH 4-beat swap choreography and platter inertia.
+                TimelineView(.animation(paused: pauseTimeline)) { timeline in
+                    let frameState = computeTimelineFrame(
                         now: timeline.date.timeIntervalSinceReferenceDate,
-                        isPlaying: deckActivelyPlaying && recordLanded && !swipeState.isSwiping,
-                        isScrubbing: isScrubbing,
-                        reduceAnimation: reduceAnimation
+                        stageWidth: size.width,
+                        geometry: geometry,
+                        landscape: landscape
                     )
-                    let _ = notifyCoastSettledIfNeeded()
-
-                    ZStack {
-                        // Rotating vinyl body + pre-rasterized micro-grooves + finish textures (pure GPU rotation)
-                        if finish == .pictureDisc {
-                            // Picture Disc: full-bleed rotating album artwork across the entire platter (Android VinylRecord.kt parity)
-                            ZStack {
-                                SongArtworkView(
-                                    song: song,
-                                    size: platterRadius * 2,
-                                    cornerRadius: platterRadius,
-                                    placeholderSymbol: "music.note",
-                                    showBorder: false,
-                                    preservePreviousDuringLoad: true
-                                )
-                                .clipShape(Circle())
-
-                                if let cachedDisc {
-                                    Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
-                                        .resizable()
-                                        .interpolation(.medium)
-                                        .frame(width: platterRadius * 2, height: platterRadius * 2)
-                                }
-
-                                Circle()
-                                    .fill(Color(white: 0.08))
-                                    .frame(width: max(8, platterRadius * 0.068), height: max(8, platterRadius * 0.068))
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(
-                                                LinearGradient(
-                                                    colors: [.white.opacity(0.55), .black.opacity(0.6)],
-                                                    startPoint: .topLeading,
-                                                    endPoint: .bottomTrailing
-                                                ),
-                                                lineWidth: 1.2
-                                            )
-                                    )
-                            }
-                            .frame(width: platterRadius * 2, height: platterRadius * 2)
-                            .rotationEffect(.degrees(angleDeg))
-                        } else {
-                            if let cachedDisc {
-                                Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
-                                    .resizable()
-                                    .interpolation(.medium)
-                                    .frame(width: platterRadius * 2, height: platterRadius * 2)
-                                    .rotationEffect(.degrees(angleDeg))
-                            } else {
-                                Circle()
-                                    .fill(resolvedPalette.base)
-                                    .frame(width: platterRadius * 2, height: platterRadius * 2)
-                            }
-
-                            // Rotating center artwork label (51.6% platter radius matching Android VinylRecord.kt)
-                            ZStack {
-                                SongArtworkView(
-                                    song: song,
-                                    size: labelDiameter,
-                                    cornerRadius: labelDiameter * 0.5,
-                                    placeholderSymbol: "music.note",
-                                    showBorder: false,
-                                    preservePreviousDuringLoad: true
-                                )
-                                .clipShape(Circle())
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(.black.opacity(0.32), lineWidth: 1.2)
-                                )
-
-                                // Label ring highlight + metal center spindle hole
-                                Circle()
-                                    .strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
-                                    .frame(width: labelDiameter * 0.94, height: labelDiameter * 0.94)
-
-                                Circle()
-                                    .fill(Color(white: 0.08))
-                                    .frame(width: max(8, platterRadius * 0.068), height: max(8, platterRadius * 0.068))
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(
-                                                LinearGradient(
-                                                    colors: [.white.opacity(0.55), .black.opacity(0.6)],
-                                                    startPoint: .topLeading,
-                                                    endPoint: .bottomTrailing
-                                                ),
-                                                lineWidth: 1.2
-                                            )
-                                    )
-                            }
-                            .rotationEffect(.degrees(angleDeg))
-                        }
-                    }
-                    .frame(width: platterRadius * 2, height: platterRadius * 2)
-                    .scaleEffect(discLiftScale)
-                    .position(platterCenter)
-                    .offset(x: discOffsetX)
+                    vinylTimelineStage(
+                        frameState: frameState,
+                        stageWidth: size.width,
+                        geometry: geometry,
+                        landscape: landscape,
+                        platterCenter: platterCenter,
+                        platterRadius: platterRadius,
+                        labelDiameter: labelDiameter,
+                        palette: resolvedPalette,
+                        cachedDisc: cachedDisc
+                    )
                 }
 
-                // 1.5 STATIONARY overhead specular reflection (outside TimelineView — zero per-frame redraw!)
-                Canvas { ctx, canvasSize in
-                    let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
-                    drawStationaryLighting(ctx: &ctx, center: c, radius: platterRadius, palette: resolvedPalette)
-                }
-                .frame(width: platterRadius * 2, height: platterRadius * 2)
-                .scaleEffect(discLiftScale)
-                .position(platterCenter)
-                .offset(x: discOffsetX)
-                .allowsHitTesting(false)
-
-                // 2. Seek arc indicator (visible while scrubbing or 3s peek on track start)
-                let arcAlpha = isScrubbing ? 1.0 : seekArcPeekAlpha
-                if arcAlpha > 0.01 && !previewOnly {
-                    Canvas { ctx, _ in
-                        drawSeekArc(ctx: &ctx, geometry: geometry, progress: effectiveProgress, alpha: arcAlpha)
-                    }
-                    .allowsHitTesting(false)
-                }
-
-                // 3. Authentic S-curve Tonearm with aligned gimbal pivot + lift shadow
-                VinylTonearmCanvasView(
-                    geometry: geometry,
-                    progress: displayedArmProgress,
-                    lift: armLiftFactor
-                )
-                .allowsHitTesting(false)
-                .animation(reduceAnimation ? nil : .spring(response: 0.34, dampingFraction: 0.78), value: armLiftFactor)
-                .animation(reduceAnimation ? nil : .easeOut(duration: 0.16), value: armTripProgress)
-
-                // 4. Floating Scrub Time HUD near stylus while actively dragging tonearm
+                // 5. Floating Scrub Time HUD near stylus while actively dragging tonearm
                 if isScrubbing && durationSeconds > 0 {
                     let tip = geometry.stylusPoint(forProgress: effectiveProgress)
                     let scrubbedSec = effectiveProgress * durationSeconds
@@ -635,6 +680,14 @@ public struct VinylSkinView: View {
             }
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .contentShape(Rectangle())
+            .onAppear {
+                stageWidthForSwipe = size.width
+            }
+            .onChange(of: size.width) { _, newWidth in
+                if newWidth > 0 {
+                    stageWidthForSwipe = newWidth
+                }
+            }
             // Hit-tested tonearm scrub: ONLY claims gestures starting on/near tonearm or stylus!
             .gesture(
                 DragGesture(minimumDistance: 6, coordinateSpace: .local)
@@ -676,15 +729,49 @@ public struct VinylSkinView: View {
                 reduceMotion: reduceAnimation,
                 hapticEnabled: hapticEnabled,
                 state: $swipeState,
-                onSkipNext: { onSkipNext?() },
-                onSkipPrevious: { onSkipPrevious?() }
+                onSkipNext: {
+                    swapDriver.recordInteractiveSwipe(
+                        direction: -1,
+                        normalizedOffset: interactiveSwipeNorm(stageWidth: stageWidthForSwipe)
+                    )
+                    onSkipNext?()
+                },
+                onSkipPrevious: {
+                    swapDriver.recordInteractiveSwipe(
+                        direction: 1,
+                        normalizedOffset: interactiveSwipeNorm(stageWidth: stageWidthForSwipe)
+                    )
+                    onSkipPrevious?()
+                }
             )
         }
         .onAppear {
+            swapDriver.updateNeighbors(previousId: previousSong?.id, nextId: nextSong?.id)
             if deckActivelyPlaying && !reduceAnimation {
                 spinDriver.markMotionStarted()
                 isCoasting = true
             }
+        }
+        .onDisappear {
+            seekArcPeekTask?.cancel()
+            seekArcPeekTask = nil
+        }
+        .onChange(of: previousSong?.id) { _, newId in
+            swapDriver.updateNeighbors(previousId: newId, nextId: nextSong?.id)
+        }
+        .onChange(of: nextSong?.id) { _, newId in
+            swapDriver.updateNeighbors(previousId: previousSong?.id, nextId: newId)
+        }
+        .onChange(of: skipSignalNonce) { _, newNonce in
+            swapDriver.recordSkipSignal(direction: skipSignalDirection, nonce: newNonce)
+        }
+        .onChange(of: song?.id) { _, _ in
+            swipeState = TrackSwipeState()
+            isScrubbing = false
+            activeScrubClaimed = nil
+            seekArcPeekTask?.cancel()
+            seekArcPeekTask = nil
+            seekArcPeekAlpha = 0
         }
         .onChange(of: deckActivelyPlaying) { _, playing in
             if playing && !reduceAnimation {
@@ -699,89 +786,413 @@ public struct VinylSkinView: View {
                 spinDriver.lastTimestamp = nil
             }
         }
-        .task(id: song?.id) {
-            swipeState = TrackSwipeState()
-            isScrubbing = false
-            activeScrubClaimed = nil
+        .task(id: adjacentPrewarmKey) {
             guard !previewOnly else { return }
-            // Brief tonearm clear & re-seat + 3s seek-arc peek on track change
-            if !reduceAnimation {
-                recordLanded = false
-                armTripProgress = 0.0
-                try? await Task.sleep(for: .milliseconds(90))
-                if Task.isCancelled {
-                    recordLanded = true
-                    armTripProgress = 1.0
-                    return
-                }
-                recordLanded = true
-                withAnimation(.easeInOut(duration: 0.26)) {
-                    armTripProgress = 1.0
-                }
-            } else {
-                recordLanded = true
-                armTripProgress = 1.0
+            if let nextTrack = nextSong {
+                await ArtworkCache.shared.prefetch(
+                    forAudioURL: nextTrack.localURL,
+                    remoteURL: nextTrack.thumbnailURL,
+                    maxPixelSize: 1024
+                )
             }
-
-            guard !reduceAnimation, durationSeconds > 0, onSeek != nil else { return }
-            withAnimation(.easeOut(duration: 0.24)) { seekArcPeekAlpha = 0.85 }
-            try? await Task.sleep(for: .seconds(3.0))
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.5)) { seekArcPeekAlpha = 0.0 }
+            if let prevTrack = previousSong {
+                await ArtworkCache.shared.prefetch(
+                    forAudioURL: prevTrack.localURL,
+                    remoteURL: prevTrack.thumbnailURL,
+                    maxPixelSize: 1024
+                )
+            }
         }
     }
 
-    private func notifyCoastSettledIfNeeded() {
-        if spinDriver.consumeSettleNotificationIfNeeded(
-            isPlaying: deckActivelyPlaying && recordLanded && !swipeState.isSwiping,
-            isScrubbing: isScrubbing
-        ) {
+    private struct VinylTimelineFrameState {
+        let swapFrame: VinylDiscSwapTimeline.Frame?
+        let isSwappingNow: Bool
+        let angleDeg: Double
+        let dragNorm: Double
+        let currentTransform: VinylDiscSwapMath.DiscTransform
+        let displayedArmProgress: Double
+        let activeArmLift: Double
+    }
+
+    private func computeTimelineFrame(
+        now: Double,
+        stageWidth: CGFloat,
+        geometry: VinylTonearmGeometry,
+        landscape: Bool
+    ) -> VinylTimelineFrameState {
+        let swapFrame = swapDriver.sample(at: now)
+        let isSwappingNow = swapFrame != nil
+        let canSpinNow = deckActivelyPlaying && !swipeState.isSwiping && !isSwappingNow
+        let angleDeg = spinDriver.advance(
+            now: now,
+            isPlaying: canSpinNow,
+            isScrubbing: isScrubbing,
+            reduceAnimation: reduceAnimation
+        )
+        _ = notifySwapOrCoastSettledIfNeeded(now: now, isSwappingNow: isSwappingNow)
+
+        let dragNorm = isSwappingNow ? 0.0 : interactiveSwipeNorm(stageWidth: stageWidth)
+        let activeOffset = swapFrame?.carouselOffset ?? dragNorm
+        let currentElev = VinylDiscSwapMath.currentDropElevation(
+            incomingDrop: swapFrame?.incomingDrop ?? 0.0,
+            outgoingLift: 0.0,
+            swipeNormalizedOffset: isSwappingNow ? 0.0 : dragNorm
+        )
+        let currentTransform = VinylDiscSwapMath.discTransform(
+            slot: 0,
+            normalizedOffset: activeOffset,
+            stageWidth: Double(stageWidth),
+            platterRadius: geometry.platterRadius,
+            landscape: landscape,
+            dropElevation: currentElev
+        )
+
+        let armTrip = swapFrame?.armTripProgress ?? 1.0
+        let targetProgress = effectiveProgress
+        if !isSwappingNow {
+            swapDriver.lastObservedArmProgress = targetProgress
+        }
+        let armEndpoint = (swapFrame?.recordLanded == false)
+            ? swapDriver.outgoingArmProgress
+            : targetProgress
+        let displayedArmProgress: Double = armTrip >= 0.999
+            ? armEndpoint
+            : (-0.10 + (armEndpoint - (-0.10)) * armTrip)
+        let activeArmLift = swapFrame?.armLift ?? restingArmLiftFactor
+
+        return VinylTimelineFrameState(
+            swapFrame: swapFrame,
+            isSwappingNow: isSwappingNow,
+            angleDeg: angleDeg,
+            dragNorm: dragNorm,
+            currentTransform: currentTransform,
+            displayedArmProgress: displayedArmProgress,
+            activeArmLift: activeArmLift
+        )
+    }
+
+    @ViewBuilder
+    private func vinylTimelineStage(
+        frameState: VinylTimelineFrameState,
+        stageWidth: CGFloat,
+        geometry: VinylTonearmGeometry,
+        landscape: Bool,
+        platterCenter: CGPoint,
+        platterRadius: CGFloat,
+        labelDiameter: CGFloat,
+        palette: VinylFinishPalette,
+        cachedDisc: VinylTextureCache.CachedDisc?
+    ) -> some View {
+        ZStack(alignment: .topLeading) {
+            // 0. Interactive Swipe Neighbor Disc (only mounted while actively dragging horizontally)
+            if !previewOnly, !frameState.isSwappingNow, swipeState.isSwiping {
+                if frameState.dragNorm < -0.005, let nextTrack = nextSong {
+                    let nextTransform = VinylDiscSwapMath.discTransform(
+                        slot: 1,
+                        normalizedOffset: frameState.dragNorm,
+                        stageWidth: Double(stageWidth),
+                        platterRadius: geometry.platterRadius,
+                        landscape: landscape,
+                        dropElevation: 1.0
+                    )
+                    vinylDiscLayer(
+                        song: nextTrack,
+                        angleDeg: 0,
+                        transform: nextTransform,
+                        platterCenter: platterCenter,
+                        platterRadius: platterRadius,
+                        labelDiameter: labelDiameter,
+                        palette: palette,
+                        cachedDisc: cachedDisc
+                    )
+                    .allowsHitTesting(false)
+                } else if frameState.dragNorm > 0.005, let prevTrack = previousSong {
+                    let prevTransform = VinylDiscSwapMath.discTransform(
+                        slot: -1,
+                        normalizedOffset: frameState.dragNorm,
+                        stageWidth: Double(stageWidth),
+                        platterRadius: geometry.platterRadius,
+                        landscape: landscape,
+                        dropElevation: 1.0
+                    )
+                    vinylDiscLayer(
+                        song: prevTrack,
+                        angleDeg: 0,
+                        transform: prevTransform,
+                        platterCenter: platterCenter,
+                        platterRadius: platterRadius,
+                        labelDiameter: labelDiameter,
+                        palette: palette,
+                        cachedDisc: cachedDisc
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
+
+            // 1. Outgoing Swap Disc (stays mounted for the entire swap to avoid Beat-3 view-tree diff hitch)
+            if !previewOnly, let frame = frameState.swapFrame, let outgoing = swapDriver.outgoingSong, frame.outgoingSlot != 0 {
+                let outTransform = VinylDiscSwapMath.discTransform(
+                    slot: frame.outgoingSlot,
+                    normalizedOffset: frame.carouselOffset,
+                    stageWidth: Double(stageWidth),
+                    platterRadius: geometry.platterRadius,
+                    landscape: landscape,
+                    dropElevation: frame.outgoingLift
+                )
+                vinylDiscLayer(
+                    song: outgoing,
+                    angleDeg: swapDriver.outgoingFrozenAngle,
+                    transform: outTransform,
+                    platterCenter: platterCenter,
+                    platterRadius: platterRadius,
+                    labelDiameter: labelDiameter,
+                    palette: palette,
+                    cachedDisc: cachedDisc
+                )
+                .opacity(frame.outgoingVisible ? 1.0 : 0.0)
+                .allowsHitTesting(false)
+            }
+
+            // 2. Active Platter Disc + Rotating Label + Dynamic Shadow + Pure-GPU Specular Sheen
+            vinylDiscLayer(
+                song: song,
+                angleDeg: frameState.angleDeg,
+                transform: frameState.currentTransform,
+                platterCenter: platterCenter,
+                platterRadius: platterRadius,
+                labelDiameter: labelDiameter,
+                palette: palette,
+                cachedDisc: cachedDisc
+            )
+
+            // 3. Seek arc indicator (visible while scrubbing or 3s peek on track start)
+            let arcAlpha = isScrubbing ? 1.0 : seekArcPeekAlpha
+            if arcAlpha > 0.01 && !previewOnly {
+                Canvas { ctx, _ in
+                    drawSeekArc(ctx: &ctx, geometry: geometry, progress: effectiveProgress, alpha: arcAlpha)
+                }
+                .allowsHitTesting(false)
+            }
+
+            // 4. Authentic S-curve Tonearm with aligned gimbal pivot + lift shadow
+            VinylTonearmCanvasView(
+                geometry: geometry,
+                progress: frameState.displayedArmProgress,
+                lift: frameState.activeArmLift
+            )
+            .allowsHitTesting(false)
+            .animation(
+                (reduceAnimation || frameState.isSwappingNow)
+                    ? nil
+                    : .easeInOut(duration: Double(VinylDiscSwapMath.armSeatDurationMs) / 1000.0),
+                value: frameState.activeArmLift
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func vinylDiscLayer(
+        song: Song?,
+        angleDeg: Double,
+        transform: VinylDiscSwapMath.DiscTransform,
+        platterCenter: CGPoint,
+        platterRadius: CGFloat,
+        labelDiameter: CGFloat,
+        palette: VinylFinishPalette,
+        cachedDisc: VinylTextureCache.CachedDisc?
+    ) -> some View {
+        let shadowDiameter = platterRadius * 2.28
+        ZStack(alignment: .topLeading) {
+            // 0. Baked Radial Platter Drop Shadow (softens, widens, and shifts down-right as disc lifts!)
+            Circle()
+                .fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: .black.opacity(0.56), location: 0.68),
+                            .init(color: .black.opacity(0.26), location: 0.85),
+                            .init(color: .clear, location: 1.0),
+                        ],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: shadowDiameter * 0.5
+                    )
+                )
+                .frame(width: shadowDiameter, height: shadowDiameter)
+                .opacity(transform.shadowAlpha)
+                .scaleEffect(CGFloat(transform.shadowScale))
+                .position(
+                    x: platterCenter.x + 4 + CGFloat(transform.shadowShiftX),
+                    y: platterCenter.y + 12 + CGFloat(transform.shadowShiftY)
+                )
+                .offset(x: CGFloat(transform.translationX))
+                .allowsHitTesting(false)
+
+            // 1. Solid Disc Body + Pre-Rasterized Grooves + Album Label (pure GPU rotation, lift Y, scale)
+            ZStack {
+                if finish == .pictureDisc {
+                    ZStack {
+                        SongArtworkView(
+                            song: song,
+                            size: platterRadius * 2,
+                            cornerRadius: platterRadius,
+                            placeholderSymbol: "music.note",
+                            showBorder: false,
+                            preservePreviousDuringLoad: false,
+                            preferredPixelSize: 1024
+                        )
+                        .clipShape(Circle())
+
+                        if let cachedDisc {
+                            Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
+                                .resizable()
+                                .interpolation(.medium)
+                                .frame(width: platterRadius * 2, height: platterRadius * 2)
+                        }
+
+                        spindleHole(platterRadius: platterRadius)
+                    }
+                    .frame(width: platterRadius * 2, height: platterRadius * 2)
+                    .rotationEffect(.degrees(angleDeg))
+                } else {
+                    if let cachedDisc {
+                        Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
+                            .resizable()
+                            .interpolation(.medium)
+                            .frame(width: platterRadius * 2, height: platterRadius * 2)
+                            .rotationEffect(.degrees(angleDeg))
+                    } else {
+                        Circle()
+                            .fill(palette.base)
+                            .frame(width: platterRadius * 2, height: platterRadius * 2)
+                    }
+
+                    ZStack {
+                        SongArtworkView(
+                            song: song,
+                            size: labelDiameter,
+                            cornerRadius: labelDiameter * 0.5,
+                            placeholderSymbol: "music.note",
+                            showBorder: false,
+                            preservePreviousDuringLoad: false,
+                            preferredPixelSize: 1024
+                        )
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(.black.opacity(0.32), lineWidth: 1.2)
+                        )
+
+                        Circle()
+                            .strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
+                            .frame(width: labelDiameter * 0.94, height: labelDiameter * 0.94)
+
+                        spindleHole(platterRadius: platterRadius)
+                    }
+                    .rotationEffect(.degrees(angleDeg))
+                }
+
+                // Pure-GPU stationary overhead specular reflection (fades gently while lifted off platter)
+                if transform.sheenAlpha > 0.01 {
+                    stationaryLightingView(platterRadius: platterRadius, palette: palette)
+                        .opacity(transform.sheenAlpha)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(width: platterRadius * 2, height: platterRadius * 2)
+            .scaleEffect(CGFloat(transform.scale))
+            .position(platterCenter)
+            .offset(x: CGFloat(transform.translationX), y: CGFloat(transform.translationY))
+        }
+    }
+
+    /// Pure-GPU bowtie anisotropic groove sheen & outer rim bevel (zero per-frame CPU Canvas redraws).
+    @ViewBuilder
+    private func stationaryLightingView(platterRadius: CGFloat, palette: VinylFinishPalette) -> some View {
+        let diameter = platterRadius * 2
+        ZStack {
+            Circle()
+                .fill(
+                    AngularGradient(
+                        gradient: Gradient(stops: [
+                            .init(color: .clear, location: 0.00),
+                            .init(color: palette.sheen.opacity(0.95), location: 0.11),
+                            .init(color: .clear, location: 0.24),
+                            .init(color: .clear, location: 0.50),
+                            .init(color: palette.sheen.opacity(0.72), location: 0.61),
+                            .init(color: .clear, location: 0.74),
+                            .init(color: .clear, location: 1.00),
+                        ]),
+                        center: .center,
+                        angle: .degrees(-36)
+                    )
+                )
+
+            Circle()
+                .inset(by: 0.8)
+                .stroke(
+                    LinearGradient(
+                        colors: [.white.opacity(0.28), .clear, .black.opacity(0.45)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.6
+                )
+        }
+        .frame(width: diameter, height: diameter)
+    }
+
+    private func spindleHole(platterRadius: CGFloat) -> some View {
+        Circle()
+            .fill(Color(white: 0.08))
+            .frame(width: max(8, platterRadius * 0.068), height: max(8, platterRadius * 0.068))
+            .overlay(
+                Circle()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.55), .black.opacity(0.6)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.2
+                    )
+            )
+    }
+
+    private func notifySwapOrCoastSettledIfNeeded(now: TimeInterval, isSwappingNow: Bool) {
+        if swapDriver.consumeFinishIfNeeded(at: now) {
+            let shouldSpin = deckActivelyPlaying
+            let shouldPeek = durationSeconds > 0 && onSeek != nil && !previewOnly
+            Task { @MainActor in
+                swapFinishNonce &+= 1
+                if shouldSpin {
+                    spinDriver.markMotionStarted()
+                    isCoasting = true
+                }
+                if shouldPeek {
+                    triggerSeekArcPeek()
+                }
+            }
+        }
+        if !isSwappingNow,
+           spinDriver.consumeSettleNotificationIfNeeded(
+               isPlaying: deckActivelyPlaying && !swipeState.isSwiping,
+               isScrubbing: isScrubbing
+           ) {
             Task { @MainActor in
                 isCoasting = false
             }
         }
     }
 
-    // MARK: - Stationary Specular Lighting (Screen-Space Fixed)
-
-    private func drawStationaryLighting(
-        ctx: inout GraphicsContext,
-        center: CGPoint,
-        radius: CGFloat,
-        palette: VinylFinishPalette
-    ) {
-        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        let discPath = Path(ellipseIn: rect)
-
-        // Classic bowtie anisotropic groove sheen fixed relative to overhead light source
-        ctx.fill(
-            discPath,
-            with: .conicGradient(
-                Gradient(stops: [
-                    .init(color: .clear, location: 0.00),
-                    .init(color: palette.sheen.opacity(0.95), location: 0.11),
-                    .init(color: .clear, location: 0.24),
-                    .init(color: .clear, location: 0.50),
-                    .init(color: palette.sheen.opacity(0.72), location: 0.61),
-                    .init(color: .clear, location: 0.74),
-                    .init(color: .clear, location: 1.00),
-                ]),
-                center: center,
-                angle: .degrees(-36)
-            )
-        )
-
-        // Outer beveled lip highlight + rim dark edge
-        let bevelRect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2).insetBy(dx: 0.8, dy: 0.8)
-        ctx.stroke(
-            Path(ellipseIn: bevelRect),
-            with: .linearGradient(
-                Gradient(colors: [.white.opacity(0.28), .clear, .black.opacity(0.45)]),
-                startPoint: CGPoint(x: center.x - radius, y: center.y - radius),
-                endPoint: CGPoint(x: center.x + radius, y: center.y + radius)
-            ),
-            lineWidth: 1.6
-        )
+    private func triggerSeekArcPeek() {
+        seekArcPeekTask?.cancel()
+        seekArcPeekTask = Task { @MainActor in
+            withAnimation(.easeOut(duration: 0.24)) { seekArcPeekAlpha = 0.85 }
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.5)) { seekArcPeekAlpha = 0.0 }
+        }
     }
 
     // MARK: - Seek Arc Indicator
@@ -823,10 +1234,18 @@ public struct VinylSkinView: View {
 
 // MARK: - Aligned-Pivot S-Curve Tonearm Canvas
 
-private struct VinylTonearmCanvasView: View {
+private struct VinylTonearmCanvasView: View, Animatable {
     let geometry: VinylTonearmGeometry
-    let progress: Double
-    let lift: Double
+    var progress: Double
+    var lift: Double
+
+    nonisolated var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(progress, lift) }
+        set {
+            progress = newValue.first
+            lift = newValue.second
+        }
+    }
 
     var body: some View {
         Canvas { ctx, _ in

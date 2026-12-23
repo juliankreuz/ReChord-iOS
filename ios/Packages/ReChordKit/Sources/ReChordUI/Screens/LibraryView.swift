@@ -27,6 +27,8 @@ public struct LibraryView: View {
     @State private var infoSong: Song?
     @State private var selectedCollection: BrowseCollection?
     @State private var selectedShelfForGrid: BrowseShelf?
+    @State private var selectedOnDeviceCollection: OnDeviceCollection?
+    @State private var showAllOnDevice = false
     @State private var showSignIn = false
     @State private var showCreatePlaylist = false
     @State private var showImportPlaylist = false
@@ -175,6 +177,23 @@ public struct LibraryView: View {
                 LibraryShelfGridView(
                     shelf: shelf,
                     player: player,
+                    online: online,
+                    onOpenSettings: onOpenSettings,
+                    onOpenAccountMenu: onOpenAccountMenu,
+                    onSwipeProfile: onSwipeProfile
+                )
+            }
+            .navigationDestination(item: $selectedOnDeviceCollection) { collection in
+                OnDeviceCollectionDetailView(
+                    collection: collection,
+                    player: player,
+                    online: online
+                )
+            }
+            .navigationDestination(isPresented: $showAllOnDevice) {
+                OnDeviceAllCollectionsView(
+                    collections: onDeviceCollections,
+                    player: player,
                     online: online
                 )
             }
@@ -316,6 +335,14 @@ public struct LibraryView: View {
     // MARK: - 2. Plain Hairline Library Link List (Android LibraryLinkList Parity)
 
     private var combinedLikedSongCount: Int {
+        if isLocalOnly {
+            let ids = Set(
+                player.settings.likedSongs
+                    .filter { $0.localURL != nil || online.downloads.localSong(for: $0.videoId) != nil }
+                    .map(\.videoId)
+            )
+            return ids.count
+        }
         var ids = Set(player.settings.likedSongs.map(\.videoId))
         for song in online.youtubeLikedSongs {
             ids.insert(song.videoId)
@@ -435,7 +462,7 @@ public struct LibraryView: View {
                 .frame(width: 24, height: 24, alignment: .center)
 
             Text(title)
-                .font(.system(size: 17, weight: .regular))
+                .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(colors.onBackground)
                 .lineLimit(1)
 
@@ -448,11 +475,11 @@ public struct LibraryView: View {
             }
 
             Image(systemName: "chevron.right")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(colors.onSurfaceVariant.opacity(0.6))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(colors.onSurfaceVariant.opacity(0.45))
         }
+        .frame(minHeight: 54)
         .padding(.horizontal, 16)
-        .padding(.vertical, 13)
         .contentShape(Rectangle())
     }
 
@@ -466,17 +493,33 @@ public struct LibraryView: View {
     // MARK: - 3. On Device Shelf
 
     private var onDeviceShelf: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("On Device")
-                .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(colors.onBackground)
-                .padding(.horizontal, 16)
+        let previewCollections = Array(onDeviceCollections.prefix(6))
+        let hasMore = onDeviceCollections.count > 5
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(ReChordL10n.string("on_device", fallback: "On device"))
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(colors.onBackground)
+                Spacer()
+                if hasMore {
+                    Button {
+                        showAllOnDevice = true
+                    } label: {
+                        Text("Show all")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(onDeviceCollections) { col in
+                    ForEach(previewCollections) { col in
                         Button {
-                            player.playCollection(col.songs, startIndex: 0)
+                            selectedOnDeviceCollection = col
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 SongArtworkView(song: col.artworkSong, size: 140, cornerRadius: 10)
@@ -492,6 +535,25 @@ public struct LibraryView: View {
                             .frame(width: 140, alignment: .leading)
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                player.playCollection(col.songs, startIndex: 0, shuffle: false)
+                            } label: {
+                                Label("Play", systemImage: "play.fill")
+                            }
+                            Button {
+                                player.playCollection(col.songs, startIndex: 0, shuffle: true)
+                            } label: {
+                                Label("Shuffle", systemImage: "shuffle")
+                            }
+                            Button {
+                                for s in col.songs {
+                                    player.addToQueue(s)
+                                }
+                            } label: {
+                                Label("Add to Queue", systemImage: "text.append")
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -1030,7 +1092,7 @@ public struct LibraryView: View {
     }
 }
 
-private struct OnDeviceCollection: Identifiable {
+private struct OnDeviceCollection: Identifiable, Hashable {
     let id: String
     let title: String
     let subtitle: String
@@ -1038,19 +1100,196 @@ private struct OnDeviceCollection: Identifiable {
     let songs: [Song]
 }
 
-// MARK: - 2-Column Library Shelf Grid ("Show all" — Android LibraryGridPage Parity)
+// MARK: - On Device Collection Detail & Show All Grid
 
-private struct LibraryShelfGridView: View {
-    let shelf: BrowseShelf
+private struct OnDeviceCollectionDetailView: View {
+    let collection: OnDeviceCollection
+    let player: ReChordPlayerEngine
+    let online: OnlineMusicStore
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+    @State private var infoSong: Song?
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                VStack(spacing: 14) {
+                    SongArtworkView(song: collection.artworkSong, size: 184, cornerRadius: 14)
+                        .shadow(color: .black.opacity(0.28), radius: 16, y: 8)
+                    VStack(spacing: 4) {
+                        Text(collection.title)
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(colors.onBackground)
+                            .multilineTextAlignment(.center)
+                        Text(collection.subtitle)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                    HStack(spacing: 12) {
+                        Button {
+                            player.playCollection(collection.songs, startIndex: 0, shuffle: false)
+                        } label: {
+                            Label("Play", systemImage: "play.fill")
+                        }
+                        .buttonStyle(ReChordActionButtonStyle(prominent: true))
+
+                        Button {
+                            player.playCollection(collection.songs, startIndex: 0, shuffle: true)
+                        } label: {
+                            Label("Shuffle", systemImage: "shuffle")
+                        }
+                        .buttonStyle(ReChordActionButtonStyle(prominent: false))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            }
+            .listRowBackground(Color.clear)
+
+            Section("\(collection.songs.count) tracks") {
+                ForEach(Array(collection.songs.enumerated()), id: \.element.id) { index, song in
+                    HStack(spacing: 12) {
+                        Button {
+                            player.playCollection(collection.songs, startIndex: index)
+                        } label: {
+                            HStack(spacing: 12) {
+                                SongArtworkView(song: song, size: 46, cornerRadius: 8)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(song.title)
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(colors.onBackground)
+                                        .lineLimit(1)
+                                    Text(song.artist)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Menu {
+                            SongActionsMenuItems(
+                                song: song,
+                                player: player,
+                                online: online,
+                                onOpenSongInfo: { infoSong = song }
+                            )
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .listRowBackground(colors.surfaceVariant)
+        }
+        .scrollContentBackground(.hidden)
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle(collection.title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .sheet(item: $infoSong) { song in
+            SongInfoSheet(song: song)
+        }
+    }
+}
+
+private struct OnDeviceAllCollectionsView: View {
+    let collections: [OnDeviceCollection]
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var query = ""
-    @State private var sortAscending = true
-    @State private var sortAlphabetical = false
+    @State private var selectedCollection: OnDeviceCollection?
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    private var filtered: [OnDeviceCollection] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return collections }
+        return collections.filter {
+            $0.title.localizedCaseInsensitiveContains(trimmed)
+                || $0.subtitle.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    private let columns = [
+        GridItem(.adaptive(minimum: 156, maximum: 220), spacing: 14)
+    ]
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: 18) {
+                ForEach(filtered) { col in
+                    Button {
+                        selectedCollection = col
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            GeometryReader { geo in
+                                SongArtworkView(song: col.artworkSong, size: geo.size.width, cornerRadius: 10)
+                            }
+                            .aspectRatio(1, contentMode: .fit)
+
+                            Text(col.title)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(colors.onBackground)
+                                .lineLimit(1)
+                            Text(col.subtitle)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .searchable(text: $query, prompt: "Search On device")
+        .navigationTitle(ReChordL10n.string("on_device", fallback: "On device"))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .navigationDestination(item: $selectedCollection) { col in
+            OnDeviceCollectionDetailView(collection: col, player: player, online: online)
+        }
+    }
+}
+
+// MARK: - Responsive Library Shelf Grid ("Show all" — Android LibraryGridPage Parity)
+
+private struct LibraryShelfGridView: View {
+    let shelf: BrowseShelf
+    let player: ReChordPlayerEngine
+    let online: OnlineMusicStore
+    let onOpenSettings: () -> Void
+    let onOpenAccountMenu: (() -> Void)?
+    let onSwipeProfile: ((Bool) -> Bool)?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+    @State private var query = ""
+    @State private var sortOption = LibrarySortOption(field: .dateAdded, direction: .descending)
     @State private var selectedCollection: BrowseCollection?
+    @State private var infoSong: Song?
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
@@ -1058,6 +1297,29 @@ private struct LibraryShelfGridView: View {
 
     private var isCircular: Bool {
         shelf.id == "FEmusic_library_corpus_track_artists" || shelf.id == "FEmusic_library_corpus_artists"
+    }
+
+    private var isPlaylistShelf: Bool {
+        shelf.id == "FEmusic_liked_playlists"
+    }
+
+    private var sortScope: LibrarySortScope {
+        switch shelf.id {
+        case "FEmusic_library_corpus_track_artists": return .artists
+        case "FEmusic_library_corpus_artists": return .subscriptions
+        case "FEmusic_liked_albums": return .albums
+        case "FEmusic_liked_videos": return .songs
+        default: return .collection
+        }
+    }
+
+    private var availableSortFields: [LibrarySortField] {
+        var fields: [LibrarySortField] = [.dateAdded, .title]
+        let subtitles = Set(shelf.items.map { $0.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        if !isCircular && subtitles.count >= 2 {
+            fields.append(.artist)
+        }
+        return fields
     }
 
     private var filteredItems: [BrowseItem] {
@@ -1069,55 +1331,133 @@ private struct LibraryShelfGridView: View {
                     || $0.subtitle.localizedCaseInsensitiveContains(trimmed)
             }
         }
-        if sortAlphabetical {
+        let ignoreArticles = player.settings.localIgnoreArticles
+        switch sortOption.field {
+        case .dateAdded:
+            if sortOption.direction == .ascending {
+                list = Array(list.reversed())
+            }
+        case .artist:
             list.sort { lhs, rhs in
-                let cmp = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
-                return sortAscending ? cmp == .orderedAscending : cmp == .orderedDescending
+                let lKey = LibrarySortEngine.sortKey(lhs.subtitle.isEmpty ? lhs.title : lhs.subtitle, ignoreArticles: ignoreArticles)
+                let rKey = LibrarySortEngine.sortKey(rhs.subtitle.isEmpty ? rhs.title : rhs.subtitle, ignoreArticles: ignoreArticles)
+                let cmp = lKey.localizedCaseInsensitiveCompare(rKey)
+                return sortOption.direction == .ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+            }
+        default:
+            list.sort { lhs, rhs in
+                let lKey = LibrarySortEngine.sortKey(lhs.title, ignoreArticles: ignoreArticles)
+                let rKey = LibrarySortEngine.sortKey(rhs.title, ignoreArticles: ignoreArticles)
+                let cmp = lKey.localizedCaseInsensitiveCompare(rKey)
+                return sortOption.direction == .ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+            }
+        }
+
+        if isPlaylistShelf {
+            let pinned = player.settings.pinnedPlaylistIds
+            if !pinned.isEmpty {
+                list.sort { lhs, rhs in
+                    let lId: String = {
+                        if case .collection(let c) = lhs { return c.browseId }
+                        return lhs.id
+                    }()
+                    let rId: String = {
+                        if case .collection(let c) = rhs { return c.browseId }
+                        return rhs.id
+                    }()
+                    let lIdx = pinned.firstIndex(of: lId)
+                    let rIdx = pinned.firstIndex(of: rId)
+                    switch (lIdx, rIdx) {
+                    case let (a?, b?): return a < b
+                    case (_?, nil): return true
+                    case (nil, _?): return false
+                    case (nil, nil): return false
+                    }
+                }
             }
         }
         return list
     }
 
+    private var filteredSongs: [Song] {
+        filteredItems.compactMap { item in
+            if case .song(let song) = item { return song }
+            return nil
+        }
+    }
+
     private let columns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14),
+        GridItem(.adaptive(minimum: 156, maximum: 220), spacing: 14)
     ]
 
     var body: some View {
+        let items = filteredItems
+        let allSongs = filteredSongs
+
         ScrollView {
             LazyVGrid(columns: columns, spacing: 18) {
-                ForEach(filteredItems) { item in
+                ForEach(items) { item in
+                    let isPinned: Bool = {
+                        if isPlaylistShelf, case .collection(let c) = item {
+                            return player.settings.isPlaylistPinned(c.browseId)
+                        }
+                        return false
+                    }()
+
                     Button {
                         switch item {
                         case .collection(let col):
                             selectedCollection = col
                         case .song(let song):
-                            player.playCollection([song], startIndex: 0)
+                            if let idx = allSongs.firstIndex(where: { $0.id == song.id }) {
+                                player.playCollection(allSongs, startIndex: idx)
+                            } else {
+                                player.playCollection([song], startIndex: 0)
+                            }
                         }
                     } label: {
                         VStack(alignment: isCircular ? .center : .leading, spacing: 6) {
                             GeometryReader { geo in
                                 let side = geo.size.width
-                                Group {
-                                    if let url = item.thumbnailURL {
-                                        AsyncImage(url: url) { phase in
-                                            switch phase {
-                                            case .success(let image):
-                                                image.resizable().scaledToFill()
-                                            default:
-                                                gridPlaceholder
+                                ZStack(alignment: .topTrailing) {
+                                    Group {
+                                        if let url = item.thumbnailURL {
+                                            AsyncImage(url: url) { phase in
+                                                switch phase {
+                                                case .success(let image):
+                                                    image.resizable().scaledToFill()
+                                                default:
+                                                    gridPlaceholder
+                                                }
                                             }
+                                        } else {
+                                            gridPlaceholder
                                         }
-                                    } else {
-                                        gridPlaceholder
+                                    }
+                                    .frame(width: side, height: side)
+                                    .clipShape(
+                                        isCircular
+                                            ? AnyShape(Circle())
+                                            : AnyShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    )
+                                    .overlay {
+                                        if isCircular {
+                                            Circle().stroke(colors.outline, lineWidth: 0.5)
+                                        } else if colors.isAmoled {
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(colors.outline, lineWidth: 0.5)
+                                        }
+                                    }
+
+                                    if isPinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(6)
+                                            .background(.black.opacity(0.65), in: Circle())
+                                            .padding(6)
                                     }
                                 }
-                                .frame(width: side, height: side)
-                                .clipShape(
-                                    isCircular
-                                        ? AnyShape(Circle())
-                                        : AnyShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                )
                             }
                             .aspectRatio(1, contentMode: .fit)
 
@@ -1136,6 +1476,26 @@ private struct LibraryShelfGridView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if isPlaylistShelf, case .collection(let col) = item {
+                            Button {
+                                player.settings.togglePinnedPlaylist(col.browseId)
+                            } label: {
+                                Label(
+                                    player.settings.isPlaylistPinned(col.browseId) ? "Unpin Playlist" : "Pin Playlist",
+                                    systemImage: player.settings.isPlaylistPinned(col.browseId) ? "pin.slash" : "pin"
+                                )
+                            }
+                        }
+                        if case .song(let song) = item {
+                            SongActionsMenuItems(
+                                song: song,
+                                player: player,
+                                online: online,
+                                onOpenSongInfo: { infoSong = song }
+                            )
+                        }
+                    }
                 }
             }
             .padding(16)
@@ -1147,35 +1507,32 @@ private struct LibraryShelfGridView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    Button {
-                        sortAlphabetical = false
-                    } label: {
-                        Label("Default Order", systemImage: !sortAlphabetical ? "checkmark" : "")
-                    }
-                    Button {
-                        sortAlphabetical = true
-                        sortAscending = true
-                    } label: {
-                        Label("Title (A–Z)", systemImage: sortAlphabetical && sortAscending ? "checkmark" : "")
-                    }
-                    Button {
-                        sortAlphabetical = true
-                        sortAscending = false
-                    } label: {
-                        Label("Title (Z–A)", systemImage: sortAlphabetical && !sortAscending ? "checkmark" : "")
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(colors.onBackground)
-                }
-                .accessibilityLabel("Sort \(shelf.title)")
+            ToolbarItemGroup(placement: .primaryAction) {
+                LibrarySortMenuButton(
+                    scope: sortScope,
+                    availableFields: availableSortFields,
+                    selection: $sortOption,
+                    colors: colors
+                )
+
+                TopBarSettingsButton(
+                    isSignedIn: online.isSignedInToYouTube,
+                    avatarURL: online.activeAvatarURL,
+                    colors: colors,
+                    onSwipeProfile: onSwipeProfile,
+                    action: onOpenAccountMenu ?? onOpenSettings
+                )
             }
         }
         .navigationDestination(item: $selectedCollection) { col in
-            BrowseCollectionDetailView(collection: col, player: player, online: online)
+            if col.browseId == "VLLM" || col.browseId == "VL_LM" {
+                LikedSongsDetailView(player: player, online: online)
+            } else {
+                BrowseCollectionDetailView(collection: col, player: player, online: online)
+            }
+        }
+        .sheet(item: $infoSong) { song in
+            SongInfoSheet(song: song)
         }
     }
 
@@ -1304,11 +1661,19 @@ public struct LikedSongsDetailView: View {
     private var combinedLikedSongs: [Song] {
         var seen = Set<String>()
         var result: [Song] = []
-        for song in player.settings.likedSongs where seen.insert(song.videoId).inserted {
-            result.append(song)
+        let localOnly = player.settings.appMode == .localOnly
+        for song in player.settings.likedSongs {
+            if localOnly && song.localURL == nil && online.downloads.localSong(for: song.videoId) == nil {
+                continue
+            }
+            if seen.insert(song.videoId).inserted {
+                result.append(song)
+            }
         }
-        for song in online.youtubeLikedSongs where seen.insert(song.videoId).inserted {
-            result.append(song)
+        if !localOnly {
+            for song in online.youtubeLikedSongs where seen.insert(song.videoId).inserted {
+                result.append(song)
+            }
         }
         return result
     }

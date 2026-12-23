@@ -190,6 +190,21 @@ struct ReChordLibraryTests {
         #expect(progressEvents.last?.1 == 2)
     }
 
+    @Test("ArtworkCache bucket quantization & synchronous RAM cache lookup")
+    func artworkCacheBucketAndSyncLookup() {
+        // Stable pixel buckets prevent cache misses when rotating Portrait ↔ Landscape
+        #expect(ArtworkCache.cacheBucketPixels(for: 110) == 256)
+        #expect(ArtworkCache.cacheBucketPixels(for: 256) == 256)
+        #expect(ArtworkCache.cacheBucketPixels(for: 310) == 512)
+        #expect(ArtworkCache.cacheBucketPixels(for: 512) == 512)
+        #expect(ArtworkCache.cacheBucketPixels(for: 620) == 1024)
+        #expect(ArtworkCache.cacheBucketPixels(for: 1400) == 1024)
+
+        let cache = ArtworkCache(maxBytes: 4 * 1024 * 1024, maxCount: 16)
+        let fakeURL = URL(string: "https://example.com/art=w120-h120")
+        #expect(cache.cachedThumbnailSync(forAudioURL: nil, remoteURL: fakeURL, maxPixelSize: 512) == nil)
+    }
+
     private static func makeSilentPCM16Wav(sampleRate: UInt32, channels: UInt16, frameCount: UInt32) -> Data {
         let bitsPerSample: UInt16 = 16
         let blockAlign = channels * (bitsPerSample / 8)

@@ -421,6 +421,100 @@ public enum AudioQualityTier: String, Sendable, Equatable {
     case none
 }
 
+/// Physical device class used for user-facing built-in audio output labels (`"This iPhone"` / `"This iPad"`).
+public enum DeviceFormFactor: String, Sendable, Equatable {
+    case phone
+    case pad
+    case mac
+}
+
+/// Pure, platform-neutral formatter for audio output device labels and Audio Pipeline summaries.
+public enum AudioOutputLabelFormatter {
+    /// Returns the built-in device speaker label for the current form factor when no localized override is supplied.
+    public static func defaultBuiltInLabel(
+        for formFactor: DeviceFormFactor,
+        phoneLabel: String = "This iPhone",
+        padLabel: String = "This iPad",
+        macLabel: String = "This Mac"
+    ) -> String {
+        switch formFactor {
+        case .phone: return phoneLabel
+        case .pad: return padLabel
+        case .mac: return macLabel
+        }
+    }
+
+    /// Resolves what to display for an active audio route, replacing generic iOS built-in port names
+    /// (`"Speaker"`, `"Receiver"`, `"iPhone Speaker"`, etc.) with `"This iPhone"` or `"This iPad"`.
+    public static func displayName(
+        routeKind: AudioRouteKind,
+        rawPortName: String,
+        formFactor: DeviceFormFactor,
+        phoneLabel: String = "This iPhone",
+        padLabel: String = "This iPad",
+        macLabel: String = "This Mac",
+        wiredLabel: String = "Wired headphones",
+        usbFallbackLabel: String = "USB Audio",
+        hdmiLabel: String = "HDMI"
+    ) -> String {
+        let trimmed = rawPortName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let isGenericBuiltIn = trimmed.isEmpty
+            || lower == "speaker"
+            || lower == "receiver"
+            || lower == "built-in speaker"
+            || lower == "built-in receiver"
+            || lower == "iphone speaker"
+            || lower == "ipad speaker"
+            || lower == "iphone"
+            || lower == "ipad"
+            || lower == "this phone"
+
+        switch routeKind {
+        case .speaker:
+            return defaultBuiltInLabel(
+                for: formFactor,
+                phoneLabel: phoneLabel,
+                padLabel: padLabel,
+                macLabel: macLabel
+            )
+        case .wiredHeadphones:
+            if isGenericBuiltIn || lower == "headphones" || lower == "wired headphones" || lower == "line out" {
+                return wiredLabel
+            }
+            return trimmed
+        case .usbDAC:
+            return (trimmed.isEmpty || isGenericBuiltIn) ? usbFallbackLabel : trimmed
+        case .hdmi:
+            return (trimmed.isEmpty || isGenericBuiltIn || lower == "hdmi") ? hdmiLabel : trimmed
+        case .bluetooth, .airPlay, .carAudio:
+            return trimmed.isEmpty ? routeKind.displayName : trimmed
+        case .unknown:
+            return isGenericBuiltIn
+                ? defaultBuiltInLabel(for: formFactor, phoneLabel: phoneLabel, padLabel: padLabel, macLabel: macLabel)
+                : trimmed
+        }
+    }
+
+    /// Concise negotiated output summary shown in the Audio Output flyout's Audio Pipeline row.
+    public static func pipelineRowSummary(for format: PlaybackAudioFormat) -> String {
+        var parts: [String] = []
+        if let codec = format.codecName?.trimmingCharacters(in: .whitespacesAndNewlines), !codec.isEmpty {
+            parts.append(codec.uppercased())
+        }
+        if format.isLossless, let bits = format.sourceBitDepth, bits > 0 {
+            parts.append("\(bits)-bit")
+        }
+        if let rate = format.outputSampleRateHz ?? format.sourceSampleRateHz, rate > 0 {
+            parts.append(AudioFidelity.formatRate(rate))
+        }
+        if parts.isEmpty {
+            return format.routeKind.displayName
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// Snapshot of the currently negotiated audio pipeline format.
 public struct PlaybackAudioFormat: Sendable, Equatable {
     public let codecName: String?
@@ -448,7 +542,7 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
         bitrateKbps: Int? = nil,
         channelCount: Int = 2,
         routeKind: AudioRouteKind = .speaker,
-        outputPortName: String = "iPhone Speaker",
+        outputPortName: String = "Speaker",
         systemOutputVolume: Float = 1.0,
         isDSD: Bool = false,
         isDoPActive: Bool = false,

@@ -181,7 +181,8 @@ public struct NowPlayingLayoutPickerView: View {
             NavigationStack {
                 TapeDeckAppearanceEditorView(
                     settings: player.settings,
-                    song: player.currentSong
+                    song: player.currentSong,
+                    tintSample: tintSample
                 )
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
@@ -378,11 +379,12 @@ public struct NowPlayingLayoutPickerView: View {
 
     @ViewBuilder
     private func miniatureStage(for skin: NowPlayingSkin, song: Song, landscape: Bool) -> some View {
-        ZStack {
+        let activeTint = player.settings.dynamicArtworkTint ? tintSample : ArtworkTintSample.neutral
+        ZStack(alignment: .top) {
             LinearGradient(
                 colors: [
-                    tintSample.primary.opacity(0.75),
-                    tintSample.secondary.opacity(0.45),
+                    activeTint.primary.opacity(0.75),
+                    activeTint.secondary.opacity(0.45),
                     Color(white: 0.05),
                 ],
                 startPoint: .topLeading,
@@ -400,6 +402,13 @@ public struct NowPlayingLayoutPickerView: View {
                 miniTapePreview(song: song, landscape: landscape)
             case .speaker:
                 miniSpeakerPreview(song: song, landscape: landscape)
+            }
+
+            if !landscape && skin != .default {
+                Capsule()
+                    .fill(.white.opacity(0.28))
+                    .frame(width: 36, height: 4.5)
+                    .padding(.top, 10)
             }
         }
         .preferredColorScheme(.dark)
@@ -642,6 +651,7 @@ public struct NowPlayingLayoutPickerView: View {
 
     @ViewBuilder
     private func miniTapePreview(song: Song, landscape: Bool) -> some View {
+        let activeTint: ArtworkTintSample? = player.settings.dynamicArtworkTint ? tintSample : nil
         if landscape {
             HStack(spacing: 0) {
                 TapeDeckSkinView(
@@ -653,13 +663,19 @@ public struct NowPlayingLayoutPickerView: View {
                     wholeReels: player.settings.tapeDeckWholeReels,
                     reelsLevel: player.settings.tapeDeckReelsLevel,
                     landscape: true,
+                    tintSample: activeTint,
                     previewOnly: true
                 )
-                .frame(width: 450)
+                .frame(width: 419)
                 miniAlternateInfoColumn(song: song)
             }
         } else {
-            VStack(spacing: 0) {
+            // Full-stage ZStack matching actual portrait `NowPlayingView`:
+            // anchors take-up reel directly above the credits block (`maxBottom >= 543` keeps full `0.40 * w` reel radius
+            // and exact ~43° diagonal geometry without clipping reel shadows or leaving a dead void).
+            let showVolume = !player.settings.hideVolumeBar
+            let maxReelBottom: CGFloat = showVolume ? 548 : 580
+            ZStack(alignment: .top) {
                 TapeDeckSkinView(
                     song: song,
                     isPlaying: false,
@@ -669,41 +685,75 @@ public struct NowPlayingLayoutPickerView: View {
                     wholeReels: false,
                     reelsLevel: false,
                     landscape: false,
+                    maxBottom: maxReelBottom,
+                    tintSample: activeTint,
                     previewOnly: true
                 )
-                .frame(height: 440)
-                miniAlternatePortraitBody(song: song)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                miniAlternatePortraitBody(song: song, showRotatePill: PlayerOrientationController.isRotationAvailable)
             }
         }
     }
 
-    private func miniAlternatePortraitBody(song: Song) -> some View {
+    private func miniAlternatePortraitBody(song: Song, showRotatePill: Bool = false) -> some View {
         VStack(spacing: 0) {
-            HStack(alignment: .bottom, spacing: 10) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Spacer(minLength: 0)
-                    Text("Every note echoes through the midnight air")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.65))
-                        .lineLimit(1)
+            Spacer(minLength: 0)
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(song.title)
-                        .font(.system(size: 21, weight: .bold))
+                        .font(.system(size: 23, weight: .bold))
                         .foregroundStyle(.white)
-                        .lineLimit(1)
+                        .lineLimit(2)
                     Text(song.artist)
-                        .font(.system(size: 15.5))
-                        .foregroundStyle(.white.opacity(0.68))
+                        .font(.system(size: 15.5, weight: .regular))
+                        .foregroundStyle(.white.opacity(0.74))
                         .lineLimit(1)
+                    if player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
+                        Text("Every note echoes through the midnight air")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(2)
+                            .padding(.top, 4)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 10)
+                .padding(.bottom, 4)
 
-                miniVerticalPillRail
+                miniVerticalPillRail(showRotatePill: showRotatePill)
             }
-            .padding(.leading, 22)
+            .padding(.leading, 20)
             .padding(.trailing, 14)
-            .padding(.bottom, 12)
-            .frame(maxHeight: .infinity)
+            .padding(.bottom, 8)
+
+            if !player.settings.hideVolumeBar {
+                HStack(spacing: 10) {
+                    Image(systemName: "speaker.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Capsule()
+                        .fill(.white.opacity(0.24))
+                        .frame(height: 5)
+                        .overlay(alignment: .leading) {
+                            Capsule()
+                                .fill(.white.opacity(0.85))
+                                .frame(width: 170, height: 5)
+                        }
+                    Image(systemName: "speaker.wave.3.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .padding(.horizontal, 22)
+                .padding(.bottom, 8)
+            }
+
+            Text(song.technicalBadgeText ?? "FLAC · 24-bit / 96 kHz")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.72))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3.5)
+                .background(.white.opacity(0.10), in: Capsule())
+                .padding(.bottom, 8)
 
             miniBottomBar
         }
@@ -779,31 +829,51 @@ public struct NowPlayingLayoutPickerView: View {
     }
 
     private var miniVerticalPillRail: some View {
-        VStack(spacing: 6) {
+        miniVerticalPillRail(showRotatePill: false)
+    }
+
+    private func miniVerticalPillRail(showRotatePill: Bool) -> some View {
+        VStack(spacing: 0) {
             ForEach(["ellipsis", "heart", "backward.fill", "pause.fill", "forward.fill"], id: \.self) { icon in
                 Capsule()
                     .fill(.white.opacity(0.13))
-                    .frame(width: 44, height: 37)
+                    .frame(width: 46, height: 39)
                     .overlay(
                         Image(systemName: icon)
-                            .font(.system(size: icon == "pause.fill" ? 18 : 15, weight: .semibold))
+                            .font(.system(size: icon == "pause.fill" ? 23 : 21, weight: .semibold))
                             .foregroundStyle(.white)
                     )
+                    .frame(width: 52, height: 48)
+            }
+        }
+        .overlay(alignment: .top) {
+            if showRotatePill {
+                Capsule()
+                    .fill(.white.opacity(0.13))
+                    .frame(width: 46, height: 39)
+                    .overlay(
+                        Image(systemName: "rotate.right")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.white)
+                    )
+                    .frame(width: 52, height: 48)
+                    .offset(y: -48)
             }
         }
     }
 
     private var miniBottomBar: some View {
         HStack {
-            Image(systemName: "quote.bubble").foregroundStyle(.white.opacity(0.70))
+            Image(systemName: "quote.bubble").foregroundStyle(.white.opacity(0.74))
             Spacer()
-            Image(systemName: "airplayaudio").foregroundStyle(.white.opacity(0.70))
+            Image(systemName: "airplayaudio").foregroundStyle(.white.opacity(0.74))
             Spacer()
-            Image(systemName: "list.bullet").foregroundStyle(.white.opacity(0.70))
+            Image(systemName: "list.bullet").foregroundStyle(.white.opacity(0.74))
         }
-        .font(.system(size: 20))
-        .padding(.horizontal, 48)
-        .padding(.bottom, 22)
+        .font(.system(size: 21))
+        .frame(height: 44)
+        .padding(.horizontal, 26)
+        .padding(.bottom, 12)
     }
 
     private func miniAlternateInfoColumn(song: Song) -> some View {

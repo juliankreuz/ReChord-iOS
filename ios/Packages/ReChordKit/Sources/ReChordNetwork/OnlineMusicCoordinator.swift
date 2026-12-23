@@ -1043,6 +1043,43 @@ public final class OnlineMusicStore {
         (try? await searchRichChecked(query: query, filter: filter)) ?? OnlineSearchResults()
     }
 
+    public func searchRichContinuation(token: String) async throws -> OnlineSearchResults {
+        try await innerTube.searchRichContinuation(token: token)
+    }
+
+    /// Checked non-YouTube search that throws if every enabled add-on fails, rather than silently returning empty.
+    public func searchScopeChecked(query: String, scope: SearchScope) async throws -> [Song] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        switch scope {
+        case .jiosaavn:
+            return await jioSaavn.searchSongs(query: trimmed, limit: 20)
+        case .addons:
+            let enabled = addons.filter(\.enabled)
+            guard !enabled.isEmpty else { return [] }
+            var results: [Song] = []
+            var firstError: Error?
+            var succeededAny = false
+            for config in enabled {
+                let client = clientFor(config)
+                do {
+                    let tracks = try await client.search(query: trimmed, configId: config.id)
+                    succeededAny = true
+                    results.append(contentsOf: tracks)
+                } catch {
+                    if error is CancellationError { throw error }
+                    if firstError == nil { firstError = error }
+                }
+            }
+            if !succeededAny, let firstError {
+                throw firstError
+            }
+            return results
+        case .youtube, .local:
+            return await search(query: trimmed, scope: scope)
+        }
+    }
+
     /// Like `searchRich`, but a network/server failure is thrown instead of looking like "no results".
     /// One automatic retry covers cold-start timeouts; cancellation is never retried.
     public func searchRichChecked(query: String, filter: InnerTubeSearchFilter = .all) async throws -> OnlineSearchResults {

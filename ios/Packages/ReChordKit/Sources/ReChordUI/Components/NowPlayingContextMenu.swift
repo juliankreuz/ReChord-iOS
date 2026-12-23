@@ -16,6 +16,7 @@ public struct NowPlayingMenuCallbacks {
     public var onOpenLayoutPicker: () -> Void
     public var onToggleVideoMode: () -> Void
     public var onOpenEqualizer: () -> Void
+    public var onOpenAudioPipeline: (() -> Void)?
     public var onAddToPlaylist: (() -> Void)?
     public var onRemoveFromPlaylist: (() -> Void)?
     public var onUploadToWebDAV: (() -> Void)?
@@ -36,6 +37,7 @@ public struct NowPlayingMenuCallbacks {
         onOpenLayoutPicker: @escaping () -> Void,
         onToggleVideoMode: @escaping () -> Void,
         onOpenEqualizer: @escaping () -> Void,
+        onOpenAudioPipeline: (() -> Void)? = nil,
         onAddToPlaylist: (() -> Void)? = nil,
         onRemoveFromPlaylist: (() -> Void)? = nil,
         onUploadToWebDAV: (() -> Void)? = nil,
@@ -55,6 +57,7 @@ public struct NowPlayingMenuCallbacks {
         self.onOpenLayoutPicker = onOpenLayoutPicker
         self.onToggleVideoMode = onToggleVideoMode
         self.onOpenEqualizer = onOpenEqualizer
+        self.onOpenAudioPipeline = onOpenAudioPipeline
         self.onAddToPlaylist = onAddToPlaylist
         self.onRemoveFromPlaylist = onRemoveFromPlaylist
         self.onUploadToWebDAV = onUploadToWebDAV
@@ -248,6 +251,15 @@ public struct NowPlayingContextMenuOverlay: View {
             trailingValue: player.settings.activeEqualizerLabel
         ) {
             dismissAnimated { callbacks.onOpenEqualizer() }
+        }
+
+        if let onOpenAudioPipeline = callbacks.onOpenAudioPipeline {
+            menuRow(
+                title: ReChordL10n.string("audio_pipeline", fallback: "Audio Pipeline"),
+                systemImage: "waveform.path.ecg"
+            ) {
+                dismissAnimated(onOpenAudioPipeline)
+            }
         }
 
         // 2. Quick Actions horizontal tile row (Like · Dislike · Share)

@@ -246,6 +246,7 @@ public enum BrowseCollectionKind: String, Sendable, Hashable {
     case album
     case playlist
     case artist
+    case other
 }
 
 public struct BrowseCollection: Sendable, Hashable, Identifiable {
@@ -288,6 +289,7 @@ public struct BrowseShelf: Sendable, Hashable, Identifiable {
     public let subjectBrowseId: String?
     public let moreBrowseId: String?
     public let moreParams: String?
+    public let isTopCard: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -297,7 +299,8 @@ public struct BrowseShelf: Sendable, Hashable, Identifiable {
         layout: BrowseShelfLayout = .carousel,
         subjectBrowseId: String? = nil,
         moreBrowseId: String? = nil,
-        moreParams: String? = nil
+        moreParams: String? = nil,
+        isTopCard: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -307,6 +310,7 @@ public struct BrowseShelf: Sendable, Hashable, Identifiable {
         self.subjectBrowseId = subjectBrowseId
         self.moreBrowseId = moreBrowseId
         self.moreParams = moreParams
+        self.isTopCard = isTopCard
     }
 
     /// Canonical `HomeSections` key for this shelf.
@@ -548,23 +552,59 @@ public struct OnlineSearchResults: Sendable, Equatable {
     public let artists: [BrowseCollection]
     public let albums: [BrowseCollection]
     public let playlists: [BrowseCollection]
+    public let more: [BrowseCollection]
+    public let continuationToken: String?
 
     public init(
         topResult: BrowseItem? = nil,
         songs: [Song] = [],
         artists: [BrowseCollection] = [],
         albums: [BrowseCollection] = [],
-        playlists: [BrowseCollection] = []
+        playlists: [BrowseCollection] = [],
+        more: [BrowseCollection] = [],
+        continuationToken: String? = nil
     ) {
         self.topResult = topResult
         self.songs = songs
         self.artists = artists
         self.albums = albums
         self.playlists = playlists
+        self.more = more
+        self.continuationToken = continuationToken
     }
 
     public var isEmpty: Bool {
-        topResult == nil && songs.isEmpty && artists.isEmpty && albums.isEmpty && playlists.isEmpty
+        topResult == nil && songs.isEmpty && artists.isEmpty && albums.isEmpty && playlists.isEmpty && more.isEmpty
+    }
+
+    /// Merges a continuation page onto this result set while preserving deduplication.
+    public func appending(_ next: OnlineSearchResults) -> OnlineSearchResults {
+        var mergedSongs = songs
+        var seenSongIds = Set(songs.map(\.videoId))
+        if case .song(let top) = topResult { seenSongIds.insert(top.videoId) }
+        for song in next.songs where seenSongIds.insert(song.videoId).inserted {
+            mergedSongs.append(song)
+        }
+
+        func mergeCollections(_ existing: [BrowseCollection], _ incoming: [BrowseCollection]) -> [BrowseCollection] {
+            var out = existing
+            var seen = Set(existing.map(\.browseId))
+            if case .collection(let top) = topResult { seen.insert(top.browseId) }
+            for col in incoming where seen.insert(col.browseId).inserted {
+                out.append(col)
+            }
+            return out
+        }
+
+        return OnlineSearchResults(
+            topResult: topResult ?? next.topResult,
+            songs: mergedSongs,
+            artists: mergeCollections(artists, next.artists),
+            albums: mergeCollections(albums, next.albums),
+            playlists: mergeCollections(playlists, next.playlists),
+            more: mergeCollections(more, next.more),
+            continuationToken: next.continuationToken
+        )
     }
 }
 

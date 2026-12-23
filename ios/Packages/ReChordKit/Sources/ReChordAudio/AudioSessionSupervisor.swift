@@ -13,6 +13,7 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
     public let outputChannels: Int
     public let systemOutputVolume: Float
     public let outputLatencySeconds: Double
+    public let ioBufferDurationSeconds: Double
 
     public init(
         routeKind: AudioRouteKind = .speaker,
@@ -20,7 +21,8 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
         hardwareSampleRateHz: Int = 48_000,
         outputChannels: Int = 2,
         systemOutputVolume: Float = 1.0,
-        outputLatencySeconds: Double = 0
+        outputLatencySeconds: Double = 0,
+        ioBufferDurationSeconds: Double = 0
     ) {
         self.routeKind = routeKind
         self.portName = portName
@@ -28,6 +30,7 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
         self.outputChannels = outputChannels
         self.systemOutputVolume = systemOutputVolume
         self.outputLatencySeconds = outputLatencySeconds
+        self.ioBufferDurationSeconds = ioBufferDurationSeconds
     }
 }
 
@@ -253,7 +256,8 @@ public final class AudioSessionSupervisor {
             hardwareSampleRateHz: rate > 0 ? rate : 48_000,
             outputChannels: channels,
             systemOutputVolume: session.outputVolume,
-            outputLatencySeconds: max(0, session.outputLatency)
+            outputLatencySeconds: max(0, session.outputLatency),
+            ioBufferDurationSeconds: max(0, session.ioBufferDuration)
         )
         #else
         return AudioRouteSnapshot(
@@ -262,7 +266,8 @@ public final class AudioSessionSupervisor {
             hardwareSampleRateHz: 48_000,
             outputChannels: 2,
             systemOutputVolume: 1.0,
-            outputLatencySeconds: 0
+            outputLatencySeconds: 0,
+            ioBufferDurationSeconds: 0
         )
         #endif
     }

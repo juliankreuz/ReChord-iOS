@@ -31,11 +31,14 @@ private struct SharePayload: Identifiable {
 public struct NowPlayingView: View {
     public let player: ReChordPlayerEngine
     public let online: OnlineMusicStore?
+    public let listenTogether: ListenTogetherStore?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.rechordReduceDynamicBlur) private var envReduceDynamicBlur
 
+    @State private var showAudioOutput = false
     @State private var showAudioPipeline = false
+    @State private var showListenTogether = false
     @State private var showEqualizer = false
     @State private var showQueue = false
     @State private var showLyrics = false
@@ -61,10 +64,17 @@ public struct NowPlayingView: View {
     @State private var nextNudge: CGFloat = 0
     @State private var heartPopScale: CGFloat = 1.0
     @State private var alternatePortraitCreditsTopY: CGFloat? = nil
+    @State private var vinylSkipDirection: Int = 0
+    @State private var vinylSkipNonce: UInt64 = 0
 
-    public init(player: ReChordPlayerEngine, online: OnlineMusicStore? = nil) {
+    public init(
+        player: ReChordPlayerEngine,
+        online: OnlineMusicStore? = nil,
+        listenTogether: ListenTogetherStore? = nil
+    ) {
         self.player = player
         self.online = online
+        self.listenTogether = listenTogether
     }
 
     private var skin: NowPlayingSkin {
@@ -154,18 +164,43 @@ public struct NowPlayingView: View {
                 )
                 .zIndex(100)
             }
+
+            // Audio Output frosted bottom drawer (Android AudioOutputSheet.kt parity)
+            if showAudioOutput {
+                AudioOutputDrawerOverlay(
+                    player: player,
+                    listenTogether: listenTogether,
+                    reduceMotion: reduceMotion,
+                    reduceDynamicBlur: reduceBlur,
+                    onOpenListenTogether: listenTogether != nil ? { showListenTogether = true } : nil,
+                    onOpenAudioPipeline: { showAudioPipeline = true },
+                    onDismiss: { showAudioOutput = false }
+                )
+                .zIndex(105)
+            }
+
+            // Centered frosted Audio Pipeline pop-up card (Android AudioPipelineDialog.kt parity)
+            if showAudioPipeline {
+                AudioPipelinePopupOverlay(
+                    player: player,
+                    reduceMotion: reduceMotion,
+                    reduceDynamicBlur: reduceBlur,
+                    onDismiss: { showAudioPipeline = false }
+                )
+                .zIndex(110)
+            }
         }
         .offset(y: max(0, dragDismissOffset))
         .gesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { value in
-                    guard !showContextMenu else { return }
+                    guard !showContextMenu && !showAudioOutput && !showAudioPipeline else { return }
                     if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.45 {
                         dragDismissOffset = value.translation.height * 0.62
                     }
                 }
                 .onEnded { value in
-                    guard !showContextMenu else { return }
+                    guard !showContextMenu && !showAudioOutput && !showAudioPipeline else { return }
                     if value.translation.height > 110 {
                         dismiss()
                     } else {
@@ -182,7 +217,6 @@ public struct NowPlayingView: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showLyrics)
         .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showQueue)
         .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showMusicVideo)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: tintSample)
         .task(id: backdropTintTaskKey) {
             lyricsStore.setAutoRomanize(
                 player.settings.autoRomanizeLyrics,
@@ -203,6 +237,20 @@ public struct NowPlayingView: View {
             player.setVideoDisplayActive(showMusicVideo && !showLyrics && !showQueue)
             player.setSpectrumActive(shouldRunSpectrum)
             await updateBackdropTint(for: player.currentSong)
+            if let nextTrack = player.queue.nextSong {
+                await ArtworkCache.shared.prefetch(
+                    forAudioURL: nextTrack.localURL,
+                    remoteURL: nextTrack.thumbnailURL,
+                    maxPixelSize: 1024
+                )
+            }
+            if let prevTrack = player.queue.previousSong {
+                await ArtworkCache.shared.prefetch(
+                    forAudioURL: prevTrack.localURL,
+                    remoteURL: prevTrack.thumbnailURL,
+                    maxPixelSize: 1024
+                )
+            }
         }
         .onChange(of: shouldRunSpectrum) { _, active in
             player.setSpectrumActive(active)
@@ -259,8 +307,27 @@ public struct NowPlayingView: View {
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
-        .sheet(isPresented: $showAudioPipeline) {
-            AudioPipelineSheet(player: player)
+        .sheet(isPresented: $showListenTogether) {
+            if let listenTogether {
+                NavigationStack {
+                    ListenTogetherView(
+                        store: listenTogether,
+                        player: player,
+                        avatarURL: online?.activeAvatarURL,
+                        defaultDisplayName: online?.activeAccountDisplayName
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(ReChordL10n.string("done", fallback: "Done")) {
+                                showListenTogether = false
+                            }
+                        }
+                    }
+                }
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            }
         }
         .sheet(isPresented: $showEqualizer) {
             EqualizerSheet(player: player)
@@ -310,6 +377,7 @@ public struct NowPlayingView: View {
                 showMusicVideo.toggle()
             },
             onOpenEqualizer: { showEqualizer = true },
+            onOpenAudioPipeline: { showAudioPipeline = true },
             onEditTags: song?.localURL != nil ? { showTagEditor = true } : nil,
             onOpenAlbum: {
                 guard let album = song?.albumName, !album.isEmpty else { return nil }
@@ -355,6 +423,7 @@ public struct NowPlayingView: View {
             tint: effectiveTint,
             reduceBlur: reduceBlur
         )
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: effectiveTint)
     }
 
     private func updateBackdropTint(for song: Song?) async {
@@ -905,135 +974,183 @@ public struct NowPlayingView: View {
 
     private var alternateSkinLayout: some View {
         GeometryReader { geo in
-            let isLandscape = geo.size.width > geo.size.height * 1.15
-            if isLandscape {
-                alternateLandscapeLayout(size: geo.size, safeAreaInsets: geo.safeAreaInsets)
-            } else {
-                alternatePortraitLayout(size: geo.size, safeAreaInsets: geo.safeAreaInsets)
+            let size = geo.size
+            let safeAreaInsets = geo.safeAreaInsets
+            let isLandscape = size.width > size.height * 1.15
+            let fullHeight = size.height + safeAreaInsets.top + safeAreaInsets.bottom
+
+            let hasRotatePill = PlayerOrientationController.isRotationAvailable
+            let compactRail = size.height < 650
+            let railHeightBudget: CGFloat = compactRail ? 152 : (hasRotatePill ? 292 : 244)
+            let estimatedFooter: CGFloat = (player.settings.showNerdStats ? 156 : 128)
+                - (player.settings.hideVolumeBar ? 44 : 0)
+
+            let fullPosterStageHeight = min(
+                fullHeight * 0.44,
+                max(fullHeight * 0.35, fullHeight - safeAreaInsets.bottom - estimatedFooter - railHeightBudget - 96)
+            )
+            let visiblePosterLayoutHeight = max(120, fullPosterStageHeight - safeAreaInsets.top)
+
+            let fallbackCreditsHeight: CGFloat = 112
+            let fallbackPortraitStageBottom = max(
+                size.width * 0.72,
+                fullHeight - safeAreaInsets.bottom - estimatedFooter - fallbackCreditsHeight - 24
+            )
+            let resolvedPortraitStageBottom: CGFloat = {
+                if let measuredTopY = alternatePortraitCreditsTopY,
+                   measuredTopY > 180,
+                   measuredTopY < fullHeight - 80 {
+                    return max(160, measuredTopY - 8)
+                }
+                return fallbackPortraitStageBottom
+            }()
+
+            let narrowLandscape = size.width < 680
+            let landscapeStageWidth: CGFloat = {
+                switch skin {
+                case .speaker:
+                    return size.width * (narrowLandscape ? 0.45 : 0.50)
+                case .tapeDeck:
+                    return size.width * (narrowLandscape ? 0.50 : 0.54)
+                default:
+                    return size.width * 0.54
+                }
+            }()
+
+            let stageWidth = isLandscape ? landscapeStageWidth : size.width
+            let stageHeight: CGFloat = {
+                if isLandscape {
+                    return skin == .speaker ? size.height : fullHeight
+                }
+                return skin == .poster ? fullPosterStageHeight : fullHeight
+            }()
+            let stageOffsetY: CGFloat = (isLandscape && skin == .speaker) ? 0 : -safeAreaInsets.top
+            let stageLeftBleed: CGFloat = (isLandscape && skin == .poster) ? safeAreaInsets.leading : 0
+            let stageMountTopInset: CGFloat = {
+                if isLandscape {
+                    return (skin == .vinyl || skin == .speaker) ? max(12, safeAreaInsets.top) : 0
+                }
+                return skin == .poster ? 0 : safeAreaInsets.top
+            }()
+            let stageMaxBottom: CGFloat? = (!isLandscape && skin != .poster) ? resolvedPortraitStageBottom : nil
+            let clipTrailing = isLandscape && (skin == .vinyl || skin == .tapeDeck)
+            let trailingAllowance: CGFloat = skin == .vinyl ? 18 : 0
+
+            ZStack(alignment: .topLeading) {
+                // Single persistent skin stage across Portrait ↔ Landscape so Vinyl, Tape Deck,
+                // Speaker, and Poster keep 100% of their physics, angles, and mounted artwork
+                // through every rotation with zero destruction/remount flicker.
+                Color.clear
+                    .frame(width: stageWidth, height: size.height)
+                    .overlay(alignment: .topLeading) {
+                        alternateSkinStage(
+                            landscape: isLandscape,
+                            leftBleed: stageLeftBleed,
+                            mountTopInset: stageMountTopInset,
+                            maxStageBottom: stageMaxBottom
+                        )
+                        .frame(width: stageWidth, height: stageHeight)
+                        .clipShape(
+                            LandscapeStageTrailingClip(
+                                enabled: clipTrailing,
+                                trailingAllowance: trailingAllowance
+                            )
+                        )
+                        .offset(y: stageOffsetY)
+                    }
+
+                if isLandscape {
+                    HStack(spacing: 0) {
+                        Color.clear
+                            .frame(width: stageWidth, height: size.height)
+                            .allowsHitTesting(false)
+                        alternateLandscapeControlsColumn(size: size)
+                    }
+                } else {
+                    alternatePortraitChromeOverlay(
+                        size: size,
+                        safeAreaInsets: safeAreaInsets,
+                        fullHeight: fullHeight,
+                        compactRail: compactRail,
+                        visiblePosterLayoutHeight: visiblePosterLayoutHeight
+                    )
+                }
             }
+            .coordinateSpace(name: "AlternatePortraitStage")
         }
     }
 
-    private func alternatePortraitLayout(size: CGSize, safeAreaInsets: EdgeInsets) -> some View {
-        // Trigger 2-column compact rail on shorter phones (e.g. iPhone SE / compact split-screen) where
-        // the 6-pill vertical rail (288 pt) plus stage and footer cannot fit without crowding.
-        let hasRotatePill = PlayerOrientationController.isRotationAvailable
-        let compactRail = size.height < 650
+    @ViewBuilder
+    private func alternatePortraitChromeOverlay(
+        size: CGSize,
+        safeAreaInsets: EdgeInsets,
+        fullHeight: CGFloat,
+        compactRail: Bool,
+        visiblePosterLayoutHeight: CGFloat
+    ) -> some View {
         let railTrailingClearance: CGFloat = compactRail ? 124 : 72
-        let railHeightBudget: CGFloat = compactRail ? 152 : (hasRotatePill ? 292 : 244)
-        let estimatedFooter: CGFloat = (player.settings.showNerdStats ? 156 : 128)
-            - (player.settings.hideVolumeBar ? 44 : 0)
-        let fullHeight = size.height + safeAreaInsets.top + safeAreaInsets.bottom
 
-        return Group {
-            if skin == .poster {
-                // Poster Portrait: full-bleed curved cover anchored flush at physical screen top (y = 0)
-                // with zero `.ignoresSafeArea` dead-zone below the rim, followed immediately by expressive
-                // lyrics (Asian script on top, romanization cleanly underneath) above the track/artist block.
-                let fullPosterStageHeight = min(
-                    fullHeight * 0.44,
-                    max(fullHeight * 0.35, fullHeight - safeAreaInsets.bottom - estimatedFooter - railHeightBudget - 96)
-                )
-                let visiblePosterLayoutHeight = max(120, fullPosterStageHeight - safeAreaInsets.top)
+        if skin == .poster {
+            VStack(spacing: 0) {
+                Color.clear
+                    .frame(width: size.width, height: visiblePosterLayoutHeight)
+                    .allowsHitTesting(false)
 
-                VStack(spacing: 0) {
-                    Color.clear
-                        .frame(width: size.width, height: visiblePosterLayoutHeight)
-                        .overlay(alignment: .top) {
-                            alternateSkinStage(landscape: false)
-                                .frame(width: size.width, height: fullPosterStageHeight)
-                                .offset(y: -safeAreaInsets.top)
-                        }
-
-                    ZStack(alignment: .bottomTrailing) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
-                                posterLyricsSlot
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                                    .padding(.leading, 20)
-                                    .padding(.trailing, railTrailingClearance)
-                                    .padding(.top, 2)
-                            } else {
-                                Spacer(minLength: 8)
-                            }
-
-                            alternateCreditsBlock(includeInlineLyric: false)
+                ZStack(alignment: .bottomTrailing) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
+                            posterLyricsSlot
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                                 .padding(.leading, 20)
                                 .padding(.trailing, railTrailingClearance)
-                                .padding(.bottom, 6)
+                                .padding(.top, 2)
+                        } else {
+                            Spacer(minLength: 8)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
 
-                        alternatePortraitPillRail(compact: compactRail)
-                            .padding(.trailing, 14)
-                            .padding(.bottom, 4)
+                        alternateCreditsBlock(includeInlineLyric: false)
+                            .padding(.leading, 20)
+                            .padding(.trailing, railTrailingClearance)
+                            .padding(.bottom, 6)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
 
-                    alternatePortraitFooter
-                }
-            } else {
-                // Vinyl & Tape Deck Portrait (Android AlternateNowPlaying.kt parity):
-                // Full-screen stage extending flush to physical screen top (y = 0) behind the status bar,
-                // capped directly above the Track Name (`creditsTopY - 8 pt`) so the Vinyl platter enlarges
-                // to full Android scale and Tape Deck places the supply reel in the upper-right corner and
-                // the take-up reel right above the track title.
-                let fallbackCreditsHeight: CGFloat = 112
-                let fallbackStageBottom = max(
-                    size.width * 0.72,
-                    fullHeight - safeAreaInsets.bottom - estimatedFooter - fallbackCreditsHeight - 24
-                )
-                let resolvedStageBottom: CGFloat = {
-                    if let measuredTopY = alternatePortraitCreditsTopY,
-                       measuredTopY > 180,
-                       measuredTopY < fullHeight - 80 {
-                        return max(160, measuredTopY - 8)
-                    }
-                    return fallbackStageBottom
-                }()
-
-                ZStack(alignment: .top) {
-                    Color.clear
-                        .frame(width: size.width, height: size.height)
-                        .overlay(alignment: .top) {
-                            alternateSkinStage(
-                                landscape: false,
-                                mountTopInset: safeAreaInsets.top,
-                                maxStageBottom: resolvedStageBottom
-                            )
-                            .frame(width: size.width, height: fullHeight)
-                            .offset(y: -safeAreaInsets.top)
-                        }
-
-                    VStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                            .allowsHitTesting(false)
-
-                        HStack(alignment: .bottom, spacing: 10) {
-                            alternateCreditsBlock(includeInlineLyric: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.bottom, 4)
-                                .onGeometryChange(for: CGFloat.self) { proxy in
-                                    proxy.frame(in: .named("AlternatePortraitStage")).minY
-                                } action: { newTopY in
-                                    let fullScreenTopY = newTopY + safeAreaInsets.top
-                                    guard fullScreenTopY > 180, fullScreenTopY < fullHeight - 80 else { return }
-                                    if let prev = alternatePortraitCreditsTopY, abs(prev - fullScreenTopY) <= 1.5 {
-                                        return
-                                    }
-                                    alternatePortraitCreditsTopY = fullScreenTopY
-                                }
-
-                            alternatePortraitPillRail(compact: compactRail)
-                        }
-                        .padding(.leading, 20)
+                    alternatePortraitPillRail(compact: compactRail)
                         .padding(.trailing, 14)
-                        .padding(.bottom, 6)
-
-                        alternatePortraitFooter
-                    }
+                        .padding(.bottom, 4)
                 }
-                .coordinateSpace(name: "AlternatePortraitStage")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                alternatePortraitFooter
+            }
+        } else {
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                    .allowsHitTesting(false)
+
+                HStack(alignment: .bottom, spacing: 10) {
+                    alternateCreditsBlock(includeInlineLyric: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.bottom, 4)
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.frame(in: .named("AlternatePortraitStage")).minY
+                        } action: { newTopY in
+                            guard size.height > size.width else { return }
+                            let fullScreenTopY = newTopY + safeAreaInsets.top
+                            guard fullScreenTopY > 180, fullScreenTopY < fullHeight - 80 else { return }
+                            if let prev = alternatePortraitCreditsTopY, abs(prev - fullScreenTopY) <= 1.5 {
+                                return
+                            }
+                            alternatePortraitCreditsTopY = fullScreenTopY
+                        }
+
+                    alternatePortraitPillRail(compact: compactRail)
+                }
+                .padding(.leading, 20)
+                .padding(.trailing, 14)
+                .padding(.bottom, 6)
+
+                alternatePortraitFooter
             }
         }
     }
@@ -1154,9 +1271,21 @@ public struct NowPlayingView: View {
                     player.settings.toggleLike(song)
                 }
             },
-            onSkipPrevious: { player.skipPrevious() },
+            onSkipPrevious: {
+                if skin == .vinyl {
+                    vinylSkipDirection = 1
+                    vinylSkipNonce &+= 1
+                }
+                player.skipPrevious()
+            },
             onTogglePlayPause: { player.togglePlayPause() },
-            onSkipNext: { player.skipNext(manual: true) },
+            onSkipNext: {
+                if skin == .vinyl {
+                    vinylSkipDirection = -1
+                    vinylSkipNonce &+= 1
+                }
+                player.skipNext(manual: true)
+            },
             onRotate: railHoldsRotate ? rotate : nil
         ) {
             Button {
@@ -1180,119 +1309,215 @@ public struct NowPlayingView: View {
         }
     }
 
-    private func alternateLandscapeLayout(size: CGSize, safeAreaInsets: EdgeInsets) -> some View {
-        let narrowLandscape = size.width < 680
-        let stageWidth = skin == .tapeDeck
-            ? size.width * (narrowLandscape ? 0.50 : 0.54)
-            : size.width * 0.54
-        let fullHeight = size.height + safeAreaInsets.top + safeAreaInsets.bottom
+    @ViewBuilder
+    private func alternateLandscapeControlsColumn(size: CGSize) -> some View {
+        // Right half: Expressive lyrics / Credits / Adaptive pill row / Volume / Action Row
+        if skin == .speaker {
+                let shortLandscape = size.height < 420
+                let controlsSpacing: CGFloat = shortLandscape ? 6 : 8
+                VStack(spacing: 0) {
+                    Spacer(minLength: 8)
 
-        return HStack(spacing: 0) {
-            // Left half: Full-height stage
-            // - Poster: sideways curved rim with leftBleed into edge bezel
-            // - Tape Deck & Vinyl: full vertical height (`fullHeight`) strictly inside horizontal safe areas
-            //   so neither Landscape Left nor Landscape Right Dynamic Island ever overlaps the reels or platter.
-            if skin == .poster {
-                Color.clear
-                    .frame(width: stageWidth, height: size.height)
-                    .overlay(alignment: .topLeading) {
-                        alternateSkinStage(landscape: true, leftBleed: safeAreaInsets.leading)
-                            .frame(width: stageWidth, height: fullHeight)
-                            .offset(y: -safeAreaInsets.top)
-                    }
-            } else if skin == .tapeDeck {
-                Color.clear
-                    .frame(width: stageWidth, height: size.height)
-                    .overlay(alignment: .topLeading) {
-                        alternateSkinStage(landscape: true, leftBleed: 0)
-                            .frame(width: stageWidth, height: fullHeight)
-                            .clipShape(LandscapeStageTrailingClip(trailingAllowance: 0))
-                            .offset(y: -safeAreaInsets.top)
-                    }
-            } else {
-                Color.clear
-                    .frame(width: stageWidth, height: size.height)
-                    .overlay(alignment: .topLeading) {
-                        alternateSkinStage(landscape: true, leftBleed: 0, mountTopInset: max(12, safeAreaInsets.top))
-                            .frame(width: stageWidth, height: fullHeight)
-                            .clipShape(LandscapeStageTrailingClip(trailingAllowance: 18))
-                            .offset(y: -safeAreaInsets.top)
-                    }
-            }
+                    VStack(alignment: .leading, spacing: controlsSpacing) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            MarqueeText(
+                                player.currentSong?.title ?? "Not Playing",
+                                font: .system(size: 22, weight: .bold),
+                                color: .white,
+                                reduceMotion: reduceMotion
+                            )
+                            Button {
+                                if let artist = player.currentSong?.artist, !artist.isEmpty {
+                                    relatedBrowse = RelatedBrowseRequest(title: artist, query: artist)
+                                }
+                            } label: {
+                                MarqueeText(
+                                    player.currentSong?.artist ?? "—",
+                                    font: .system(size: 15, weight: .regular),
+                                    color: .white.opacity(0.74),
+                                    reduceMotion: reduceMotion
+                                )
+                            }
+                            .buttonStyle(.plain)
 
-            // Right half: Expressive lyrics / Credits / Adaptive 5-pill row / Volume / Action Row
-            VStack(alignment: .leading, spacing: 8) {
-                Spacer(minLength: 10)
-
-                if skin == .poster,
-                   player.settings.syncedLyricsEnabled,
-                   !player.settings.hideLyricsPreview {
-                    posterLyricsSlot
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    MarqueeText(
-                        player.currentSong?.title ?? "Not Playing",
-                        font: .system(size: 22, weight: .bold),
-                        color: .white,
-                        reduceMotion: reduceMotion
-                    )
-                    MarqueeText(
-                        player.currentSong?.artist ?? "—",
-                        font: .system(size: 15, weight: .regular),
-                        color: .white.opacity(0.74),
-                        reduceMotion: reduceMotion
-                    )
-                }
-
-                AdaptivePlaybackPillBar(
-                    isLiked: isLiked,
-                    isPlaying: player.isPlaying,
-                    isBuffering: player.isBuffering,
-                    reduceMotion: reduceMotion,
-                    hapticEnabled: hapticsEnabled,
-                    onToggleLike: {
-                        if let song = player.currentSong {
-                            player.settings.toggleLike(song)
+                            if let origin = playbackOriginText {
+                                Text(origin)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.46))
+                                    .lineLimit(1)
+                                    .padding(.top, 1)
+                            }
                         }
-                    },
-                    onSkipPrevious: { player.skipPrevious() },
-                    onTogglePlayPause: { player.togglePlayPause() },
-                    onSkipNext: { player.skipNext(manual: true) },
-                    onRotate: rotatePlayerAction(currentlyLandscape: true)
-                ) {
-                    Button {
-                        ReChordHaptics.tap(enabled: hapticsEnabled)
-                        showContextMenu = true
-                    } label: {
-                        FrostedPlaybackPill(systemImage: "ellipsis", tint: .white)
-                    }
-                    .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
-                    .accessibilityLabel("More Options")
-                }
 
-                if player.settings.showNerdStats {
-                    nerdStatsStrip
+                        if player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
+                            ZStack(alignment: .leading) {
+                                if let result = lyricsStore.displayedResult, result.isSynced {
+                                    Button {
+                                        showMusicVideo = false
+                                        showQueue = false
+                                        showLyrics = true
+                                    } label: {
+                                        InlineLiveLyricLine(
+                                            clock: player.clock,
+                                            lyrics: result,
+                                            offsetMs: lyricsStore.offsetMs,
+                                            fontSize: 13.5,
+                                            lineLimit: 1,
+                                            accentColor: dynamicLyricAccent,
+                                            reduceMotion: reduceMotion
+                                        )
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else if lyricsStore.isLoading {
+                                    AnimatedLyricsDots(
+                                        dotSize: 5.5,
+                                        spacing: 5,
+                                        tint: dynamicLyricAccent.opacity(0.82),
+                                        reduceAnimation: reduceMotion
+                                    )
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(height: 24, alignment: .leading)
+                        }
+
+                        AdaptivePlaybackPillBar(
+                            isLiked: isLiked,
+                            isPlaying: player.isPlaying,
+                            isBuffering: player.isBuffering,
+                            reduceMotion: reduceMotion,
+                            hapticEnabled: hapticsEnabled,
+                            onToggleLike: {
+                                if let song = player.currentSong {
+                                    player.settings.toggleLike(song)
+                                }
+                            },
+                            onSkipPrevious: { player.skipPrevious() },
+                            onTogglePlayPause: { player.togglePlayPause() },
+                            onSkipNext: { player.skipNext(manual: true) },
+                            onRotate: rotatePlayerAction(currentlyLandscape: true)
+                        ) {
+                            Button {
+                                ReChordHaptics.tap(enabled: hapticsEnabled)
+                                showContextMenu = true
+                            } label: {
+                                FrostedPlaybackPill(systemImage: "ellipsis", tint: .white)
+                            }
+                            .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+                            .accessibilityLabel("More Options")
+                        }
+
+                        if player.settings.showNerdStats {
+                            nerdStatsStrip
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
+
+                        if !player.settings.hideVolumeBar {
+                            ThinVolumeRow(hapticEnabled: hapticsEnabled)
+                        }
+
+                        HStack(spacing: 8) {
+                            playbackQualityLabel
+                            sleepTimerPill
+                        }
                         .frame(maxWidth: .infinity, alignment: .center)
-                }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                if !player.settings.hideVolumeBar {
-                    ThinVolumeRow(hapticEnabled: hapticsEnabled)
-                }
+                    Spacer(minLength: 8)
 
-                HStack(spacing: 8) {
-                    playbackQualityLabel
-                    sleepTimerPill
+                    playerActionRow
+                        .padding(.bottom, 6)
                 }
-                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.leading, 14)
+                .padding(.trailing, 20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Spacer(minLength: 10)
 
-                playerActionRow
-                Spacer(minLength: 6)
+                    if skin == .poster,
+                       player.settings.syncedLyricsEnabled,
+                       !player.settings.hideLyricsPreview {
+                        posterLyricsSlot
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        MarqueeText(
+                            player.currentSong?.title ?? "Not Playing",
+                            font: .system(size: 22, weight: .bold),
+                            color: .white,
+                            reduceMotion: reduceMotion
+                        )
+                        MarqueeText(
+                            player.currentSong?.artist ?? "—",
+                            font: .system(size: 15, weight: .regular),
+                            color: .white.opacity(0.74),
+                            reduceMotion: reduceMotion
+                        )
+                    }
+
+                    AdaptivePlaybackPillBar(
+                        isLiked: isLiked,
+                        isPlaying: player.isPlaying,
+                        isBuffering: player.isBuffering,
+                        reduceMotion: reduceMotion,
+                        hapticEnabled: hapticsEnabled,
+                        onToggleLike: {
+                            if let song = player.currentSong {
+                                player.settings.toggleLike(song)
+                            }
+                        },
+                        onSkipPrevious: {
+                            if skin == .vinyl {
+                                vinylSkipDirection = 1
+                                vinylSkipNonce &+= 1
+                            }
+                            player.skipPrevious()
+                        },
+                        onTogglePlayPause: { player.togglePlayPause() },
+                        onSkipNext: {
+                            if skin == .vinyl {
+                                vinylSkipDirection = -1
+                                vinylSkipNonce &+= 1
+                            }
+                            player.skipNext(manual: true)
+                        },
+                        onRotate: rotatePlayerAction(currentlyLandscape: true)
+                    ) {
+                        Button {
+                            ReChordHaptics.tap(enabled: hapticsEnabled)
+                            showContextMenu = true
+                        } label: {
+                            FrostedPlaybackPill(systemImage: "ellipsis", tint: .white)
+                        }
+                        .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
+                        .accessibilityLabel("More Options")
+                    }
+
+                    if player.settings.showNerdStats {
+                        nerdStatsStrip
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+
+                    if !player.settings.hideVolumeBar {
+                        ThinVolumeRow(hapticEnabled: hapticsEnabled)
+                    }
+
+                    HStack(spacing: 8) {
+                        playbackQualityLabel
+                        sleepTimerPill
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+
+                    playerActionRow
+                    Spacer(minLength: 6)
+                }
+                .padding(.horizontal, 22)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(.horizontal, 22)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
     }
 
     @ViewBuilder
@@ -1307,6 +1532,10 @@ public struct NowPlayingView: View {
         case .vinyl:
             VinylSkinView(
                 song: player.currentSong,
+                previousSong: player.queue.previousSong,
+                nextSong: player.queue.nextSong,
+                skipSignalDirection: vinylSkipDirection,
+                skipSignalNonce: vinylSkipNonce,
                 isPlaying: player.isPlaying,
                 isBuffering: player.isBuffering,
                 finish: player.settings.vinylFinish,
@@ -1381,13 +1610,16 @@ public struct NowPlayingView: View {
                 sampleBassEnergy: { [weak player] in
                     player?.sampleBassEnergy() ?? -1
                 },
+                hapticEnabled: hapticsEnabled,
                 onSeekProgress: { [weak player] frac in
                     guard let player else { return }
                     let dur = player.clock.duration
                     if dur > 0 {
                         player.seek(to: dur * frac)
                     }
-                }
+                },
+                onSkipNext: { player.skipNext(manual: true) },
+                onSkipPrevious: { player.skipPrevious() }
             )
         case .default:
             EmptyView()
@@ -1794,10 +2026,24 @@ public struct NowPlayingView: View {
                     .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.75))
                     .transition(.scale(scale: 0.88).combined(with: .opacity))
                 } else {
-                    AirPlayRoutePicker(tintColor: .white.opacity(0.74))
-                        .frame(width: 44, height: 44)
-                        .accessibilityLabel("Audio Output")
-                        .transition(.opacity)
+                    Button {
+                        ReChordHaptics.tap(enabled: hapticsEnabled)
+                        showAudioOutput = true
+                    } label: {
+                        Image(systemName: "airplayaudio")
+                            .font(.system(size: 21, weight: .medium))
+                            .foregroundStyle(showAudioOutput ? .black : .white.opacity(0.74))
+                            .frame(width: 35, height: 35)
+                            .background(
+                                showAudioOutput ? Color.white.opacity(0.90) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(ReChordL10n.string("audio_output", fallback: "Audio output"))
+                    .transition(.opacity)
                 }
 
                 Spacer(minLength: 0)
@@ -2098,136 +2344,7 @@ private struct ThinScrubberRow: View {
     }
 }
 
-// MARK: - Interactive Draggable Volume Row (44pt Hit Target + Interactive Speaker Icons)
-
-private struct ThinVolumeRow: View {
-    let hapticEnabled: Bool
-    @State private var volume: Double = Self.readSystemVolume()
-    @State private var isDragging = false
-
-    private static func readSystemVolume() -> Double {
-        #if os(iOS)
-        Double(AVAudioSession.sharedInstance().outputVolume)
-        #else
-        0.75
-        #endif
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Button {
-                ReChordHaptics.tap(enabled: hapticEnabled)
-                let next = max(0, volume - 0.10)
-                volume = next
-                SystemVolumeBridge.shared.setVolume(Float(next))
-            } label: {
-                Image(systemName: volume <= 0.01 ? "speaker.slash.fill" : "speaker.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.58))
-                    .frame(width: 28, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Decrease Volume")
-
-            GeometryReader { geo in
-                let trackHeight: CGFloat = isDragging ? 10 : 6
-                ZStack(alignment: .leading) {
-                    Capsule(style: .continuous)
-                        .fill(.white.opacity(0.20))
-                        .frame(height: trackHeight)
-                    Capsule(style: .continuous)
-                        .fill(.white.opacity(isDragging ? 0.96 : 0.78))
-                        .frame(width: max(trackHeight, geo.size.width * min(1, max(0, volume))), height: trackHeight)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            if !isDragging {
-                                ReChordHaptics.tap(enabled: hapticEnabled)
-                            }
-                            isDragging = true
-                            let next = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
-                            volume = next
-                            SystemVolumeBridge.shared.setVolume(Float(next))
-                        }
-                        .onEnded { value in
-                            let next = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
-                            volume = next
-                            SystemVolumeBridge.shared.setVolume(Float(next))
-                            isDragging = false
-                        }
-                )
-                .animation(.easeOut(duration: 0.14), value: isDragging)
-            }
-            .frame(height: 44)
-
-            Button {
-                ReChordHaptics.tap(enabled: hapticEnabled)
-                let next = min(1, volume + 0.10)
-                volume = next
-                SystemVolumeBridge.shared.setVolume(Float(next))
-            } label: {
-                Image(systemName: "speaker.wave.3.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.58))
-                    .frame(width: 28, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Increase Volume")
-        }
-        .padding(.vertical, -8)
-        .background {
-            #if os(iOS)
-            HiddenSystemVolumeHost()
-                .frame(width: 1, height: 1)
-                .opacity(0.001)
-                .allowsHitTesting(false)
-            #endif
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("AVSystemController_SystemVolumeDidChangeNotification"))) { _ in
-            if !isDragging {
-                volume = Self.readSystemVolume()
-            }
-        }
-    }
-}
-
-#if os(iOS)
-private struct HiddenSystemVolumeHost: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView {
-        SystemVolumeBridge.shared.volumeView
-    }
-
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
-}
-#endif
-
-@MainActor
-private final class SystemVolumeBridge {
-    static let shared = SystemVolumeBridge()
-
-    #if os(iOS)
-    fileprivate lazy var volumeView: MPVolumeView = {
-        let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-        view.alpha = 0.001
-        return view
-    }()
-    #endif
-
-    func setVolume(_ value: Float) {
-        #if os(iOS)
-        let clamped = min(1, max(0, value))
-        if let slider = volumeView.subviews.first(where: { $0 is UISlider }) as? UISlider {
-            slider.value = clamped
-            slider.sendActions(for: .valueChanged)
-        }
-        #endif
-    }
-}
+// ThinVolumeRow & SystemVolumeBridge live in AirPlayRoutePicker.swift (shared with AudioOutputSheet).
 
 // MARK: - Dynamic 4-Blob Mesh Backdrop (Android MeshGradient.kt Parity)
 
@@ -2482,19 +2599,21 @@ private struct ScalePressButtonStyle: ButtonStyle {
             .animation(.spring(response: 0.22, dampingFraction: 0.65), value: configuration.isPressed)
     }
 }
-/// Clips only the trailing boundary toward the landscape controls column while leaving
-/// top, bottom, and leading edges unclipped (matching Android `landscapeReelBounds` so
-/// enlarged cropped discs and drop shadows bleed naturally without hard edge chops).
+/// Clips only the trailing boundary toward the landscape controls column when `enabled` is true,
+/// leaving top, bottom, and leading edges unclipped (matching Android `landscapeReelBounds`).
+/// Keeps a stable `Shape` type across Portrait ↔ Landscape so SwiftUI never tears down the stage.
 private struct LandscapeStageTrailingClip: Shape {
+    var enabled: Bool = true
     var trailingAllowance: CGFloat = 0
 
     func path(in rect: CGRect) -> Path {
         let bleed: CGFloat = 1200
+        let trailing = enabled ? trailingAllowance : bleed
         return Path(
             CGRect(
                 x: -bleed,
                 y: -bleed,
-                width: rect.width + bleed + trailingAllowance,
+                width: rect.width + bleed + trailing,
                 height: rect.height + bleed * 2
             )
         )

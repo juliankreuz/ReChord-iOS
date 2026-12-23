@@ -509,6 +509,7 @@ public struct SpeakerAppearanceEditorView: View {
 public struct TapeDeckAppearanceEditorView: View {
     public let settings: AppSettings
     public let song: Song?
+    public let tintSample: ArtworkTintSample?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -523,9 +524,10 @@ public struct TapeDeckAppearanceEditorView: View {
         ("Sage", "5E7262"),
     ]
 
-    public init(settings: AppSettings, song: Song? = nil) {
+    public init(settings: AppSettings, song: Song? = nil, tintSample: ArtworkTintSample? = nil) {
         self.settings = settings
         self.song = song
+        self.tintSample = tintSample
     }
 
     private var colors: ReChordColors {
@@ -578,13 +580,14 @@ public struct TapeDeckAppearanceEditorView: View {
             )
             TapeDeckSkinView(
                 song: song,
-                isPlaying: true,
+                isPlaying: false,
                 finish: settings.tapeDeckFinish,
                 customColorHex: settings.tapeDeckCustomColorHex,
                 reduceAnimation: settings.reduceAnimation,
                 wholeReels: settings.tapeDeckWholeReels,
                 reelsLevel: settings.tapeDeckReelsLevel,
                 landscape: landscape,
+                tintSample: tintSample,
                 previewOnly: true
             )
         }

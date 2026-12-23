@@ -307,6 +307,7 @@ public struct TapeDeckSkinView: View {
     @State private var gestureClaimedForScrub: Bool? = nil
     @State private var swipeState = TrackSwipeState()
     @State private var reloadScale: CGFloat = 1.0
+    @State private var lastObservedSongId: String? = nil
 
     public init(
         song: Song?,
@@ -382,7 +383,7 @@ public struct TapeDeckSkinView: View {
             let pauseTimeline = previewOnly || scenePhase != .active || reduceAnimation || (!deckActivelyPlaying && !isCoasting && !isScrubbing)
 
             ZStack(alignment: .topLeading) {
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: pauseTimeline)) { timeline in
+                TimelineView(.animation(paused: pauseTimeline)) { timeline in
                     let state = spinDriver.advance(
                         now: timeline.date.timeIntervalSinceReferenceDate,
                         isPlaying: deckActivelyPlaying && !swipeState.isSwiping,
@@ -472,7 +473,8 @@ public struct TapeDeckSkinView: View {
                                 showsPlaceholderSymbol: false,
                                 placeholderColor: tintSample?.primary ?? Color(white: 0.14),
                                 showBorder: false,
-                                preservePreviousDuringLoad: true
+                                preservePreviousDuringLoad: true,
+                                preferredPixelSize: 512
                             )
                             .frame(width: hubDiameter, height: hubDiameter)
                             .clipShape(Circle())
@@ -583,6 +585,9 @@ public struct TapeDeckSkinView: View {
             )
         }
         .onAppear {
+            if lastObservedSongId == nil {
+                lastObservedSongId = song?.id
+            }
             if deckActivelyPlaying && !reduceAnimation {
                 spinDriver.markMotionStarted()
                 isCoasting = true
@@ -602,10 +607,18 @@ public struct TapeDeckSkinView: View {
             }
         }
         .task(id: song?.id) {
+            let previousId = lastObservedSongId
+            let currentId = song?.id
+            lastObservedSongId = currentId
+
             swipeState = TrackSwipeState()
             scrubSession = nil
             gestureClaimedForScrub = nil
-            guard !previewOnly, !reduceAnimation else {
+            guard !previewOnly,
+                  !reduceAnimation,
+                  let previousId,
+                  let currentId,
+                  previousId != currentId else {
                 reloadScale = 1.0
                 return
             }

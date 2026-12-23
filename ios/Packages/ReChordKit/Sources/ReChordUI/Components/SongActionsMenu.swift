@@ -211,6 +211,12 @@ public struct SongActionsMenuItems: View {
                 }
             }
 
+            if let onOpenAudioPipeline {
+                Button(action: onOpenAudioPipeline) {
+                    Label(ReChordL10n.string("audio_pipeline", fallback: "Audio Pipeline"), systemImage: "waveform.path.ecg")
+                }
+            }
+
             Divider()
         }
 

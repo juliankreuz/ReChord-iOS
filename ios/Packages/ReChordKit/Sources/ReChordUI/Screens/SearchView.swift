@@ -30,6 +30,7 @@ public struct SearchView: View {
     @State private var richResults = OnlineSearchResults()
     @State private var flatSongs: [Song] = []
     @State private var isSearching = false
+    @State private var isLoadingMore = false
     @State private var isLoadingTypeahead = false
     @State private var hasSubmittedCurrentQuery = false
     @State private var searchFailed = false
@@ -38,7 +39,9 @@ public struct SearchView: View {
     @State private var typeaheadGeneration = 0
     @State private var typeaheadTask: Task<Void, Never>?
     @State private var searchTask: Task<Void, Never>?
+    @State private var paginationTask: Task<Void, Never>?
     @State private var infoSong: Song?
+    @State private var playlistPickerSong: Song?
     @State private var navPath = NavigationPath()
     @FocusState private var isSearchFocused: Bool
 
@@ -70,9 +73,16 @@ public struct SearchView: View {
         if player.settings.appMode == .localOnly {
             return [.local]
         }
-        return OnlineMusicStore.SearchScope.allCases.filter { candidate in
-            candidate != .jiosaavn || player.settings.jioSaavnEnabled
+        // Exact Android SearchScreen.kt source order: YouTube · Library · Addons (+ JioSaavn when enabled)
+        var scopes: [OnlineMusicStore.SearchScope] = [.youtube, .local, .addons]
+        if player.settings.jioSaavnEnabled {
+            scopes.append(.jiosaavn)
         }
+        return scopes
+    }
+
+    private var reduceMotion: Bool {
+        player.settings.reduceAnimation || player.settings.highPerformanceMode
     }
 
     private var availableFilters: [InnerTubeSearchFilter] {
@@ -124,24 +134,30 @@ public struct SearchView: View {
                 .padding(.top, 4)
                 .padding(.bottom, 10)
 
-                // Source switcher — animated out while typing (Android SearchScreen.kt parity)
+                // Source switcher — PillSegmentedControl animated out while typing (Android SearchScreen.kt parity)
                 if showSourceSwitcher {
-                    SearchPillStrip(
+                    SearchPillSegmentedControl(
                         items: availableScopes,
                         selection: $scope,
                         label: scopeLabel,
+                        scrollable: availableScopes.count > 3,
+                        reduceMotion: reduceMotion,
+                        hapticEnabled: player.settings.hapticFeedback,
                         colors: colors
                     )
                     .padding(.bottom, 10)
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
-                // YouTube category filters — shown once a YouTube search is submitted
+                // YouTube category filters — scrollable PillSegmentedControl once search is submitted
                 if showCategoryFilters {
-                    SearchPillStrip(
+                    SearchPillSegmentedControl(
                         items: availableFilters,
                         selection: $filter,
-                        label: { $0.rawValue },
+                        label: filterLabel,
+                        scrollable: true,
+                        reduceMotion: reduceMotion,
+                        hapticEnabled: player.settings.hapticFeedback,
                         colors: colors
                     )
                     .padding(.bottom, 8)
@@ -209,6 +225,9 @@ public struct SearchView: View {
             .sheet(item: $infoSong) { song in
                 SongInfoSheet(song: song)
             }
+            .sheet(item: $playlistPickerSong) { song in
+                PlaylistPickerSheet(songs: [song], online: online)
+            }
         }
         .tint(colors.primary)
     }
@@ -223,7 +242,7 @@ public struct SearchView: View {
             youtubeTypeaheadBody
         } else if isSearching && !hasAnyResults {
             loadingSkeletonBody
-        } else if searchFailed && !hasAnyResults && scope == .youtube {
+        } else if searchFailed && !hasAnyResults && scope != .local {
             searchFailedBody
         } else if !hasAnyResults && hasSubmittedCurrentQuery {
             noResultsBody
@@ -588,6 +607,38 @@ public struct SearchView: View {
                     }
                 }
             }
+
+            if !richResults.more.isEmpty {
+                Section {
+                    ForEach(richResults.more) { extra in
+                        collectionResultRow(extra)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                            .listRowBackground(colors.background)
+                            .listRowSeparatorTint(colors.outline.opacity(0.6))
+                    }
+                } header: {
+                    if filter == .all {
+                        sectionHeader(ReChordL10n.string("more", fallback: "More"))
+                    }
+                }
+            }
+
+            if richResults.continuationToken != nil {
+                Section {
+                    HStack {
+                        Spacer()
+                        ProgressView()
+                            .tint(colors.onSurfaceVariant)
+                            .padding(.vertical, 12)
+                        Spacer()
+                    }
+                    .listRowBackground(colors.background)
+                    .listRowSeparator(.hidden)
+                    .onAppear {
+                        loadMoreResultsIfNeeded()
+                    }
+                }
+            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -613,7 +664,7 @@ public struct SearchView: View {
         .background(colors.background)
     }
 
-    // MARK: - Top Result Card (Android TopResultCard Parity)
+    // MARK: - Top Result Card (Android TopResultCard Parity — 72 pt Art, Play + Playlist/Open)
 
     @ViewBuilder
     private func topResultCard(_ item: BrowseItem) -> some View {
@@ -625,6 +676,11 @@ public struct SearchView: View {
             if case .song(let s) = item { return player.currentSong?.videoId == s.videoId }
             return false
         }()
+        let isSong: Bool = {
+            if case .song = item { return true }
+            return false
+        }()
+        let canAddToPlaylist = isSong && player.settings.appMode != .localOnly
 
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
@@ -635,29 +691,29 @@ public struct SearchView: View {
                         ZStack {
                             SongArtworkView(
                                 remoteURL: item.thumbnailURL,
-                                size: 56,
-                                cornerRadius: isArtist ? 28 : 8,
+                                size: 72,
+                                cornerRadius: isArtist ? 36 : 10,
                                 placeholderSymbol: isArtist ? "person.fill" : "music.note",
                                 showBorder: true
                             )
                             if isPlayingCurrent {
                                 SearchPlayingBarsOverlay(
                                     isPlaying: player.isPlaying,
-                                    cornerRadius: isArtist ? 28 : 8,
-                                    size: 56,
-                                    reduceMotion: player.settings.reduceAnimation || player.settings.highPerformanceMode
+                                    cornerRadius: isArtist ? 36 : 10,
+                                    size: 72,
+                                    reduceMotion: reduceMotion
                                 )
                             }
                         }
 
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(item.title)
-                                .font(.system(size: 17, weight: .bold))
+                                .font(.system(size: 18, weight: .bold))
                                 .foregroundStyle(colors.onBackground)
                                 .lineLimit(2)
                             if !item.subtitle.isEmpty {
                                 Text(item.subtitle)
-                                    .font(.system(size: 13))
+                                    .font(.system(size: 13.5))
                                     .foregroundStyle(colors.onSurfaceVariant)
                                     .lineLimit(1)
                             }
@@ -674,8 +730,22 @@ public struct SearchView: View {
                         player: player,
                         online: online,
                         colors: colors,
+                        onOpenAlbum: albumNavigator(for: song),
+                        onOpenArtist: artistNavigator(for: song),
                         onOpenSongInfo: { infoSong = song }
                     )
+                } else if case .collection(let col) = item {
+                    Menu {
+                        collectionContextMenuItems(col)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("More options")
                 }
             }
 
@@ -697,15 +767,15 @@ public struct SearchView: View {
                     ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
                     secondaryTopResultAction(item)
                 } label: {
-                    let isSong: Bool = {
-                        if case .song = item { return true }
-                        return false
-                    }()
                     Label(
                         isSong
-                            ? ReChordL10n.string("add_to_queue", fallback: "Queue")
+                            ? (canAddToPlaylist
+                                ? ReChordL10n.string("playlist", fallback: "Playlist")
+                                : ReChordL10n.string("add_to_queue", fallback: "Queue"))
                             : ReChordL10n.string("playlist_action", fallback: "Open"),
-                        systemImage: isSong ? "text.append" : "music.note.list"
+                        systemImage: isSong
+                            ? (canAddToPlaylist ? "text.badge.plus" : "text.append")
+                            : "music.note.list"
                     )
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(colors.onBackground)
@@ -721,13 +791,34 @@ public struct SearchView: View {
         }
         .padding(14)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(colors.surfaceVariant)
         )
         .overlay {
             if colors.isAmoled {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .stroke(colors.outline, lineWidth: 0.75)
+            }
+        }
+        .contextMenu {
+            switch item {
+            case .song(let song):
+                SongActionsMenuItems(
+                    song: song,
+                    player: player,
+                    online: online,
+                    onAddToPlaylist: player.settings.appMode != .localOnly ? { playlistPickerSong = song } : nil,
+                    onOpenAlbum: albumNavigator(for: song),
+                    onOpenArtist: artistNavigator(for: song),
+                    onOpenSongInfo: { infoSong = song }
+                )
+            case .collection(let col):
+                collectionContextMenuItems(col)
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            if case .song(let song) = item {
+                queueSwipeButton(for: song)
             }
         }
     }
@@ -742,6 +833,14 @@ public struct SearchView: View {
         recordHistory: Bool
     ) -> some View {
         let isCurrent = player.currentSong?.videoId == song.videoId
+        let subtitle: String = {
+            var parts: [String] = []
+            if !song.artist.isEmpty { parts.append(song.artist) }
+            if let album = song.albumName, !album.isEmpty, album.caseInsensitiveCompare(song.title) != .orderedSame {
+                parts.append(album)
+            }
+            return parts.joined(separator: " · ")
+        }()
 
         HStack(spacing: 10) {
             Button {
@@ -759,17 +858,24 @@ public struct SearchView: View {
                             SearchPlayingBarsOverlay(
                                 isPlaying: player.isPlaying,
                                 cornerRadius: 8,
-                                reduceMotion: player.settings.reduceAnimation || player.settings.highPerformanceMode
+                                reduceMotion: reduceMotion
                             )
                         }
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(song.title)
-                            .font(.system(size: 15, weight: isCurrent ? .semibold : .medium))
-                            .foregroundStyle(colors.onBackground)
-                            .lineLimit(1)
-                        Text(song.artist)
+                        HStack(spacing: 5) {
+                            Text(song.title)
+                                .font(.system(size: 15, weight: isCurrent ? .semibold : .medium))
+                                .foregroundStyle(colors.onBackground)
+                                .lineLimit(1)
+                            if song.isVideo {
+                                Image(systemName: "play.rectangle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+                        }
+                        Text(subtitle.isEmpty ? song.artist : subtitle)
                             .font(.system(size: 13))
                             .foregroundStyle(colors.onSurfaceVariant)
                             .lineLimit(1)
@@ -780,6 +886,10 @@ public struct SearchView: View {
                     if song.sourceKind == .local || song.isLossless, let badge = song.technicalBadgeText {
                         Text(badge)
                             .font(.caption2.monospacedDigit())
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    } else if let dur = song.durationSeconds, dur.isFinite, dur > 0 {
+                        Text(song.formattedDuration)
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
                 }
@@ -793,6 +903,8 @@ public struct SearchView: View {
                 player: player,
                 online: online,
                 colors: colors,
+                onOpenAlbum: albumNavigator(for: song),
+                onOpenArtist: artistNavigator(for: song),
                 onOpenSongInfo: { infoSong = song }
             )
         }
@@ -801,6 +913,11 @@ public struct SearchView: View {
                 song: song,
                 player: player,
                 online: online,
+                onAddToPlaylist: (player.settings.appMode != .localOnly && song.sourceKind != .local)
+                    ? { playlistPickerSong = song }
+                    : nil,
+                onOpenAlbum: albumNavigator(for: song),
+                onOpenArtist: artistNavigator(for: song),
                 onOpenSongInfo: { infoSong = song }
             )
         }
@@ -859,6 +976,64 @@ public struct SearchView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            collectionContextMenuItems(collection)
+        }
+    }
+
+    @ViewBuilder
+    private func collectionContextMenuItems(_ collection: BrowseCollection) -> some View {
+        Button {
+            playCollectionResult(collection, shuffle: false)
+        } label: {
+            Label(ReChordL10n.string("play", fallback: "Play"), systemImage: "play.fill")
+        }
+        Button {
+            playCollectionResult(collection, shuffle: true)
+        } label: {
+            Label(ReChordL10n.string("shuffle", fallback: "Shuffle"), systemImage: "shuffle")
+        }
+        Button {
+            enqueueCollectionResult(collection)
+        } label: {
+            Label(ReChordL10n.string("add_to_queue", fallback: "Add to Queue"), systemImage: "text.append")
+        }
+        Divider()
+        Button {
+            openTopResult(.collection(collection))
+        } label: {
+            Label("Open \(collectionKindLabel(collection.kind))", systemImage: collection.kind == .artist ? "person.wave.2" : "square.stack")
+        }
+    }
+
+    private func albumNavigator(for song: Song) -> (() -> Void)? {
+        guard let albumId = song.albumId, !albumId.isEmpty else { return nil }
+        let title = song.albumName?.isEmpty == false ? (song.albumName ?? "") : song.title
+        return {
+            let col = BrowseCollection(
+                browseId: albumId,
+                title: title,
+                subtitle: song.artist,
+                thumbnailURL: song.thumbnailURL,
+                kind: .album
+            )
+            navPath.append(col)
+        }
+    }
+
+    private func artistNavigator(for song: Song) -> (() -> Void)? {
+        guard let artistId = song.artistId, !artistId.isEmpty else { return nil }
+        let name = song.artists.first?.name ?? song.artist
+        return {
+            let col = BrowseCollection(
+                browseId: artistId,
+                title: name,
+                subtitle: ReChordL10n.string("artist", fallback: "Artist"),
+                thumbnailURL: song.thumbnailURL,
+                kind: .artist
+            )
+            navPath.append(col)
+        }
     }
 
     @ViewBuilder
@@ -995,7 +1170,19 @@ public struct SearchView: View {
         case .youtube: return ReChordL10n.string("search_source_youtube", fallback: "YouTube")
         case .jiosaavn: return "JioSaavn"
         case .addons: return ReChordL10n.string("search_source_addons", fallback: "Addons")
-        case .local: return ReChordL10n.string("local_music", fallback: "Local")
+        case .local: return ReChordL10n.string("library", fallback: "Library")
+        }
+    }
+
+    private func filterLabel(_ filter: InnerTubeSearchFilter) -> String {
+        switch filter {
+        case .all: return ReChordL10n.string("all", fallback: "All")
+        case .songs: return ReChordL10n.string("songs", fallback: "Songs")
+        case .videos: return ReChordL10n.string("videos", fallback: "Videos")
+        case .albums: return ReChordL10n.string("albums", fallback: "Albums")
+        case .artists: return ReChordL10n.string("artists", fallback: "Artists")
+        case .playlists: return ReChordL10n.string("playlists", fallback: "Playlists")
+        case .library: return ReChordL10n.string("library", fallback: "Library")
         }
     }
 
@@ -1004,6 +1191,7 @@ public struct SearchView: View {
         case .artist: return ReChordL10n.string("artist", fallback: "Artist")
         case .album: return ReChordL10n.string("album", fallback: "Album")
         case .playlist: return ReChordL10n.string("playlist", fallback: "Playlist")
+        case .other: return ReChordL10n.string("more", fallback: "More")
         }
     }
 
@@ -1011,7 +1199,7 @@ public struct SearchView: View {
         switch kind {
         case .artist: return .artist
         case .album: return .album
-        case .playlist: return .playlist
+        case .playlist, .other: return .playlist
         }
     }
 
@@ -1026,12 +1214,15 @@ public struct SearchView: View {
         searchGeneration &+= 1
         typeaheadTask?.cancel()
         searchTask?.cancel()
+        paginationTask?.cancel()
         query = ""
         lastSubmittedQuery = ""
+        filter = .all
         typeahead = SearchTypeaheadResult()
         richResults = OnlineSearchResults()
         flatSongs = []
         isSearching = false
+        isLoadingMore = false
         isLoadingTypeahead = false
         hasSubmittedCurrentQuery = false
         searchFailed = false
@@ -1128,9 +1319,74 @@ public struct SearchView: View {
     private func secondaryTopResultAction(_ item: BrowseItem) {
         switch item {
         case .song(let song):
-            player.addToQueue(song)
+            if player.settings.appMode != .localOnly {
+                playlistPickerSong = song
+            } else {
+                player.addToQueue(song)
+            }
         case .collection(let col):
             openTopResult(.collection(col))
+        }
+    }
+
+    private func playCollectionResult(_ col: BrowseCollection, shuffle: Bool) {
+        isSearchFocused = false
+        history.recordBrowse(
+            type: historyType(for: col.kind),
+            browseId: col.browseId,
+            title: col.title,
+            subtitle: col.subtitle,
+            thumbnailURL: col.thumbnailURL?.absoluteString
+        )
+        Task {
+            if let page = try? await online.browseCollection(browseId: col.browseId) {
+                let tracks: [Song] = page.shelves.flatMap(\.items).compactMap { item in
+                    if case .song(let s) = item { return s }
+                    return nil
+                }
+                if !tracks.isEmpty {
+                    player.playCollection(tracks, startIndex: 0, shuffle: shuffle)
+                    return
+                }
+            }
+            navPath.append(col)
+        }
+    }
+
+    private func enqueueCollectionResult(_ col: BrowseCollection) {
+        Task {
+            if let page = try? await online.browseCollection(browseId: col.browseId) {
+                let tracks: [Song] = page.shelves.flatMap(\.items).compactMap { item in
+                    if case .song(let s) = item { return s }
+                    return nil
+                }
+                for song in tracks {
+                    player.addToQueue(song)
+                }
+            }
+        }
+    }
+
+    private func loadMoreResultsIfNeeded() {
+        guard scope == .youtube,
+              !isSearching,
+              !isLoadingMore,
+              let token = richResults.continuationToken,
+              !token.isEmpty else { return }
+        let generation = searchGeneration
+        isLoadingMore = true
+        paginationTask?.cancel()
+        paginationTask = Task {
+            defer {
+                if searchGeneration == generation {
+                    isLoadingMore = false
+                }
+            }
+            if let more = try? await online.searchRichContinuation(token: token),
+               !Task.isCancelled,
+               searchGeneration == generation {
+                richResults = richResults.appending(more)
+            }
         }
     }
 
@@ -1139,13 +1395,16 @@ public struct SearchView: View {
         searchGeneration &+= 1
         typeaheadTask?.cancel()
         searchTask?.cancel()
+        paginationTask?.cancel()
         isSearching = false
+        isLoadingMore = false
         isLoadingTypeahead = false
         hasSubmittedCurrentQuery = false
         searchFailed = false
 
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            filter = .all
             typeahead = SearchTypeaheadResult()
             richResults = OnlineSearchResults()
             flatSongs = []
@@ -1177,7 +1436,7 @@ public struct SearchView: View {
             return
         }
 
-        // JioSaavn / Add-ons debounced live search
+        // JioSaavn / Add-ons debounced live search (surfaces real errors)
         let activeScope = scope
         let generation = searchGeneration
         searchTask = Task {
@@ -1189,10 +1448,19 @@ public struct SearchView: View {
                     isSearching = false
                 }
             }
-            let found = await online.search(query: trimmed, scope: activeScope)
-            if !Task.isCancelled && searchGeneration == generation {
-                flatSongs = found
-                hasSubmittedCurrentQuery = true
+            do {
+                let found = try await online.searchScopeChecked(query: trimmed, scope: activeScope)
+                if !Task.isCancelled && searchGeneration == generation {
+                    flatSongs = found
+                    searchFailed = false
+                    hasSubmittedCurrentQuery = true
+                }
+            } catch {
+                if !Task.isCancelled && !(error is CancellationError) && searchGeneration == generation {
+                    flatSongs = []
+                    searchFailed = true
+                    hasSubmittedCurrentQuery = true
+                }
             }
         }
     }
@@ -1202,7 +1470,9 @@ public struct SearchView: View {
         searchGeneration &+= 1
         typeaheadTask?.cancel()
         searchTask?.cancel()
+        paginationTask?.cancel()
         isLoadingTypeahead = false
+        isLoadingMore = false
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             clearQuery()
@@ -1253,9 +1523,17 @@ public struct SearchView: View {
                     }
                 }
             } else {
-                let found = await online.search(query: trimmed, scope: activeScope)
-                if !Task.isCancelled && searchGeneration == generation {
-                    flatSongs = found
+                do {
+                    let found = try await online.searchScopeChecked(query: trimmed, scope: activeScope)
+                    if !Task.isCancelled && searchGeneration == generation {
+                        flatSongs = found
+                        searchFailed = false
+                    }
+                } catch {
+                    if !Task.isCancelled && !(error is CancellationError) && searchGeneration == generation {
+                        flatSongs = []
+                        searchFailed = true
+                    }
                 }
             }
         }
@@ -1337,44 +1615,80 @@ private struct SearchFieldPill: View {
     }
 }
 
-// MARK: - PillSegmentedControl Strip (Monochrome Android Filter / Source Pills)
+// MARK: - Sliding Monochrome PillSegmentedControl (Android PillSegmentedControl.kt Parity)
 
-private struct SearchPillStrip<Item: Hashable & Identifiable>: View {
+private struct SearchPillSegmentedControl<Item: Hashable & Identifiable>: View {
     let items: [Item]
     @Binding var selection: Item
     let label: (Item) -> String
+    let scrollable: Bool
+    let reduceMotion: Bool
+    let hapticEnabled: Bool
     let colors: ReChordColors
 
+    @Namespace private var pillNamespace
+
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(items) { item in
-                    let isSelected = selection == item
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            selection = item
-                        }
-                    } label: {
-                        Text(label(item))
-                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? colors.onPrimary : colors.onSurfaceVariant)
-                            .padding(.horizontal, 14)
-                            .frame(height: 32)
-                            .background(
-                                Capsule()
-                                    .fill(isSelected ? colors.primary : colors.surfaceVariant)
-                            )
-                            .overlay {
-                                if !isSelected && colors.isAmoled {
-                                    Capsule().stroke(colors.outline, lineWidth: 0.75)
-                                }
-                            }
+        if scrollable {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    segmentedTrack(expandSegments: false)
+                        .padding(.horizontal, 16)
+                }
+                .onChange(of: selection) { _, newValue in
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
+                        proxy.scrollTo(newValue.id, anchor: .center)
                     }
-                    .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 16)
+        } else {
+            segmentedTrack(expandSegments: true)
+                .padding(.horizontal, 16)
         }
+    }
+
+    @ViewBuilder
+    private func segmentedTrack(expandSegments: Bool) -> some View {
+        HStack(spacing: 2) {
+            ForEach(items) { item in
+                let isSelected = selection == item
+                Button {
+                    guard selection != item else { return }
+                    ReChordHaptics.tap(enabled: hapticEnabled)
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
+                        selection = item
+                    }
+                } label: {
+                    Text(label(item))
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? colors.onPrimary : colors.onSurfaceVariant)
+                        .lineLimit(1)
+                        .padding(.horizontal, expandSegments ? 8 : 14)
+                        .frame(maxWidth: expandSegments ? .infinity : nil)
+                        .frame(height: 30)
+                        .background {
+                            if isSelected {
+                                Capsule(style: .continuous)
+                                    .fill(colors.primary)
+                                    .matchedGeometryEffect(id: "rechord.search.pill.thumb", in: pillNamespace)
+                            }
+                        }
+                        .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .id(item.id)
+            }
+        }
+        .padding(3)
+        .frame(height: 36)
+        .background(
+            Capsule(style: .continuous)
+                .fill(colors.surfaceVariant)
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(colors.outline.opacity(colors.isAmoled ? 0.85 : 0.45), lineWidth: 0.75)
+        )
     }
 }
 

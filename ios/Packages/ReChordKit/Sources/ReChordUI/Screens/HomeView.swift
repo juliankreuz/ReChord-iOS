@@ -1476,6 +1476,8 @@ struct BrowseCollectionDetailView: View {
 
     @State private var songs: [Song] = []
     @State private var sortedSongs: [Song] = []
+    @State private var collectionShelves: [BrowseShelf] = []
+    @State private var nestedCollection: BrowseCollection?
     @State private var sortOption = LibrarySortOption(field: .title, direction: .ascending)
     @State private var availableSortFields: [LibrarySortField] = [.title]
     @State private var userAppliedSort = false
@@ -1587,65 +1589,135 @@ struct BrowseCollectionDetailView: View {
                     .foregroundStyle(colors.onSurfaceVariant)
                     .listRowBackground(Color.clear)
             } else {
-                ForEach(Array(displayedSongs.enumerated()), id: \.element.id) { index, song in
-                    HStack(spacing: 10) {
-                        Button {
-                            player.playCollection(displayedSongs, startIndex: index)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SongArtworkView(song: song, size: 46, cornerRadius: 8)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(song.title)
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(colors.onBackground)
-                                        .lineLimit(1)
-                                    Text(song.artist)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(colors.onSurfaceVariant)
-                                        .lineLimit(1)
+                if !displayedSongs.isEmpty {
+                    Section {
+                        ForEach(Array(displayedSongs.enumerated()), id: \.element.id) { index, song in
+                            HStack(spacing: 10) {
+                                Button {
+                                    player.playCollection(displayedSongs, startIndex: index)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        SongArtworkView(song: song, size: 46, cornerRadius: 8)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(song.title)
+                                                .font(.system(size: 15, weight: .medium))
+                                                .foregroundStyle(colors.onBackground)
+                                                .lineLimit(1)
+                                            Text(song.artist)
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(colors.onSurfaceVariant)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 4)
+                                        Text(song.formattedDuration)
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(colors.onSurfaceVariant)
+                                    }
+                                    .contentShape(Rectangle())
                                 }
-                                Spacer(minLength: 4)
-                                Text(song.formattedDuration)
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(colors.onSurfaceVariant)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                                .buttonStyle(.plain)
 
-                        SongRowOverflowButton(
-                            song: song,
-                            player: player,
-                            online: online,
-                            colors: colors,
-                            onOpenSongInfo: { infoSong = song }
-                        )
-                    }
-                    .listRowBackground(colors.background)
-                    .contextMenu {
-                        SongActionsMenuItems(
-                            song: song,
-                            player: player,
-                            online: online,
-                            onOpenSongInfo: { infoSong = song }
-                        )
-                    }
-                    .swipeActions(edge: .trailing) {
-                        if player.settings.appMode != .localOnly {
-                            Button {
-                                Task {
-                                    try? await online.downloadTrack(
-                                        song,
-                                        settings: player.settings,
-                                        playlistId: collection.kind == .playlist ? collection.browseId : nil,
-                                        playlistTitle: collection.kind == .playlist ? effectiveTitle : nil,
-                                        trackNumber: index + 1
-                                    )
-                                }
-                            } label: {
-                                Label("Download", systemImage: "arrow.down.circle")
+                                SongRowOverflowButton(
+                                    song: song,
+                                    player: player,
+                                    online: online,
+                                    colors: colors,
+                                    onOpenSongInfo: { infoSong = song }
+                                )
                             }
-                            .tint(Color(white: 0.32))
+                            .listRowBackground(colors.background)
+                            .contextMenu {
+                                SongActionsMenuItems(
+                                    song: song,
+                                    player: player,
+                                    online: online,
+                                    onOpenSongInfo: { infoSong = song }
+                                )
+                            }
+                            .swipeActions(edge: .trailing) {
+                                if player.settings.appMode != .localOnly {
+                                    Button {
+                                        Task {
+                                            try? await online.downloadTrack(
+                                                song,
+                                                settings: player.settings,
+                                                playlistId: collection.kind == .playlist ? collection.browseId : nil,
+                                                playlistTitle: collection.kind == .playlist ? effectiveTitle : nil,
+                                                trackNumber: index + 1
+                                            )
+                                        }
+                                    } label: {
+                                        Label("Download", systemImage: "arrow.down.circle")
+                                    }
+                                    .tint(Color(white: 0.32))
+                                }
+                            }
+                        }
+                    } header: {
+                        if !collectionShelves.isEmpty {
+                            Text(ReChordL10n.string("songs", fallback: "Songs"))
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(colors.onBackground)
+                                .textCase(nil)
+                                .padding(.vertical, 4)
+                        }
+                    }
+                }
+
+                ForEach(collectionShelves) { shelf in
+                    let cols: [BrowseCollection] = shelf.items.compactMap { item in
+                        if case .collection(let c) = item { return c }
+                        return nil
+                    }
+                    if !cols.isEmpty {
+                        Section {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 14) {
+                                    ForEach(cols) { nested in
+                                        let isArtist = nested.kind == .artist
+                                        Button {
+                                            nestedCollection = nested
+                                        } label: {
+                                            VStack(alignment: isArtist ? .center : .leading, spacing: 6) {
+                                                SongArtworkView(
+                                                    remoteURL: nested.thumbnailURL,
+                                                    size: 140,
+                                                    cornerRadius: isArtist ? 70 : 10,
+                                                    placeholderSymbol: isArtist ? "person.fill" : "square.stack.fill",
+                                                    showBorder: true
+                                                )
+                                                Text(nested.title)
+                                                    .font(.system(size: 14, weight: .medium))
+                                                    .foregroundStyle(colors.onBackground)
+                                                    .lineLimit(1)
+                                                    .multilineTextAlignment(isArtist ? .center : .leading)
+                                                if !nested.subtitle.isEmpty {
+                                                    Text(nested.subtitle)
+                                                        .font(.system(size: 12.5))
+                                                        .foregroundStyle(colors.onSurfaceVariant)
+                                                        .lineLimit(1)
+                                                        .multilineTextAlignment(isArtist ? .center : .leading)
+                                                }
+                                            }
+                                            .frame(width: 140, alignment: isArtist ? .center : .leading)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 4)
+                            }
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0))
+                            .listRowBackground(colors.background)
+                            .listRowSeparator(.hidden)
+                        } header: {
+                            if !shelf.title.isEmpty {
+                                Text(shelf.title)
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundStyle(colors.onBackground)
+                                    .textCase(nil)
+                                    .padding(.vertical, 4)
+                            }
                         }
                     }
                 }
@@ -1717,6 +1789,9 @@ struct BrowseCollectionDetailView: View {
         .sheet(item: $infoSong) { song in
             SongInfoSheet(song: song)
         }
+        .navigationDestination(item: $nestedCollection) { nested in
+            BrowseCollectionDetailView(collection: nested, player: player, online: online)
+        }
         .sheet(isPresented: $showChangeCover) {
             SquareCropSheet(playlistTitle: effectiveTitle) { jpegData in
                 try await online.uploadOnlinePlaylistCover(
@@ -1771,6 +1846,21 @@ struct BrowseCollectionDetailView: View {
                         if case .song(let s) = item { return s }
                         return nil
                     }
+                }
+                collectionShelves = page.shelves.compactMap { shelf -> BrowseShelf? in
+                    let cols = shelf.items.filter {
+                        if case .collection = $0 { return true }
+                        return false
+                    }
+                    guard !cols.isEmpty else { return nil }
+                    return BrowseShelf(
+                        id: shelf.id,
+                        title: shelf.title,
+                        items: cols,
+                        layout: shelf.layout,
+                        moreBrowseId: shelf.moreBrowseId,
+                        moreParams: shelf.moreParams
+                    )
                 }
                 if collection.kind == .playlist {
                     online.recordPlaylistMembership(playlistId: collection.browseId, songs: songs)

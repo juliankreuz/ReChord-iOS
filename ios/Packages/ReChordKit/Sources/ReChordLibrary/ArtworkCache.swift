@@ -306,11 +306,36 @@ public struct ArtworkTintSample: Sendable, Equatable {
     }
 }
 
+/// Thread-safe wrapper around `NSCache<NSString, CGImage>` (`NSCache` is explicitly thread-safe in Foundation)
+/// enabling zero-latency synchronous RAM hits on Frame 0 before any async actor hop.
+private final class SendableImageRAMCache: @unchecked Sendable {
+    let storage: NSCache<NSString, CGImage>
+
+    init(maxBytes: Int, maxCount: Int) {
+        let c = NSCache<NSString, CGImage>()
+        c.totalCostLimit = maxBytes
+        c.countLimit = maxCount
+        self.storage = c
+    }
+
+    func object(forKey key: String) -> CGImage? {
+        storage.object(forKey: key as NSString)
+    }
+
+    func setObject(_ image: CGImage, forKey key: String, cost: Int) {
+        storage.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
+    func removeAllObjects() {
+        storage.removeAllObjects()
+    }
+}
+
 /// Bounded LRU memory + disk-backed cache of downsampled `CGImage` thumbnails for embedded local & remote covers.
 public actor ArtworkCache {
     public static let shared = ArtworkCache()
 
-    private let cache: NSCache<NSString, CGImage>
+    private nonisolated let ramCache: SendableImageRAMCache
     private let session: URLSession
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
     private var tintCache: [String: ArtworkTintSample] = [:]
@@ -318,10 +343,7 @@ public actor ArtworkCache {
     private static let maxTintEntries = 256
 
     public init(maxBytes: Int = 64 * 1024 * 1024, maxCount: Int = 320, session: URLSession? = nil) {
-        let c = NSCache<NSString, CGImage>()
-        c.totalCostLimit = maxBytes
-        c.countLimit = maxCount
-        self.cache = c
+        self.ramCache = SendableImageRAMCache(maxBytes: maxBytes, maxCount: maxCount)
 
         if let session {
             self.session = session
@@ -339,8 +361,72 @@ public actor ArtworkCache {
         }
     }
 
+    /// Quantizes arbitrary view point sizes into 3 stable pixel buckets (`256`, `512`, `1024`) so
+    /// Portrait ↔ Landscape resizes reuse the same decoded bitmap with zero cache-key churn.
+    public static func cacheBucketPixels(for requestedPixels: Int) -> Int {
+        let clamped = max(32, requestedPixels)
+        if clamped <= 256 { return 256 }
+        if clamped <= 512 { return 512 }
+        return 1024
+    }
+
+    public static func fileCacheKey(for audioURL: URL, maxPixelSize: Int) -> String {
+        "file:\(audioURL.standardizedFileURL.path)#\(max(32, maxPixelSize))"
+    }
+
+    public static func remoteCacheKey(for remoteURL: URL, maxPixelSize: Int) -> String {
+        let boundedSize = max(32, maxPixelSize)
+        let effectiveURL = Self.normalizedRemoteURL(remoteURL, targetPixels: boundedSize)
+        return "url:\(effectiveURL.absoluteString)#\(boundedSize)"
+    }
+
+    /// Lock-free synchronous RAM cache lookup safe to call from `@MainActor` during SwiftUI `body`
+    /// evaluation so cached covers appear on Frame 0 with zero placeholder flash.
+    /// Falls back to a larger already-resident bucket (`512` / `1024`) when available.
+    public nonisolated func cachedThumbnailSync(
+        forAudioURL audioURL: URL?,
+        remoteURL: URL?,
+        maxPixelSize: Int = 256
+    ) -> CGImage? {
+        let bounded = max(32, maxPixelSize)
+        var candidateSizes = [bounded]
+        if bounded < 512 { candidateSizes.append(512) }
+        if bounded < 1024 { candidateSizes.append(1024) }
+
+        if let audioURL {
+            for px in candidateSizes {
+                let key = Self.fileCacheKey(for: audioURL, maxPixelSize: px)
+                if let hit = ramCache.object(forKey: key) {
+                    return hit
+                }
+            }
+        }
+        if let remoteURL {
+            for px in candidateSizes {
+                let key = Self.remoteCacheKey(for: remoteURL, maxPixelSize: px)
+                if let hit = ramCache.object(forKey: key) {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Warms adjacent queue track artwork into RAM off the main thread so disc swaps have zero decode delay.
+    public func prefetch(
+        forAudioURL audioURL: URL?,
+        remoteURL: URL?,
+        maxPixelSize: Int = 1024
+    ) async {
+        guard audioURL != nil || remoteURL != nil else { return }
+        if cachedThumbnailSync(forAudioURL: audioURL, remoteURL: remoteURL, maxPixelSize: maxPixelSize) != nil {
+            return
+        }
+        _ = await thumbnail(forAudioURL: audioURL, remoteURL: remoteURL, maxPixelSize: maxPixelSize)
+    }
+
     public func purgeAll() {
-        cache.removeAllObjects()
+        ramCache.removeAllObjects()
         tintCache.removeAll()
         tintOrder.removeAll()
         session.configuration.urlCache?.removeAllCachedResponses()
@@ -371,8 +457,8 @@ public actor ArtworkCache {
     /// Singleflight deduplication ensures N list cells for the same album trigger only 1 decode.
     public func thumbnail(forAudioURL url: URL, maxPixelSize: Int = 256) async -> CGImage? {
         let boundedSize = max(32, maxPixelSize)
-        let key = "file:\(url.standardizedFileURL.path)#\(boundedSize)"
-        if let hit = cache.object(forKey: key as NSString) {
+        let key = Self.fileCacheKey(for: url, maxPixelSize: boundedSize)
+        if let hit = ramCache.object(forKey: key) {
             return hit
         }
         if let existing = inFlight[key] {
@@ -409,8 +495,8 @@ public actor ArtworkCache {
     public func thumbnail(forRemoteURL url: URL, maxPixelSize: Int = 256) async -> CGImage? {
         let boundedSize = max(32, maxPixelSize)
         let effectiveURL = Self.normalizedRemoteURL(url, targetPixels: boundedSize)
-        let key = "url:\(effectiveURL.absoluteString)#\(boundedSize)"
-        if let hit = cache.object(forKey: key as NSString) {
+        let key = Self.remoteCacheKey(for: url, maxPixelSize: boundedSize)
+        if let hit = ramCache.object(forKey: key) {
             return hit
         }
         if let existing = inFlight[key] {
@@ -483,7 +569,7 @@ public actor ArtworkCache {
 
     private func store(_ image: CGImage, forKey key: String) {
         let cost = image.bytesPerRow * image.height
-        cache.setObject(image, forKey: key as NSString, cost: cost)
+        ramCache.setObject(image, forKey: key, cost: cost)
     }
 
     /// Upgrades tiny YouTube Music / Googleusercontent thumbnails (e.g. `=w60-h60`) to match requested size.

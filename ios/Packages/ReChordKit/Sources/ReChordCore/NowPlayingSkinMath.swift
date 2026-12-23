@@ -1833,13 +1833,20 @@ public struct SpeakerDriverGeometry: Sendable, Equatable {
         if centered {
             resolvedRadius = min(w, h) * 0.46
             resolvedCenter = SkinPoint(x: w * 0.5, y: h * 0.5)
+        } else if landscape {
+            // Landscape-only Dynamic Island-safe framing: keep the complete speaker chassis,
+            // screws, seek arc, and bottom scrub-time readout strictly inside the horizontal safe stage
+            // so neither Landscape Left nor Landscape Right Dynamic Island ever overlaps the driver.
+            let r = max(1.0, min(h * 0.45, w * 0.43))
+            resolvedRadius = r
+            resolvedCenter = SkinPoint(x: w * 0.5, y: h * 0.5)
         } else if full && !landscape {
             let top = mountTopInset + w * 0.05
             let bottom = (maxDiscBottom != nil && (maxDiscBottom ?? 0) > 0) ? (maxDiscBottom ?? h * 0.62) : (h * 0.62)
             resolvedRadius = max(1.0, min(w * 0.44, (bottom - top) * 0.5))
             resolvedCenter = SkinPoint(x: w * 0.5, y: top + resolvedRadius)
         } else {
-            // Reuses VinylTonearmGeometry for exact crop/sizing & landscape Dynamic Island clearance.
+            // Portrait close-up: reuses VinylTonearmGeometry for exact crop/sizing (untouched in portrait).
             let record = VinylTonearmGeometry(
                 stageSize: stageSize,
                 landscape: landscape,
@@ -1876,7 +1883,7 @@ public struct SpeakerDriverGeometry: Sendable, Equatable {
             clearedStart = start
         }
 
-        if full && !centered {
+        if (full || landscape) && !centered {
             self.arc = .full
         } else if clearedStart > SpeakerArc.cropped.start {
             self.arc = SpeakerArc(start: clearedStart, end: SpeakerArc.cropped.end)
@@ -1884,9 +1891,9 @@ public struct SpeakerDriverGeometry: Sendable, Equatable {
             self.arc = .cropped
         }
 
-        if centered || landscape {
+        if centered {
             self.screwTurn = 0.0
-        } else if full {
+        } else if full || landscape {
             self.screwTurn = -12.5
         } else {
             let handlePt = SkinPoint(x: w * 0.5, y: mountTopInset + w * Self.handleTouch * 0.5)
@@ -2183,3 +2190,391 @@ public enum VideoBoxLayoutMath: Sendable {
         return SkinSize(width: fitW, height: fitH)
     }
 }
+// MARK: - 7. Vinyl Physical Disc-Swap Choreography Math (Android AlternateTrackSwipe.kt + VinylRecord.kt Parity)
+
+/// Deterministic transform & timing constants for physical Vinyl disc lifting, swapping, and dropping.
+public enum VinylDiscSwapMath: Sendable {
+    /// Portrait horizontal disc-to-disc travel stride (Android `AlternateNowPlaying.kt` `1.64f`).
+    public static let portraitStrideFactor: Double = 1.64
+    /// Landscape horizontal disc-to-disc travel stride (Android `AlternateNowPlaying.kt` `1.06f`).
+    public static let landscapeStrideFactor: Double = 1.06
+    /// Maximum vertical lift height when a record is raised off the spindle (`36pt`, Android `36.dp`).
+    public static let liftHeightPt: Double = 36.0
+    /// Scale boost at full lift height (`+5%`, Android `1f + elev * 0.05f`).
+    public static let liftScaleBoost: Double = 0.05
+    /// Beat 1 duration: tonearm lifts & clears while outgoing disc rises off the spindle (`90 ms`).
+    public static let liftDurationMs: Int = 90
+    /// Beat 2 duration: outgoing disc slides away while incoming disc slides over the spindle (`230 ms`).
+    public static let slideDurationMs: Int = 230
+    /// External track-jump tonearm clearance hold (`70 ms`).
+    public static let externalClearMs: Int = 70
+    /// Beat 4a duration: tonearm glides from resting edge (`-0.10`) onto the groove (`180 ms`).
+    public static let armGlideDurationMs: Int = 180
+    /// Beat 4b duration: needle lowers onto the groove (`85 ms`).
+    public static let armSeatDurationMs: Int = 85
+
+    /// Resolved 2D visual transform for a disc at `dropElevation ∈ [0, 1]` and horizontal `slotOffset`.
+    public struct DiscTransform: Sendable, Equatable {
+        public let translationX: Double
+        public let translationY: Double
+        public let scale: Double
+        public let shadowAlpha: Double
+        public let shadowScale: Double
+        public let shadowShiftX: Double
+        public let shadowShiftY: Double
+        public let sheenAlpha: Double
+    }
+
+    /// Computes physical lift, scale, horizontal travel, and dynamic drop-shadow parameters
+    /// matching Android `VinylRecord.kt` (`dropElevation`).
+    public static func discTransform(
+        slot: Int,
+        normalizedOffset: Double,
+        stageWidth: Double,
+        platterRadius: Double,
+        landscape: Bool,
+        dropElevation: Double
+    ) -> DiscTransform {
+        let elev = min(1.0, max(0.0, dropElevation))
+        let strideFactor = landscape ? landscapeStrideFactor : portraitStrideFactor
+        let tx = (Double(slot) + normalizedOffset) * max(1.0, stageWidth) * strideFactor
+        let ty = -elev * liftHeightPt
+        let scale = 1.0 + elev * liftScaleBoost
+        let shadowAlpha = 1.0 - 0.32 * elev
+        let shadowScale = 1.0 + 0.09 * elev
+        let shadowShiftX = platterRadius * 0.042 * elev
+        let shadowShiftY = platterRadius * 0.075 * elev
+        let sheenAlpha = elev > 0.05 ? max(0.0, 1.0 - (elev - 0.05) * 2.5) : 1.0
+        return DiscTransform(
+            translationX: tx,
+            translationY: ty,
+            scale: scale,
+            shadowAlpha: shadowAlpha,
+            shadowScale: shadowScale,
+            shadowShiftX: shadowShiftX,
+            shadowShiftY: shadowShiftY,
+            sheenAlpha: sheenAlpha
+        )
+    }
+
+    /// Computes interactive swipe lift elevation (`[0, 1]`) for the active disc during horizontal dragging
+    /// (Android `AlternateTrackSwipe.kt`: `max(incomingDrop, min(1, abs(offset) * 1.6))`).
+    public static func currentDropElevation(
+        incomingDrop: Double,
+        outgoingLift: Double,
+        swipeNormalizedOffset: Double
+    ) -> Double {
+        let swipeLift = min(1.0, abs(swipeNormalizedOffset) * 1.6)
+        return min(1.0, max(0.0, max(max(incomingDrop, outgoingLift), swipeLift)))
+    }
+}
+
+/// Pure, analytical, vsync-locked 4-beat Vinyl disc-swap choreography timeline.
+/// Eliminates `Task.sleep` inter-beat gaps, `withAnimation` vs. `TimelineView` contention,
+/// and Frame-0 flashes by computing exact platter, lift, and tonearm positions at any elapsed time `t`.
+public struct VinylDiscSwapTimeline: Sendable, Equatable {
+    public static let dropDurationSeconds: Double = 0.280
+
+    public struct Frame: Sendable, Equatable {
+        public let outgoingVisible: Bool
+        public let outgoingSlot: Int
+        public let outgoingLift: Double
+        public let carouselOffset: Double
+        public let incomingDrop: Double
+        public let armTripProgress: Double
+        public let armLift: Double
+        public let recordLanded: Bool
+        public let armSeated: Bool
+        public let isFinished: Bool
+    }
+
+    public let direction: Int
+    public let outgoingSlot: Int
+    public let startOffset: Double
+    public let initialArmLift: Double
+    public let liftEnd: Double
+    public let slideEnd: Double
+    public let dropEnd: Double
+    public let armGlideEnd: Double
+    public let totalDuration: Double
+    public let isDragContinuation: Bool
+
+    public init(direction: Int, initialDragNorm: Double? = nil, initialArmLift: Double = 0.0) {
+        self.direction = direction
+        self.initialArmLift = min(1.0, max(0.0, initialArmLift))
+        let dropSec = Self.dropDurationSeconds
+        let glideSec = Double(VinylDiscSwapMath.armGlideDurationMs) / 1000.0
+        let seatSec = Double(VinylDiscSwapMath.armSeatDurationMs) / 1000.0
+
+        if direction != 0 {
+            self.outgoingSlot = direction < 0 ? -1 : 1
+            if let dragNorm = initialDragNorm {
+                let clampedDrag = max(-1.0, min(1.0, dragNorm))
+                let startOff = -Double(direction) + clampedDrag
+                let remainingFraction = max(0.35, min(1.0, abs(startOff)))
+                let slideSec = (Double(VinylDiscSwapMath.slideDurationMs) / 1000.0) * remainingFraction
+                self.startOffset = startOff
+                self.isDragContinuation = true
+                self.liftEnd = 0.0
+                self.slideEnd = slideSec
+                self.dropEnd = slideSec + dropSec
+                self.armGlideEnd = self.dropEnd + glideSec
+                self.totalDuration = self.armGlideEnd + seatSec
+            } else {
+                let liftSec = Double(VinylDiscSwapMath.liftDurationMs) / 1000.0
+                let slideSec = Double(VinylDiscSwapMath.slideDurationMs) / 1000.0
+                self.startOffset = -Double(direction)
+                self.isDragContinuation = false
+                self.liftEnd = liftSec
+                self.slideEnd = liftSec + slideSec
+                self.dropEnd = self.slideEnd + dropSec
+                self.armGlideEnd = self.dropEnd + glideSec
+                self.totalDuration = self.armGlideEnd + seatSec
+            }
+        } else {
+            let clearSec = Double(VinylDiscSwapMath.externalClearMs) / 1000.0
+            self.outgoingSlot = 0
+            self.startOffset = 0.0
+            self.isDragContinuation = false
+            self.liftEnd = clearSec
+            self.slideEnd = clearSec
+            self.dropEnd = clearSec + dropSec
+            self.armGlideEnd = self.dropEnd + glideSec
+            self.totalDuration = self.armGlideEnd + seatSec
+        }
+    }
+
+    public func sample(elapsed rawElapsed: Double) -> Frame {
+        let t = max(0.0, rawElapsed)
+        if t >= totalDuration {
+            return Frame(
+                outgoingVisible: false,
+                outgoingSlot: outgoingSlot,
+                outgoingLift: 1.0,
+                carouselOffset: 0.0,
+                incomingDrop: 0.0,
+                armTripProgress: 1.0,
+                armLift: 0.0,
+                recordLanded: true,
+                armSeated: true,
+                isFinished: true
+            )
+        }
+
+        // External track jump (no horizontal slide)
+        if direction == 0 {
+            if t < liftEnd {
+                let u = liftEnd > 0 ? t / liftEnd : 1.0
+                let lift = initialArmLift + (1.0 - initialArmLift) * Self.smoothstep(min(1.0, u * 1.6))
+                return Frame(
+                    outgoingVisible: false,
+                    outgoingSlot: 0,
+                    outgoingLift: 0.0,
+                    carouselOffset: 0.0,
+                    incomingDrop: 1.0,
+                    armTripProgress: 1.0 - Self.smoothstep(u),
+                    armLift: lift,
+                    recordLanded: false,
+                    armSeated: false,
+                    isFinished: false
+                )
+            }
+        } else {
+            // Directional swap: Beat 1 (Lift)
+            if t < liftEnd {
+                let u = liftEnd > 0 ? t / liftEnd : 1.0
+                let eased = Self.smoothstep(u)
+                let lift = initialArmLift + (1.0 - initialArmLift) * Self.smoothstep(min(1.0, u * 1.6))
+                return Frame(
+                    outgoingVisible: true,
+                    outgoingSlot: outgoingSlot,
+                    outgoingLift: eased,
+                    carouselOffset: startOffset,
+                    incomingDrop: 1.0,
+                    armTripProgress: 1.0 - eased,
+                    armLift: lift,
+                    recordLanded: false,
+                    armSeated: false,
+                    isFinished: false
+                )
+            }
+
+            // Directional swap: Beat 2 (Dual-Disc Slide)
+            if t < slideEnd {
+                let span = max(1e-6, slideEnd - liftEnd)
+                let u = (t - liftEnd) / span
+                let progress = isDragContinuation ? Self.easeOutCubic(u) : Self.smoothstep(u)
+                let armTrip: Double
+                if isDragContinuation {
+                    armTrip = 1.0 - Self.smoothstep(min(1.0, t / 0.090))
+                } else {
+                    armTrip = 0.0
+                }
+                return Frame(
+                    outgoingVisible: true,
+                    outgoingSlot: outgoingSlot,
+                    outgoingLift: 1.0,
+                    carouselOffset: startOffset * (1.0 - progress),
+                    incomingDrop: 1.0,
+                    armTripProgress: armTrip,
+                    armLift: 1.0,
+                    recordLanded: false,
+                    armSeated: false,
+                    isFinished: false
+                )
+            }
+        }
+
+        // Beat 3: Centered Incoming Disc Damped Spring Drop
+        if t < dropEnd {
+            let span = max(1e-6, dropEnd - slideEnd)
+            let u = (t - slideEnd) / span
+            return Frame(
+                outgoingVisible: false,
+                outgoingSlot: outgoingSlot,
+                outgoingLift: 1.0,
+                carouselOffset: 0.0,
+                incomingDrop: Self.dampedSpringDrop(u),
+                armTripProgress: 0.0,
+                armLift: 1.0,
+                recordLanded: false,
+                armSeated: false,
+                isFinished: false
+            )
+        }
+
+        // Beat 4a: Tonearm Glide from Resting Edge onto Groove
+        if t < armGlideEnd {
+            let span = max(1e-6, armGlideEnd - dropEnd)
+            let u = (t - dropEnd) / span
+            return Frame(
+                outgoingVisible: false,
+                outgoingSlot: outgoingSlot,
+                outgoingLift: 1.0,
+                carouselOffset: 0.0,
+                incomingDrop: 0.0,
+                armTripProgress: Self.smoothstep(u),
+                armLift: 1.0,
+                recordLanded: true,
+                armSeated: false,
+                isFinished: false
+            )
+        }
+
+        // Beat 4b: Needle Smoothly Lowers onto Groove
+        let span = max(1e-6, totalDuration - armGlideEnd)
+        let u = (t - armGlideEnd) / span
+        return Frame(
+            outgoingVisible: false,
+            outgoingSlot: outgoingSlot,
+            outgoingLift: 1.0,
+            carouselOffset: 0.0,
+            incomingDrop: 0.0,
+            armTripProgress: 1.0,
+            armLift: 1.0 - Self.smoothstep(u),
+            recordLanded: true,
+            armSeated: false,
+            isFinished: false
+        )
+    }
+
+    private static func smoothstep(_ x: Double) -> Double {
+        let u = min(1.0, max(0.0, x))
+        return u * u * (3.0 - 2.0 * u)
+    }
+
+    private static func easeOutCubic(_ x: Double) -> Double {
+        let u = min(1.0, max(0.0, x))
+        let inv = 1.0 - u
+        return 1.0 - inv * inv * inv
+    }
+
+    /// Analytical damped spring (`ζ = 0.86`, `response = 0.34s`) dropping from `1.0` to exact `0.0`.
+    private static func dampedSpringDrop(_ x: Double) -> Double {
+        let u = min(1.0, max(0.0, x))
+        if u <= 0.0 { return 1.0 }
+        if u >= 1.0 { return 0.0 }
+        let zeta = 0.86
+        let omegaN = (2.0 * .pi) / 0.34
+        let omegaD = omegaN * sqrt(1.0 - zeta * zeta)
+        func raw(_ s: Double) -> Double {
+            let t = s * Self.dropDurationSeconds
+            let decay = exp(-zeta * omegaN * t)
+            return decay * (cos(omegaD * t) + (zeta * omegaN / omegaD) * sin(omegaD * t))
+        }
+        let endResidual = raw(1.0)
+        return max(0.0, min(1.0, raw(u) - u * endResidual))
+    }
+}
+
+// MARK: - 8. Speaker Track-Change Choreography Curve (Android SpeakerDriver.kt `SpeakerSwap` Parity)
+
+/// Pure timeline evaluation for the 820 ms Speaker song-change sequence:
+/// rings dim, center screen powers down, cone draws inward (anticipation), then the new song
+/// flickers on and lands with a bass kick and subtle cabinet jolt.
+public struct SpeakerSwapCurve: Sendable, Equatable {
+    public static let durationSeconds: Double = 0.820
+    public static let dimmedT: Double = 240.0 / 820.0
+    public static let offFromT: Double = 120.0 / 820.0
+    public static let offT: Double = 260.0 / 820.0
+    public static let onFromT: Double = 440.0 / 820.0
+    public static let pullFromT: Double = 520.0 / 820.0
+    public static let landsT: Double = 600.0 / 820.0
+    public static let kickStrength: Double = 1.4
+    public static let joltDurationSeconds: Double = 0.090
+
+    public let time: Double
+    /// Share of music motion still reaching the cone (`1 -> 0 -> 1`).
+    public let powerDown: Double
+    /// Brightness of the seek arc and perimeter rings (`1 -> 0.4 -> 1`).
+    public let glow: Double
+    /// Brightness of the outgoing song's center screen (`1 -> 0`).
+    public let screenOld: Double
+    /// Brightness of the incoming song's center screen (`0 -> flicker -> 1`).
+    public let screenNew: Double
+    /// Inward cone pull before the kick (`0 -> -0.45 -> 0`).
+    public let anticipation: Double
+
+    public init(t: Double) {
+        let clamped = min(1.0, max(0.0, t))
+        self.time = clamped
+
+        func ease(_ x: Double) -> Double {
+            let u = min(1.0, max(0.0, x))
+            return u * u * (3.0 - 2.0 * u)
+        }
+
+        self.powerDown = clamped >= Self.landsT ? 1.0 : 1.0 - ease(clamped / Self.dimmedT)
+
+        if clamped < Self.dimmedT {
+            self.glow = 1.0 - 0.6 * ease(clamped / Self.dimmedT)
+        } else if clamped < Self.landsT {
+            self.glow = 0.4
+        } else {
+            self.glow = 0.4 + 0.6 * ease((clamped - Self.landsT) / (1.0 - Self.landsT))
+        }
+
+        self.screenOld = 1.0 - ease((clamped - Self.offFromT) / (Self.offT - Self.offFromT))
+
+        let uOn = (clamped - Self.onFromT) / (Self.landsT - Self.onFromT)
+        if uOn <= 0.0 {
+            self.screenNew = 0.0
+        } else if uOn >= 1.0 {
+            self.screenNew = 1.0
+        } else if uOn < 0.35 {
+            self.screenNew = 0.6 * (uOn / 0.35)
+        } else if uOn < 0.55 {
+            self.screenNew = 0.6 - 0.25 * ((uOn - 0.35) / 0.20)
+        } else {
+            self.screenNew = 0.35 + 0.65 * ease((uOn - 0.55) / 0.45)
+        }
+
+        let uPull = (clamped - Self.pullFromT) / (Self.landsT - Self.pullFromT)
+        if uPull <= 0.0 || clamped >= Self.landsT {
+            self.anticipation = 0.0
+        } else {
+            self.anticipation = -0.45 * uPull * uPull
+        }
+    }
+}
+

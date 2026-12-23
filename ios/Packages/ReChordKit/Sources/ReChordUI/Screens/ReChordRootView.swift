@@ -148,13 +148,13 @@ public struct ReChordRootView: View {
             }
             #if os(iOS)
             .fullScreenCover(isPresented: $showNowPlaying) {
-                NowPlayingView(player: player, online: online)
+                NowPlayingView(player: player, online: online, listenTogether: listenTogether)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
             }
             #else
             .sheet(isPresented: $showNowPlaying) {
-                NowPlayingView(player: player, online: online)
+                NowPlayingView(player: player, online: online, listenTogether: listenTogether)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
             }

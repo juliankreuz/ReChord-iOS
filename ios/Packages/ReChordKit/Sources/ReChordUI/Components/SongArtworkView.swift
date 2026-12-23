@@ -17,6 +17,7 @@ public struct SongArtworkView: View {
     public let placeholderColor: Color?
     public let showBorder: Bool
     public let preservePreviousDuringLoad: Bool
+    public let preferredPixelSize: Int?
     public let onImageLoaded: ((CGImage?) -> Void)?
 
     @State private var image: CGImage?
@@ -31,6 +32,7 @@ public struct SongArtworkView: View {
         placeholderColor: Color? = nil,
         showBorder: Bool = true,
         preservePreviousDuringLoad: Bool = false,
+        preferredPixelSize: Int? = nil,
         onImageLoaded: ((CGImage?) -> Void)? = nil
     ) {
         self.song = song
@@ -42,6 +44,7 @@ public struct SongArtworkView: View {
         self.placeholderColor = placeholderColor
         self.showBorder = showBorder
         self.preservePreviousDuringLoad = preservePreviousDuringLoad
+        self.preferredPixelSize = preferredPixelSize
         self.onImageLoaded = onImageLoaded
     }
 
@@ -54,6 +57,7 @@ public struct SongArtworkView: View {
         placeholderColor: Color? = nil,
         showBorder: Bool = true,
         preservePreviousDuringLoad: Bool = false,
+        preferredPixelSize: Int? = nil,
         onImageLoaded: ((CGImage?) -> Void)? = nil
     ) {
         self.song = nil
@@ -65,6 +69,7 @@ public struct SongArtworkView: View {
         self.placeholderColor = placeholderColor
         self.showBorder = showBorder
         self.preservePreviousDuringLoad = preservePreviousDuringLoad
+        self.preferredPixelSize = preferredPixelSize
         self.onImageLoaded = onImageLoaded
     }
 
@@ -73,8 +78,11 @@ public struct SongArtworkView: View {
     }
 
     private var targetPixels: Int {
+        if let preferredPixelSize {
+            return ArtworkCache.cacheBucketPixels(for: preferredPixelSize)
+        }
         guard let size else { return 1024 }
-        return max(96, min(1024, Int((size * 2.5).rounded())))
+        return ArtworkCache.cacheBucketPixels(for: Int((size * 2.5).rounded()))
     }
 
     private var requestKey: String {
@@ -83,19 +91,33 @@ public struct SongArtworkView: View {
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let key = requestKey
+        let syncHit: CGImage? = {
+            if loadedKey == key, let image {
+                return image
+            }
+            return ArtworkCache.shared.cachedThumbnailSync(
+                forAudioURL: song?.localURL,
+                remoteURL: effectiveRemoteURL,
+                maxPixelSize: targetPixels
+            )
+        }()
+        let displayedImage = syncHit ?? (preservePreviousDuringLoad ? image : nil)
+        let displayedKey = syncHit != nil ? key : loadedKey
+
         ZStack {
             Rectangle()
                 .fill(placeholderColor ?? Color.secondary.opacity(0.14))
 
-            if let image {
+            if let displayedImage {
                 Color.clear
                     .overlay {
-                        Image(decorative: image, scale: 1.0)
+                        Image(decorative: displayedImage, scale: 1.0)
                             .resizable()
                             .scaledToFill()
                     }
                     .clipped()
-                    .id(loadedKey)
+                    .id(displayedKey)
                     .transition(.opacity)
             } else if showsPlaceholderSymbol {
                 Image(systemName: placeholderSymbol)
@@ -103,7 +125,7 @@ public struct SongArtworkView: View {
                     .foregroundStyle(.secondary.opacity(0.75))
             }
         }
-        .animation(preservePreviousDuringLoad ? .easeInOut(duration: 0.24) : nil, value: loadedKey)
+        .animation(preservePreviousDuringLoad ? .easeInOut(duration: 0.24) : nil, value: displayedKey)
         .modifier(OptionalSquareFrame(size: size))
         .clipShape(shape)
         .overlay {
@@ -111,8 +133,19 @@ public struct SongArtworkView: View {
                 shape.stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
             }
         }
-        .task(id: requestKey) {
-            let key = requestKey
+        .task(id: key) {
+            if let hit = ArtworkCache.shared.cachedThumbnailSync(
+                forAudioURL: song?.localURL,
+                remoteURL: effectiveRemoteURL,
+                maxPixelSize: targetPixels
+            ) {
+                if loadedKey != key || image == nil {
+                    image = hit
+                    loadedKey = key
+                    onImageLoaded?(hit)
+                }
+                return
+            }
             if loadedKey != key && !preservePreviousDuringLoad {
                 image = nil
             }

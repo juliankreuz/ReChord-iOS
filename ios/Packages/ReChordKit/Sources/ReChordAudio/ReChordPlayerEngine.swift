@@ -70,6 +70,37 @@ public final class ReChordPlayerEngine {
     public var currentSong: Song? { queue.currentSong }
     public var spectrumAnalyzer: SpectrumAnalyzer { renderState.spectrum }
     public var isUsingRemoteTransport: Bool { usingRemoteTransport }
+    public var currentRouteSnapshot: AudioRouteSnapshot { sessionSupervisor.currentRoute }
+    public private(set) var activeLoudnessGainDb: Double? = nil
+    public private(set) var activeLoudnessSource: String? = nil
+
+    /// Active audio decoder engine name for the Audio Pipeline pop-up.
+    public var activeDecoderName: String {
+        if activeFormat.isDSD {
+            return activeFormat.isDoPActive
+                ? "DSD over PCM (DoP)"
+                : "DSD to PCM (native FIR decimator)"
+        }
+        if usingRemoteTransport {
+            return "AVPlayer (CoreMedia)"
+        }
+        if activeWebMOpusStream != nil {
+            return "WebM / Opus (CoreAudio)"
+        }
+        if activeProgressiveStream != nil {
+            return "Progressive Lossless (CoreAudio)"
+        }
+        if activeLocalPlaybackURL != nil || currentSong?.localURL != nil {
+            return "AVAudioFile (CoreAudio)"
+        }
+        return "—"
+    }
+
+    /// Concise negotiated output summary for the Audio Output flyout's Audio Pipeline row.
+    public var activeOutputFormatSummary: String {
+        AudioOutputLabelFormatter.pipelineRowSummary(for: activeFormat)
+    }
+
     public private(set) var activeVideoPlayer: AVPlayer? = nil
     public private(set) var hasActiveVideoTrack: Bool = false
     public private(set) var isAppForeground: Bool = true
@@ -823,14 +854,32 @@ public final class ReChordPlayerEngine {
         let rgEnabled = settings.replayGainEnabled && settings.replayGainMode != .off
         let eqOn = !bypass && (settings.eqEnabled || rgEnabled)
         let curve = settings.eqEnabled && !bypass ? settings.activeEqCurve : .flat
-        let rgDb: Float = {
-            guard !bypass && rgEnabled else { return 0 }
+        let rgInfo: (db: Float, source: String?) = {
+            guard !bypass && rgEnabled else { return (0, nil) }
             switch settings.replayGainMode {
-            case .off: return 0
-            case .track: return currentSong?.replayGainTrackDb ?? currentSong?.replayGainAlbumDb ?? 0
-            case .album: return currentSong?.replayGainAlbumDb ?? currentSong?.replayGainTrackDb ?? 0
+            case .off:
+                return (0, nil)
+            case .track:
+                if let trackDb = currentSong?.replayGainTrackDb {
+                    return (trackDb, "ReplayGain Track")
+                }
+                if let albumDb = currentSong?.replayGainAlbumDb {
+                    return (albumDb, "ReplayGain Album")
+                }
+                return (0, nil)
+            case .album:
+                if let albumDb = currentSong?.replayGainAlbumDb {
+                    return (albumDb, "ReplayGain Album")
+                }
+                if let trackDb = currentSong?.replayGainTrackDb {
+                    return (trackDb, "ReplayGain Track")
+                }
+                return (0, nil)
             }
         }()
+        let rgDb = rgInfo.db
+        activeLoudnessGainDb = rgInfo.source != nil ? Double(rgDb) : nil
+        activeLoudnessSource = rgInfo.source
         renderState.eq.apply(enabled: eqOn, curve: curve, replayGainDb: rgDb)
         syncSpectrumCaptureState()
         recomputeFidelity()
@@ -1778,7 +1827,7 @@ public final class ReChordPlayerEngine {
         sessionSupervisor.startObserving()
     }
 
-    internal func updateActiveRouteSnapshot() {
+    public func updateActiveRouteSnapshot() {
         let route = sessionSupervisor.currentRoute
         activeFormat = PlaybackAudioFormat(
             codecName: activeFormat.codecName,

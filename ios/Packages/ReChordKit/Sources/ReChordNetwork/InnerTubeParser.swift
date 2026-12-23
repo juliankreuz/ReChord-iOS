@@ -149,7 +149,7 @@ public enum InnerTubeParser {
     }
 
     /// Parses a YouTube Music `/search` payload into Android-style structured results
-    /// (`topResult` from `musicCardShelfRenderer` + deduplicated `songs`, `artists`, `albums`, `playlists`).
+    /// (`topResult` from `musicCardShelfRenderer` + deduplicated `songs`, `artists`, `albums`, `playlists`, `more` + `continuationToken`).
     public static func parseSearchResults(_ root: [String: Any]) -> OnlineSearchResults {
         let page = parseBrowsePage(root)
         var topResult: BrowseItem?
@@ -157,15 +157,17 @@ public enum InnerTubeParser {
         var artists: [BrowseCollection] = []
         var albums: [BrowseCollection] = []
         var playlists: [BrowseCollection] = []
+        var more: [BrowseCollection] = []
 
         var seenSongs: Set<String> = []
         var seenArtists: Set<String> = []
         var seenAlbums: Set<String> = []
         var seenPlaylists: Set<String> = []
+        var seenMore: Set<String> = []
 
         for shelf in page.shelves {
             let lowerTitle = shelf.title.lowercased()
-            let isTopShelf = lowerTitle.contains("top result")
+            let isTopShelf = shelf.isTopCard || lowerTitle.contains("top result")
             for (idx, item) in shelf.items.enumerated() {
                 if isTopShelf && idx == 0 && topResult == nil {
                     topResult = item
@@ -184,6 +186,8 @@ public enum InnerTubeParser {
                         inferredKind = .album
                     } else if lowerTitle.contains("playlist") {
                         inferredKind = .playlist
+                    } else if lowerTitle.contains("podcast") || lowerTitle.contains("profile") {
+                        inferredKind = .other
                     } else {
                         inferredKind = col.kind
                     }
@@ -203,6 +207,8 @@ public enum InnerTubeParser {
                         if seenAlbums.insert(normalized.browseId).inserted { albums.append(normalized) }
                     case .playlist:
                         if seenPlaylists.insert(normalized.browseId).inserted { playlists.append(normalized) }
+                    case .other:
+                        if seenMore.insert(normalized.browseId).inserted { more.append(normalized) }
                     }
                 }
             }
@@ -218,6 +224,7 @@ public enum InnerTubeParser {
                 case .artist: artists.removeAll { $0.browseId == topCol.browseId }
                 case .album: albums.removeAll { $0.browseId == topCol.browseId }
                 case .playlist: playlists.removeAll { $0.browseId == topCol.browseId }
+                case .other: more.removeAll { $0.browseId == topCol.browseId }
                 }
             }
         }
@@ -227,7 +234,9 @@ public enum InnerTubeParser {
             songs: songs,
             artists: artists,
             albums: albums,
-            playlists: playlists
+            playlists: playlists,
+            more: more,
+            continuationToken: page.continuationToken
         )
     }
 
@@ -306,7 +315,7 @@ public enum InnerTubeParser {
             let cardArtist = cardShelfArtistCredit(cardShelf)
             items.append(contentsOf: contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: cardArtist) })
             if !items.isEmpty {
-                shelves.append(BrowseShelf(title: title, items: items))
+                shelves.append(BrowseShelf(title: title, items: items, isTopCard: true))
             }
             return
         }
@@ -476,6 +485,7 @@ public enum InnerTubeParser {
         if let directVideoId = extractDirectVideoId(from: item) {
             let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
             let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
+            let refs = extractFlexColumnBrowseRefs(from: flexColumns)
             let isVideo = detectIsVideo(in: item, subtitle: subtitleRaw)
             let song = Song(
                 videoId: directVideoId,
@@ -483,7 +493,10 @@ public enum InnerTubeParser {
                 artist: artist,
                 thumbnailURL: thumbURL,
                 durationSeconds: duration,
-                albumName: albumName,
+                artistId: refs.artists.first?.browseId,
+                artists: refs.artists,
+                albumId: refs.albumId,
+                albumName: refs.albumTitle ?? albumName,
                 isVideo: isVideo,
                 sourceKind: .youtube,
                 codecName: nil
@@ -511,6 +524,7 @@ public enum InnerTubeParser {
         if let videoId = extractVideoId(from: item) ?? extractMPEDVideoId(from: item) {
             let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
             let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
+            let refs = extractFlexColumnBrowseRefs(from: flexColumns)
             let isVideo = detectIsVideo(in: item, subtitle: subtitleRaw)
             let song = Song(
                 videoId: videoId,
@@ -518,7 +532,10 @@ public enum InnerTubeParser {
                 artist: artist,
                 thumbnailURL: thumbURL,
                 durationSeconds: duration,
-                albumName: albumName,
+                artistId: refs.artists.first?.browseId,
+                artists: refs.artists,
+                albumId: refs.albumId,
+                albumName: refs.albumTitle ?? albumName,
                 isVideo: isVideo,
                 sourceKind: .youtube,
                 codecName: nil
@@ -820,6 +837,45 @@ public enum InnerTubeParser {
         return nil
     }
 
+    private static func extractFlexColumnBrowseRefs(
+        from flexColumns: [[String: Any]]
+    ) -> (artists: [ArtistRef], albumId: String?, albumTitle: String?) {
+        var artists: [ArtistRef] = []
+        var seenArtists: Set<String> = []
+        var albumId: String?
+        var albumTitle: String?
+
+        for column in flexColumns.dropFirst() {
+            guard let renderer = column["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any],
+                  let textDict = renderer["text"] as? [String: Any],
+                  let runs = textDict["runs"] as? [[String: Any]] else { continue }
+            for run in runs {
+                guard let label = run["text"] as? String, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      let nav = run["navigationEndpoint"] as? [String: Any],
+                      let browse = nav["browseEndpoint"] as? [String: Any],
+                      let browseId = browse["browseId"] as? String, !browseId.isEmpty else { continue }
+                let pageType = ((browse["browseEndpointContextSupportedConfigs"] as? [String: Any])?[
+                    "browseEndpointContextMusicConfig"
+                ] as? [String: Any])?["pageType"] as? String
+                if pageType == "MUSIC_PAGE_TYPE_ALBUM" || browseId.hasPrefix("MPRE") || browseId.hasPrefix("OLAK") {
+                    if albumId == nil {
+                        albumId = browseId
+                        albumTitle = label
+                    }
+                } else if pageType == "MUSIC_PAGE_TYPE_ARTIST"
+                    || pageType == "MUSIC_PAGE_TYPE_USER_CHANNEL"
+                    || pageType == "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+                    || browseId.hasPrefix("UC")
+                    || browseId.hasPrefix("MPLA") {
+                    if seenArtists.insert(browseId).inserted {
+                        artists.append(ArtistRef(name: label, browseId: browseId))
+                    }
+                }
+            }
+        }
+        return (artists, albumId, albumTitle)
+    }
+
     private static func inferCollectionKind(
         browseId: String,
         subtitle: String,
@@ -831,8 +887,10 @@ public enum InnerTubeParser {
                 return .album
             case "MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL", "MUSIC_PAGE_TYPE_LIBRARY_ARTIST":
                 return .artist
-            case "MUSIC_PAGE_TYPE_PLAYLIST", "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE":
+            case "MUSIC_PAGE_TYPE_PLAYLIST":
                 return .playlist
+            case "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE":
+                return .other
             default:
                 break
             }
@@ -843,7 +901,10 @@ public enum InnerTubeParser {
         if browseId.hasPrefix("UC") || browseId.hasPrefix("MPLA") || subtitle.localizedCaseInsensitiveContains("artist") {
             return .artist
         }
-        return .playlist
+        if browseId.hasPrefix("VL") || browseId.hasPrefix("PL") || browseId.hasPrefix("RDCLAK") || browseId.hasPrefix("RDAMPL") || browseId == "LM" || subtitle.localizedCaseInsensitiveContains("playlist") {
+            return .playlist
+        }
+        return .other
     }
 
     private static func extractArtistFromParts(_ parts: [String]) -> String {
