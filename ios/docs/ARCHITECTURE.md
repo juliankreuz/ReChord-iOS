@@ -23,14 +23,14 @@ Keep dependencies strictly acyclic:
 
 | Target | Key Types | Role |
 | --- | --- | --- |
-| `ReChordCore` | `AppSettings`, `ReChordVersion`, `SecureDnsConfig`, `SecureDnsMode`, `StreamFormatProbe`, `QueueEngine`, `QueueState`, `QueueWindowConstants`, `TrackMatcher`, `NowPlayingSkinMath`, `AudioFidelity`, `EqLayout`, `EqCurve`, `EqualizerPreset`, `KeychainStore`, `LibrarySortEngine`, `LibrarySortOption`, `LyricsParser`, `LyricsQueryHelper`, `LyricLine`, `ListeningStatsStore`, `ReChordBackupCodec`, `ReChordBackupFile` | Domain models, enums (`AppMode`, `NowPlayingSkin`, `VinylFinish`, `TapeDeckFinish`, `SpeakerConeFinish`, `SpeakerColorMode`, `StreamingAudioQuality`), skin physics/geometry, persistence schemas |
+| `ReChordCore` | `AppSettings`, `ReChordVersion`, `PlaylistPrivacy`, `SecureDnsConfig`, `SecureDnsMode`, `StreamFormatProbe`, `QueueEngine`, `QueueState`, `QueueWindowConstants`, `TrackMatcher`, `NowPlayingSkinMath`, `AudioFidelity`, `EqLayout`, `EqCurve`, `EqualizerPreset`, `KeychainStore`, `LibrarySortEngine`, `LibrarySortOption`, `LyricsParser`, `LyricsQueryHelper`, `LyricLine`, `ImportedPlaylistStore`, `ListeningStatsStore`, `ReplaySummary`, `ReChordBackupCodec`, `ReChordBackupFile` | Domain models, enums (`AppMode`, `NowPlayingSkin`, `VinylFinish`, `TapeDeckFinish`, `SpeakerConeFinish`, `SpeakerColorMode`, `StreamingAudioQuality`, `PlaylistPrivacy`), skin physics/geometry, persistence schemas |
 | `ReChordAnalyzerC` | `ReChordAnalysisResultC`, `rechord_resample_mono` | Offline C++17 audio analysis (tempo, beats, phrases, mel/vocal spectrogram, loudness) |
 | `ReChordLoopMixC` | `ReChordRingBuffer`, `ReChordEqEngine`, `ReChordEqSlotC` | Real-time lock-free SPSC ring buffer, 15-slot SVF EQ + PeakLimiter, LoopMix renderer, DSD decimator |
 | `ReChordDSP` | `RealtimeEqualizer`, `AudioRingBuffer`, `SpectrumAnalyzer`, `AtomicTransportCounters`, `DsdFormat`, `DsdPcmDecimator`, `DoPFramer`, `TrackAnalyzer`, `AutoMixPlanner`, `LoopMixRendererBridge` | Safe Swift 6 wrappers over C++17 DSP |
 | `ReChordAudio` | `ReChordPlayerEngine`, `PlaybackClock`, `AudioSessionSupervisor`, `AudioRouteSnapshot`, `NowPlayingBridge`, `RemoteCommandHandlers`, `PlaybackRenderState`, `AudioTrackDecoder`, `RemoteStreamPlayer`, `RemoteLosslessStreamer`, `WebMOpusStreamer` | Dual-deck playback, route/interruption monitoring, lock-screen controls, HLS/MP4/lossless/WebM-Opus streaming |
 | `ReChordLibrary` | `LocalLibraryScanner`, `TolerantFlacMetadataParser`, `FlacParsedMetadata`, `LocalLibraryStore`, `BookmarkedFolder`, `LocalAlbumGroup`, `LocalLibrarySnapshot`, `CueSheetParser`, `PlaylistParser`, `AudioTagEditor`, `ArtworkCache` | Folder scanning, tolerant FLAC parsing, security-scoped bookmarks, `.cue`/`.m3u8`/`.pls`, metadata editing, artwork cache |
-| `ReChordNetwork` | `InnerTubeClient`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`, `StreamResolver`, `OnlineMusicStore`, `PlaylistMembershipIndex`, `LyricsService`, `LyricsStore`, `LyricsRomanizer`, `DownloadStore`, `WebDAVClient`, `RemoteLibraryStore`, `SecureDnsManager`, `DiscordOAuthClient`, `ListenBrainzClient`, `ListenTogetherStore` | Online streaming, playlist CRUD & custom cover upload, open add-ons sandbox, lyrics & romanization, Secure DNS (DoH), Discord OAuth2 PKCE, downloads, WebDAV, scrobbling, Listen Together |
-| `ReChordUI` | `ReChordRootView`, `HomeView`, `LibraryView`, `LocalMusicView`, `SearchView`, `NowPlayingView`, `VinylSkinView`, `PosterSkinView`, `TapeDeckSkinView`, `SpeakerSkinView`, `SkinAppearanceEditors`, `NowPlayingLayoutPickerView`, `PlayerOrientationController`, `MusicVideoPlayerView`, `SyncedLyricsView`, `SettingsView`, `SettingsSubmenus`, `EqualizerSheet`, `AudioPipelineSheet`, `QueueSheet`, `SongActionsMenu`, `PlaylistPickerSheet`, `SquareCropSheet`, `LibrarySortMenuButton`, `SongArtworkView`, `ReChordTheme` | Monochrome + Liquid Glass SwiftUI presentation layer |
+| `ReChordNetwork` | `InnerTubeClient`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`, `StreamResolver`, `OnlineMusicStore`, `PlaylistLinkImporter`, `PlaylistMembershipIndex`, `LyricsService`, `LyricsStore`, `LyricsRomanizer`, `DownloadStore`, `WebDAVClient`, `RemoteLibraryStore`, `SecureDnsManager`, `DiscordOAuthClient`, `ListenBrainzClient`, `ListenTogetherStore` | Online streaming, playlist CRUD/privacy & custom cover upload, multi-service playlist link import, open add-ons sandbox, lyrics & romanization, Secure DNS (DoH), Discord OAuth2 PKCE, downloads, WebDAV, scrobbling, Listen Together |
+| `ReChordUI` | `ReChordRootView`, `HomeView`, `LibraryView`, `LocalMusicView`, `SearchView`, `NowPlayingView`, `VinylSkinView`, `PosterSkinView`, `TapeDeckSkinView`, `SpeakerSkinView`, `SkinAppearanceEditors`, `NowPlayingLayoutPickerView`, `PlayerOrientationController`, `MusicVideoPlayerView`, `SyncedLyricsView`, `SettingsView`, `SettingsSubmenus`, `EqualizerSheet`, `AudioPipelineSheet`, `QueueSheet`, `SongActionsMenu`, `ReplayCreditCardView`, `PlaylistLinkImportSheet`, `PlaylistPickerSheet`, `SquareCropSheet`, `LibrarySortMenuButton`, `SongArtworkView`, `ReChordTheme` | Monochrome + Liquid Glass SwiftUI presentation layer |
 
 ## Android → iOS Concept Mapping
 
@@ -41,7 +41,7 @@ Keep dependencies strictly acyclic:
 | `PlaybackService` + dual ExoPlayers | `ReChordPlayerEngine` + `RemoteStreamPlayer` + `RemoteLosslessStreamer` + `WebMOpusStreamer` + `AudioSessionSupervisor` |
 | `MediaSession` / notification controls | `NowPlayingBridge` (`MPNowPlayingInfoCenter` / `MPRemoteCommandCenter`) |
 | `EncryptedSharedPreferences` | `KeychainStore` |
-| `strings.xml` (20 catalogs) | `App/Localizable.xcstrings` (`2,048` keys × `20` locales) |
+| `strings.xml` (20 catalogs) | `App/Localizable.xcstrings` (`2,074` keys × `20` locales) |
 | `BackupFile` v1 (`Backup.kt`) | `ReChordBackupFile` + `ReChordBackupCodec` |
 | `Theme.kt` | `ReChordTheme.swift` |
 | `Haze` blur / Liquid Glass | Native SwiftUI materials / Liquid Glass (honoring `reduceDynamicBlur` & `reduceAnimation`) |
@@ -68,16 +68,17 @@ Keep dependencies strictly acyclic:
 - Current large files (read in targeted line ranges, never rewrite whole files casually):
   - `ReChordUI/Player/NowPlayingView.swift` (`~2,366` lines)
   - `ReChordUI/Screens/SettingsView.swift` (`~2,347` lines)
+  - `ReChordUI/Screens/LibraryView.swift` (`~2,050` lines)
+  - `ReChordNetwork/OnlineMusicCoordinator.swift` (`~1,943` lines)
   - `ReChordUI/Screens/LocalMusicView.swift` (`~1,905` lines)
   - `ReChordCore/NowPlayingSkinMath.swift` (`~1,899` lines)
   - `ReChordUI/Screens/SocialAndBackupView.swift` (`~1,873` lines)
   - `ReChordUI/Screens/HomeView.swift` (`~1,774` lines)
   - `ReChordAudio/ReChordPlayerEngine.swift` (`~1,750` lines)
-  - `ReChordNetwork/OnlineMusicCoordinator.swift` (`~1,578` lines)
-  - `ReChordUI/Screens/LibraryView.swift` (`~1,549` lines)
-  - `ReChordNetwork/InnerTubeClient.swift` (`~1,474` lines)
+  - `ReChordNetwork/InnerTubeClient.swift` (`~1,514` lines)
   - `ReChordAudio/WebMOpusStreamer.swift` (`~1,437` lines)
   - `ReChordUI/Screens/SearchView.swift` (`~1,417` lines)
+  - `ReChordCore/ListeningStatsAndBackup.swift` (`~1,051` lines)
   - `ReChordCore/LyricsModels.swift` (`~992` lines)
   - `ReChordUI/Screens/SettingsSubmenus.swift` (`~937` lines)
   - `ReChordUI/Screens/AddonsAndDownloadsView.swift` (`~934` lines)
