@@ -33,6 +33,8 @@ public struct LibraryView: View {
     @State private var showCreatePlaylist = false
     @State private var showImportPlaylist = false
     @State private var isSpotifyConnected = false
+    @State private var transientNotice: String?
+    @State private var noticeDismissTask: Task<Void, Never>?
 
     public init(
         player: ReChordPlayerEngine,
@@ -72,48 +74,104 @@ public struct LibraryView: View {
         remoteLibraries.servers.contains { $0.kind == .smb && $0.enabled }
     }
 
-    /// Downloaded tracks grouped into album/collection cards for the "On Device" shelf.
+    /// Downloaded tracks grouped into album/collection cards plus locally saved imported playlists
+    /// for the "On device" shelf (matching Android `libraryDeviceItems + localPlaylistItems`).
     private var onDeviceCollections: [OnDeviceCollection] {
+        var result: [OnDeviceCollection] = []
+
         let records = online.downloads.records
-        guard !records.isEmpty else { return [] }
-        var grouped: [String: [Song]] = [:]
-        var order: [String] = []
-        for record in records {
-            let song = online.downloads.localSong(for: record.song.videoId) ?? record.song
-            let key = (song.albumName?.isEmpty == false ? song.albumName! : song.artist)
-            if grouped[key] == nil {
-                order.append(key)
+        if !records.isEmpty {
+            var grouped: [String: [Song]] = [:]
+            var order: [String] = []
+            for record in records {
+                let song = online.downloads.localSong(for: record.song.videoId) ?? record.song
+                let key = song.albumName.flatMap { $0.isEmpty ? nil : $0 } ?? song.artist
+                if grouped[key] == nil {
+                    order.append(key)
+                }
+                grouped[key, default: []].append(song)
             }
-            grouped[key, default: []].append(song)
+            for key in order {
+                guard let songs = grouped[key], let first = songs.first else { continue }
+                result.append(
+                    OnDeviceCollection(
+                        id: "dl:\(key)",
+                        title: key,
+                        subtitle: songs.count == 1 ? first.artist : "\(first.artist) · \(songs.count) songs",
+                        artworkSong: first,
+                        songs: songs,
+                        importedPlaylistId: nil
+                    )
+                )
+            }
         }
-        return order.compactMap { key in
-            guard let songs = grouped[key], let first = songs.first else { return nil }
-            return OnDeviceCollection(
-                id: key,
-                title: key,
-                subtitle: songs.count == 1 ? first.artist : "\(first.artist) · \(songs.count) songs",
-                artworkSong: first,
-                songs: songs
+
+        for imported in online.importedPlaylists.playlists {
+            let subtitle = imported.songs.count == 1
+                ? "1 song"
+                : "\(imported.songs.count) songs"
+            result.append(
+                OnDeviceCollection(
+                    id: imported.browseId,
+                    title: imported.title,
+                    subtitle: subtitle,
+                    artworkSong: imported.artworkSong,
+                    songs: imported.songs,
+                    importedPlaylistId: imported.id
+                )
             )
+        }
+
+        return result
+    }
+
+    private var replayHolderName: String {
+        guard online.isSignedInToYouTube else { return "" }
+        return online.activeAccountDisplayName ?? ""
+    }
+
+    private func handleNewPlaylistTap() {
+        if online.isSignedInToYouTube {
+            showCreatePlaylist = true
+        } else {
+            showNotice(
+                ReChordL10n.string("sign_in_youtube_music", fallback: "Sign in to YouTube Music")
+            )
+            showSignIn = true
+        }
+    }
+
+    private func showNotice(_ message: String) {
+        noticeDismissTask?.cancel()
+        withAnimation(.easeOut(duration: 0.2)) {
+            transientNotice = message
+        }
+        noticeDismissTask = Task {
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) {
+                transientNotice = nil
+            }
         }
     }
 
     public var body: some View {
+        let replaySummary = stats.summary
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     // 1. Horizontal snap-scrolling Replay credit cards (Android ReplayCardRow parity; omitted when empty)
-                    if stats.summary.totalPlays > 0 {
-                        replayCardRow
-                            .padding(.top, 8)
-                            .padding(.bottom, 16)
+                    if !replaySummary.isEmpty {
+                        replayCardRow(summary: replaySummary)
+                            .padding(.top, 4)
+                            .padding(.bottom, 12)
                     }
 
-                    // 2. Clean hairline Library links (Android LibraryLinkList — no heavy card chrome)
+                    // 2. Clean hairline Library links (Android LibraryLinkList — no Local Music / Liked Songs)
                     libraryLinkList
-                        .padding(.top, stats.summary.totalPlays > 0 ? 4 : 8)
+                        .padding(.top, !replaySummary.isEmpty ? 4 : 8)
 
-                    // 3. On Device shelf (downloaded collections, omitted when empty)
+                    // 3. On Device shelf (downloaded collections + locally saved imported playlists, omitted when empty)
                     if !onDeviceCollections.isEmpty {
                         onDeviceShelf
                             .padding(.top, 26)
@@ -129,17 +187,26 @@ public struct LibraryView: View {
                                 .padding(.top, 24)
                         }
                     }
-
-                    // 5. Local Recently Played quick shelf when Local Only or signed out with local plays
-                    if (isLocalOnly || !online.isSignedInToYouTube), !stats.recentPlays.isEmpty {
-                        recentlyPlayedShelf
-                            .padding(.top, 26)
-                    }
                 }
-                .padding(.bottom, 32)
+                .padding(.bottom, 120)
             }
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle("Library")
+            .overlay(alignment: .bottom) {
+                if let notice = transientNotice {
+                    Text(notice)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(colors.onPrimary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(colors.primary, in: Capsule())
+                        .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .navigationTitle(ReChordL10n.string("library", fallback: "Library"))
             .refreshable {
                 if !isLocalOnly && online.isSignedInToYouTube {
                     await online.loadLibrary(force: true)
@@ -180,7 +247,8 @@ public struct LibraryView: View {
                     online: online,
                     onOpenSettings: onOpenSettings,
                     onOpenAccountMenu: onOpenAccountMenu,
-                    onSwipeProfile: onSwipeProfile
+                    onSwipeProfile: onSwipeProfile,
+                    onNewPlaylist: shelf.id == "FEmusic_liked_playlists" ? { handleNewPlaylistTap() } : nil
                 )
             }
             .navigationDestination(item: $selectedOnDeviceCollection) { collection in
@@ -207,17 +275,37 @@ public struct LibraryView: View {
                 CreateYouTubePlaylistSheet(online: online)
             }
             .sheet(isPresented: $showImportPlaylist) {
-                NavigationStack {
-                    SpotifyConnectView(onStatusChanged: { connected in
-                        isSpotifyConnected = connected
-                    })
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { showImportPlaylist = false }
-                        }
+                PlaylistLinkImportSheet(online: online) { result in
+                    if result.savedLocally && online.isSignedInToYouTube {
+                        showNotice(
+                            ReChordL10n.format(
+                                "spotify_import_local_fallback",
+                                fallback: "Couldn't create it on YouTube Music, so '%@' was saved on this device instead.",
+                                result.title
+                            )
+                        )
+                    } else {
+                        showNotice(
+                            ReChordL10n.format(
+                                "spotify_import_done",
+                                fallback: "Imported '%@'",
+                                result.title
+                            )
+                        )
+                    }
+                    if let collection = result.collection {
+                        selectedCollection = collection
+                    } else if let local = result.localPlaylist {
+                        selectedOnDeviceCollection = OnDeviceCollection(
+                            id: local.browseId,
+                            title: local.title,
+                            subtitle: local.songs.count == 1 ? "1 song" : "\(local.songs.count) songs",
+                            artworkSong: local.artworkSong,
+                            songs: local.songs,
+                            importedPlaylistId: local.id
+                        )
                     }
                 }
-                .tint(colors.primary)
             }
             .task {
                 isSpotifyConnected = await SpotifyAccountStore.shared.isConnected()
@@ -232,234 +320,131 @@ public struct LibraryView: View {
                     }
                 }
             }
+            .onDisappear {
+                noticeDismissTask?.cancel()
+            }
         }
         .tint(colors.primary)
     }
 
     // MARK: - 1. Horizontal Replay Credit Cards (Android ReplayCardRow Parity)
 
-    private var replayCardRow: some View {
-        let summary = stats.summary
-        return ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 12) {
-                if let topTrack = summary.topTracks.first {
-                    NavigationLink {
-                        ReplayStatsView(stats: stats)
-                    } label: {
-                        replayCreditCard(
-                            eyebrow: "TOP SONG",
-                            headline: topTrack.title,
-                            detail: "\(topTrack.artist) · \(topTrack.playCount) plays",
-                            icon: "music.note"
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if let topArtist = summary.topArtists.first {
-                    NavigationLink {
-                        ReplayStatsView(stats: stats)
-                    } label: {
-                        replayCreditCard(
-                            eyebrow: "TOP ARTIST",
-                            headline: topArtist.artist,
-                            detail: "\(topArtist.playCount) plays",
-                            icon: "person.wave.2"
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                NavigationLink {
-                    ReplayStatsView(stats: stats)
-                } label: {
-                    replayCreditCard(
-                        eyebrow: "REPLAY",
-                        headline: "\(summary.totalMinutes) min",
-                        detail: "\(summary.totalPlays) plays · \(max(1, summary.monthCount)) mo",
-                        icon: "chart.bar.xaxis"
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-            .scrollTargetLayout()
-            .padding(.horizontal, 16)
+    private func replayCardRow(summary: ReplaySummary) -> some View {
+        let heroCards = summary.heroCards(
+            minutesLabel: ReChordL10n.string("minutes_listened", fallback: "Minutes listened"),
+            topSongLabel: ReChordL10n.string("top_song", fallback: "Top song"),
+            topArtistLabel: ReChordL10n.string("top_artist", fallback: "Top artist"),
+            topAlbumLabel: ReChordL10n.string("top_album", fallback: "Top album"),
+            periodLabel: ReChordL10n.string("replay_period_lifetime", fallback: "Lifetime")
+        )
+        return ReplayCardRowView(
+            cards: heroCards,
+            holder: replayHolderName,
+            memberSince: summary.memberSince,
+            horizontalPadding: 16
+        ) { _ in
+            ReplayStatsView(stats: stats, holderName: replayHolderName)
         }
-        .scrollTargetBehavior(.viewAligned)
     }
 
-    private func replayCreditCard(
-        eyebrow: String,
-        headline: String,
-        detail: String,
-        icon: String
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(eyebrow)
-                    .font(.system(size: 10.5, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(ReChordPalette.accentRed)
-                Spacer()
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(colors.onSurfaceVariant)
+    // MARK: - 2. Plain Hairline Library Link List (Android LibraryPhoneParts.libraryLinks Parity)
+
+    private enum LibraryLinkDestination: Identifiable {
+        case downloads
+        case webdav
+        case smb
+        case spotify
+
+        var id: String {
+            switch self {
+            case .downloads: return "downloads"
+            case .webdav: return "webdav"
+            case .smb: return "smb"
+            case .spotify: return "spotify"
             }
-
-            Spacer(minLength: 10)
-
-            Text(headline)
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(colors.onBackground)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-
-            Text(detail)
-                .font(.system(size: 13))
-                .foregroundStyle(colors.onSurfaceVariant)
-                .lineLimit(1)
-                .padding(.top, 4)
         }
-        .padding(16)
-        .frame(width: 280, height: 134, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colors.surfaceVariant)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(colors.outline, lineWidth: 0.75)
-        )
     }
 
-    // MARK: - 2. Plain Hairline Library Link List (Android LibraryLinkList Parity)
-
-    private var combinedLikedSongCount: Int {
-        if isLocalOnly {
-            let ids = Set(
-                player.settings.likedSongs
-                    .filter { $0.localURL != nil || online.downloads.localSong(for: $0.videoId) != nil }
-                    .map(\.videoId)
-            )
-            return ids.count
-        }
-        var ids = Set(player.settings.likedSongs.map(\.videoId))
-        for song in online.youtubeLikedSongs {
-            ids.insert(song.videoId)
-        }
-        return ids.count
+    private var activeLibraryLinks: [LibraryLinkDestination] {
+        var list: [LibraryLinkDestination] = [.downloads]
+        if hasWebDAV { list.append(.webdav) }
+        if hasSMB { list.append(.smb) }
+        if !isLocalOnly && isSpotifyConnected { list.append(.spotify) }
+        return list
     }
 
     private var libraryLinkList: some View {
-        let showDownloads = !isLocalOnly || !online.downloads.records.isEmpty
-        let showLikedLink = isLocalOnly
-            || !online.isSignedInToYouTube
-            || !player.settings.likedSongs.isEmpty
-            || !online.youtubeLikedSongs.isEmpty
-
+        let links = activeLibraryLinks
         return VStack(spacing: 0) {
-            if showDownloads {
-                NavigationLink {
-                    DownloadsLibraryView(player: player, downloads: online.downloads, online: online)
-                } label: {
-                    libraryLinkRow(
-                        icon: "arrow.down.circle",
-                        title: "Downloads",
-                        count: online.downloads.records.count
-                    )
+            ForEach(Array(links.enumerated()), id: \.element.id) { index, destination in
+                if index > 0 {
+                    libraryHairlineDivider
                 }
-                .buttonStyle(.plain)
-                libraryHairlineDivider
-            }
+                switch destination {
+                case .downloads:
+                    NavigationLink {
+                        DownloadsLibraryView(player: player, downloads: online.downloads, online: online)
+                    } label: {
+                        libraryLinkRow(
+                            icon: "arrow.down.circle",
+                            title: ReChordL10n.string("downloads", fallback: "Downloads"),
+                            useSpotifyLogo: false
+                        )
+                    }
+                    .buttonStyle(.plain)
 
-            if let onSwitchToLocalTab {
-                Button(action: onSwitchToLocalTab) {
-                    libraryLinkRow(
-                        icon: "hifispeaker.2",
-                        title: "Local Music",
-                        count: library.snapshot.songs.count
-                    )
-                }
-                .buttonStyle(.plain)
-            } else {
-                NavigationLink {
-                    LocalMusicView(library: library, player: player, online: online, stats: stats)
-                } label: {
-                    libraryLinkRow(
-                        icon: "hifispeaker.2",
-                        title: "Local Music",
-                        count: library.snapshot.songs.count
-                    )
-                }
-                .buttonStyle(.plain)
-            }
+                case .webdav:
+                    NavigationLink {
+                        RemoteLibrariesView(store: remoteLibraries, player: player)
+                    } label: {
+                        libraryLinkRow(
+                            icon: "server.rack",
+                            title: ReChordL10n.string("webdav", fallback: "WebDAV"),
+                            useSpotifyLogo: false
+                        )
+                    }
+                    .buttonStyle(.plain)
 
-            if showLikedLink {
-                libraryHairlineDivider
-                NavigationLink {
-                    LikedSongsDetailView(player: player, online: online)
-                } label: {
-                    libraryLinkRow(
-                        icon: "heart",
-                        title: "Liked Songs",
-                        count: combinedLikedSongCount
-                    )
-                }
-                .buttonStyle(.plain)
-            }
+                case .smb:
+                    NavigationLink {
+                        RemoteLibrariesView(store: remoteLibraries, player: player)
+                    } label: {
+                        libraryLinkRow(
+                            icon: "externaldrive.connected.to.line.below",
+                            title: ReChordL10n.string("smb", fallback: "SMB"),
+                            useSpotifyLogo: false
+                        )
+                    }
+                    .buttonStyle(.plain)
 
-            if hasWebDAV {
-                libraryHairlineDivider
-                NavigationLink {
-                    RemoteLibrariesView(store: remoteLibraries, player: player)
-                } label: {
-                    libraryLinkRow(
-                        icon: "server.rack",
-                        title: "WebDAV",
-                        count: remoteLibraries.servers.filter { $0.kind == .webdav }.count
-                    )
+                case .spotify:
+                    NavigationLink {
+                        SpotifyConnectView(onStatusChanged: { connected in
+                            isSpotifyConnected = connected
+                        })
+                    } label: {
+                        libraryLinkRow(
+                            icon: "music.note.list",
+                            title: ReChordL10n.string("spotify", fallback: "Spotify"),
+                            useSpotifyLogo: true
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-            }
-
-            if hasSMB {
-                libraryHairlineDivider
-                NavigationLink {
-                    RemoteLibrariesView(store: remoteLibraries, player: player)
-                } label: {
-                    libraryLinkRow(
-                        icon: "externaldrive.connected.to.line.below",
-                        title: "SMB",
-                        count: remoteLibraries.servers.filter { $0.kind == .smb }.count
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-
-            if !isLocalOnly && isSpotifyConnected {
-                libraryHairlineDivider
-                NavigationLink {
-                    SpotifyConnectView(onStatusChanged: { connected in
-                        isSpotifyConnected = connected
-                    })
-                } label: {
-                    libraryLinkRow(
-                        icon: "music.note.list",
-                        title: "Spotify",
-                        count: nil
-                    )
-                }
-                .buttonStyle(.plain)
             }
         }
     }
 
-    private func libraryLinkRow(icon: String, title: String, count: Int?) -> some View {
+    private func libraryLinkRow(icon: String, title: String, useSpotifyLogo: Bool) -> some View {
         HStack(spacing: 16) {
-            Image(systemName: icon)
-                .font(.system(size: 20, weight: .regular))
-                .foregroundStyle(colors.onBackground)
-                .frame(width: 24, height: 24, alignment: .center)
+            if useSpotifyLogo {
+                SpotifyLogoMark(color: colors.onBackground, size: 24)
+            } else {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .regular))
+                    .foregroundStyle(colors.primary)
+                    .frame(width: 24, height: 24, alignment: .center)
+            }
 
             Text(title)
                 .font(.system(size: 16, weight: .medium))
@@ -468,15 +453,9 @@ public struct LibraryView: View {
 
             Spacer(minLength: 8)
 
-            if let count, count > 0 {
-                Text("\(count)")
-                    .font(.system(size: 14).monospacedDigit())
-                    .foregroundStyle(colors.onSurfaceVariant)
-            }
-
             Image(systemName: "chevron.right")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(colors.onSurfaceVariant.opacity(0.45))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(colors.onSurfaceVariant.opacity(0.6))
         }
         .frame(minHeight: 54)
         .padding(.horizontal, 16)
@@ -493,7 +472,7 @@ public struct LibraryView: View {
     // MARK: - 3. On Device Shelf
 
     private var onDeviceShelf: some View {
-        let previewCollections = Array(onDeviceCollections.prefix(6))
+        let previewCollections = Array(onDeviceCollections.prefix(5))
         let hasMore = onDeviceCollections.count > 5
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -506,7 +485,7 @@ public struct LibraryView: View {
                     Button {
                         showAllOnDevice = true
                     } label: {
-                        Text("Show all")
+                        Text(ReChordL10n.string("show_all", fallback: "Show all"))
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
@@ -522,7 +501,7 @@ public struct LibraryView: View {
                             selectedOnDeviceCollection = col
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
-                                SongArtworkView(song: col.artworkSong, size: 140, cornerRadius: 10)
+                                SongArtworkView(song: col.artworkSong, size: 140, cornerRadius: 12)
                                 Text(col.title)
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(colors.onBackground)
@@ -553,6 +532,17 @@ public struct LibraryView: View {
                             } label: {
                                 Label("Add to Queue", systemImage: "text.append")
                             }
+                            if let importedId = col.importedPlaylistId {
+                                Divider()
+                                Button(role: .destructive) {
+                                    online.importedPlaylists.deletePlaylist(id: importedId)
+                                } label: {
+                                    Label(
+                                        ReChordL10n.string("delete_playlist", fallback: "Delete playlist"),
+                                        systemImage: "trash"
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -566,25 +556,14 @@ public struct LibraryView: View {
     private var signedOutYouTubeLibrarySection: some View {
         VStack(alignment: .leading, spacing: 24) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Playlists")
+                Text(ReChordL10n.string("playlists", fallback: "Playlists"))
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(colors.onBackground)
                     .padding(.horizontal, 16)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 14) {
-                        playlistCreationTile(
-                            icon: "plus",
-                            title: "New playlist"
-                        ) {
-                            showSignIn = true
-                        }
-                        playlistCreationTile(
-                            icon: "square.and.arrow.down",
-                            title: "Import playlist"
-                        ) {
-                            showImportPlaylist = true
-                        }
+                        playlistCreationTiles
                     }
                     .padding(.horizontal, 16)
                 }
@@ -595,16 +574,21 @@ public struct LibraryView: View {
                     .font(.system(size: 32, weight: .regular))
                     .foregroundStyle(colors.onSurfaceVariant)
 
-                Text("Sign in to your Google account to see your liked songs, playlists, and YouTube Music history.")
-                    .font(.system(size: 14.5))
-                    .foregroundStyle(colors.onSurfaceVariant)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
+                Text(
+                    ReChordL10n.string(
+                        "library_sign_in_description",
+                        fallback: "Sign in to your Google account to see your liked songs, playlists, and YouTube Music history."
+                    )
+                )
+                .font(.system(size: 14.5))
+                .foregroundStyle(colors.onSurfaceVariant)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
 
                 Button {
                     showSignIn = true
                 } label: {
-                    Text("Sign in")
+                    Text(ReChordL10n.string("sign_in", fallback: "Sign in"))
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(colors.onPrimary)
                         .padding(.horizontal, 28)
@@ -674,29 +658,24 @@ public struct LibraryView: View {
                 .padding(.vertical, 24)
             } else {
                 let shelves = online.libraryShelves
-                if shelves.isEmpty {
-                    // Signed-in but no collections yet — still show Playlists creation tiles
+                let hasPlaylistsShelf = shelves.contains { $0.id == "FEmusic_liked_playlists" }
+                if !hasPlaylistsShelf {
+                    // Fresh account with no Playlists shelf yet — still show Playlists row with creation tiles.
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Playlists")
+                        Text(ReChordL10n.string("playlists", fallback: "Playlists"))
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(colors.onBackground)
                             .padding(.horizontal, 16)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(alignment: .top, spacing: 14) {
-                                playlistCreationTile(icon: "plus", title: "New playlist") {
-                                    showCreatePlaylist = true
-                                }
-                                playlistCreationTile(icon: "square.and.arrow.down", title: "Import playlist") {
-                                    showImportPlaylist = true
-                                }
+                                playlistCreationTiles
                             }
                             .padding(.horizontal, 16)
                         }
                     }
-                } else {
-                    ForEach(shelves) { shelf in
-                        youtubeLibraryShelfRow(shelf)
-                    }
+                }
+                ForEach(shelves) { shelf in
+                    youtubeLibraryShelfRow(shelf)
                 }
 
                 if !online.librarySongs.isEmpty {
@@ -773,8 +752,10 @@ public struct LibraryView: View {
         let isCircularArtists = shelf.id == "FEmusic_library_corpus_track_artists"
             || shelf.id == "FEmusic_library_corpus_artists"
         let orderedItems = isPlaylists ? pinnedFirstItems(shelf.items) : shelf.items
-        let previewItems = Array(orderedItems.prefix(5))
-        let hasMore = orderedItems.count > 5
+        // Match Android `LIBRARY_ROW_MAX_ITEMS = 5` where PlaylistShelf reserves 1 slot for creation tiles.
+        let previewLimit = isPlaylists ? 4 : 5
+        let previewItems = Array(orderedItems.prefix(previewLimit))
+        let hasMore = orderedItems.count > previewLimit
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
@@ -793,7 +774,7 @@ public struct LibraryView: View {
                             moreParams: shelf.moreParams
                         )
                     } label: {
-                        Text("Show all")
+                        Text(ReChordL10n.string("show_all", fallback: "Show all"))
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
@@ -804,13 +785,8 @@ public struct LibraryView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    if isPlaylists {
-                        playlistCreationTile(icon: "plus", title: "New playlist") {
-                            showCreatePlaylist = true
-                        }
-                        playlistCreationTile(icon: "square.and.arrow.down", title: "Import playlist") {
-                            showImportPlaylist = true
-                        }
+                    if isPlaylists && orderedItems.isEmpty {
+                        playlistCreationTiles
                     }
 
                     ForEach(previewItems) { item in
@@ -819,6 +795,10 @@ public struct LibraryView: View {
                             circular: isCircularArtists,
                             isPlaylistShelf: isPlaylists
                         )
+                    }
+
+                    if isPlaylists && !orderedItems.isEmpty {
+                        playlistCreationTiles
                     }
                 }
                 .padding(.horizontal, 16)
@@ -945,29 +925,72 @@ public struct LibraryView: View {
         }
     }
 
-    private func playlistCreationTile(
-        icon: String,
-        title: String,
-        action: @escaping () -> Void
-    ) -> some View {
+    @ViewBuilder
+    private var playlistCreationTiles: some View {
+        newPlaylistShelfTile {
+            handleNewPlaylistTap()
+        }
+        importSpotifyShelfTile {
+            showImportPlaylist = true
+        }
+    }
+
+    private func newPlaylistShelfTile(action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(colors.surfaceVariant)
                         .frame(width: 140, height: 140)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(colors.outline, lineWidth: 0.75)
-                        )
-                    Image(systemName: icon)
-                        .font(.system(size: 30, weight: .light))
-                        .foregroundStyle(colors.onBackground)
+                        .overlay {
+                            if colors.isAmoled {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(colors.outline, lineWidth: 0.75)
+                            }
+                        }
+                    Image(systemName: "plus")
+                        .font(.system(size: 34, weight: .regular))
+                        .foregroundStyle(colors.primary)
                 }
-                Text(title)
+                Text(ReChordL10n.string("new_playlist", fallback: "New playlist"))
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(colors.onBackground)
                     .lineLimit(1)
+                Text(ReChordL10n.string("saved_to_youtube_music", fallback: "Saved to YouTube Music"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.9)
+            }
+            .frame(width: 140, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func importSpotifyShelfTile(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(colors.surfaceVariant)
+                        .frame(width: 140, height: 140)
+                        .overlay {
+                            if colors.isAmoled {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(colors.outline, lineWidth: 0.75)
+                            }
+                        }
+                    SpotifyLogoMark(color: colors.onBackground, size: 44)
+                }
+                Text(ReChordL10n.string("import_spotify", fallback: "Import Spotify"))
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(colors.onBackground)
+                    .lineLimit(1)
+                Text(ReChordL10n.string("import_spotify_subtitle", fallback: "From a playlist link"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.9)
             }
             .frame(width: 140, alignment: .leading)
         }
@@ -995,7 +1018,7 @@ public struct LibraryView: View {
                         HStack(spacing: 14) {
                             ForEach(0..<3, id: \.self) { _ in
                                 VStack(alignment: .leading, spacing: 8) {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .fill(colors.surfaceVariant)
                                         .frame(width: 140, height: 140)
                                     RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -1011,93 +1034,15 @@ public struct LibraryView: View {
         }
         .redacted(reason: .placeholder)
     }
-
-    // MARK: - 5. Recently Played Quick Shelf
-
-    private var visibleRecentPlays: [(entry: RecentPlayItem, playableSong: Song)] {
-        if !isLocalOnly {
-            return stats.recentPlays.map { ($0, $0.song) }
-        }
-        return stats.recentPlays.compactMap { entry in
-            if entry.song.localURL?.isFileURL == true {
-                return (entry, entry.song)
-            }
-            if let downloaded = online.downloads.localSong(for: entry.song.videoId) {
-                return (entry, downloaded)
-            }
-            return nil
-        }
-    }
-
-    private var recentlyPlayedShelf: some View {
-        let items = visibleRecentPlays
-        return Group {
-            if !items.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("Recently Played")
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundStyle(colors.onBackground)
-                        Spacer()
-                        NavigationLink {
-                            ListeningHistoryView(player: player, online: online, stats: stats)
-                        } label: {
-                            Text("Show all")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(colors.onSurfaceVariant)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 16)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 14) {
-                            ForEach(Array(items.prefix(10).enumerated()), id: \.element.entry.id) { index, item in
-                                Button {
-                                    player.playCollection(
-                                        items.map(\.playableSong),
-                                        startIndex: index
-                                    )
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        SongArtworkView(song: item.playableSong, size: 140, cornerRadius: 10)
-                                        Text(item.playableSong.title)
-                                            .font(.system(size: 14, weight: .medium))
-                                            .foregroundStyle(colors.onBackground)
-                                            .lineLimit(1)
-                                        Text(item.playableSong.artist)
-                                            .font(.system(size: 12.5))
-                                            .foregroundStyle(colors.onSurfaceVariant)
-                                            .lineLimit(1)
-                                    }
-                                    .frame(width: 140, alignment: .leading)
-                                }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    SongActionsMenuItems(
-                                        song: item.playableSong,
-                                        player: player,
-                                        online: online,
-                                        onRemoveFromHistory: { stats.removeRecentPlay(id: item.entry.id) },
-                                        onOpenSongInfo: { infoSong = item.playableSong }
-                                    )
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                }
-            }
-        }
-    }
 }
 
 private struct OnDeviceCollection: Identifiable, Hashable {
     let id: String
     let title: String
     let subtitle: String
-    let artworkSong: Song
+    let artworkSong: Song?
     let songs: [Song]
+    let importedPlaylistId: String?
 }
 
 // MARK: - On Device Collection Detail & Show All Grid
@@ -1107,6 +1052,7 @@ private struct OnDeviceCollectionDetailView: View {
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore
 
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var infoSong: Song?
@@ -1201,6 +1147,19 @@ private struct OnDeviceCollectionDetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .toolbar {
+            if let importedId = collection.importedPlaylistId {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(role: .destructive) {
+                        online.importedPlaylists.deletePlaylist(id: importedId)
+                        dismiss()
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .accessibilityLabel(ReChordL10n.string("delete", fallback: "Delete"))
+                }
+            }
+        }
         .sheet(item: $infoSong) { song in
             SongInfoSheet(song: song)
         }
@@ -1221,10 +1180,18 @@ private struct OnDeviceAllCollectionsView: View {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
+    private var liveCollections: [OnDeviceCollection] {
+        let validImportedIds = Set(online.importedPlaylists.playlists.map(\.id))
+        return collections.filter { col in
+            guard let importedId = col.importedPlaylistId else { return true }
+            return validImportedIds.contains(importedId)
+        }
+    }
+
     private var filtered: [OnDeviceCollection] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return collections }
-        return collections.filter {
+        guard !trimmed.isEmpty else { return liveCollections }
+        return liveCollections.filter {
             $0.title.localizedCaseInsensitiveContains(trimmed)
                 || $0.subtitle.localizedCaseInsensitiveContains(trimmed)
         }
@@ -1283,6 +1250,7 @@ private struct LibraryShelfGridView: View {
     let onOpenSettings: () -> Void
     let onOpenAccountMenu: (() -> Void)?
     let onSwipeProfile: ((Bool) -> Bool)?
+    let onNewPlaylist: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -1313,9 +1281,13 @@ private struct LibraryShelfGridView: View {
         }
     }
 
+    private var activeShelf: BrowseShelf {
+        online.libraryShelves.first(where: { $0.id == shelf.id }) ?? shelf
+    }
+
     private var availableSortFields: [LibrarySortField] {
         var fields: [LibrarySortField] = [.dateAdded, .title]
-        let subtitles = Set(shelf.items.map { $0.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        let subtitles = Set(activeShelf.items.map { $0.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
         if !isCircular && subtitles.count >= 2 {
             fields.append(.artist)
         }
@@ -1324,7 +1296,7 @@ private struct LibraryShelfGridView: View {
 
     private var filteredItems: [BrowseItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        var list = shelf.items
+        var list = activeShelf.items
         if !trimmed.isEmpty {
             list = list.filter {
                 $0.title.localizedCaseInsensitiveContains(trimmed)
@@ -1396,6 +1368,37 @@ private struct LibraryShelfGridView: View {
 
         ScrollView {
             LazyVGrid(columns: columns, spacing: 18) {
+                if let onNewPlaylist,
+                   query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button(action: onNewPlaylist) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(colors.surfaceVariant)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(colors.outline, lineWidth: colors.isAmoled ? 0.75 : 0.5)
+                                    )
+                                Image(systemName: "plus")
+                                    .font(.system(size: 36, weight: .regular))
+                                    .foregroundStyle(colors.primary)
+                            }
+                            .aspectRatio(1, contentMode: .fit)
+
+                            Text(ReChordL10n.string("new_playlist", fallback: "New playlist"))
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(colors.onBackground)
+                                .lineLimit(1)
+
+                            Text(ReChordL10n.string("saved_to_youtube_music", fallback: "Saved to YouTube Music"))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 ForEach(items) { item in
                     let isPinned: Bool = {
                         if isPlaylistShelf, case .collection(let c) = item {
@@ -1546,7 +1549,7 @@ private struct LibraryShelfGridView: View {
     }
 }
 
-// MARK: - Create YouTube Playlist Sheet
+// MARK: - Create YouTube Playlist Sheet (Android NewPlaylistForm Parity)
 
 private struct CreateYouTubePlaylistSheet: View {
     let online: OnlineMusicStore
@@ -1555,39 +1558,102 @@ private struct CreateYouTubePlaylistSheet: View {
     @Environment(\.rechordThemePreference) private var themePreference
 
     @State private var title = ""
-    @State private var description = ""
+    @State private var privacy: PlaylistPrivacy = .private
     @State private var isCreating = false
     @State private var errorMessage: String?
+    @FocusState private var isNameFocused: Bool
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
+    private var canCreate: Bool {
+        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isCreating
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 0) {
-                    ReChordSettingsGroup(header: "New Playlist", topSpacing: 16, colors: colors) {
-                        VStack(spacing: 12) {
-                            TextField("Playlist title", text: $title)
-                                .font(.system(size: 16))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(colors.background.opacity(0.6))
-                                )
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(ReChordL10n.string("saved_to_youtube_music_account", fallback: "Saved to your YouTube Music account"))
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .padding(.top, 4)
 
-                            TextField("Description (optional)", text: $description)
-                                .font(.system(size: 15))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(colors.background.opacity(0.6))
-                                )
+                    HStack(spacing: 8) {
+                        TextField(
+                            ReChordL10n.string("playlist_name", fallback: "Playlist name"),
+                            text: $title
+                        )
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(colors.onBackground)
+                        .focused($isNameFocused)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            if canCreate {
+                                createPlaylist()
+                            }
                         }
-                        .padding(16)
+
+                        if !title.isEmpty && !isCreating {
+                            Button {
+                                title = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(colors.onSurfaceVariant.opacity(0.7))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(ReChordL10n.string("clear", fallback: "Clear"))
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(colors.surfaceVariant)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(isNameFocused ? colors.primary : colors.outline, lineWidth: isNameFocused ? 1.2 : 0.5)
+                    )
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(ReChordL10n.string("who_can_see_it", fallback: "Who can see it").uppercased())
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundStyle(colors.onSurfaceVariant)
+
+                        HStack(spacing: 8) {
+                            ForEach(PlaylistPrivacy.allCases) { option in
+                                let selected = privacy == option
+                                Button {
+                                    privacy = option
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: option.systemImage)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                        Text(ReChordL10n.string(option.localizationKey, fallback: option.fallbackLabel))
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(selected ? colors.onPrimary : colors.onBackground)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .padding(.horizontal, 8)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? colors.primary : colors.surfaceVariant)
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(selected ? Color.clear : colors.outline, lineWidth: 0.5)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isCreating)
+                            }
+                        }
                     }
 
                     if let errorMessage {
@@ -1595,42 +1661,66 @@ private struct CreateYouTubePlaylistSheet: View {
                             .font(.system(size: 13))
                             .foregroundStyle(ReChordPalette.accentRed)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 20)
-                            .padding(.top, 12)
                     }
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
             }
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle("New Playlist")
+            .navigationTitle(ReChordL10n.string("new_playlist", fallback: "New playlist"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .disabled(isCreating)
+                    .accessibilityLabel(ReChordL10n.string("close", fallback: "Close"))
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isCreating ? "Creating…" : "Create") {
-                        createPlaylist()
+                    if isCreating {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Button {
+                            createPlaylist()
+                        } label: {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                        .disabled(!canCreate)
+                        .accessibilityLabel(ReChordL10n.string("create_playlist", fallback: "Create playlist"))
                     }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
+                }
+            }
+            .onAppear {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    isNameFocused = true
                 }
             }
         }
         .tint(colors.primary)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private func createPlaylist() {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !isCreating else { return }
         isCreating = true
         errorMessage = nil
         Task {
             do {
-                _ = try await online.createYouTubePlaylist(title: trimmed, description: description)
+                _ = try await online.createYouTubePlaylist(title: trimmed, privacy: privacy)
                 dismiss()
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = ReChordL10n.string("playlist_edit_failed", fallback: "Couldn't update playlist")
                 isCreating = false
             }
         }

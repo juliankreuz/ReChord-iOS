@@ -1977,7 +1977,10 @@ private struct YourDataSettingsSubmenu: View {
             VStack(spacing: 0) {
                 ReChordSettingsGroup(header: "History & Portability", colors: colors) {
                     NavigationLink {
-                        ReplayStatsView(stats: stats)
+                        ReplayStatsView(
+                            stats: stats,
+                            holderName: online.isSignedInToYouTube ? online.activeAccountDisplayName : nil
+                        )
                     } label: {
                         ReChordSettingsRow(
                             icon: "chart.bar",

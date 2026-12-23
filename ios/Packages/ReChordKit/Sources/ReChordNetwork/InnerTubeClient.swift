@@ -932,24 +932,64 @@ public actor InnerTubeClient {
         )
     }
 
-    /// Creates a new private/unlisted/public YouTube Music playlist and returns its playlistId.
+    /// Creates a new private/unlisted/public YouTube Music playlist, optionally seeded with initial `videoIds`,
+    /// and returns its canonical `playlistId` (without any leading `VL` prefix).
     public func createPlaylist(
         title: String,
         description: String = "",
-        privacyStatus: String = "PRIVATE"
+        privacyStatus: String = "PRIVATE",
+        videoIds: [String] = []
     ) async throws -> String? {
         guard isSignedIn else { throw InnerTubeError.sessionExpired }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        var extras: [String: Any] = [
+            "title": trimmed,
+            "description": description,
+            "privacyStatus": privacyStatus,
+        ]
+        let cleanIds = videoIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !cleanIds.isEmpty {
+            extras["videoIds"] = cleanIds
+        }
         let json = try await postMusic(
             endpoint: "playlist/create",
-            bodyExtras: [
-                "title": trimmed,
-                "description": description,
-                "privacyStatus": privacyStatus,
-            ]
+            bodyExtras: extras
         )
-        return json["playlistId"] as? String
+        if let errorObj = json["error"] as? [String: Any] {
+            let status = (errorObj["status"] as? String)
+                ?? (errorObj["message"] as? String)
+                ?? "Playlist creation failed"
+            throw InnerTubeError.unplayable(status)
+        }
+        if let rawId = (json["playlistId"] as? String) ?? Self.findNestedString(in: json, key: "playlistId") {
+            let canonical = Self.canonicalPlaylistId(rawId)
+            return canonical.isEmpty ? nil : canonical
+        }
+        return nil
+    }
+
+    /// Recursively searches a JSON object/array for the first non-empty string value matching `key`.
+    private static func findNestedString(in value: Any, key: String) -> String? {
+        if let dict = value as? [String: Any] {
+            if let direct = dict[key] as? String, !direct.isEmpty {
+                return direct
+            }
+            for child in dict.values {
+                if let found = findNestedString(in: child, key: key) {
+                    return found
+                }
+            }
+        } else if let array = value as? [Any] {
+            for item in array {
+                if let found = findNestedString(in: item, key: key) {
+                    return found
+                }
+            }
+        }
+        return nil
     }
 
     /// Normalizes a YouTube Music playlist ID by stripping any leading `VL` browse prefix.

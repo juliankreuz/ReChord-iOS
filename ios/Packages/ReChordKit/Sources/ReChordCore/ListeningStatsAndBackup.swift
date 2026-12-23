@@ -77,27 +77,222 @@ public struct ArtistListenSummary: Identifiable, Sendable, Equatable {
     public let artist: String
     public let playCount: Int
     public let totalSeconds: Double
+    public let artworkURL: URL?
+
+    public init(
+        artist: String,
+        playCount: Int,
+        totalSeconds: Double,
+        artworkURL: URL? = nil
+    ) {
+        self.artist = artist
+        self.playCount = playCount
+        self.totalSeconds = totalSeconds
+        self.artworkURL = artworkURL
+    }
+}
+
+public struct AlbumListenSummary: Identifiable, Sendable, Equatable {
+    public var id: String { "\(albumName)|\(artist ?? "")" }
+    public let albumName: String
+    public let artist: String?
+    public let artworkURL: URL?
+    public let playCount: Int
+    public let totalSeconds: Double
+
+    public init(
+        albumName: String,
+        artist: String? = nil,
+        artworkURL: URL? = nil,
+        playCount: Int,
+        totalSeconds: Double
+    ) {
+        self.albumName = albumName
+        self.artist = artist
+        self.artworkURL = artworkURL
+        self.playCount = playCount
+        self.totalSeconds = totalSeconds
+    }
+}
+
+/// Which Replay headline fact a credit card summarizes (Android `ReplayStoryPage` parity).
+public enum ReplayHeroCardKind: String, Sendable, Equatable, Hashable, CaseIterable {
+    case minutes
+    case topSong
+    case topArtist
+    case topAlbum
+}
+
+/// One headline Replay credit card shown on Library and Replay (Android `ReplayHeroCard` parity).
+public struct ReplayHeroCard: Identifiable, Sendable, Equatable, Hashable {
+    public var id: String { kind.rawValue }
+    public let kind: ReplayHeroCardKind
+    public let label: String
+    public let value: String
+    public let detail: String?
+    public let artworkURL: URL?
+
+    public init(
+        kind: ReplayHeroCardKind,
+        label: String,
+        value: String,
+        detail: String?,
+        artworkURL: URL?
+    ) {
+        self.kind = kind
+        self.label = label
+        self.value = value
+        self.detail = detail
+        self.artworkURL = artworkURL
+    }
 }
 
 public struct ReplaySummary: Sendable, Equatable {
     public let totalPlays: Int
     public let totalMinutes: Int
+    public let totalSeconds: Double
     public let monthCount: Int
     public let topTracks: [ListeningEntry]
     public let topArtists: [ArtistListenSummary]
+    public let topAlbums: [AlbumListenSummary]
+    /// `MM/YY` of the earliest month recorded on this device, matching Android `ReplayState.memberSince`.
+    public let memberSince: String?
+
+    public var isEmpty: Bool {
+        totalPlays == 0 && topTracks.isEmpty
+    }
 
     public init(
         totalPlays: Int,
         totalMinutes: Int,
         monthCount: Int,
         topTracks: [ListeningEntry],
-        topArtists: [ArtistListenSummary]
+        topArtists: [ArtistListenSummary],
+        topAlbums: [AlbumListenSummary] = [],
+        totalSeconds: Double? = nil,
+        memberSince: String? = nil
     ) {
         self.totalPlays = totalPlays
         self.totalMinutes = totalMinutes
+        self.totalSeconds = totalSeconds ?? Double(totalMinutes) * 60.0
         self.monthCount = monthCount
         self.topTracks = topTracks
         self.topArtists = topArtists
+        self.topAlbums = topAlbums
+        self.memberSince = memberSince
+    }
+
+    /// Formats grouped minutes matching Android `ReplayModel.formatMinutes` (`Int` minutes with thousands separator).
+    public static func formatMinutes(seconds: Double) -> String {
+        let clamped = max(0, seconds.isFinite ? seconds : 0)
+        let mins = Int(clamped / 60.0)
+        return Self.formatGrouped(mins)
+    }
+
+    /// Formats listening duration matching Android `ReplayModel.formatListening`.
+    public static func formatListeningDuration(seconds: Double) -> String {
+        let clamped = max(0, seconds.isFinite ? seconds : 0)
+        let mins = Int(clamped / 60.0)
+        if mins < 60 {
+            return "\(mins) min"
+        }
+        if mins < 1_440 {
+            return "\(mins / 60)h \(mins % 60)m"
+        }
+        return "\(Self.formatGrouped(mins)) min"
+    }
+
+    /// Formats an integer with US-style grouping separators matching Android `ReplayModel.grouped`.
+    public static func formatGrouped(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    /// Converts a `YYYY-MM` bucket key to Android's credit-card `MM/YY` date format.
+    public static func formatMemberSince(monthKey: String) -> String? {
+        let parts = monthKey.split(separator: "-")
+        guard parts.count == 2,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              (1...12).contains(month) else {
+            return nil
+        }
+        return String(format: "%02d/%02d", month, abs(year) % 100)
+    }
+
+    /// Builds up to four headline cards in Android `ReplaySummary.cards()` order:
+    /// Minutes listened, Top song, Top artist, Top album (omitting empty categories).
+    public func heroCards(
+        minutesLabel: String = "Minutes listened",
+        topSongLabel: String = "Top song",
+        topArtistLabel: String = "Top artist",
+        topAlbumLabel: String = "Top album",
+        periodLabel: String = "Lifetime",
+        playCountText: (Int) -> String = { count in
+            let grouped = ReplaySummary.formatGrouped(count)
+            return count == 1 ? "\(grouped) play" : "\(grouped) plays"
+        }
+    ) -> [ReplayHeroCard] {
+        guard !isEmpty else { return [] }
+        var cards: [ReplayHeroCard] = []
+
+        let leadArt = topTracks.first(where: { $0.thumbnailURL != nil })?.thumbnailURL
+        cards.append(
+            ReplayHeroCard(
+                kind: .minutes,
+                label: minutesLabel,
+                value: Self.formatMinutes(seconds: totalSeconds),
+                detail: "\(playCountText(totalPlays)) · \(periodLabel)",
+                artworkURL: leadArt
+            )
+        )
+
+        if let song = topTracks.first {
+            let songDetail = song.artist.isEmpty
+                ? playCountText(song.playCount)
+                : "\(song.artist) · \(playCountText(song.playCount))"
+            cards.append(
+                ReplayHeroCard(
+                    kind: .topSong,
+                    label: topSongLabel,
+                    value: song.title,
+                    detail: songDetail,
+                    artworkURL: song.thumbnailURL ?? leadArt
+                )
+            )
+        }
+
+        if let artist = topArtists.first {
+            let artistDetail = "\(Self.formatListeningDuration(seconds: artist.totalSeconds)) · \(playCountText(artist.playCount))"
+            cards.append(
+                ReplayHeroCard(
+                    kind: .topArtist,
+                    label: topArtistLabel,
+                    value: artist.artist,
+                    detail: artistDetail,
+                    artworkURL: artist.artworkURL ?? leadArt
+                )
+            )
+        }
+
+        if let album = topAlbums.first {
+            let parts = [album.artist, Self.formatListeningDuration(seconds: album.totalSeconds)]
+                .compactMap { $0?.isEmpty == false ? $0 : nil }
+            cards.append(
+                ReplayHeroCard(
+                    kind: .topAlbum,
+                    label: topAlbumLabel,
+                    value: album.albumName,
+                    detail: parts.isEmpty ? nil : parts.joined(separator: " · "),
+                    artworkURL: album.artworkURL ?? leadArt
+                )
+            )
+        }
+
+        return cards
     }
 }
 
@@ -259,26 +454,79 @@ public final class ListeningStatsStore {
         save()
     }
 
+    /// Earliest recorded month formatted as `MM/YY` (Android `ReplayState.memberSince` parity).
+    public var memberSince: String? {
+        guard let earliest = buckets.map(\.monthKey).min() else { return nil }
+        return ReplaySummary.formatMemberSince(monthKey: earliest)
+    }
+
     public var summary: ReplaySummary {
+        var artworkByVideoId: [String: URL] = [:]
+        for recent in recentPlays {
+            if let url = recent.song.thumbnailURL, artworkByVideoId[recent.song.videoId] == nil {
+                artworkByVideoId[recent.song.videoId] = url
+            }
+        }
+
         var totalPlays = 0
         var totalSecs = 0.0
         var trackMap: [String: ListeningEntry] = [:]
-        var artistPlays: [String: (plays: Int, secs: Double)] = [:]
+        var artistPlays: [String: (plays: Int, secs: Double, topTrackPlays: Int, artworkURL: URL?)] = [:]
+        var albumPlays: [String: (albumName: String, artist: String?, plays: Int, secs: Double, artworkURL: URL?)] = [:]
 
         for bucket in buckets {
             totalPlays += bucket.totalPlays
             totalSecs += bucket.totalSeconds
-            for (vid, entry) in bucket.tracks {
+            for (vid, rawEntry) in bucket.tracks {
+                var entry = rawEntry
+                if entry.thumbnailURL == nil {
+                    entry.thumbnailURL = artworkByVideoId[vid]
+                }
                 if var acc = trackMap[vid] {
                     acc.playCount += entry.playCount
                     acc.totalSeconds += entry.totalSeconds
                     if entry.lastPlayedAt > acc.lastPlayedAt { acc.lastPlayedAt = entry.lastPlayedAt }
+                    if acc.thumbnailURL == nil { acc.thumbnailURL = entry.thumbnailURL }
+                    if acc.albumName == nil || acc.albumName?.isEmpty == true { acc.albumName = entry.albumName }
                     trackMap[vid] = acc
                 } else {
                     trackMap[vid] = entry
                 }
-                let prev = artistPlays[entry.artist] ?? (0, 0)
-                artistPlays[entry.artist] = (prev.plays + entry.playCount, prev.secs + entry.totalSeconds)
+            }
+        }
+
+        for entry in trackMap.values {
+            let trimmedArtist = entry.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedArtist.isEmpty {
+                let prev = artistPlays[trimmedArtist] ?? (0, 0, -1, nil)
+                let nextArtwork: URL?
+                let nextTopPlays: Int
+                if let art = entry.thumbnailURL, entry.playCount > prev.topTrackPlays || prev.artworkURL == nil {
+                    nextArtwork = art
+                    nextTopPlays = entry.playCount
+                } else {
+                    nextArtwork = prev.artworkURL
+                    nextTopPlays = prev.topTrackPlays
+                }
+                artistPlays[trimmedArtist] = (
+                    prev.plays + entry.playCount,
+                    prev.secs + entry.totalSeconds,
+                    nextTopPlays,
+                    nextArtwork
+                )
+            }
+
+            if let rawAlbum = entry.albumName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawAlbum.isEmpty {
+                let albumKey = "\(rawAlbum.lowercased())|\(trimmedArtist.lowercased())"
+                let prev = albumPlays[albumKey] ?? (rawAlbum, trimmedArtist.isEmpty ? nil : trimmedArtist, 0, 0, nil)
+                albumPlays[albumKey] = (
+                    prev.albumName,
+                    prev.artist ?? (trimmedArtist.isEmpty ? nil : trimmedArtist),
+                    prev.plays + entry.playCount,
+                    prev.secs + entry.totalSeconds,
+                    prev.artworkURL ?? entry.thumbnailURL
+                )
             }
         }
 
@@ -290,7 +538,30 @@ public final class ListeningStatsStore {
             .prefix(10)
 
         let topArtists = artistPlays
-            .map { ArtistListenSummary(artist: $0.key, playCount: $0.value.plays, totalSeconds: $0.value.secs) }
+            .map {
+                ArtistListenSummary(
+                    artist: $0.key,
+                    playCount: $0.value.plays,
+                    totalSeconds: $0.value.secs,
+                    artworkURL: $0.value.artworkURL
+                )
+            }
+            .sorted { a, b in
+                if a.playCount != b.playCount { return a.playCount > b.playCount }
+                return a.totalSeconds > b.totalSeconds
+            }
+            .prefix(10)
+
+        let topAlbums = albumPlays.values
+            .map {
+                AlbumListenSummary(
+                    albumName: $0.albumName,
+                    artist: $0.artist,
+                    artworkURL: $0.artworkURL,
+                    playCount: $0.plays,
+                    totalSeconds: $0.secs
+                )
+            }
             .sorted { a, b in
                 if a.playCount != b.playCount { return a.playCount > b.playCount }
                 return a.totalSeconds > b.totalSeconds
@@ -302,7 +573,10 @@ public final class ListeningStatsStore {
             totalMinutes: Int((totalSecs / 60.0).rounded()),
             monthCount: buckets.count,
             topTracks: Array(topTracks),
-            topArtists: Array(topArtists)
+            topArtists: Array(topArtists),
+            topAlbums: Array(topAlbums),
+            totalSeconds: totalSecs,
+            memberSince: memberSince
         )
     }
 

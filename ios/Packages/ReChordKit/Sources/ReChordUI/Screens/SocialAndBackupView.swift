@@ -18,11 +18,13 @@ import AppKit
 
 public struct ReplayStatsView: View {
     public let stats: ListeningStatsStore
+    public let holderName: String?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
 
-    public init(stats: ListeningStatsStore) {
+    public init(stats: ListeningStatsStore, holderName: String? = nil) {
         self.stats = stats
+        self.holderName = holderName
     }
 
     private var colors: ReChordColors {
@@ -31,7 +33,40 @@ public struct ReplayStatsView: View {
 
     public var body: some View {
         let summary = stats.summary
+        let heroCards = summary.heroCards(
+            minutesLabel: ReChordL10n.string("minutes_listened", fallback: "Minutes listened"),
+            topSongLabel: ReChordL10n.string("top_song", fallback: "Top song"),
+            topArtistLabel: ReChordL10n.string("top_artist", fallback: "Top artist"),
+            topAlbumLabel: ReChordL10n.string("top_album", fallback: "Top album"),
+            periodLabel: ReChordL10n.string("replay_period_lifetime", fallback: "Lifetime")
+        )
         List {
+            if !heroCards.isEmpty {
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 14) {
+                            ForEach(heroCards) { card in
+                                ReplayCreditCardView(
+                                    label: card.label,
+                                    value: card.value,
+                                    detail: card.detail,
+                                    artworkURL: card.artworkURL,
+                                    holder: holderName ?? "",
+                                    memberSince: summary.memberSince
+                                )
+                                .frame(width: 300)
+                            }
+                        }
+                        .scrollTargetLayout()
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                    }
+                    .scrollTargetBehavior(.viewAligned)
+                }
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 8, trailing: 0))
+                .listRowBackground(Color.clear)
+            }
+
             Section("All-Time Replay") {
                 HStack(spacing: 12) {
                     metricCard(title: "Minutes", value: "\(summary.totalMinutes)")
@@ -83,6 +118,36 @@ public struct ReplayStatsView: View {
                                 .foregroundStyle(colors.onBackground)
                             Spacer()
                             Text("\(artist.playCount) plays")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                    }
+                }
+                .listRowBackground(colors.surfaceVariant)
+            }
+
+            if !summary.topAlbums.isEmpty {
+                Section("Top Albums") {
+                    ForEach(Array(summary.topAlbums.enumerated()), id: \.element.id) { idx, album in
+                        HStack(spacing: 12) {
+                            Text("#\(idx + 1)")
+                                .font(.caption.bold().monospacedDigit())
+                                .foregroundStyle(idx == 0 ? ReChordPalette.accentRed : colors.onSurfaceVariant)
+                                .frame(width: 28, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(album.albumName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(colors.onBackground)
+                                    .lineLimit(1)
+                                if let artist = album.artist, !artist.isEmpty {
+                                    Text(artist)
+                                        .font(.caption)
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            Text("\(album.playCount) plays")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(colors.onSurfaceVariant)
                         }

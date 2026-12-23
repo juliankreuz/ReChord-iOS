@@ -105,6 +105,7 @@ public final class OnlineMusicStore {
     public let streamResolver: StreamResolver
     public let jioSaavn: JioSaavnClient
     public let downloads: DownloadStore
+    public let importedPlaylists: ImportedPlaylistStore
 
     private let defaults: UserDefaults
     private let keychain: KeychainStore
@@ -122,6 +123,7 @@ public final class OnlineMusicStore {
         streamResolver: StreamResolver = .shared,
         jioSaavn: JioSaavnClient = .shared,
         downloads: DownloadStore = DownloadStore(),
+        importedPlaylists: ImportedPlaylistStore = ImportedPlaylistStore(),
         defaults: UserDefaults = .standard,
         keychain: KeychainStore = KeychainStore()
     ) {
@@ -129,6 +131,7 @@ public final class OnlineMusicStore {
         self.streamResolver = streamResolver
         self.jioSaavn = jioSaavn
         self.downloads = downloads
+        self.importedPlaylists = importedPlaylists
         self.defaults = defaults
         self.keychain = keychain
 
@@ -861,12 +864,227 @@ public final class OnlineMusicStore {
         }
     }
 
-    /// Creates a new YouTube Music playlist and refreshes the Library feed.
+    /// Result of saving an imported playlist (either to YouTube Music or locally on device).
+    public struct PlaylistImportSaveResult: Sendable, Equatable {
+        public let browseId: String
+        public let title: String
+        public let savedLocally: Bool
+        public let addedCount: Int
+        public let partialFailure: Bool
+        public let collection: BrowseCollection?
+        public let localPlaylist: ImportedLocalPlaylist?
+
+        public init(
+            browseId: String,
+            title: String,
+            savedLocally: Bool,
+            addedCount: Int,
+            partialFailure: Bool = false,
+            collection: BrowseCollection? = nil,
+            localPlaylist: ImportedLocalPlaylist? = nil
+        ) {
+            self.browseId = browseId
+            self.title = title
+            self.savedLocally = savedLocally
+            self.addedCount = addedCount
+            self.partialFailure = partialFailure
+            self.collection = collection
+            self.localPlaylist = localPlaylist
+        }
+    }
+
+    /// Creates a new YouTube Music playlist matching Android `MainViewModel.createPlaylist`:
+    /// sends `privacyStatus` + initial batch of up to 50 `videoIds`, chunks any remainder in 50s,
+    /// optimistically prepends the new playlist to the Library `Playlists` shelf, and triggers a background refresh.
     @discardableResult
-    public func createYouTubePlaylist(title: String, description: String = "") async throws -> String? {
-        let createdId = try await innerTube.createPlaylist(title: title, description: description)
-        await loadLibrary(force: true)
-        return createdId
+    public func createYouTubePlaylist(
+        title: String,
+        privacy: PlaylistPrivacy = .private,
+        description: String = "",
+        songs: [Song] = []
+    ) async throws -> String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = trimmed.isEmpty ? "New playlist" : trimmed
+
+        var seenIds = Set<String>()
+        let uniqueSongs = songs.filter { song in
+            !song.videoId.isEmpty && seenIds.insert(song.videoId).inserted
+        }
+        let initialBatch = Array(uniqueSongs.prefix(50))
+        let createdId = try await innerTube.createPlaylist(
+            title: resolvedTitle,
+            description: description,
+            privacyStatus: privacy.apiValue,
+            videoIds: initialBatch.map(\.videoId)
+        )
+        guard let createdId, !createdId.isEmpty else {
+            return nil
+        }
+
+        let canonicalId = InnerTubeClient.canonicalPlaylistId(createdId)
+        var acceptedSongs = initialBatch
+        if uniqueSongs.count > 50 {
+            let remainder = Array(uniqueSongs.dropFirst(50))
+            var offset = 0
+            while offset < remainder.count {
+                let end = min(offset + 50, remainder.count)
+                let chunk = Array(remainder[offset..<end])
+                try await innerTube.addSongsToPlaylist(
+                    playlistId: canonicalId,
+                    videoIds: chunk.map(\.videoId)
+                )
+                acceptedSongs.append(contentsOf: chunk)
+                offset = end
+            }
+        }
+
+        _ = publishCreatedPlaylist(
+            playlistId: canonicalId,
+            title: resolvedTitle,
+            songs: acceptedSongs
+        )
+
+        Task { [weak self] in
+            await self?.loadLibrary(force: true)
+        }
+        return canonicalId
+    }
+
+    /// Saves imported tracks to YouTube Music when signed in (chunked in 50s, matching Android
+    /// `MainViewModel.createPlaylistWithVideoIds`), falling back to `importedPlaylists` on-device
+    /// when signed out or if YouTube Music creation fails.
+    public func createPlaylistWithImportedSongs(
+        title: String,
+        privacy: PlaylistPrivacy,
+        songs: [Song]
+    ) async -> PlaylistImportSaveResult {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = trimmed.isEmpty ? "New playlist" : trimmed
+
+        var seenIds = Set<String>()
+        let uniqueSongs = songs.filter { song in
+            !song.videoId.isEmpty && seenIds.insert(song.videoId).inserted
+        }
+
+        if isSignedInToYouTube && !uniqueSongs.isEmpty {
+            let initialBatch = Array(uniqueSongs.prefix(50))
+            do {
+                if let createdId = try await innerTube.createPlaylist(
+                    title: resolvedTitle,
+                    description: "",
+                    privacyStatus: privacy.apiValue,
+                    videoIds: initialBatch.map(\.videoId)
+                ), !createdId.isEmpty {
+                    let canonicalId = InnerTubeClient.canonicalPlaylistId(createdId)
+                    var acceptedSongs = initialBatch
+                    var partialFailure = false
+                    if uniqueSongs.count > 50 {
+                        let remainder = Array(uniqueSongs.dropFirst(50))
+                        var offset = 0
+                        while offset < remainder.count {
+                            let end = min(offset + 50, remainder.count)
+                            let chunk = Array(remainder[offset..<end])
+                            do {
+                                try await innerTube.addSongsToPlaylist(
+                                    playlistId: canonicalId,
+                                    videoIds: chunk.map(\.videoId)
+                                )
+                                acceptedSongs.append(contentsOf: chunk)
+                            } catch {
+                                partialFailure = true
+                            }
+                            offset = end
+                        }
+                    }
+
+                    let collection = publishCreatedPlaylist(
+                        playlistId: canonicalId,
+                        title: resolvedTitle,
+                        songs: acceptedSongs
+                    )
+                    Task { [weak self] in
+                        await self?.loadLibrary(force: true)
+                    }
+                    return PlaylistImportSaveResult(
+                        browseId: collection.browseId,
+                        title: resolvedTitle,
+                        savedLocally: false,
+                        addedCount: acceptedSongs.count,
+                        partialFailure: partialFailure,
+                        collection: collection
+                    )
+                }
+            } catch {
+                // Fall through to local on-device storage matching Android `LocalPlaylistStore` fallback.
+            }
+        }
+
+        let local = importedPlaylists.savePlaylist(title: resolvedTitle, songs: uniqueSongs)
+        return PlaylistImportSaveResult(
+            browseId: local.browseId,
+            title: local.title,
+            savedLocally: true,
+            addedCount: local.songs.count,
+            localPlaylist: local
+        )
+    }
+
+    /// Optimistically prepends an acknowledged newly created YouTube Music playlist to the Library `Playlists` shelf
+    /// and seeds `playlistMembership` so UI and duplicate checks update immediately.
+    @discardableResult
+    public func publishCreatedPlaylist(
+        playlistId: String,
+        title: String,
+        songs: [Song] = []
+    ) -> BrowseCollection {
+        let canonicalId = InnerTubeClient.canonicalPlaylistId(playlistId)
+        let browseId = "VL\(canonicalId)"
+        let subtitle: String
+        if songs.isEmpty {
+            subtitle = ""
+        } else if songs.count == 1 {
+            subtitle = "1 song"
+        } else {
+            subtitle = "\(songs.count) songs"
+        }
+        let collection = BrowseCollection(
+            browseId: browseId,
+            title: title,
+            subtitle: subtitle,
+            thumbnailURL: songs.first?.thumbnailURL,
+            kind: .playlist
+        )
+
+        recordPlaylistMembership(playlistId: canonicalId, songs: songs)
+
+        let newItem = BrowseItem.collection(collection)
+        if let idx = libraryShelves.firstIndex(where: { $0.id == "FEmusic_liked_playlists" }) {
+            let existing = libraryShelves[idx]
+            let filtered = existing.items.filter { item in
+                if case .collection(let c) = item {
+                    return InnerTubeClient.canonicalPlaylistId(c.browseId) != canonicalId
+                }
+                return true
+            }
+            libraryShelves[idx] = BrowseShelf(
+                id: existing.id,
+                title: existing.title,
+                items: [newItem] + filtered,
+                layout: existing.layout,
+                moreBrowseId: existing.moreBrowseId,
+                moreParams: existing.moreParams
+            )
+        } else {
+            let shelf = BrowseShelf(
+                id: "FEmusic_liked_playlists",
+                title: "Playlists",
+                items: [newItem],
+                layout: .carousel,
+                moreBrowseId: "FEmusic_liked_playlists"
+            )
+            libraryShelves.insert(shelf, at: 0)
+        }
+        return collection
     }
 
     /// Combines Recents + Home shelves + optional Explore supplements (Top Songs, Trending)

@@ -111,3 +111,64 @@ public struct ReChordLogoMark: View {
         .accessibilityLabel("ReChord")
     }
 }
+
+/// Crisp resolution-independent monochrome Spotify disc emblem with cut-out soundwave arcs
+/// (matching Android `Res.drawable.spotify_logo` tinted `onBackground`: white on dark, black on light).
+public struct SpotifyLogoMark: View {
+    public let color: Color
+    public let size: CGFloat
+
+    public init(color: Color = .primary, size: CGFloat = 44) {
+        self.color = color
+        self.size = size
+    }
+
+    public var body: some View {
+        Canvas { context, canvasSize in
+            let s = min(canvasSize.width, canvasSize.height) / 24.0
+            let dx = (canvasSize.width - 24.0 * s) * 0.5
+            let dy = (canvasSize.height - 24.0 * s) * 0.5
+
+            context.drawLayer { layer in
+                layer.translateBy(x: dx, y: dy)
+                layer.scaleBy(x: s, y: s)
+
+                // Solid outer disc
+                let disc = Path(ellipseIn: CGRect(x: 1.0, y: 1.0, width: 22.0, height: 22.0))
+                layer.fill(disc, with: .color(color))
+
+                // Cut out the 3 iconic curved soundwave arcs so the card/row surface shows through cleanly
+                layer.blendMode = .destinationOut
+
+                var topWave = Path()
+                topWave.move(to: CGPoint(x: 5.5, y: 9.25))
+                topWave.addQuadCurve(to: CGPoint(x: 18.6, y: 10.6), control: CGPoint(x: 12.1, y: 7.45))
+                layer.stroke(
+                    topWave,
+                    with: .color(.black),
+                    style: StrokeStyle(lineWidth: 2.05, lineCap: .round)
+                )
+
+                var midWave = Path()
+                midWave.move(to: CGPoint(x: 6.75, y: 13.05))
+                midWave.addQuadCurve(to: CGPoint(x: 17.25, y: 14.2), control: CGPoint(x: 12.0, y: 11.65))
+                layer.stroke(
+                    midWave,
+                    with: .color(.black),
+                    style: StrokeStyle(lineWidth: 1.65, lineCap: .round)
+                )
+
+                var lowWave = Path()
+                lowWave.move(to: CGPoint(x: 7.95, y: 16.55))
+                lowWave.addQuadCurve(to: CGPoint(x: 15.85, y: 17.55), control: CGPoint(x: 11.9, y: 15.55))
+                layer.stroke(
+                    lowWave,
+                    with: .color(.black),
+                    style: StrokeStyle(lineWidth: 1.35, lineCap: .round)
+                )
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityLabel("Spotify")
+    }
+}

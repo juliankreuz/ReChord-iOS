@@ -949,3 +949,42 @@ public enum SleepTimerPreset: Equatable, Sendable {
 
     public static let minuteOptions: [Int] = [5, 10, 15, 30, 45, 60]
 }
+
+/// Who can see a YouTube Music playlist (Android `PlaylistPrivacy` parity).
+public enum PlaylistPrivacy: String, Codable, Sendable, CaseIterable, Identifiable, Hashable {
+    case `private` = "PRIVATE"
+    case unlisted = "UNLISTED"
+    case `public` = "PUBLIC"
+
+    public var id: String { rawValue }
+
+    /// Exact YouTube Music InnerTube `privacyStatus` API value.
+    public var apiValue: String { rawValue }
+
+    /// Localization key in `Localizable.xcstrings`.
+    public var localizationKey: String {
+        switch self {
+        case .private: return "playlist_privacy_private"
+        case .unlisted: return "playlist_privacy_unlisted"
+        case .public: return "playlist_privacy_public"
+        }
+    }
+
+    /// English fallback display label.
+    public var fallbackLabel: String {
+        switch self {
+        case .private: return "Private"
+        case .unlisted: return "Unlisted"
+        case .public: return "Public"
+        }
+    }
+
+    /// SF Symbol matching Android `PlaylistPrivacy.icon`.
+    public var systemImage: String {
+        switch self {
+        case .private: return "lock"
+        case .unlisted: return "link"
+        case .public: return "globe"
+        }
+    }
+}
