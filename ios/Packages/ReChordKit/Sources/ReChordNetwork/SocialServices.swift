@@ -16,6 +16,7 @@ public struct PendingScrobble: Codable, Sendable, Equatable, Identifiable {
     public let durationSeconds: Int?
     public let listenedAtSeconds: Int64
     public var retryCount: Int
+    public var nextRetryAtEpochSeconds: Int64?
 
     public init(
         id: String = UUID().uuidString,
@@ -24,7 +25,8 @@ public struct PendingScrobble: Codable, Sendable, Equatable, Identifiable {
         album: String? = nil,
         durationSeconds: Int? = nil,
         listenedAtSeconds: Int64,
-        retryCount: Int = 0
+        retryCount: Int = 0,
+        nextRetryAtEpochSeconds: Int64? = nil
     ) {
         self.id = id
         self.artist = artist
@@ -33,6 +35,7 @@ public struct PendingScrobble: Codable, Sendable, Equatable, Identifiable {
         self.durationSeconds = durationSeconds
         self.listenedAtSeconds = listenedAtSeconds
         self.retryCount = retryCount
+        self.nextRetryAtEpochSeconds = nextRetryAtEpochSeconds
     }
 }
 
@@ -59,15 +62,25 @@ public actor ListenBrainzClient {
     private static let minListenTimestamp: Int64 = 1_033_430_400
 
     private let session: URLSession
-    private let keychain = KeychainStore()
+    private let keychain: KeychainStore
     private let outboxURL: URL
     private var outbox: [PendingScrobble] = []
+    private var isFlushing = false
+    private var writesLocked = false
 
-    public init(session: URLSession? = nil, outboxURL: URL? = nil) {
+    public init(
+        session: URLSession? = nil,
+        outboxURL: URL? = nil,
+        keychainService: String = "com.rechord.app.keychain"
+    ) {
+        self.keychain = KeychainStore(service: keychainService)
         if let session {
             self.session = session
         } else {
-            let cfg = URLSessionConfiguration.default
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
             cfg.timeoutIntervalForRequest = 10
             cfg.timeoutIntervalForResource = 20
             self.session = URLSession(configuration: cfg)
@@ -81,11 +94,29 @@ public actor ListenBrainzClient {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             self.outboxURL = dir.appendingPathComponent("listenbrainz_outbox.json")
         }
-        if let data = try? Data(contentsOf: self.outboxURL),
-           let decoded = try? JSONDecoder().decode([PendingScrobble].self, from: data) {
-            self.outbox = decoded
+        if FileManager.default.fileExists(atPath: self.outboxURL.path) {
+            if let data = try? Data(contentsOf: self.outboxURL) {
+                switch ReChordPersistenceCodable.decodeLossyArray(PendingScrobble.self, from: data) {
+                case .empty:
+                    self.outbox = []
+                case .loaded(let decoded, let dropped):
+                    if dropped > 0 {
+                        ReChordPersistenceCodable.quarantineCorruptFile(at: self.outboxURL)
+                    }
+                    self.outbox = decoded
+                case .corrupt:
+                    ReChordPersistenceCodable.quarantineCorruptFile(at: self.outboxURL)
+                    self.writesLocked = true
+                    self.outbox = []
+                }
+            } else {
+                ReChordPersistenceCodable.quarantineCorruptFile(at: self.outboxURL)
+                self.writesLocked = true
+            }
         }
     }
+
+    public func isOutboxWriteLocked() -> Bool { writesLocked }
 
     public func savedToken() -> String {
         (try? keychain.string(forAccount: Self.tokenKeychainAccount)) ?? ""
@@ -145,7 +176,9 @@ public actor ListenBrainzClient {
     public func submitPlayingNow(song: Song) async -> Bool {
         let token = savedToken()
         guard !token.isEmpty else { return false }
-        let dur = song.durationSeconds.map { Int($0.rounded()) }
+        let dur = song.durationSeconds.flatMap {
+            ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeRoundedInt($0, min: 1, max: 86_400) : nil
+        }
         guard let body = try? Self.buildPayloadData(
             listenType: "playing_now",
             artist: song.artist,
@@ -161,12 +194,16 @@ public actor ListenBrainzClient {
     }
 
     public func enqueueAndSubmit(song: Song, startedAt: Date) async -> ScrobbleSubmissionOutcome {
+        let safeDur = song.durationSeconds.flatMap {
+            ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeRoundedInt($0, min: 1, max: 86_400) : nil
+        }
+        let startedEpoch = ReChordSafeMath.safeInt64(startedAt.timeIntervalSince1970, min: 0, max: Int64.max, default: 0)
         let entry = PendingScrobble(
             artist: song.artist,
             track: song.title,
             album: song.albumName,
-            durationSeconds: song.durationSeconds.map { Int($0.rounded()) },
-            listenedAtSeconds: Int64(startedAt.timeIntervalSince1970)
+            durationSeconds: safeDur,
+            listenedAtSeconds: startedEpoch
         )
         let outcome = await submitSingle(entry)
         if case .retryableFailure = outcome {
@@ -176,27 +213,42 @@ public actor ListenBrainzClient {
         return outcome
     }
 
-    public func flushOutbox() async -> Int {
-        guard !outbox.isEmpty else { return 0 }
-        var remaining: [PendingScrobble] = []
+    public func flushOutbox(ignoreBackoff: Bool = false) async -> Int {
+        guard !isFlushing, !outbox.isEmpty else { return 0 }
+        isFlushing = true
+        defer { isFlushing = false }
+
+        let snapshot = outbox
         var delivered = 0
-        for var item in outbox {
+        flushLoop: for item in snapshot {
+            let nowEpoch = ReChordSafeMath.safeInt64(Date().timeIntervalSince1970, min: 0, max: Int64.max, default: 0)
+            if !ignoreBackoff, let nextRetry = item.nextRetryAtEpochSeconds, nextRetry > nowEpoch {
+                continue
+            }
             let outcome = await submitSingle(item)
+            guard let idx = outbox.firstIndex(where: { $0.id == item.id }) else {
+                continue
+            }
             switch outcome {
             case .accepted:
+                outbox.remove(at: idx)
                 delivered += 1
             case .unauthorized:
-                remaining.append(item)
+                break flushLoop
             case .retryableFailure:
-                item.retryCount += 1
-                if item.retryCount < 8 {
-                    remaining.append(item)
+                let nextRetryCount = outbox[idx].retryCount + 1
+                if nextRetryCount >= 8 {
+                    outbox.remove(at: idx)
+                } else {
+                    let backoffSeconds = min(Int64(3600), Int64(1 << min(nextRetryCount, 10)) * 15)
+                    let retryNow = ReChordSafeMath.safeInt64(Date().timeIntervalSince1970, min: 0, max: Int64.max, default: 0)
+                    outbox[idx].retryCount = nextRetryCount
+                    outbox[idx].nextRetryAtEpochSeconds = ReChordSafeMath.saturatingAdd(retryNow, backoffSeconds)
                 }
             case .permanentFailure:
-                break
+                outbox.remove(at: idx)
             }
         }
-        outbox = remaining
         saveOutbox()
         return delivered
     }
@@ -234,6 +286,7 @@ public actor ListenBrainzClient {
     }
 
     private func saveOutbox() {
+        guard !writesLocked else { return }
         guard let data = try? JSONEncoder().encode(outbox) else { return }
         try? data.write(to: outboxURL, options: .atomic)
     }
@@ -430,9 +483,16 @@ public final class ListenTogetherStore {
     public private(set) var partyMembers: [PartyMember] = []
     public private(set) var recentActivity: [PartyActivityItem] = []
 
+    /// Ephemeral invite-link server override for the current party session only (never persisted to `customServerURL`).
+    public private(set) var activeSessionServerURL: String?
+
     /// Active server endpoint used internally for WebSocket / health connections.
     public var serverURLString: String {
         get {
+            if let sessionOverride = activeSessionServerURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !sessionOverride.isEmpty {
+                return sessionOverride
+            }
             let custom = customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
             return custom.isEmpty ? Self.defaultServerEndpoint : custom
         }
@@ -460,8 +520,19 @@ public final class ListenTogetherStore {
     private let session: URLSession
     private let defaults: UserDefaults
 
-    public init(session: URLSession = .shared, defaults: UserDefaults = .standard) {
-        self.session = session
+    public init(session: URLSession? = nil, defaults: UserDefaults = .standard) {
+        if let session {
+            self.session = session
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieStorage = nil
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.urlCache = nil
+            cfg.timeoutIntervalForRequest = 12
+            cfg.timeoutIntervalForResource = 30
+            self.session = URLSession(configuration: cfg)
+        }
         self.defaults = defaults
         self.customServerURL = defaults.string(forKey: Self.customServerDefaultsKey) ?? ""
         self.nickname = defaults.string(forKey: Self.nicknameDefaultsKey) ?? ""
@@ -495,6 +566,9 @@ public final class ListenTogetherStore {
         if comps.query != nil || comps.fragment != nil {
             return .invalid("Server URL must not contain query parameters or fragments.")
         }
+        if ModuleSandboxPolicy.classifyHost(host) == .alwaysBlocked {
+            return .invalid("Server address is blocked by network policy.")
+        }
         if (scheme == "ws" || scheme == "http") && !ModuleSandboxPolicy.isPrivateOrLocalHost(host) {
             return .invalid("Use https:// or wss:// for public servers (http:// and ws:// are only allowed on local networks).")
         }
@@ -515,8 +589,11 @@ public final class ListenTogetherStore {
     /// Builds a shareable invite link for the active party (appending custom server only if user set one).
     public func inviteLink(for code: String) -> String {
         let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let custom = customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !custom.isEmpty else {
+        let activeOverride = activeSessionServerURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let custom = !activeOverride.isEmpty
+            ? activeOverride
+            : customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !custom.isEmpty, custom != Self.defaultServerEndpoint else {
             return "rechord://party/\(clean)"
         }
         var comps = URLComponents()
@@ -545,7 +622,7 @@ public final class ListenTogetherStore {
         let started = Date()
         do {
             let (_, response) = try await session.data(for: req)
-            let elapsedMs = max(1, Int((Date().timeIntervalSince(started) * 1000.0).rounded()))
+            let elapsedMs = ReChordSafeMath.safeRoundedInt(Date().timeIntervalSince(started) * 1000.0, min: 1, max: 600_000, default: 1)
             if let http = response as? HTTPURLResponse, (200...499).contains(http.statusCode) {
                 return (true, elapsedMs)
             }
@@ -615,6 +692,7 @@ public final class ListenTogetherStore {
         let clampedLimit = max(2, min(10, limit))
         let generatedCode = Self.generateRoomCode()
 
+        activeSessionServerURL = nil
         isHost = true
         maxMembers = clampedLimit
         hostOnlyControls = false
@@ -686,8 +764,17 @@ public final class ListenTogetherStore {
             lastError = "Enter a 6-character party code."
             return lastError
         }
-        if let serverURL, !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            customServerURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawServer = serverURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawServer.isEmpty {
+            switch Self.validateServerURL(rawServer) {
+            case .invalid(let reason):
+                lastError = reason
+                state = .error
+                return reason
+            case .valid:
+                activeSessionServerURL = rawServer
+            }
+        } else {
+            activeSessionServerURL = nil
         }
         let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = cleanName.isEmpty ? "Listener" : String(cleanName.prefix(80))
@@ -732,6 +819,7 @@ public final class ListenTogetherStore {
 
     public func leaveParty() {
         disconnect()
+        activeSessionServerURL = nil
         isHost = false
         hostOnlyControls = false
         partyAutoplayEnabled = false
@@ -791,7 +879,6 @@ public final class ListenTogetherStore {
             let task = session.webSocketTask(with: wsURL)
             transportHandles.withLock { $0.socketTask = task }
             task.resume()
-            state = .connected
             startReceiveLoop(task: task)
             startPingLoop(task: task)
         }
@@ -801,8 +888,8 @@ public final class ListenTogetherStore {
         guard let activeSocket = transportHandles.withLock({ $0.socketTask }) else { return }
         var dict: [String: Any] = [
             "type": type,
-            "positionMs": Int64(positionMs.rounded()),
-            "clientMs": Int64(Date().timeIntervalSince1970 * 1000.0),
+            "positionMs": ReChordSafeMath.safeRoundedInt64(positionMs, min: 0, max: 86_400_000 * 7, default: 0),
+            "clientMs": ReChordSafeMath.safeRoundedInt64(Date().timeIntervalSince1970 * 1000.0, min: 0, max: Int64.max, default: 0),
         ]
         if let song {
             dict["videoId"] = song.videoId
@@ -840,13 +927,28 @@ public final class ListenTogetherStore {
             while !Task.isCancelled {
                 do {
                     let message = try await task.receive()
+                    guard let self, self.transportHandles.withLock({ $0.socketTask === task }) else {
+                        break
+                    }
+                    if self.state == .connecting {
+                        self.state = .connected
+                    }
                     if case .string(let text) = message {
-                        self?.handleInboundMessage(text)
+                        self.handleInboundMessage(text)
                     }
                 } catch {
-                    if !Task.isCancelled {
-                        self?.lastError = error.localizedDescription
-                        self?.state = .error
+                    if !Task.isCancelled,
+                       let self,
+                       self.transportHandles.withLock({ $0.socketTask === task }) {
+                        let pingToCancel = self.transportHandles.withLock { state -> Task<Void, Never>? in
+                            guard state.socketTask === task else { return nil }
+                            let ping = state.pingTask
+                            state.pingTask = nil
+                            return ping
+                        }
+                        pingToCancel?.cancel()
+                        self.lastError = error.localizedDescription
+                        self.state = .error
                     }
                     break
                 }
@@ -863,11 +965,18 @@ public final class ListenTogetherStore {
     private func startPingLoop(task: URLSessionWebSocketTask) {
         let pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+                guard let self, self.transportHandles.withLock({ $0.socketTask === task }) else {
+                    break
+                }
+                let nowMs = ReChordSafeMath.safeRoundedInt64(Date().timeIntervalSince1970 * 1000.0, min: 0, max: Int64.max, default: 0)
                 let ping = "{\"type\":\"ping\",\"t0\":\(nowMs)}"
-                try? await task.send(.string(ping))
+                if (try? await task.send(.string(ping))) != nil,
+                   self.transportHandles.withLock({ $0.socketTask === task }),
+                   self.state == .connecting {
+                    self.state = .connected
+                }
                 // Once clock offset is locked (>= 4 RTT samples), double ping interval to reduce radio wakeups.
-                let intervalSeconds: Int = (self?.clock.sampleCount ?? 0) >= 4 ? 30 : 15
+                let intervalSeconds: Int = self.clock.sampleCount >= 4 ? 30 : 15
                 try? await Task.sleep(for: .seconds(intervalSeconds))
             }
         }
@@ -888,15 +997,22 @@ public final class ListenTogetherStore {
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         switch type {
         case "pong":
-            if let t0 = json["t0"] as? Double, let serverMs = json["serverMs"] as? Double {
+            if let t0 = json["t0"] as? Double, t0.isFinite,
+               let serverMs = json["serverMs"] as? Double, serverMs.isFinite {
                 clock.recordSample(clientSendMs: t0, serverTimeMs: serverMs, clientReceiveMs: nowMs)
             }
         case "state":
             party.videoId = json["videoId"] as? String ?? party.videoId
             party.trackTitle = json["title"] as? String ?? party.trackTitle
             party.trackArtist = json["artist"] as? String ?? party.trackArtist
-            party.anchorPositionMs = json["positionMs"] as? Double ?? party.anchorPositionMs
-            party.anchorServerTimeMs = json["serverMs"] as? Double ?? nowMs
+            if let pos = json["positionMs"] as? Double, pos.isFinite {
+                party.anchorPositionMs = ReChordSafeMath.clampedFinite(pos, min: 0, max: 86_400_000 * 7, default: party.anchorPositionMs)
+            }
+            if let srv = json["serverMs"] as? Double, srv.isFinite {
+                party.anchorServerTimeMs = srv
+            } else {
+                party.anchorServerTimeMs = nowMs
+            }
             party.isPlaying = json["isPlaying"] as? Bool ?? party.isPlaying
             if let cap = json["maxMembers"] as? Int {
                 maxMembers = max(2, min(10, cap))
@@ -932,7 +1048,10 @@ public actor DiscordAccountStore {
         if let session {
             self.session = session
         } else {
-            let cfg = URLSessionConfiguration.default
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
             cfg.timeoutIntervalForRequest = 10
             self.session = URLSession(configuration: cfg)
         }

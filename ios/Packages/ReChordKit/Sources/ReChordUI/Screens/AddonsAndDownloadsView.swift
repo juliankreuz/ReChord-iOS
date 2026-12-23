@@ -290,7 +290,7 @@ public struct SourcesSettingsView: View {
                 }
             }
 
-            Toggle("", isOn: Binding(
+            Toggle("Enable \(addon.name)", isOn: Binding(
                 get: { addon.enabled },
                 set: { online.setAddonEnabled(id: addon.id, enabled: $0) }
             ))
@@ -317,6 +317,8 @@ private struct AddonEditorSheet: View {
     @State private var qualityInput: String
     @State private var isTesting = false
     @State private var statusError: String?
+    @State private var showRemoveConfirm = false
+    @State private var saveTask: Task<Void, Never>?
 
     private let qualityOptions: [(id: String, label: String)] = [
         ("", "Auto (Best Available)"),
@@ -401,11 +403,10 @@ private struct AddonEditorSheet: View {
                         }
                     }
 
-                    if let existing {
+                    if existing != nil {
                         ReChordSettingsGroup(header: "Manage", colors: colors) {
                             Button {
-                                online.removeAddon(id: existing.id)
-                                dismiss()
+                                showRemoveConfirm = true
                             } label: {
                                 Text("Remove Add-on")
                                     .font(.system(size: 16, weight: .semibold))
@@ -421,7 +422,7 @@ private struct AddonEditorSheet: View {
                 .padding(.bottom, 24)
             }
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle(existing == nil ? "Add Addon" : existing!.name)
+            .navigationTitle(existing?.name ?? "Add Addon")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -445,6 +446,23 @@ private struct AddonEditorSheet: View {
             }
         }
         .tint(colors.primary)
+        .confirmationDialog(
+            "Remove Add-on?",
+            isPresented: $showRemoveConfirm,
+            titleVisibility: .visible
+        ) {
+            if let existing {
+                Button("Remove Add-on", role: .destructive) {
+                    online.removeAddon(id: existing.id)
+                    dismiss()
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        }
+        .onDisappear {
+            saveTask?.cancel()
+            saveTask = nil
+        }
     }
 
     private func validateAndSave() {
@@ -453,15 +471,19 @@ private struct AddonEditorSheet: View {
         let candidate = urlInput
         let replacingId = existing?.id
         let preferredQuality = qualityInput.isEmpty ? nil : qualityInput
-        Task {
+        saveTask?.cancel()
+        saveTask = Task {
             defer { isTesting = false }
             do {
                 var config = try await online.testAddon(rawURL: candidate)
+                guard !Task.isCancelled else { return }
                 config.preferredQuality = preferredQuality
                 online.upsertAddon(config, replacingId: replacingId)
                 dismiss()
             } catch {
-                statusError = error.localizedDescription
+                if !Task.isCancelled {
+                    statusError = error.localizedDescription
+                }
             }
         }
     }
@@ -481,6 +503,7 @@ public struct BulkSourceImportSheet: View {
     @State private var progressCurrent = 0
     @State private var progressTotal = 0
     @State private var importResult: BulkAddonImportResult?
+    @State private var importTask: Task<Void, Never>?
 
     public init(online: OnlineMusicStore) {
         self.online = online
@@ -625,24 +648,32 @@ public struct BulkSourceImportSheet: View {
             }
         }
         .tint(colors.primary)
+        .interactiveDismissDisabled(isImporting)
+        .onDisappear {
+            importTask?.cancel()
+            importTask = nil
+        }
     }
 
     private func startBulkImport() {
+        importTask?.cancel()
         isImporting = true
         importResult = nil
         progressCurrent = 0
         progressTotal = parsedCount
         let snapshot = rawURLsText
-        Task {
+        importTask = Task {
+            defer { isImporting = false }
             let outcome = await online.bulkImportAddons(
                 rawText: snapshot,
                 onProgress: { current, total in
+                    guard !Task.isCancelled else { return }
                     progressCurrent = current
                     progressTotal = total
                 }
             )
+            guard !Task.isCancelled else { return }
             importResult = outcome
-            isImporting = false
         }
     }
 }
@@ -689,7 +720,7 @@ public struct AddonsSettingsView: View {
                                         .foregroundStyle(colors.onSurfaceVariant)
                                 }
                                 Spacer()
-                                Toggle("", isOn: Binding(
+                                Toggle("Enable \(addon.name)", isOn: Binding(
                                     get: { addon.enabled },
                                     set: { online.setAddonEnabled(id: addon.id, enabled: $0) }
                                 ))
@@ -739,6 +770,7 @@ public struct DownloadsLibraryView: View {
     public let online: OnlineMusicStore?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.rechordReduceDynamicBlur) private var reduceDynamicBlur
     @State private var sortedSongs: [Song] = []
     @State private var availableSortFields: [LibrarySortField] = [.dateAdded]
     @State private var searchQuery = ""
@@ -844,7 +876,7 @@ public struct DownloadsLibraryView: View {
                 }
 
                 Section("Downloaded Tracks") {
-                    ForEach(Array(filteredSongs.enumerated()), id: \.element.id) { index, song in
+                    ForEach(Array(filteredSongs.enumerated()), id: \.offset) { index, song in
                         let isSelected = selectedVideoIds.contains(song.videoId)
                         HStack(spacing: 12) {
                             Button {

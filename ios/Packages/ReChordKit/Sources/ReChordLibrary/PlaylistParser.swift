@@ -22,15 +22,20 @@ public enum PlaylistParser {
         var pendingTitle: String?
         var pendingDuration: Double?
 
-        for rawLine in content.components(separatedBy: .newlines) {
+        // Strip leading UTF-8 BOM (`\u{FEFF}`) so `#EXTM3U` / first entry parses cleanly.
+        let cleaned = content.hasPrefix("\u{FEFF}") ? String(content.dropFirst()) : content
+        for rawLine in cleaned.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
 
             if line.hasPrefix("#EXTINF:") {
+                // Always reset pending duration/title so invalid/stream `-1` entries never inherit prior values.
+                pendingDuration = nil
+                pendingTitle = nil
                 let body = String(line.dropFirst("#EXTINF:".count))
                 if let comma = body.firstIndex(of: ",") {
                     let durStr = String(body[..<comma]).trimmingCharacters(in: .whitespaces)
-                    if let secs = Double(durStr), secs >= 0 {
+                    if let secs = Double(durStr), secs.isFinite, secs >= 0, secs <= 86_400.0 * 7 {
                         pendingDuration = secs
                     }
                     let title = String(body[body.index(after: comma)...]).trimmingCharacters(in: .whitespaces)
@@ -56,18 +61,25 @@ public enum PlaylistParser {
         var titles: [Int: String] = [:]
         var lengths: [Int: Double] = [:]
 
-        for rawLine in content.components(separatedBy: .newlines) {
+        let cleaned = content.hasPrefix("\u{FEFF}") ? String(content.dropFirst()) : content
+        for rawLine in cleaned.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let eq = line.firstIndex(of: "=") else { continue }
             let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
             let value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
             let lower = key.lowercased()
 
-            if lower.hasPrefix("file"), let idx = Int(lower.dropFirst(4)) {
+            if lower.hasPrefix("file"), let idx = Int(lower.dropFirst(4)), idx >= 1 {
                 files[idx] = value
-            } else if lower.hasPrefix("title"), let idx = Int(lower.dropFirst(5)) {
+            } else if lower.hasPrefix("title"), let idx = Int(lower.dropFirst(5)), idx >= 1 {
                 titles[idx] = value
-            } else if lower.hasPrefix("length"), let idx = Int(lower.dropFirst(6)), let secs = Double(value), secs >= 0 {
+            } else if lower.hasPrefix("length"),
+                      let idx = Int(lower.dropFirst(6)),
+                      idx >= 1,
+                      let secs = Double(value),
+                      secs.isFinite,
+                      secs >= 0,
+                      secs <= 86_400.0 * 7 {
                 lengths[idx] = secs
             }
         }

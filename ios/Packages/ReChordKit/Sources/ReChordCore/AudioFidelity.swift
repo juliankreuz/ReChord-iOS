@@ -155,14 +155,18 @@ public enum AudioFidelity {
             }
         }
 
-        if inputs.routeKind == .usbDAC && inputs.purePathRequested && inputs.systemOutputVolume < 0.995 {
-            if inputs.systemOutputVolume <= 0.001 {
-                deductions.append(Deduction(label: "System output muted", points: 100))
-            } else {
-                deductions.append(Deduction(
-                    label: "iOS software volume below 100% (\(Int((inputs.systemOutputVolume * 100).rounded()))%)",
-                    points: volumeAttenuationPoints
-                ))
+        if inputs.routeKind == .usbDAC {
+            let vol = inputs.systemOutputVolume
+            if !vol.isFinite || vol < 0.995 {
+                if !vol.isFinite || vol <= 0.001 {
+                    deductions.append(Deduction(label: "System output muted", points: 100))
+                } else {
+                    let pct = max(1, min(99, Int((vol * 100).rounded())))
+                    deductions.append(Deduction(
+                        label: "iOS software volume below 100% (\(pct)%)",
+                        points: volumeAttenuationPoints
+                    ))
+                }
             }
         }
 

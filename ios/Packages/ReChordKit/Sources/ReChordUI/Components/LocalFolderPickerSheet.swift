@@ -42,8 +42,8 @@ public enum LocalFolderSummary {
                 return library.bookmarkedFolders[0].displayName
             default:
                 return ReChordL10n.format(
-                    "local_start_scan_folders",
-                    fallback: "Scan %1$lld folders",
+                    "local_selected_folders_count",
+                    fallback: "%1$lld folders",
                     Int64(library.bookmarkedFolders.count)
                 )
             }
@@ -82,6 +82,7 @@ public struct LocalFolderPickerSheet: View {
     @State private var discoveredSubdirectories: [URL] = []
     @State private var resolvedPathsByFolderId: [String: String] = [:]
     @State private var expiredFolderIds: Set<String> = []
+    @State private var pickerErrorMessage: String?
 
     private enum PickerTarget {
         case selected
@@ -234,8 +235,28 @@ public struct LocalFolderPickerSheet: View {
                 allowedContentTypes: [.folder],
                 allowsMultipleSelection: false
             ) { result in
-                if case .success(let urls) = result, let folderURL = urls.first {
-                    handlePickedFolder(folderURL)
+                switch result {
+                case .success(let urls):
+                    if let folderURL = urls.first {
+                        handlePickedFolder(folderURL)
+                    }
+                case .failure(let error):
+                    pickerErrorMessage = error.localizedDescription
+                }
+            }
+            .alert(
+                ReChordL10n.string("error", fallback: "Error"),
+                isPresented: Binding(
+                    get: { pickerErrorMessage != nil },
+                    set: { if !$0 { pickerErrorMessage = nil } }
+                )
+            ) {
+                Button(ReChordL10n.string("ok", fallback: "OK"), role: .cancel) {
+                    pickerErrorMessage = nil
+                }
+            } message: {
+                if let pickerErrorMessage {
+                    Text(pickerErrorMessage)
                 }
             }
         }
@@ -635,11 +656,12 @@ public struct LocalFolderPickerSheet: View {
             return (subdirs, resolved, expired)
         }.value
 
+        let activeIds = Set((selectedFolders + excludedFolders).map(\.id))
         discoveredSubdirectories = result.0
-        for (id, path) in result.1 where resolvedPathsByFolderId[id] == nil {
+        for (id, path) in result.1 where activeIds.contains(id) && resolvedPathsByFolderId[id] == nil {
             resolvedPathsByFolderId[id] = path
         }
-        expiredFolderIds.formUnion(result.2)
+        expiredFolderIds.formUnion(result.2.intersection(activeIds))
     }
 
     // MARK: - Folder Mutations

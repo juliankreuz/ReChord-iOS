@@ -299,7 +299,7 @@ public struct SongActionsMenuItems: View {
             }
         }
 
-        if let onEditTags, song.localURL != nil {
+        if let onEditTags, AudioTagEditor.canEditTags(for: song) {
             Button(action: onEditTags) {
                 Label("Edit Audio Tags", systemImage: "pencil")
             }
@@ -353,11 +353,15 @@ public struct SongActionsMenuItems: View {
     private func startRadio(for seed: Song) {
         if let online, seed.sourceKind != .local {
             Task {
-                let query = "\(seed.artist) \(seed.title)"
-                let related = await online.search(query: query, scope: .youtube)
-                let filtered = related.filter { $0.videoId != seed.videoId }
-                let radioQueue = [seed] + filtered
-                player.playCollection(radioQueue, startIndex: 0, shuffle: false)
+                let radioQueue = await online.fetchRadioQueue(
+                    for: seed,
+                    existingQueue: [seed],
+                    limit: 25,
+                    preferAudioOnly: player.settings.preferAudioOnly,
+                    inParty: player.isInListenTogetherParty
+                )
+                let queue = radioQueue.isEmpty ? [seed] : radioQueue
+                player.playCollection(queue, startIndex: 0, shuffle: false)
             }
         } else {
             player.playCollection([seed], startIndex: 0, shuffle: false)

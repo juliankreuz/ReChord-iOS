@@ -5,6 +5,7 @@
 #include "rechord_dsp_rt.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <new>
 #include <vector>
@@ -108,7 +109,7 @@ ReChordDsdDecimator* rechord_dsd_create(
     const double* coefficients,
     int32_t tap_count
 ) {
-    if (!coefficients || channels < 1 || channels > 2 || total_dsd_samples <= 0) {
+    if (!coefficients || channels < 1 || channels > 2 || total_dsd_samples <= 0 || total_dsd_samples > (INT64_MAX / 16)) {
         return nullptr;
     }
     if (decimation != 16 && decimation != 32 && decimation != 64 &&
@@ -118,10 +119,15 @@ ReChordDsdDecimator* rechord_dsd_create(
     if (tap_count != 32 * decimation) {
         return nullptr;
     }
+    for (int32_t i = 0; i < tap_count; ++i) {
+        if (!std::isfinite(coefficients[i])) {
+            return nullptr;
+        }
+    }
     try {
         std::vector<double> taps(coefficients, coefficients + tap_count);
         return new ReChordDsdDecimator(channels, decimation, total_dsd_samples, std::move(taps));
-    } catch (const std::bad_alloc&) {
+    } catch (...) {
         return nullptr;
     }
 }
@@ -131,9 +137,11 @@ void rechord_dsd_destroy(ReChordDsdDecimator* decimator) {
 }
 
 void rechord_dsd_reset(ReChordDsdDecimator* decimator, int64_t byte_pos, int64_t output_frame) {
-    if (!decimator) return;
-    decimator->source = byte_pos;
-    decimator->frame = output_frame;
+    if (!decimator || byte_pos < 0 || output_frame < 0) return;
+    const int64_t max_bytes = (decimator->samples + 7) / 8;
+    const int64_t total_frames = (decimator->samples + decimator->decimation - 1) / decimator->decimation;
+    decimator->source = std::min(byte_pos, max_bytes);
+    decimator->frame = std::min(output_frame, total_frames);
     decimator->position = 0;
     decimator->full = 0;
     std::fill(decimator->history.begin(), decimator->history.end(), 0);

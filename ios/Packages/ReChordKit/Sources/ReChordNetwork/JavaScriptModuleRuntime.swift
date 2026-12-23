@@ -289,73 +289,125 @@ public actor JavaScriptModuleRuntime {
     public static let shared = JavaScriptModuleRuntime()
     private static let maxLoadedModules = 12
     internal static let maxFetchBytes = 2 * 1024 * 1024
+    internal static let maxSourceBytes = 2 * 1024 * 1024
+    internal static let maxOutputBytes = 4 * 1024 * 1024
+    internal static let maxSyncFetchesPerInvocation = 20
     private static let maxRedirects = 5
 
-    /// Dedicated serial worker queue owning all `JSVirtualMachine` / `JSContext` state so
-    /// synchronous `rechordFetchSync` calls never starve Swift's cooperative thread pool.
-    private final class VMStorage: @unchecked Sendable {
-        let queue = DispatchQueue(label: "com.rechord.jsmodule.runtime", qos: .userInitiated)
-        var modules: [String: LoadedModule] = [:]
+    private final class InvocationBudget: @unchecked Sendable {
+        var remainingFetches: Int = JavaScriptModuleRuntime.maxSyncFetchesPerInvocation
+        var deadline: Date = Date().addingTimeInterval(15)
     }
 
-    private final class LoadedModule {
+    /// Each loaded module owns its own dedicated serial worker queue so a hung module
+    /// cannot deadlock unrelated modules, `isLoaded`, `unload`, or `purgeAll`.
+    private final class LoadedModule: @unchecked Sendable {
+        let queue: DispatchQueue
         let vm: JSVirtualMachine
         let context: JSContext
         let allowPrivateLAN: Bool
-        var lastUsed: Date
+        let pristineJSONStringify: JSValue?
+        let budget: InvocationBudget
 
-        init(vm: JSVirtualMachine, context: JSContext, allowPrivateLAN: Bool) {
+        init(
+            queue: DispatchQueue,
+            vm: JSVirtualMachine,
+            context: JSContext,
+            allowPrivateLAN: Bool,
+            pristineJSONStringify: JSValue?,
+            budget: InvocationBudget
+        ) {
+            self.queue = queue
             self.vm = vm
             self.context = context
             self.allowPrivateLAN = allowPrivateLAN
-            self.lastUsed = Date()
+            self.pristineJSONStringify = pristineJSONStringify
+            self.budget = budget
         }
     }
 
-    private let storage = VMStorage()
+    private struct ModuleEntry: @unchecked Sendable {
+        let module: LoadedModule
+        var lastUsed: Date
+    }
+
+    private final class ModuleTableBox: Sendable {
+        let state = Mutex<[String: ModuleEntry]>([:])
+    }
+
+    private let moduleTable = ModuleTableBox()
 
     public init() {}
 
     public func isLoaded(moduleId: String) async -> Bool {
-        let storage = self.storage
-        return await withCheckedContinuation { continuation in
-            storage.queue.async {
-                continuation.resume(returning: storage.modules[moduleId] != nil)
-            }
-        }
+        moduleTable.state.withLock { $0[moduleId] != nil }
     }
 
     public func unload(moduleId: String) async {
-        let storage = self.storage
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            storage.queue.async {
-                storage.modules.removeValue(forKey: moduleId)
-                continuation.resume()
-            }
-        }
+        _ = moduleTable.state.withLock { $0.removeValue(forKey: moduleId) }
     }
 
     public func purgeAll() async {
-        let storage = self.storage
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            storage.queue.async {
-                storage.modules.removeAll()
-                continuation.resume()
-            }
-        }
+        moduleTable.state.withLock { $0.removeAll() }
     }
 
-    /// Loads and evaluates a JS module into its own isolated `JSVirtualMachine` + `JSContext`.
-    public func loadModule(moduleId: String, sourceCode: String, allowPrivateLAN: Bool = false) async throws {
-        let storage = self.storage
+    /// Loads and evaluates a JS module into its own isolated `JSVirtualMachine` + `JSContext` + serial queue.
+    public func loadModule(
+        moduleId: String,
+        sourceCode: String,
+        allowPrivateLAN: Bool = false,
+        timeoutSeconds: TimeInterval = 15
+    ) async throws {
+        guard sourceCode.utf8.count <= Self.maxSourceBytes else {
+            throw ModuleSandboxError.evaluationFailed("JS module source exceeds sandbox size limit.")
+        }
+        let clampedTimeout = max(0.5, min(60.0, timeoutSeconds))
+        let moduleTable = self.moduleTable
+        let moduleQueue = DispatchQueue(label: "com.rechord.jsmodule.\(moduleId)", qos: .userInitiated)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            storage.queue.async {
-                do {
-                    Self.evictIfNeeded(storage: storage)
+            let resumed = Mutex(false)
+            let finish: @Sendable (Result<LoadedModule, Error>) -> Void = { outcome in
+                let shouldResume = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    if case .success(let loaded) = outcome {
+                        moduleTable.state.withLock { map in
+                            while map.count >= Self.maxLoadedModules && map[moduleId] == nil {
+                                guard let oldestKey = map.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key else {
+                                    break
+                                }
+                                map.removeValue(forKey: oldestKey)
+                            }
+                            map[moduleId] = ModuleEntry(module: loaded, lastUsed: Date())
+                        }
+                    }
+                    return true
+                }
+                guard shouldResume else { return }
+                switch outcome {
+                case .success: continuation.resume()
+                case .failure(let err): continuation.resume(throwing: err)
+                }
+            }
+            let watchdog = Task.detached(priority: .userInitiated) {
+                try? await Task.sleep(for: .seconds(clampedTimeout + 0.5))
+                if !Task.isCancelled {
+                    finish(.failure(ModuleSandboxError.evaluationFailed("JS module load timed out.")))
+                }
+            }
 
+            moduleQueue.async {
+                defer { watchdog.cancel() }
+                do {
                     guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else {
                         throw ModuleSandboxError.evaluationFailed("Unable to allocate JavaScriptCore context.")
                     }
+
+                    // Capture pristine JSON.stringify before evaluating untrusted module code.
+                    let pristineStringify = ctx.objectForKeyedSubscript("JSON")?.objectForKeyedSubscript("stringify")
+                    let budget = InvocationBudget()
+                    budget.remainingFetches = Self.maxSyncFetchesPerInvocation
+                    budget.deadline = Date().addingTimeInterval(clampedTimeout)
 
                     var lastException: String?
                     ctx.exceptionHandler = { _, exception in
@@ -363,13 +415,25 @@ public actor JavaScriptModuleRuntime {
                     }
                     defer { ctx.exceptionHandler = nil }
 
-                    // Inject bounded synchronous bridge `rechordFetchSync(url)` guarded by SSRF + redirect + byte-cap policy
+                    // Inject bounded synchronous bridge `rechordFetchSync(url)` guarded by SSRF + redirect + budget + byte-cap policy
                     let fetchBlock: @convention(block) (String) -> String = { rawURL in
+                        guard budget.remainingFetches > 0 else {
+                            return Self.jsonErrorPayload(status: 0, error: "Exceeded sandbox fetch limit")
+                        }
+                        let remainingTime = budget.deadline.timeIntervalSinceNow
+                        guard remainingTime > 0.05 else {
+                            return Self.jsonErrorPayload(status: 0, error: "Sandbox execution timed out")
+                        }
+                        budget.remainingFetches -= 1
                         guard let url = URL(string: rawURL),
                               ModuleSandboxPolicy.isAllowedURL(url, allowPrivateLAN: allowPrivateLAN) else {
                             return Self.jsonErrorPayload(status: 0, error: "Blocked by ReChord sandbox")
                         }
-                        return Self.boundedSyncFetch(url: url, allowPrivateLAN: allowPrivateLAN)
+                        return Self.boundedSyncFetch(
+                            url: url,
+                            allowPrivateLAN: allowPrivateLAN,
+                            timeoutSeconds: min(12.0, remainingTime)
+                        )
                     }
                     ctx.setObject(fetchBlock, forKeyedSubscript: "rechordFetchSync" as NSString)
 
@@ -385,10 +449,17 @@ public actor JavaScriptModuleRuntime {
                         throw ModuleSandboxError.evaluationFailed(err)
                     }
 
-                    storage.modules[moduleId] = LoadedModule(vm: vm, context: ctx, allowPrivateLAN: allowPrivateLAN)
-                    continuation.resume()
+                    let loaded = LoadedModule(
+                        queue: moduleQueue,
+                        vm: vm,
+                        context: ctx,
+                        allowPrivateLAN: allowPrivateLAN,
+                        pristineJSONStringify: pristineStringify,
+                        budget: budget
+                    )
+                    finish(.success(loaded))
                 } catch {
-                    continuation.resume(throwing: error)
+                    finish(.failure(error))
                 }
             }
         }
@@ -419,15 +490,47 @@ public actor JavaScriptModuleRuntime {
     }
 
     /// Invokes an exported function on a loaded JS module and returns JSON-serialized output.
-    public func callExport(moduleId: String, functionName: String, arguments: [JSArgument] = []) async throws -> String {
-        let storage = self.storage
+    public func callExport(
+        moduleId: String,
+        functionName: String,
+        arguments: [JSArgument] = [],
+        timeoutSeconds: TimeInterval = 15
+    ) async throws -> String {
+        let clampedTimeout = max(0.5, min(60.0, timeoutSeconds))
+        guard let loaded: LoadedModule = moduleTable.state.withLock({ map in
+            guard var entry = map[moduleId] else { return nil }
+            entry.lastUsed = Date()
+            map[moduleId] = entry
+            return entry.module
+        }) else {
+            throw ModuleSandboxError.moduleNotLoaded(moduleId)
+        }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
-            storage.queue.async {
+            let resumed = Mutex(false)
+            let finish: @Sendable (Result<String, Error>) -> Void = { outcome in
+                let shouldResume = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                guard shouldResume else { return }
+                switch outcome {
+                case .success(let value): continuation.resume(returning: value)
+                case .failure(let err): continuation.resume(throwing: err)
+                }
+            }
+            let watchdog = Task.detached(priority: .userInitiated) {
+                try? await Task.sleep(for: .seconds(clampedTimeout + 0.5))
+                if !Task.isCancelled {
+                    finish(.failure(ModuleSandboxError.evaluationFailed("JS module call timed out.")))
+                }
+            }
+
+            loaded.queue.async {
+                defer { watchdog.cancel() }
                 do {
-                    guard let loaded = storage.modules[moduleId] else {
-                        throw ModuleSandboxError.moduleNotLoaded(moduleId)
-                    }
-                    loaded.lastUsed = Date()
+                    loaded.budget.remainingFetches = Self.maxSyncFetchesPerInvocation
+                    loaded.budget.deadline = Date().addingTimeInterval(clampedTimeout)
 
                     let ctx = loaded.context
                     var lastException: String?
@@ -450,34 +553,38 @@ public actor JavaScriptModuleRuntime {
                         throw ModuleSandboxError.evaluationFailed(err)
                     }
                     guard let result, !result.isUndefined, !result.isNull else {
-                        continuation.resume(returning: "null")
+                        finish(.success("null"))
                         return
                     }
 
                     if result.isString {
-                        continuation.resume(returning: result.toString() ?? "")
+                        let str = result.toString() ?? ""
+                        guard str.utf8.count <= Self.maxOutputBytes else {
+                            throw ModuleSandboxError.evaluationFailed("JS module output exceeds sandbox size limit.")
+                        }
+                        finish(.success(str))
                         return
                     }
-                    if let jsonStringify = ctx.objectForKeyedSubscript("JSON")?.objectForKeyedSubscript("stringify"),
-                       let encoded = jsonStringify.call(withArguments: [result]),
-                       let str = encoded.toString() {
-                        continuation.resume(returning: str)
-                        return
+                    let stringifyFn = loaded.pristineJSONStringify
+                        ?? ctx.objectForKeyedSubscript("JSON")?.objectForKeyedSubscript("stringify")
+                    guard let stringifyFn,
+                          let encoded = stringifyFn.call(withArguments: [result]) else {
+                        throw ModuleSandboxError.invalidReturnType
                     }
-                    throw ModuleSandboxError.invalidReturnType
+                    if let err = lastException {
+                        throw ModuleSandboxError.evaluationFailed(err)
+                    }
+                    guard encoded.isString, let str = encoded.toString() else {
+                        throw ModuleSandboxError.invalidReturnType
+                    }
+                    guard str.utf8.count <= Self.maxOutputBytes else {
+                        throw ModuleSandboxError.evaluationFailed("JS module output exceeds sandbox size limit.")
+                    }
+                    finish(.success(str))
                 } catch {
-                    continuation.resume(throwing: error)
+                    finish(.failure(error))
                 }
             }
-        }
-    }
-
-    private static func evictIfNeeded(storage: VMStorage) {
-        while storage.modules.count >= Self.maxLoadedModules {
-            guard let oldestKey = storage.modules.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key else {
-                break
-            }
-            storage.modules.removeValue(forKey: oldestKey)
         }
     }
 
@@ -545,9 +652,19 @@ public actor JavaScriptModuleRuntime {
                 return
             }
 
-            // Strip sensitive headers on cross-origin redirects
+            let originURL = response.url ?? task.originalRequest?.url
+            if let prevScheme = originURL?.scheme?.lowercased(),
+               prevScheme == "https",
+               nextURL.scheme?.lowercased() != "https" {
+                state.withLock { $0.blockedReason = "Blocked HTTPS downgrade redirect by ReChord sandbox" }
+                completionHandler(nil)
+                task.cancel()
+                return
+            }
+
+            // Strip sensitive headers on cross-origin redirects (scheme, host, or port change)
             var sanitized = request
-            if request.url?.host?.lowercased() != response.url?.host?.lowercased() {
+            if let originURL, !WebDAVClient.sameOrigin(originURL, nextURL) {
                 sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
                 sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
             }

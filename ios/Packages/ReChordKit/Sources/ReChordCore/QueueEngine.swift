@@ -186,11 +186,20 @@ public enum QueueEngine {
               source != destination else {
             return next
         }
+        let previousCurrent = next.currentIndex
         let currentId = next.currentSong?.queueEntryId
         let moved = next.items.remove(at: source)
         next.items.insert(moved, at: destination)
         if let currentId, let newIdx = next.items.firstIndex(where: { $0.queueEntryId == currentId }) {
             next.currentIndex = newIdx
+        } else if let current = previousCurrent {
+            if source == current {
+                next.currentIndex = destination
+            } else if source < current && destination >= current {
+                next.currentIndex = current - 1
+            } else if source > current && destination <= current {
+                next.currentIndex = current + 1
+            }
         }
         return next
     }
@@ -218,7 +227,8 @@ public enum QueueEngine {
         } else {
             next.isShuffled = false
             let orderRank = Dictionary(
-                uniqueKeysWithValues: next.unshuffledContextOrder.enumerated().map { ($1, $0) }
+                next.unshuffledContextOrder.enumerated().map { ($1, $0) },
+                uniquingKeysWith: { first, _ in first }
             )
             // Restore all context items relative to current track in original order
             let allContext = next.items.filter { $0.queueTier == .context }
@@ -227,13 +237,22 @@ public enum QueueEngine {
                 let rRank = rhs.queueEntryId.flatMap { orderRank[$0] } ?? Int.max
                 return lRank < rRank
             }
-            if let restoredCurrentIdx = sortedContext.firstIndex(where: { $0.queueEntryId == current.queueEntryId }) {
+            if current.queueTier == .context,
+               let currentEntryId = current.queueEntryId,
+               let restoredCurrentIdx = sortedContext.firstIndex(where: { $0.queueEntryId == currentEntryId }) {
                 let before = Array(sortedContext[0...restoredCurrentIdx])
                 let after = Array(sortedContext[(restoredCurrentIdx + 1)...])
                 next.items = before + userQueued + after + appendQueued + autoplay
                 next.currentIndex = restoredCurrentIdx
             } else {
-                next.items = prefix + userQueued + sortedContext.filter { $0.queueEntryId != current.queueEntryId } + appendQueued + autoplay
+                // Current track is non-context (e.g. Play Next / Add to Queue): keep played prefix
+                // intact and restore only upcoming context tracks so played tracks are never duplicated.
+                let sortedUpcomingContext = contextUpcoming.sorted { lhs, rhs in
+                    let lRank = lhs.queueEntryId.flatMap { orderRank[$0] } ?? Int.max
+                    let rRank = rhs.queueEntryId.flatMap { orderRank[$0] } ?? Int.max
+                    return lRank < rRank
+                }
+                next.items = prefix + userQueued + sortedUpcomingContext + appendQueued + autoplay
             }
         }
         return next

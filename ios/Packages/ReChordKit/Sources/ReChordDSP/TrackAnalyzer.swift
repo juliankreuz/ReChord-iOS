@@ -26,11 +26,36 @@ public struct TrackAnalysisResult: Codable, Sendable, Equatable {
     public let beats: [Double]
     public let downbeats: [Double]
     public let phraseBoundaries: [Double]
+
+    public static let empty = TrackAnalysisResult(
+        duration: 0,
+        bpm: 0,
+        beatInterval: 0,
+        firstBeat: 0,
+        beatConfidence: 0,
+        key: "",
+        keyConfidence: 0,
+        audibleStartTime: 0,
+        mixInTime: 0,
+        mixOutTime: 0,
+        introEndTime: 0,
+        outroStartTime: 0,
+        contentEndTime: 0,
+        loudnessLufs: 0,
+        peakDbfs: 0,
+        dynamicRangeDb: 0,
+        vocalProbability: 0,
+        beats: [],
+        downbeats: [],
+        phraseBoundaries: []
+    )
 }
 
 /// Offline audio analyzer bridged to `native/analyzer/` on background threads.
 public enum TrackAnalyzer {
     public static let analysisSampleRate: Double = 11_025.0
+    private static let minSampleRate: Double = 1_000.0
+    private static let maxSampleRate: Double = 1_536_000.0
 
     /// Resamples mono Float32 PCM using the anti-aliased windowed-sinc resampler in `native/analyzer/resampler.cpp`.
     public static func resampleMono(
@@ -38,7 +63,12 @@ public enum TrackAnalyzer {
         from inputRate: Double,
         to outputRate: Double
     ) -> [Float] {
-        guard !samples.isEmpty, inputRate > 0, outputRate > 0 else { return [] }
+        guard !samples.isEmpty,
+              inputRate.isFinite, outputRate.isFinite,
+              inputRate >= minSampleRate, inputRate <= maxSampleRate,
+              outputRate >= minSampleRate, outputRate <= maxSampleRate else {
+            return []
+        }
         var outCount: Int = 0
         guard let rawPtr = samples.withUnsafeBufferPointer({ buf in
             rechord_resample_mono(buf.baseAddress, buf.count, inputRate, outputRate, &outCount)
@@ -46,6 +76,7 @@ public enum TrackAnalyzer {
             return []
         }
         defer { rechord_free_float_buffer(rawPtr) }
+        guard outCount > 0 else { return [] }
         return Array(UnsafeBufferPointer(start: rawPtr, count: outCount))
     }
 
@@ -55,7 +86,15 @@ public enum TrackAnalyzer {
         sampleRate: Double,
         duration: Double
     ) async -> TrackAnalysisResult {
-        await Task.detached(priority: .utility) {
+        guard !samples.isEmpty,
+              sampleRate.isFinite,
+              sampleRate >= minSampleRate,
+              sampleRate <= maxSampleRate else {
+            return .empty
+        }
+        let safeDuration = (duration.isFinite && duration >= 0) ? duration : 0.0
+
+        return await Task.detached(priority: .utility) {
             let input: [Float]
             let rate: Double
             if abs(sampleRate - analysisSampleRate) > 1.0 {
@@ -65,9 +104,10 @@ public enum TrackAnalyzer {
                 input = samples
                 rate = sampleRate
             }
+            guard !input.isEmpty else { return TrackAnalysisResult.empty }
 
             var raw = input.withUnsafeBufferPointer { buf in
-                rechord_analyze_track(buf.baseAddress, buf.count, rate, duration)
+                rechord_analyze_track(buf.baseAddress, buf.count, rate, safeDuration)
             }
             defer { rechord_free_analysis_result(&raw) }
 

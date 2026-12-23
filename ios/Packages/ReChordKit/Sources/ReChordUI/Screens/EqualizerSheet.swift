@@ -14,6 +14,8 @@ public struct EqualizerSheet: View {
 
     @State private var showSavePresetAlert = false
     @State private var newPresetName = ""
+    @State private var showResetConfirm = false
+    @State private var pendingDeletePreset: CustomEqualizerPreset?
 
     public init(player: ReChordPlayerEngine) {
         self.player = player
@@ -97,17 +99,51 @@ public struct EqualizerSheet: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Reset") {
-                        player.settings.applyPreset(.flat)
-                        player.settings.eqPreampDb = 0
-                        player.settings.eqToneX = 0
-                        player.settings.eqToneY = 0
-                        player.settings.eqBalance = 0
-                        player.syncDspSettings()
+                    Button(ReChordL10n.string("reset", fallback: "Reset")) {
+                        showResetConfirm = true
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(ReChordL10n.string("done", fallback: "Done")) { dismiss() }
+                }
+            }
+            .confirmationDialog(
+                ReChordL10n.string("reset_equalizer", fallback: "Reset Equalizer"),
+                isPresented: $showResetConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(ReChordL10n.string("reset", fallback: "Reset"), role: .destructive) {
+                    player.settings.applyPreset(.flat)
+                    player.settings.eqPreampDb = 0
+                    player.settings.eqToneX = 0
+                    player.settings.eqToneY = 0
+                    player.settings.eqBalance = 0
+                    player.syncDspSettings()
+                }
+                Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+            } message: {
+                Text("Reset all EQ bands, tone pad, preamp, and balance to flat?")
+            }
+            .confirmationDialog(
+                ReChordL10n.string("delete_preset", fallback: "Delete Preset"),
+                isPresented: Binding(
+                    get: { pendingDeletePreset != nil },
+                    set: { if !$0 { pendingDeletePreset = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let preset = pendingDeletePreset {
+                    Button(ReChordL10n.string("delete", fallback: "Delete"), role: .destructive) {
+                        player.settings.deleteCustomPreset(id: preset.id)
+                        pendingDeletePreset = nil
+                    }
+                }
+                Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {
+                    pendingDeletePreset = nil
+                }
+            } message: {
+                if let preset = pendingDeletePreset {
+                    Text("Delete custom preset \"\(preset.name)\"?")
                 }
             }
             .alert("Save Custom Preset", isPresented: $showSavePresetAlert) {
@@ -175,7 +211,7 @@ public struct EqualizerSheet: View {
                         .buttonStyle(.plain)
                         .contextMenu {
                             Button(role: .destructive) {
-                                player.settings.deleteCustomPreset(id: custom.id)
+                                pendingDeletePreset = custom
                             } label: {
                                 Label("Delete Preset", systemImage: "trash")
                             }
@@ -466,6 +502,20 @@ private struct VerticalBandFader: View {
                 .foregroundStyle(colors.onSurfaceVariant)
                 .frame(width: 34)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label) band")
+        .accessibilityValue(String(format: "%+.1f dB", valueDb))
+        .accessibilityAdjustableAction { direction in
+            guard !disabled else { return }
+            switch direction {
+            case .increment:
+                onChange(min(rangeDb, valueDb + 1.0))
+            case .decrement:
+                onChange(max(-rangeDb, valueDb - 1.0))
+            @unknown default:
+                break
+            }
+        }
     }
 }
 
@@ -567,6 +617,33 @@ private struct InteractiveTonePadCanvas: View {
                     }
             )
             .opacity(disabled ? 0.45 : 1.0)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Tone Pad")
+        .accessibilityValue("Warmth to brightness \(toneX), midrange \(toneY)")
+        .accessibilityAdjustableAction { direction in
+            guard !disabled else { return }
+            switch direction {
+            case .increment:
+                toneX = min(EqLayout.toneSteps, toneX + 1)
+            case .decrement:
+                toneX = max(-EqLayout.toneSteps, toneX - 1)
+            @unknown default:
+                break
+            }
+        }
+        .accessibilityAction(named: "Boost Midrange") {
+            guard !disabled else { return }
+            toneY = min(EqLayout.toneSteps, toneY + 1)
+        }
+        .accessibilityAction(named: "Scoop Midrange") {
+            guard !disabled else { return }
+            toneY = max(-EqLayout.toneSteps, toneY - 1)
+        }
+        .accessibilityAction(named: "Reset Tone") {
+            guard !disabled else { return }
+            toneX = 0
+            toneY = 0
         }
     }
 }

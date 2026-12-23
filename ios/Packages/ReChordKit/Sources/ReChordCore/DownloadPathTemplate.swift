@@ -320,9 +320,16 @@ public enum DownloadPathTemplate {
             let fallbackId = truncateUTF8(sanitiseSegment(metadata.id), maxBytes: maxStemBytes)
             stem = fallbackId.isEmpty ? "track" : fallbackId
         }
-        var cleanExt = ext.trimmingCharacters(in: .whitespacesAndNewlines)
-        while cleanExt.hasPrefix(".") { cleanExt.removeFirst() }
-        let fileName = cleanExt.isEmpty ? stem : "\(stem).\(cleanExt)"
+        let sanitizedExtScalars = ext.unicodeScalars.filter { s in
+            (s.value >= 48 && s.value <= 57) ||
+                (s.value >= 65 && s.value <= 90) ||
+                (s.value >= 97 && s.value <= 122)
+        }
+        let cleanExt = String(String.UnicodeScalarView(sanitizedExtScalars).prefix(16)).lowercased()
+        let maxStemForExt = max(1, maxFileNameBytes - (cleanExt.isEmpty ? 0 : cleanExt.utf8.count + 1))
+        let fittedStem = truncateUTF8(stem, maxBytes: min(maxStemBytes, maxStemForExt))
+        let safeStem = fittedStem.isEmpty ? "track" : fittedStem
+        let fileName = cleanExt.isEmpty ? safeStem : "\(safeStem).\(cleanExt)"
         return RenderedPath(folders: folders, fileName: fileName)
     }
 
@@ -403,17 +410,22 @@ public enum DownloadPathTemplate {
             stem = name
             ext = ""
         }
-        let extBytes = ext.utf8.count
-        var suffix = 2
-        while true {
+        let safeMaxBytes = max(16, maxBytes)
+        let boundedExt = ext.utf8.count < safeMaxBytes - 8 ? ext : ""
+        let extBytes = boundedExt.utf8.count
+        for suffix in 2...9_999 {
             let tag = " (\(suffix))"
-            let allowedStemBytes = max(1, maxBytes - extBytes - tag.utf8.count)
+            let allowedStemBytes = max(1, safeMaxBytes - extBytes - tag.utf8.count)
             let truncated = truncateUTF8(stem, maxBytes: allowedStemBytes)
-            let fittedStem = truncated.isEmpty ? "track" : truncated
-            let candidate = "\(fittedStem)\(tag)\(ext)"
+            let fittedStem = truncated.isEmpty ? truncateUTF8("track", maxBytes: allowedStemBytes) : truncated
+            let candidate = "\(fittedStem)\(tag)\(boundedExt)"
             if !taken(candidate) { return candidate }
-            suffix += 1
         }
+        let fallbackTag = " (\(UUID().uuidString.prefix(8).lowercased()))"
+        let allowedStemBytes = max(1, safeMaxBytes - extBytes - fallbackTag.utf8.count)
+        let truncated = truncateUTF8(stem, maxBytes: allowedStemBytes)
+        let fittedStem = truncated.isEmpty ? truncateUTF8("track", maxBytes: allowedStemBytes) : truncated
+        return "\(fittedStem)\(fallbackTag)\(boundedExt)"
     }
 
     // MARK: - Private helpers

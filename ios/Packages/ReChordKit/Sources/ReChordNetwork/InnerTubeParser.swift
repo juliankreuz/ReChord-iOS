@@ -929,12 +929,28 @@ public enum InnerTubeParser {
 
     public static func parseDurationText(_ text: String?) -> Double? {
         guard let text else { return nil }
-        let parts = text.trimmingCharacters(in: .whitespaces).split(separator: ":").compactMap { Double($0) }
-        switch parts.count {
-        case 2: return parts[0] * 60 + parts[1]
-        case 3: return parts[0] * 3600 + parts[1] * 60 + parts[2]
-        default: return nil
+        let rawParts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
+        guard rawParts.count == 2 || rawParts.count == 3 else { return nil }
+        var values: [Double] = []
+        values.reserveCapacity(rawParts.count)
+        for part in rawParts {
+            guard !part.isEmpty,
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let number = Double(part),
+                  number.isFinite,
+                  number >= 0 else {
+                return nil
+            }
+            values.append(number)
         }
+        let total: Double
+        if values.count == 2 {
+            total = values[0] * 60 + values[1]
+        } else {
+            total = values[0] * 3600 + values[1] * 60 + values[2]
+        }
+        guard total.isFinite, total >= 0, total <= 86_400 * 7 else { return nil }
+        return total
     }
 
     private static func extractContinuationTokenFromItem(_ node: Any) -> String? {

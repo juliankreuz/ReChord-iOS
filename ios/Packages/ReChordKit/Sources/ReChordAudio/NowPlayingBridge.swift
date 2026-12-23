@@ -38,6 +38,10 @@ public struct RemoteCommandHandlers: Sendable {
 public final class NowPlayingBridge {
     private var isConfigured = false
     private nonisolated(unsafe) var commandTokens: [(MPRemoteCommand, Any)] = []
+    #if canImport(UIKit)
+    private var cachedArtworkSongId: String?
+    private var cachedArtwork: MPMediaItemArtwork?
+    #endif
 
     public init() {}
 
@@ -124,23 +128,37 @@ public final class NowPlayingBridge {
     ) {
         let infoCenter = MPNowPlayingInfoCenter.default()
         guard let song else {
+            #if canImport(UIKit)
+            cachedArtworkSongId = nil
+            cachedArtwork = nil
+            #endif
             infoCenter.nowPlayingInfo = nil
             return
         }
 
+        let safeElapsed = elapsedSeconds.isFinite ? max(0, elapsedSeconds) : 0
+        let safeDuration = durationSeconds.isFinite ? max(0, durationSeconds) : 0
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: song.title,
             MPMediaItemPropertyArtist: song.artist,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, elapsedSeconds),
-            MPMediaItemPropertyPlaybackDuration: max(0, durationSeconds),
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: safeElapsed,
+            MPMediaItemPropertyPlaybackDuration: safeDuration,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
         if let album = song.albumName, !album.isEmpty {
             info[MPMediaItemPropertyAlbumTitle] = album
         }
         #if canImport(UIKit)
+        if cachedArtworkSongId != song.videoId {
+            cachedArtworkSongId = song.videoId
+            cachedArtwork = nil
+        }
         if let artworkData, let image = UIImage(data: artworkData) {
-            info[MPMediaItemPropertyArtwork] = Self.makeArtwork(image: image)
+            let art = Self.makeArtwork(image: image)
+            cachedArtwork = art
+            info[MPMediaItemPropertyArtwork] = art
+        } else if let existing = cachedArtwork {
+            info[MPMediaItemPropertyArtwork] = existing
         }
         #endif
         infoCenter.nowPlayingInfo = info

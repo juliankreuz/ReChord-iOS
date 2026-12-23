@@ -107,6 +107,7 @@ final class RemoteStreamPlayer {
         set { formatInspectTaskBox.withLock { $0 = newValue } }
     }
     private var loadGeneration: UInt64 = 0
+    private var desiredPlayIntent: Bool = false
     private var isSpectrumEnabled: Bool = false
     private var currentSourceIsHLS: Bool = false
     private var activeTapContext: HeardBassTapContext?
@@ -137,6 +138,7 @@ final class RemoteStreamPlayer {
         stop()
         loadGeneration &+= 1
         let generation = loadGeneration
+        desiredPlayIntent = autoPlay
 
         var assetOptions: [String: Any] = [:]
         if !source.headers.isEmpty {
@@ -153,7 +155,8 @@ final class RemoteStreamPlayer {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.onTrackEnded?()
+                guard let self, self.loadGeneration == generation else { return }
+                self.onTrackEnded?()
             }
         }
 
@@ -165,7 +168,8 @@ final class RemoteStreamPlayer {
             let message = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
                 ?? "Remote stream failed to play."
             Task { @MainActor [weak self] in
-                self?.onPlaybackError?(message)
+                guard let self, self.loadGeneration == generation else { return }
+                self.onPlaybackError?(message)
             }
         }
 
@@ -206,10 +210,13 @@ final class RemoteStreamPlayer {
         if let startAtSeconds, startAtSeconds > 0.5 {
             let target = CMTime(seconds: startAtSeconds, preferredTimescale: 600)
             Self.seekPlayer(player, to: target) { [weak self] finished in
-                guard finished, autoPlay, let owner = self else { return }
+                guard let owner = self else { return }
                 Task { @MainActor in
-                    guard owner.loadGeneration == generation else { return }
-                    owner.audioPlayer?.play()
+                    guard owner.loadGeneration == generation, owner.desiredPlayIntent else { return }
+                    // Resume both on normal completion AND if superseded by a follow-up seek while play intent remains active.
+                    if finished || (owner.audioPlayer?.rate == 0) {
+                        owner.audioPlayer?.play()
+                    }
                 }
             }
         } else if autoPlay {
@@ -300,6 +307,7 @@ final class RemoteStreamPlayer {
     }
 
     func play() {
+        desiredPlayIntent = true
         audioPlayer?.volume = 1.0
         audioPlayer?.play()
         if isVideoVisible {
@@ -315,6 +323,7 @@ final class RemoteStreamPlayer {
     }
 
     func pause() {
+        desiredPlayIntent = false
         activeTapContext?.analyzer.clear()
         audioPlayer?.pause()
         if !videoSharesAudioPlayer {
@@ -644,6 +653,7 @@ final class RemoteStreamPlayer {
 
     func stop() {
         loadGeneration &+= 1
+        desiredPlayIntent = false
         formatInspectTask?.cancel()
         formatInspectTask = nil
         activeTapContext?.enabled.store(false, ordering: .relaxed)

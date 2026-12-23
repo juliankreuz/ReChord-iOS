@@ -20,8 +20,10 @@ public struct AudioOutputDrawerOverlay: View {
     public let onOpenAudioPipeline: () -> Void
     public let onDismiss: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @State private var appeared = false
-    @State private var dragOffset: CGFloat = 0
+    @State private var isDismissing = false
+    @GestureState private var dragOffset: CGFloat = 0
 
     public init(
         player: ReChordPlayerEngine,
@@ -39,6 +41,10 @@ public struct AudioOutputDrawerOverlay: View {
         self.onOpenListenTogether = onOpenListenTogether
         self.onOpenAudioPipeline = onOpenAudioPipeline
         self.onDismiss = onDismiss
+    }
+
+    private var effectiveReduceMotion: Bool {
+        reduceMotion || systemReduceMotion
     }
 
     private var route: AudioRouteSnapshot {
@@ -94,6 +100,7 @@ public struct AudioOutputDrawerOverlay: View {
     public var body: some View {
         GeometryReader { geo in
             let maxDrawerWidth = min(geo.size.width, 520)
+            let maxDrawerHeight = max(240, geo.size.height - geo.safeAreaInsets.top - 24)
 
             ZStack(alignment: .bottom) {
                 // Scrim backdrop
@@ -103,25 +110,25 @@ public struct AudioOutputDrawerOverlay: View {
                     .onTapGesture {
                         dismissAnimated()
                     }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("Dismiss Audio Output")
 
                 // Bottom frosted drawer panel
-                drawerContent(bottomSafeInset: geo.safeAreaInsets.bottom)
+                drawerContent(bottomSafeInset: geo.safeAreaInsets.bottom, maxHeight: maxDrawerHeight)
                     .frame(width: maxDrawerWidth)
                     .offset(y: appeared ? max(0, dragOffset) : 420)
+                    .animation(
+                        effectiveReduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
+                        value: dragOffset
+                    )
                     .gesture(
                         DragGesture(minimumDistance: 10)
-                            .onChanged { value in
-                                if value.translation.height > 0 {
-                                    dragOffset = value.translation.height
-                                }
+                            .updating($dragOffset) { value, state, _ in
+                                state = max(0, value.translation.height)
                             }
                             .onEnded { value in
                                 if value.translation.height > 90 || value.predictedEndTranslation.height > 160 {
                                     dismissAnimated()
-                                } else {
-                                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
-                                        dragOffset = 0
-                                    }
                                 }
                             }
                     )
@@ -129,10 +136,14 @@ public struct AudioOutputDrawerOverlay: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
         .ignoresSafeArea(edges: .bottom)
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) {
+            dismissAnimated()
+        }
         .onAppear {
             player.updateActiveRouteSnapshot()
-            if reduceMotion {
+            if effectiveReduceMotion {
                 appeared = true
             } else {
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
@@ -143,7 +154,7 @@ public struct AudioOutputDrawerOverlay: View {
     }
 
     @ViewBuilder
-    private func drawerContent(bottomSafeInset: CGFloat) -> some View {
+    private func drawerContent(bottomSafeInset: CGFloat, maxHeight: CGFloat) -> some View {
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: 28,
             bottomLeadingRadius: 0,
@@ -171,27 +182,32 @@ public struct AudioOutputDrawerOverlay: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 14)
 
-            VStack(spacing: 10) {
-                // 1. Active Output Device ("This iPhone" / "This iPad" or connected device)
-                activeOutputRow
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 10) {
+                    // 1. Active Output Device ("This iPhone" / "This iPad" or connected device)
+                    activeOutputRow
 
-                // 2. AirPlay row (replaces Cast on Android; opens native AVRoutePickerView)
-                airPlayRow
+                    // 2. AirPlay row (replaces Cast on Android; opens native AVRoutePickerView)
+                    airPlayRow
 
-                // 3. Listen Together row (when online mode & wired)
-                if !isLocalOnly, let onOpenListenTogether {
-                    listenTogetherRow(action: onOpenListenTogether)
+                    // 3. Listen Together row (when online mode & wired)
+                    if !isLocalOnly, let onOpenListenTogether {
+                        listenTogetherRow(action: onOpenListenTogether)
+                    }
+
+                    // 4. Volume control card
+                    volumeCard
+
+                    // 5. Audio Pipeline row (opens centered frosted AudioPipelinePopupOverlay)
+                    audioPipelineRow
                 }
-
-                // 4. Volume control card
-                volumeCard
-
-                // 5. Audio Pipeline row (opens centered frosted AudioPipelinePopupOverlay)
-                audioPipelineRow
+                .padding(.horizontal, 16)
+                .padding(.bottom, max(20, bottomSafeInset + 14))
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, max(20, bottomSafeInset + 14))
+            .scrollBounceBehavior(.basedOnSize)
         }
+        .frame(maxHeight: maxHeight, alignment: .top)
+        .fixedSize(horizontal: false, vertical: true)
         .background {
             if reduceDynamicBlur {
                 shape.fill(Color(red: 0x1C / 255.0, green: 0x1C / 255.0, blue: 0x1E / 255.0))
@@ -296,6 +312,7 @@ public struct AudioOutputDrawerOverlay: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(.white.opacity(0.065))
@@ -309,6 +326,8 @@ public struct AudioOutputDrawerOverlay: View {
                     player.updateActiveRouteSnapshot()
                 }
             )
+            .accessibilityLabel(ReChordL10n.string("airplay", fallback: "AirPlay"))
+            .accessibilityHint(subtitle)
         }
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -316,9 +335,6 @@ public struct AudioOutputDrawerOverlay: View {
                 .allowsHitTesting(false)
         )
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(ReChordL10n.string("airplay", fallback: "AirPlay"))
-        .accessibilityHint(subtitle)
     }
 
     private func listenTogetherRow(action: @escaping () -> Void) -> some View {
@@ -353,7 +369,7 @@ public struct AudioOutputDrawerOverlay: View {
 
                 if isInParty {
                     Circle()
-                        .fill(Color(red: 0.30, green: 0.84, blue: 0.52))
+                        .fill(ReChordPalette.verifiedGreen)
                         .frame(width: 8, height: 8)
                 }
 
@@ -443,7 +459,9 @@ public struct AudioOutputDrawerOverlay: View {
     }
 
     private func dismissAnimated(_ after: (() -> Void)? = nil) {
-        if reduceMotion {
+        guard !isDismissing else { return }
+        isDismissing = true
+        if effectiveReduceMotion {
             onDismiss()
             after?()
             return

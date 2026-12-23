@@ -145,11 +145,14 @@ final class PlaybackRenderState: Sendable {
         hostTime: UInt64 = 0
     ) {
         guard counters.isPlaying else {
+            // Apply any control-thread flush while paused so producer write capacity is reclaimed immediately.
+            ring.applyPendingFlush()
             memset(leftOut, 0, frameCount * MemoryLayout<Float>.size)
             memset(rightOut, 0, frameCount * MemoryLayout<Float>.size)
             return
         }
 
+        let renderGen = counters.currentGeneration
         let read = ring.readPlanar(left: leftOut, right: rightOut, frameCount: frameCount)
         if read < frameCount {
             let remaining = frameCount - read
@@ -173,9 +176,9 @@ final class PlaybackRenderState: Sendable {
                     firstFrameTimeUs: audibleTimeUs
                 )
             }
-            counters.advanceRendered(frames: Int64(read))
+            counters.advanceRendered(frames: Int64(read), generation: renderGen)
         } else {
-            counters.checkEOFEnd()
+            counters.checkEOFEnd(generation: renderGen)
         }
     }
 }
@@ -194,10 +197,57 @@ enum AudioTrackDecoder {
         return min(0.060, max(0.012, bufferedSeconds * 0.25))
     }
 
+    /// Computes the output PCM buffer frame capacity needed for a given source-to-target sample rate
+    /// conversion ratio so extreme upsampling (e.g., 44.1 kHz → 384 kHz = 8.7×) never truncates frames.
+    static func requiredOutputFrameCapacity(
+        inputFrames: AVAudioFrameCount,
+        sourceSampleRate: Double,
+        targetSampleRate: Double
+    ) -> AVAudioFrameCount {
+        let baseInput = max(1, Int(inputFrames))
+        let ratio: Double
+        if sourceSampleRate.isFinite, targetSampleRate.isFinite, sourceSampleRate > 0, targetSampleRate > 0 {
+            ratio = max(1.0, targetSampleRate / sourceSampleRate)
+        } else {
+            ratio = 1.0
+        }
+        let scaled = Int(ceil(Double(baseInput) * ratio)) + 1024
+        let capacity = min(262_144, max(baseInput * 4, scaled))
+        return AVAudioFrameCount(capacity)
+    }
+
     private static let logger = Logger(subsystem: "com.rechord.app", category: "AudioTrackDecoder")
+
+    /// Writes a decoded stereo float PCM buffer into `renderState.ring`, aborting cleanly on cancellation
+    /// or generation change.
+    private static func pushBufferToRing(
+        _ bufferToPush: AVAudioPCMBuffer,
+        generation: UInt64,
+        renderState: PlaybackRenderState,
+        cancellationToken: DecodeCancellationToken
+    ) {
+        guard let channels = bufferToPush.floatChannelData else { return }
+        let leftPtr = channels[0]
+        let rightPtr = bufferToPush.format.channelCount >= 2 ? channels[1] : channels[0]
+        var written = 0
+        let total = Int(bufferToPush.frameLength)
+        while written < total && !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
+            let n = renderState.ring.writePlanar(
+                left: leftPtr.advanced(by: written),
+                right: rightPtr.advanced(by: written),
+                frameCount: total - written
+            )
+            written += n
+            if written < total {
+                Thread.sleep(forTimeInterval: renderState.isPlaying ? 0.012 : 0.15)
+            }
+        }
+    }
 
     /// Decodes stereo Float32 PCM on a dedicated non-cooperative background decode queue.
     /// Uses mastering-grade `AVAudioConverter` only when source sample rate or channel layout differs.
+    /// Only calls `renderState.markEOF` on clean normal EOF (never on cancellation, generation change,
+    /// or decode/read errors — errors are delivered via `onError` instead).
     static func decodeLoop(
         url: URL,
         startFrame: AVAudioFramePosition,
@@ -205,14 +255,21 @@ enum AudioTrackDecoder {
         targetSampleRate: Double,
         generation: UInt64,
         renderState: PlaybackRenderState,
-        cancellationToken: DecodeCancellationToken = DecodeCancellationToken()
+        cancellationToken: DecodeCancellationToken = DecodeCancellationToken(),
+        onError: (@Sendable (String) -> Void)? = nil
     ) {
+        let isStillActive: () -> Bool = {
+            !cancellationToken.isCancelled && renderState.currentGeneration() == generation
+        }
+
         let file: AVAudioFile
         do {
             file = try AVAudioFile(forReading: url)
         } catch {
             Self.logger.error("Failed to open audio file for decoding: \(error.localizedDescription, privacy: .public)")
-            renderState.markEOF(generation: generation)
+            if isStillActive() {
+                onError?("Unable to open audio file: \(error.localizedDescription)")
+            }
             return
         }
         let srcFormat = file.processingFormat
@@ -222,12 +279,20 @@ enum AudioTrackDecoder {
             channels: 2,
             interleaved: false
         ) else {
-            renderState.markEOF(generation: generation)
+            if isStillActive() {
+                onError?("Unsupported output audio format.")
+            }
             return
         }
 
         let needsConversion = abs(srcFormat.sampleRate - targetSampleRate) > 0.5 || srcFormat.channelCount != 2
         let converter: AVAudioConverter? = needsConversion ? AVAudioConverter(from: srcFormat, to: dstFormat) : nil
+        if needsConversion && converter == nil {
+            if isStillActive() {
+                onError?("Unable to initialize audio sample-rate converter.")
+            }
+            return
+        }
         if let converter {
             converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
             converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
@@ -235,15 +300,28 @@ enum AudioTrackDecoder {
 
         file.framePosition = max(0, min(file.length, startFrame))
         let chunkFrames: AVAudioFrameCount = 4096
+        let outCapacity = requiredOutputFrameCapacity(
+            inputFrames: chunkFrames,
+            sourceSampleRate: srcFormat.sampleRate,
+            targetSampleRate: targetSampleRate
+        )
         guard let readBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: chunkFrames),
-              let outBuffer = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: chunkFrames * 4) else {
-            renderState.markEOF(generation: generation)
+              let outBuffer = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: outCapacity) else {
+            if isStillActive() {
+                onError?("Unable to allocate audio decode buffers.")
+            }
             return
         }
 
-        while !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
+        var reachedNormalEOF = false
+        var decodeErrorMessage: String? = nil
+
+        while isStillActive() {
             let remainingFileFrames = endFrame - file.framePosition
-            if remainingFileFrames <= 0 { break }
+            if remainingFileFrames <= 0 {
+                reachedNormalEOF = true
+                break
+            }
 
             if renderState.ring.availableWriteFrames < Int(chunkFrames * 2) {
                 let sleepSec = idleSleepInterval(
@@ -260,50 +338,95 @@ enum AudioTrackDecoder {
                 try file.read(into: readBuffer, frameCount: framesToRead)
             } catch {
                 Self.logger.error("Audio file read failed during decode: \(error.localizedDescription, privacy: .public)")
+                decodeErrorMessage = "Audio file read failed: \(error.localizedDescription)"
                 break
             }
-            if readBuffer.frameLength == 0 { break }
-
-            let bufferToPush: AVAudioPCMBuffer
-            if let converter {
-                outBuffer.frameLength = 0
-                var provided = false
-                var convError: NSError?
-                let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
-                    if provided {
-                        outStatus.pointee = .noDataNow
-                        return nil
-                    }
-                    provided = true
-                    outStatus.pointee = .haveData
-                    return readBuffer
-                }
-                if status == .error || convError != nil || outBuffer.frameLength == 0 {
-                    continue
-                }
-                bufferToPush = outBuffer
-            } else {
-                bufferToPush = readBuffer
+            if readBuffer.frameLength == 0 {
+                reachedNormalEOF = true
+                break
             }
 
-            guard let channels = bufferToPush.floatChannelData else { continue }
-            let leftPtr = channels[0]
-            let rightPtr = bufferToPush.format.channelCount >= 2 ? channels[1] : channels[0]
-            var written = 0
-            let total = Int(bufferToPush.frameLength)
-            while written < total && !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
-                let n = renderState.ring.writePlanar(
-                    left: leftPtr.advanced(by: written),
-                    right: rightPtr.advanced(by: written),
-                    frameCount: total - written
+            if let converter {
+                var provided = false
+                // Drain converter in case a single input block expands beyond one output buffer.
+                while isStillActive() {
+                    outBuffer.frameLength = 0
+                    var convError: NSError?
+                    let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
+                        if provided {
+                            outStatus.pointee = .noDataNow
+                            return nil
+                        }
+                        provided = true
+                        outStatus.pointee = .haveData
+                        return readBuffer
+                    }
+                    if status == .error || convError != nil {
+                        let msg = convError?.localizedDescription ?? "Audio format conversion error."
+                        Self.logger.error("Audio converter error: \(msg, privacy: .public)")
+                        decodeErrorMessage = msg
+                        break
+                    }
+                    if outBuffer.frameLength > 0 {
+                        pushBufferToRing(
+                            outBuffer,
+                            generation: generation,
+                            renderState: renderState,
+                            cancellationToken: cancellationToken
+                        )
+                    }
+                    if status == .inputRanDry || status == .endOfStream || outBuffer.frameLength == 0 {
+                        break
+                    }
+                }
+                if decodeErrorMessage != nil {
+                    break
+                }
+            } else {
+                pushBufferToRing(
+                    readBuffer,
+                    generation: generation,
+                    renderState: renderState,
+                    cancellationToken: cancellationToken
                 )
-                written += n
-                if written < total {
-                    Thread.sleep(forTimeInterval: renderState.isPlaying ? 0.012 : 0.15)
+            }
+        }
+
+        // On clean normal EOF, flush the converter's residual SRC/FIR tail before marking EOF.
+        if reachedNormalEOF, decodeErrorMessage == nil, isStillActive(), let converter {
+            for _ in 0..<16 where isStillActive() {
+                outBuffer.frameLength = 0
+                var convError: NSError?
+                let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                if status == .error || convError != nil {
+                    break
+                }
+                if outBuffer.frameLength > 0 {
+                    pushBufferToRing(
+                        outBuffer,
+                        generation: generation,
+                        renderState: renderState,
+                        cancellationToken: cancellationToken
+                    )
+                }
+                if status == .endOfStream || outBuffer.frameLength == 0 {
+                    break
                 }
             }
         }
 
-        renderState.markEOF(generation: generation)
+        if let errorMsg = decodeErrorMessage {
+            if isStillActive() {
+                onError?(errorMsg)
+            }
+            return
+        }
+
+        if reachedNormalEOF && isStillActive() {
+            renderState.markEOF(generation: generation)
+        }
     }
 }

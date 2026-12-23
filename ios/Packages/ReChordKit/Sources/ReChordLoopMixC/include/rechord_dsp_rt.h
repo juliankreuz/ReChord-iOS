@@ -19,7 +19,10 @@ typedef struct ReChordRingBuffer ReChordRingBuffer;
 /// Creates a power-of-two capacity stereo float32 ring buffer (capacity in stereo frames).
 ReChordRingBuffer* rechord_ring_create(size_t min_frame_capacity);
 void rechord_ring_destroy(ReChordRingBuffer* ring);
+/// Requests a consumer-owned flush of all frames currently written (lock-free, safe from control thread).
 void rechord_ring_reset(ReChordRingBuffer* ring);
+/// Applies any pending flush on the consumer (audio) thread (also called automatically inside `read_planar`).
+void rechord_ring_apply_pending_flush(ReChordRingBuffer* ring);
 size_t rechord_ring_available_read(const ReChordRingBuffer* ring);
 size_t rechord_ring_available_write(const ReChordRingBuffer* ring);
 /// Writes up to `frame_count` planar stereo frames. Real-time safe, lock-free.
@@ -151,8 +154,8 @@ void rechord_transport_set_output_latency_us(ReChordTransportAtomics* state, int
 int64_t rechord_transport_output_latency_us(const ReChordTransportAtomics* state);
 void rechord_transport_mark_eof(ReChordTransportAtomics* state, uint64_t generation);
 uint64_t rechord_transport_generation(const ReChordTransportAtomics* state);
-void rechord_transport_advance_rendered(ReChordTransportAtomics* state, int64_t frames);
-void rechord_transport_check_eof_end(ReChordTransportAtomics* state);
+void rechord_transport_advance_rendered(ReChordTransportAtomics* state, int64_t frames, uint64_t generation);
+void rechord_transport_check_eof_end(ReChordTransportAtomics* state, uint64_t generation);
 void rechord_transport_snapshot(
     const ReChordTransportAtomics* state,
     double* out_seconds,

@@ -174,29 +174,10 @@ public struct ReChordActionButtonStyle: ButtonStyle {
 // MARK: - Monochrome Glass / Frosted Chrome (Honors ReChord Palette & Liquid Glass)
 
 public extension View {
-    /// Applies ReChord monochrome Liquid Glass button styling on iOS 26+ and clean capsule chrome on iOS 18.
-    @ViewBuilder
+    /// Applies ReChord monochrome Liquid Glass button styling on iOS 26+ and clean capsule chrome on iOS 18,
+    /// maintaining crisp Light / Dark / AMOLED Black contrast.
     func rechordGlassButton(prominent: Bool = false) -> some View {
-        if #available(iOS 26.0, macOS 26.0, *) {
-            if prominent {
-                self.buttonStyle(.glassProminent)
-                    .tint(.white)
-                    .foregroundStyle(.black)
-            } else {
-                self.buttonStyle(.glass)
-                    .tint(.primary)
-            }
-        } else {
-            if prominent {
-                self.buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.capsule)
-                    .tint(.primary)
-            } else {
-                self.buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .tint(.primary)
-            }
-        }
+        modifier(ReChordGlassButtonModifier(prominent: prominent))
     }
 
     /// Applies native Liquid Glass surface material on iOS 26+ and frosted `.ultraThinMaterial` on iOS 18,
@@ -212,6 +193,41 @@ public extension View {
     }
 }
 
+private struct ReChordGlassButtonModifier: ViewModifier {
+    let prominent: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    func body(content: Content) -> some View {
+        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            if prominent {
+                content
+                    .buttonStyle(.glassProminent)
+                    .tint(colors.primary)
+                    .foregroundStyle(colors.onPrimary)
+            } else {
+                content
+                    .buttonStyle(.glass)
+                    .tint(colors.primary)
+            }
+        } else {
+            if prominent {
+                content
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(colors.primary)
+                    .foregroundStyle(colors.onPrimary)
+            } else {
+                content
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .tint(colors.primary)
+            }
+        }
+    }
+}
+
 private struct ReChordGlassSurfaceModifier<S: Shape>: ViewModifier {
     let shape: S
     @Environment(\.rechordReduceDynamicBlur) private var reduceDynamicBlur
@@ -219,8 +235,8 @@ private struct ReChordGlassSurfaceModifier<S: Shape>: ViewModifier {
     @Environment(\.rechordThemePreference) private var themePreference
 
     func body(content: Content) -> some View {
+        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
         if reduceDynamicBlur {
-            let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
             content
                 .background(colors.surfaceVariant, in: shape)
                 .overlay(shape.stroke(colors.outline, lineWidth: 0.75))
@@ -229,7 +245,12 @@ private struct ReChordGlassSurfaceModifier<S: Shape>: ViewModifier {
         } else {
             content
                 .background(.ultraThinMaterial, in: shape)
-                .overlay(shape.stroke(.white.opacity(0.14), lineWidth: 0.5))
+                .overlay(
+                    shape.stroke(
+                        colors.isDark ? Color.white.opacity(0.14) : colors.outline,
+                        lineWidth: 0.5
+                    )
+                )
         }
     }
 }

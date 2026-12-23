@@ -77,6 +77,48 @@ public enum WebDAVError: Error, Sendable {
     case invalidURL
     case httpStatus(Int)
     case parseFailed
+    case crossOriginRedirectBlocked
+}
+
+private final class WebDAVRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let originalURL = task.originalRequest?.url,
+              let nextURL = request.url,
+              nextURL.user == nil,
+              nextURL.password == nil,
+              let nextHost = nextURL.host,
+              ModuleSandboxPolicy.classifyHost(nextHost) != .alwaysBlocked,
+              let origScheme = originalURL.scheme?.lowercased(),
+              let nextScheme = nextURL.scheme?.lowercased(),
+              (nextScheme == "http" || nextScheme == "https") else {
+            completionHandler(nil)
+            return
+        }
+        // Block HTTPS -> HTTP scheme downgrade unconditionally.
+        if origScheme == "https" && nextScheme != "https" {
+            completionHandler(nil)
+            return
+        }
+        // Strip credentials on cross-origin redirects; block cross-origin redirects when Authorization was sent.
+        if !WebDAVClient.sameOrigin(originalURL, nextURL) {
+            if task.originalRequest?.value(forHTTPHeaderField: "Authorization") != nil {
+                completionHandler(nil)
+                return
+            }
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            completionHandler(sanitized)
+            return
+        }
+        completionHandler(request)
+    }
 }
 
 /// Standards-compliant WebDAV client (RFC 4918 `PROPFIND Depth: 1` + Basic Auth).
@@ -84,16 +126,67 @@ public actor WebDAVClient {
     public static let shared = WebDAVClient()
 
     private let session: URLSession
+    private let redirectDelegate: WebDAVRedirectDelegate?
 
     public init(session: URLSession? = nil) {
         if let session {
             self.session = session
+            self.redirectDelegate = nil
         } else {
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieStorage = nil
+            config.httpCookieAcceptPolicy = .never
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.timeoutIntervalForRequest = 15
             config.timeoutIntervalForResource = 30
-            self.session = URLSession(configuration: config)
+            let delegate = WebDAVRedirectDelegate()
+            self.redirectDelegate = delegate
+            self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         }
+    }
+
+    deinit {
+        if redirectDelegate != nil {
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    public struct Origin: Sendable, Equatable {
+        public let scheme: String
+        public let host: String
+        public let port: Int
+    }
+
+    /// Normalizes `(scheme, host, effectivePort)` for http/https URLs; returns `nil` for other schemes or missing hosts.
+    public static func normalizedOrigin(for url: URL) -> Origin? {
+        guard let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        let defaultPort = (scheme == "https") ? 443 : 80
+        let port = url.port ?? defaultPort
+        return Origin(scheme: scheme, host: host, port: port)
+    }
+
+    /// Returns `true` iff `lhs` and `rhs` share the exact same normalized `(scheme, host, port)` origin.
+    public static func sameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let a = normalizedOrigin(for: lhs), let b = normalizedOrigin(for: rhs) else {
+            return false
+        }
+        return a == b
+    }
+
+    /// Strips any embedded `user:pass@` userinfo from a WebDAV server URL before persisting to `UserDefaults`.
+    public static func sanitizeBaseURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var comps = URLComponents(string: trimmed) else { return trimmed }
+        comps.user = nil
+        comps.password = nil
+        return comps.string ?? trimmed
     }
 
     public static func basicAuthHeader(username: String, password: String) -> String? {
@@ -108,6 +201,9 @@ public actor WebDAVClient {
         username: String = "",
         password: String = ""
     ) async throws -> [WebDAVEntry] {
+        guard Self.normalizedOrigin(for: url) != nil else {
+            throw WebDAVError.invalidURL
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "PROPFIND"
         req.setValue("1", forHTTPHeaderField: "Depth")
@@ -183,6 +279,7 @@ private final class WebDAVXMLDelegate: NSObject, XMLParserDelegate {
     var entries: [WebDAVEntry] = []
 
     private var inResponse = false
+    private var inPropstat = false
     private var currentElement = ""
     private var buffer = ""
     private var href: String = ""
@@ -190,6 +287,13 @@ private final class WebDAVXMLDelegate: NSObject, XMLParserDelegate {
     private var isCollection = false
     private var contentLength: Int64?
     private var contentType: String?
+
+    // Scoped to the active <propstat> so a 404 propstat never overwrites valid 200 metadata.
+    private var propStatus: String?
+    private var propDisplayName: String?
+    private var propIsCollection = false
+    private var propContentLength: Int64?
+    private var propContentType: String?
 
     init(baseURL: URL) {
         self.baseURL = baseURL
@@ -208,19 +312,41 @@ private final class WebDAVXMLDelegate: NSObject, XMLParserDelegate {
 
         if local == "response" {
             inResponse = true
+            inPropstat = false
             href = ""
             displayName = ""
             isCollection = false
             contentLength = nil
             contentType = nil
+        } else if inResponse && local == "propstat" {
+            inPropstat = true
+            propStatus = nil
+            propDisplayName = nil
+            propIsCollection = false
+            propContentLength = nil
+            propContentType = nil
         } else if inResponse && local == "collection" {
-            isCollection = true
+            if inPropstat {
+                propIsCollection = true
+            } else {
+                isCollection = true
+            }
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         guard inResponse else { return }
         buffer += string
+    }
+
+    private static func isPropstatSuccess(_ status: String?) -> Bool {
+        guard let status, !status.isEmpty else { return true }
+        // Standard RFC 4918 status line: "HTTP/1.1 200 OK"
+        let parts = status.split(whereSeparator: { $0.isWhitespace })
+        if parts.count >= 2, let code = Int(parts[1]) {
+            return (200...299).contains(code)
+        }
+        return status.contains(" 200")
     }
 
     func parser(
@@ -235,16 +361,43 @@ private final class WebDAVXMLDelegate: NSObject, XMLParserDelegate {
 
         switch local {
         case "href":
-            href = trimmed
+            if !inPropstat {
+                href = trimmed
+            }
+        case "status":
+            if inPropstat {
+                propStatus = trimmed
+            }
         case "displayname":
-            displayName = trimmed
+            if inPropstat {
+                if !trimmed.isEmpty { propDisplayName = trimmed }
+            } else if !trimmed.isEmpty {
+                displayName = trimmed
+            }
         case "getcontentlength":
-            contentLength = Int64(trimmed)
+            if let len = Int64(trimmed), len >= 0 {
+                if inPropstat { propContentLength = len } else { contentLength = len }
+            }
         case "getcontenttype":
-            contentType = trimmed.isEmpty ? nil : trimmed
+            if !trimmed.isEmpty {
+                if inPropstat { propContentType = trimmed } else { contentType = trimmed }
+            }
+        case "propstat":
+            if Self.isPropstatSuccess(propStatus) {
+                if let name = propDisplayName, !name.isEmpty { displayName = name }
+                if propIsCollection { isCollection = true }
+                if let len = propContentLength { contentLength = len }
+                if let ct = propContentType { contentType = ct }
+            }
+            inPropstat = false
         case "response":
             inResponse = false
-            if let resolved = URL(string: href, relativeTo: baseURL)?.absoluteURL {
+            inPropstat = false
+            // Enforce strict same-origin pinning & reject embedded userinfo to prevent credential exfiltration.
+            if let resolved = URL(string: href, relativeTo: baseURL)?.absoluteURL,
+               WebDAVClient.sameOrigin(resolved, baseURL),
+               resolved.user == nil,
+               resolved.password == nil {
                 let fallbackName = resolved.lastPathComponent.removingPercentEncoding ?? resolved.lastPathComponent
                 let name = displayName.isEmpty ? fallbackName : displayName
                 entries.append(
@@ -278,23 +431,59 @@ public final class RemoteLibraryStore {
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         if let data = defaults.data(forKey: Self.serversKey),
-           let decoded = try? JSONDecoder().decode([RemoteServerConfig].self, from: data) {
-            self.servers = decoded
+           case .loaded(let decoded, _) = ReChordPersistenceCodable.decodeLossyArray(RemoteServerConfig.self, from: data) {
+            self.servers = decoded.map { cfg in
+                var clean = cfg
+                clean.baseURL = WebDAVClient.sanitizeBaseURL(cfg.baseURL)
+                return clean
+            }
         }
     }
 
     public func saveServer(_ config: RemoteServerConfig, password: String) {
-        if let idx = servers.firstIndex(where: { $0.id == config.id }) {
-            servers[idx] = config
+        var sanitized = config
+        sanitized.baseURL = WebDAVClient.sanitizeBaseURL(config.baseURL)
+        if let idx = servers.firstIndex(where: { $0.id == sanitized.id }) {
+            servers[idx] = sanitized
         } else {
-            servers.append(config)
+            servers.append(sanitized)
         }
         if password.isEmpty {
-            try? keychain.remove(account: config.keychainAccount)
+            try? keychain.remove(account: sanitized.keychainAccount)
         } else {
-            try? keychain.setString(password, forAccount: config.keychainAccount)
+            try? keychain.setString(password, forAccount: sanitized.keychainAccount)
         }
         persist()
+    }
+
+    /// Stateless, origin-pinned playback resolver for `.webdav` songs (no closure-chaining or credential leakage).
+    public func resolveWebDAVPlayback(for song: Song) -> (url: URL, headers: [String: String], serverName: String)? {
+        guard song.sourceKind == .webdav,
+              song.videoId.hasPrefix("webdav:"),
+              let rawURL = URL(string: String(song.videoId.dropFirst("webdav:".count))),
+              WebDAVClient.normalizedOrigin(for: rawURL) != nil,
+              rawURL.user == nil,
+              rawURL.password == nil else {
+            return nil
+        }
+        let rawPath = Self.normalizedPathPrefix(rawURL.standardized.path)
+        var bestMatch: (server: RemoteServerConfig, prefixLength: Int)?
+        for server in servers where server.kind == .webdav && server.enabled {
+            guard let serverURL = URL(string: server.baseURL),
+                  WebDAVClient.sameOrigin(rawURL, serverURL) else {
+                continue
+            }
+            let basePath = Self.normalizedPathPrefix(serverURL.standardized.path)
+            let matchesPrefix = (basePath == "/")
+                || (rawPath == basePath)
+                || rawPath.hasPrefix(basePath + "/")
+            guard matchesPrefix else { continue }
+            if bestMatch == nil || basePath.count > bestMatch!.prefixLength {
+                bestMatch = (server, basePath.count)
+            }
+        }
+        guard let matched = bestMatch?.server else { return nil }
+        return (url: rawURL, headers: streamHeaders(for: matched), serverName: matched.name)
     }
 
     public func removeServer(id: String) {
@@ -315,6 +504,14 @@ public final class RemoteLibraryStore {
             return ["Authorization": auth]
         }
         return [:]
+    }
+
+    private static func normalizedPathPrefix(_ path: String) -> String {
+        var trimmed = path.isEmpty ? "/" : path
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
     }
 
     private func persist() {

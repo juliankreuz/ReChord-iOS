@@ -230,7 +230,7 @@ public struct LocalMusicView: View {
 
     private var recentlyPlayedLocalSongs: [Song] {
         guard let stats else { return [] }
-        let localById = Dictionary(uniqueKeysWithValues: allSongs.map { ($0.videoId, $0) })
+        let localById = Dictionary(allSongs.map { ($0.videoId, $0) }, uniquingKeysWith: { first, _ in first })
         var seen = Set<String>()
         var result: [Song] = []
         for entry in stats.recentPlays {
@@ -245,7 +245,7 @@ public struct LocalMusicView: View {
 
     private var mostPlayedLocalSongs: [Song] {
         guard let stats else { return [] }
-        let localById = Dictionary(uniqueKeysWithValues: allSongs.map { ($0.videoId, $0) })
+        let localById = Dictionary(allSongs.map { ($0.videoId, $0) }, uniquingKeysWith: { first, _ in first })
         var counts: [String: Int] = [:]
         for bucket in stats.buckets {
             for (videoId, entry) in bucket.tracks {
@@ -459,8 +459,10 @@ public struct LocalMusicView: View {
                 .presentationDetents([.medium, .large])
             }
             .sheet(item: $editingTagSong) { song in
-                TagEditorSheet(song: song) {
-                    library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                if AudioTagEditor.canEditTags(for: song) {
+                    TagEditorSheet(song: song, library: library) {
+                        library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                    }
                 }
             }
             .sheet(item: $infoSong) { song in
@@ -935,7 +937,7 @@ public struct LocalMusicView: View {
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 14) {
-                                ForEach(Array(recentlyAddedSongs.prefix(14).enumerated()), id: \.element.id) { idx, song in
+                                ForEach(Array(recentlyAddedSongs.prefix(14).enumerated()), id: \.offset) { idx, song in
                                     Button {
                                         player.playCollection(recentlyAddedSongs, startIndex: idx)
                                     } label: {
@@ -958,7 +960,7 @@ public struct LocalMusicView: View {
                                             song: song,
                                             player: player,
                                             online: online,
-                                            onEditTags: song.localURL != nil ? { editingTagSong = song } : nil,
+                                            onEditTags: AudioTagEditor.canEditTags(for: song) ? { editingTagSong = song } : nil,
                                             onOpenSongInfo: { infoSong = song }
                                         )
                                     }
@@ -1078,7 +1080,7 @@ public struct LocalMusicView: View {
                     }
                     if !matchedSongs.isEmpty {
                         Section(ReChordL10n.string("songs", fallback: "Songs")) {
-                            ForEach(Array(matchedSongs.enumerated()), id: \.element.id) { index, song in
+                            ForEach(Array(matchedSongs.enumerated()), id: \.offset) { index, song in
                                 LocalTrackRow(
                                     song: song,
                                     list: matchedSongs,
@@ -1399,7 +1401,7 @@ public struct LocalMusicView: View {
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
 
-                        ForEach(Array(sorted.enumerated()), id: \.element.id) { index, song in
+                        ForEach(Array(sorted.enumerated()), id: \.offset) { index, song in
                             LocalTrackRow(
                                 song: song,
                                 list: sorted,
@@ -1537,7 +1539,7 @@ private struct LocalTrackRow: View {
                 player: player,
                 online: online,
                 colors: colors,
-                onEditTags: song.localURL != nil ? { onEditTags(song) } : nil,
+                onEditTags: AudioTagEditor.canEditTags(for: song) ? { onEditTags(song) } : nil,
                 onOpenSongInfo: { onOpenSongInfo(song) }
             )
         }
@@ -1547,7 +1549,7 @@ private struct LocalTrackRow: View {
                 song: song,
                 player: player,
                 online: online,
-                onEditTags: song.localURL != nil ? { onEditTags(song) } : nil,
+                onEditTags: AudioTagEditor.canEditTags(for: song) ? { onEditTags(song) } : nil,
                 onOpenSongInfo: { onOpenSongInfo(song) }
             )
         }
@@ -1960,7 +1962,7 @@ private struct LocalCollectionDetailView: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
 
-                ForEach(Array(activeSongs.enumerated()), id: \.element.id) { index, song in
+                ForEach(Array(activeSongs.enumerated()), id: \.offset) { index, song in
                     LocalTrackRow(
                         song: song,
                         list: activeSongs,
@@ -2068,7 +2070,7 @@ private struct LocalSongListDetailView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
 
-                    ForEach(Array(activeSongs.enumerated()), id: \.element.id) { index, song in
+                    ForEach(Array(activeSongs.enumerated()), id: \.offset) { index, song in
                         LocalTrackRow(
                             song: song,
                             list: activeSongs,
@@ -2155,7 +2157,7 @@ private struct LocalHubCustomizeSheet: View {
                                     .foregroundStyle(colors.onSurfaceVariant)
                             }
                             Spacer()
-                            Toggle("", isOn: Binding(
+                            Toggle(ReChordL10n.string(category.localizationKey, fallback: category.displayName), isOn: Binding(
                                 get: { settings.isLocalCategoryVisible(category) },
                                 set: { settings.setLocalCategoryVisible(category, $0) }
                             ))

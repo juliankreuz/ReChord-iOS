@@ -55,12 +55,21 @@ public enum RemoteLosslessStreamError: Error, LocalizedError, Sendable {
 public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.rechord.app", category: "LosslessStream")
     private static let maxCacheBytes: Int64 = 250 * 1024 * 1024 // 250 MB bounded LRU cache
+    internal static let defaultMaxDownloadBytes: Int64 = 300 * 1024 * 1024 // 300 MB hard per-track cap
+    private static let stalePartFileAgeSeconds: TimeInterval = 3600 // 1 hour orphan sweep threshold
+    private static let prepareQueue = DispatchQueue(
+        label: "com.rechord.lossless.prepare",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private static var defaultUserAgent: String { ReChordVersion.userAgent }
 
     public let sourceURL: URL
     public let headers: [String: String]
     public let hintedCodecName: String
     public let fileTypeHint: AudioFileTypeID
+    private let maxDownloadBytes: Int64
+    private let customSessionConfiguration: URLSessionConfiguration?
 
     private let condition = NSCondition()
     private var session: URLSession?
@@ -80,23 +89,50 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
     private var httpStatusCode: Int?
     private var isFinished: Bool = false
     private var isCancelled: Bool = false
+    private var isDownloadSuspended: Bool = false
+    private var headerVerified: Bool = false
     private var streamError: Error?
     private var didMoveToFinalCache: Bool = false
 
-    public init(url: URL, headers: [String: String] = [:], codecName: String) {
+    public convenience init(url: URL, headers: [String: String] = [:], codecName: String) {
+        self.init(
+            url: url,
+            headers: headers,
+            codecName: codecName,
+            cacheDirectory: nil,
+            maxDownloadBytes: Self.defaultMaxDownloadBytes,
+            sessionConfiguration: nil
+        )
+    }
+
+    internal init(
+        url: URL,
+        headers: [String: String] = [:],
+        codecName: String,
+        cacheDirectory: URL? = nil,
+        maxDownloadBytes: Int64 = ProgressiveLosslessStream.defaultMaxDownloadBytes,
+        sessionConfiguration: URLSessionConfiguration? = nil
+    ) {
         self.sourceURL = url
         self.headers = headers
         self.hintedCodecName = codecName
         self.fileTypeHint = Self.audioFileTypeHint(forCodec: codecName, url: url)
+        self.maxDownloadBytes = max(1024, maxDownloadBytes)
+        self.customSessionConfiguration = sessionConfiguration
 
         let queue = OperationQueue()
         queue.name = "com.rechord.lossless.net"
         queue.maxConcurrentOperationCount = 1
         self.delegateQueue = queue
 
-        let cachesRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = cachesRoot.appendingPathComponent("ReChordStreamCache", isDirectory: true)
+        let dir: URL
+        if let cacheDirectory {
+            dir = cacheDirectory
+        } else {
+            let cachesRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            dir = cachesRoot.appendingPathComponent("ReChordStreamCache", isDirectory: true)
+        }
         self.cacheDirectory = dir
 
         let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
@@ -113,16 +149,57 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         closeFileDescriptors()
     }
 
-    /// Starts streaming (or hits disk cache immediately) and waits until enough header/audio bytes arrive
-    /// to verify the true format via `StreamFormatProbe` and `AudioFileOpenWithCallbacks`.
+    /// Starts streaming (or hits disk cache immediately) and waits on a dedicated non-cooperative GCD queue
+    /// until enough header/audio bytes arrive to verify the true format via `StreamFormatProbe` and CoreAudio.
     public func prepare(minBufferBytes: Int64 = 98_304, timeoutSeconds: Double = 10.0) async throws -> PreparedLosslessStreamInfo {
         let isCacheHit = try beginStreamOrCacheHit()
-        return try await Task.detached(priority: .userInitiated) {
-            if !isCacheHit {
-                try self.waitForInitialBuffer(minBytes: minBufferBytes, timeoutSeconds: timeoutSeconds)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                Self.prepareQueue.async {
+                    do {
+                        if !isCacheHit {
+                            try self.waitForInitialBuffer(minBytes: minBufferBytes, timeoutSeconds: timeoutSeconds)
+                        }
+                        let info = try self.probePreparedHeader()
+                        continuation.resume(returning: info)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
             }
-            return try self.probePreparedHeader()
-        }.value
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    /// Suspends the underlying progressive HTTP download while playback is paused to avoid background network/disk churn.
+    public func suspendDownload() {
+        condition.lock()
+        let task = (!isCancelled && !isFinished && !isDownloadSuspended) ? dataTask : nil
+        if task != nil {
+            isDownloadSuspended = true
+        }
+        condition.unlock()
+        task?.suspend()
+    }
+
+    /// Resumes a suspended progressive HTTP download when playback resumes or seeks.
+    public func resumeDownload() {
+        condition.lock()
+        let task = (!isCancelled && !isFinished && isDownloadSuspended) ? dataTask : nil
+        if task != nil {
+            isDownloadSuspended = false
+            condition.broadcast()
+        }
+        condition.unlock()
+        task?.resume()
+    }
+
+    /// Wakes any CoreAudio reader thread blocked on `condition.wait` (e.g., when cancelling a stale decode on seek).
+    public func wakeReaders() {
+        condition.lock()
+        condition.broadcast()
+        condition.unlock()
     }
 
     private func beginStreamOrCacheHit() throws -> Bool {
@@ -166,9 +243,12 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         condition.unlock()
 
         // 3. Kick off progressive HTTP download
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 600
+        let config = customSessionConfiguration ?? {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 15
+            cfg.timeoutIntervalForResource = 600
+            return cfg
+        }()
         let urlSession = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
 
         var request = URLRequest(url: sourceURL)
@@ -213,17 +293,29 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
 
     /// Runs the CoreAudio progressive decode loop on a dedicated non-cooperative decode queue,
     /// pushing float32 stereo PCM into the lock-free SPSC ring buffer inside `PlaybackRenderState`.
+    /// Calls `markEOF` strictly on normal EOF; propagates open/read/network failures via `onError`.
     func decodeLoop(
         startSeconds: Double,
         targetSampleRate: Double,
         generation: UInt64,
         renderState: PlaybackRenderState,
         cancellationToken: DecodeCancellationToken = DecodeCancellationToken(),
-        onDurationUpdated: (@Sendable (Double) -> Void)? = nil
+        onDurationUpdated: (@Sendable (Double) -> Void)? = nil,
+        onError: (@Sendable (String) -> Void)? = nil
     ) {
+        let isStillActive: () -> Bool = {
+            !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !self.checkCancelled()
+        }
+
+        let readContext = CoreAudioReadContext(stream: self, shouldAbort: {
+            cancellationToken.isCancelled || renderState.currentGeneration() != generation
+        })
+        let rawContext = Unmanaged.passRetained(readContext).toOpaque()
+        defer { Unmanaged<CoreAudioReadContext>.fromOpaque(rawContext).release() }
+
         var audioFileID: AudioFileID?
         let openStatus = AudioFileOpenWithCallbacks(
-            Unmanaged.passUnretained(self).toOpaque(),
+            rawContext,
             Self.coreAudioReadProc,
             nil,
             Self.coreAudioGetSizeProc,
@@ -233,7 +325,9 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         )
         guard openStatus == noErr, let fileID = audioFileID else {
             Self.logger.error("AudioFileOpenWithCallbacks failed status=\(openStatus, privacy: .public) url=\(self.sourceURL.host ?? "", privacy: .public)")
-            renderState.markEOF(generation: generation)
+            if isStillActive() {
+                onError?(currentStreamError()?.localizedDescription ?? RemoteLosslessStreamError.coreAudioOpenFailed(openStatus).localizedDescription)
+            }
             return
         }
         defer { AudioFileClose(fileID) }
@@ -242,7 +336,9 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         let wrapStatus = ExtAudioFileWrapAudioFileID(fileID, false, &extFile)
         guard wrapStatus == noErr, let extAudioFile = extFile else {
             Self.logger.error("ExtAudioFileWrapAudioFileID failed status=\(wrapStatus, privacy: .public)")
-            renderState.markEOF(generation: generation)
+            if isStillActive() {
+                onError?(RemoteLosslessStreamError.coreAudioFormatFailed(wrapStatus).localizedDescription)
+            }
             return
         }
         defer { ExtAudioFileDispose(extAudioFile) }
@@ -256,9 +352,12 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         var framesSize = UInt32(MemoryLayout<Int64>.size)
         ExtAudioFileGetProperty(extAudioFile, kExtAudioFileProperty_FileLengthFrames, &framesSize, &fileFrames)
 
-        let sourceRate = fileASBD.mSampleRate > 0 ? fileASBD.mSampleRate : targetSampleRate
-        if fileFrames > 0 && sourceRate > 0 {
-            onDurationUpdated?(Double(fileFrames) / sourceRate)
+        let sourceRate = (fileASBD.mSampleRate.isFinite && fileASBD.mSampleRate > 0) ? fileASBD.mSampleRate : targetSampleRate
+        if fileFrames > 0 && sourceRate.isFinite && sourceRate > 0 {
+            let measured = ReChordSafeMath.clampedFinite(Double(fileFrames) / sourceRate, min: 0, max: 86_400.0 * 7, default: 0)
+            if measured > 0 {
+                onDurationUpdated?(measured)
+            }
         }
 
         // Configure client output: non-interleaved Float32 stereo at targetSampleRate
@@ -277,12 +376,15 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         let setStatus = ExtAudioFileSetProperty(extAudioFile, kExtAudioFileProperty_ClientDataFormat, clientSize, &clientASBD)
         guard setStatus == noErr else {
             Self.logger.error("ExtAudioFileSetProperty ClientDataFormat failed status=\(setStatus, privacy: .public)")
-            renderState.markEOF(generation: generation)
+            if isStillActive() {
+                onError?(RemoteLosslessStreamError.coreAudioFormatFailed(setStatus).localizedDescription)
+            }
             return
         }
 
-        if startSeconds > 0.05 && sourceRate > 0 {
-            let targetFrame = Int64((startSeconds * sourceRate).rounded())
+        if startSeconds.isFinite && startSeconds > 0.05 && sourceRate.isFinite && sourceRate > 0 {
+            let upperFrame = fileFrames > 0 ? fileFrames : Int64.max
+            let targetFrame = ReChordSafeMath.safeRoundedInt64(startSeconds * sourceRate, min: 0, max: upperFrame, default: 0)
             let seekStatus = ExtAudioFileSeek(extAudioFile, targetFrame)
             if seekStatus != noErr {
                 Self.logger.warning("ExtAudioFileSeek(\(targetFrame)) returned status=\(seekStatus, privacy: .public)")
@@ -295,7 +397,10 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         let ablPtr = AudioBufferList.allocate(maximumBuffers: 2)
         defer { free(ablPtr.unsafeMutablePointer) }
 
-        while !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
+        var reachedNormalEOF = false
+        var decodeErrorMessage: String? = nil
+
+        while isStillActive() {
             if renderState.ring.availableWriteFrames < Int(chunkFrames * 2) {
                 let sleepSec = AudioTrackDecoder.idleSleepInterval(
                     isPlaying: renderState.isPlaying,
@@ -325,9 +430,18 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
 
             if readStatus != noErr {
                 Self.logger.error("ExtAudioFileRead ended with status=\(readStatus, privacy: .public)")
+                if isStillActive() {
+                    decodeErrorMessage = currentStreamError()?.localizedDescription
+                        ?? "Lossless stream decode failed (OSStatus \(readStatus))."
+                }
                 break
             }
             if ioFrames == 0 {
+                if let err = currentStreamError() {
+                    decodeErrorMessage = err.localizedDescription
+                } else {
+                    reachedNormalEOF = true
+                }
                 break
             }
 
@@ -336,7 +450,7 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
             leftBuf.withUnsafeBufferPointer { lPtr in
                 rightBuf.withUnsafeBufferPointer { rPtr in
                     guard let lBase = lPtr.baseAddress, let rBase = rPtr.baseAddress else { return }
-                    while written < total && !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
+                    while written < total && isStillActive() {
                         let n = renderState.ring.writePlanar(
                             left: lBase.advanced(by: written),
                             right: rBase.advanced(by: written),
@@ -351,7 +465,16 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
             }
         }
 
-        renderState.markEOF(generation: generation)
+        if let errMsg = decodeErrorMessage {
+            if isStillActive() {
+                onError?(errMsg)
+            }
+            return
+        }
+
+        if reachedNormalEOF && isStillActive() && currentStreamError() == nil {
+            renderState.markEOF(generation: generation)
+        }
     }
 
     // MARK: - URLSessionDataDelegate
@@ -377,6 +500,14 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
                 completionHandler(.cancel)
                 return
             }
+            if expectedTotalBytes > maxDownloadBytes {
+                streamError = RemoteLosslessStreamError.fileIOFailed("Stream exceeds maximum download limit.")
+                isFinished = true
+                condition.broadcast()
+                condition.unlock()
+                completionHandler(.cancel)
+                return
+            }
             condition.broadcast()
             condition.unlock()
         }
@@ -390,6 +521,16 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
             condition.unlock()
             return
         }
+        if receivedBytes + Int64(data.count) > maxDownloadBytes {
+            streamError = RemoteLosslessStreamError.fileIOFailed("Stream exceeded maximum download limit.")
+            isFinished = true
+            close(writeFd)
+            writeFd = -1
+            condition.broadcast()
+            condition.unlock()
+            dataTask.cancel()
+            return
+        }
         let fd = writeFd
         condition.unlock()
 
@@ -398,22 +539,33 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
             guard let base = rawBuf.baseAddress else { return }
             while totalWritten < data.count {
                 let n = Darwin.write(fd, base.advanced(by: totalWritten), data.count - totalWritten)
-                if n <= 0 {
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 {
                     break
                 }
                 totalWritten += n
             }
         }
 
+        var taskToCancel: URLSessionDataTask?
         condition.lock()
         if totalWritten == data.count {
             receivedBytes += Int64(totalWritten)
         } else if !isCancelled {
             streamError = RemoteLosslessStreamError.fileIOFailed("Short write to stream cache.")
             isFinished = true
+            if writeFd >= 0 {
+                close(writeFd)
+                writeFd = -1
+            }
+            taskToCancel = dataTask
         }
         condition.broadcast()
         condition.unlock()
+        taskToCancel?.cancel()
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -427,27 +579,41 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
                 streamError = error
             }
         }
-        let succeeded = (streamError == nil && !isCancelled && receivedBytes > 0)
+        if streamError == nil && !isCancelled && expectedTotalBytes > 0 && receivedBytes != expectedTotalBytes {
+            streamError = RemoteLosslessStreamError.fileIOFailed("Truncated stream download (\(receivedBytes)/\(expectedTotalBytes) bytes).")
+        }
+        let isCompleteValid = (
+            streamError == nil
+            && !isCancelled
+            && receivedBytes > 0
+            && (expectedTotalBytes <= 0 || receivedBytes == expectedTotalBytes)
+        )
         isFinished = true
-        let shouldPromote = succeeded && !didMoveToFinalCache
+        let shouldPromote = isCompleteValid && headerVerified && !didMoveToFinalCache
+        let shouldDeletePart = (!isCompleteValid || isCancelled) && !didMoveToFinalCache
         if shouldPromote {
             didMoveToFinalCache = true
         }
         self.dataTask = nil
         self.session = nil
+        self.isDownloadSuspended = false
         condition.broadcast()
         condition.unlock()
 
         if shouldPromote {
-            // Atomically promote finished .part file into bounded LRU cache; open readFd follows inode seamlessly.
-            try? FileManager.default.removeItem(at: finalCacheURL)
-            try? FileManager.default.moveItem(at: partFileURL, to: finalCacheURL)
-            Self.evictCacheIfNeeded(in: cacheDirectory)
-        } else if !didMoveToFinalCache {
+            promotePartFileToCache()
+        } else if shouldDeletePart {
             try? FileManager.default.removeItem(at: partFileURL)
         }
 
         session.finishTasksAndInvalidate()
+    }
+
+    private func promotePartFileToCache() {
+        // Atomically promote finished .part file into bounded LRU cache; open readFd follows inode seamlessly.
+        try? FileManager.default.removeItem(at: finalCacheURL)
+        try? FileManager.default.moveItem(at: partFileURL, to: finalCacheURL)
+        Self.evictCacheIfNeeded(in: cacheDirectory)
     }
 
     // MARK: - Internal Buffering & Probing
@@ -491,7 +657,7 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         var headerBytes = [UInt8](repeating: 0, count: available)
         let n = headerBytes.withUnsafeMutableBytes { buf -> Int in
             guard let base = buf.baseAddress else { return -1 }
-            return pread(fd, base, available, 0)
+            return Self.preadRetry(fd: fd, buffer: base, count: available, offset: 0)
         }
         guard n >= 16 else {
             throw RemoteLosslessStreamError.nonAudioPayload("short header")
@@ -503,9 +669,12 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
 
         // Verify CoreAudio can actually open & parse the stream header right now!
         let typeHint = Self.audioFileTypeHint(forCodec: probed.codecName, url: sourceURL)
+        let readContext = CoreAudioReadContext(stream: self, shouldAbort: { false })
+        let rawContext = Unmanaged.passRetained(readContext).toOpaque()
+        defer { Unmanaged<CoreAudioReadContext>.fromOpaque(rawContext).release() }
         var audioFileID: AudioFileID?
         let openStatus = AudioFileOpenWithCallbacks(
-            Unmanaged.passUnretained(self).toOpaque(),
+            rawContext,
             Self.coreAudioReadProc,
             nil,
             Self.coreAudioGetSizeProc,
@@ -540,6 +709,24 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
 
         Self.logger.notice("CoreAudio verified stream: \(probed.codecName, privacy: .public) \(bits, privacy: .public)-bit / \(sr, privacy: .public) Hz (\(ch, privacy: .public)ch)")
 
+        condition.lock()
+        self.headerVerified = true
+        let promoteNow = (
+            self.isFinished
+            && self.streamError == nil
+            && !self.isCancelled
+            && !self.didMoveToFinalCache
+            && self.receivedBytes > 0
+            && (self.expectedTotalBytes <= 0 || self.receivedBytes == self.expectedTotalBytes)
+        )
+        if promoteNow {
+            self.didMoveToFinalCache = true
+        }
+        condition.unlock()
+        if promoteNow {
+            promotePartFileToCache()
+        }
+
         return PreparedLosslessStreamInfo(
             codecName: probed.codecName,
             sampleRateHz: sr,
@@ -562,7 +749,7 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
             var bytes = [UInt8](repeating: 0, count: available)
             let n = bytes.withUnsafeMutableBytes { buf -> Int in
                 guard let base = buf.baseAddress else { return -1 }
-                return pread(fd, base, available, 0)
+                return Self.preadRetry(fd: fd, buffer: base, count: available, offset: 0)
             }
             if n >= 12, let probed = StreamFormatProbe.probe(data: Data(bytes.prefix(n)), contentType: ct, url: sourceURL) {
                 return Self.audioFileTypeHint(forCodec: probed.codecName, url: sourceURL)
@@ -576,6 +763,21 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         let c = isCancelled
         condition.unlock()
         return c
+    }
+
+    private func currentStreamError() -> Error? {
+        condition.lock()
+        let err = streamError
+        condition.unlock()
+        return err
+    }
+
+    private static func preadRetry(fd: Int32, buffer: UnsafeMutableRawPointer, count: Int, offset: off_t) -> Int {
+        while true {
+            let n = pread(fd, buffer, count, offset)
+            if n < 0 && errno == EINTR { continue }
+            return n
+        }
     }
 
     private func closeFileDescriptors() {
@@ -593,21 +795,38 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
 
     // MARK: - CoreAudio C Callbacks
 
+    private final class CoreAudioReadContext {
+        let stream: ProgressiveLosslessStream
+        let shouldAbort: () -> Bool
+
+        init(stream: ProgressiveLosslessStream, shouldAbort: @escaping () -> Bool) {
+            self.stream = stream
+            self.shouldAbort = shouldAbort
+        }
+    }
+
     private static let coreAudioReadProc: AudioFile_ReadProc = { clientData, inPosition, requestCount, buffer, actualCount in
-        let stream = Unmanaged<ProgressiveLosslessStream>.fromOpaque(clientData).takeUnretainedValue()
-        return stream.handleCoreAudioRead(position: inPosition, requestCount: requestCount, buffer: buffer, actualCount: actualCount)
+        let ctx = Unmanaged<CoreAudioReadContext>.fromOpaque(clientData).takeUnretainedValue()
+        return ctx.stream.handleCoreAudioRead(
+            position: inPosition,
+            requestCount: requestCount,
+            buffer: buffer,
+            actualCount: actualCount,
+            shouldAbort: ctx.shouldAbort
+        )
     }
 
     private static let coreAudioGetSizeProc: AudioFile_GetSizeProc = { clientData in
-        let stream = Unmanaged<ProgressiveLosslessStream>.fromOpaque(clientData).takeUnretainedValue()
-        return stream.handleCoreAudioGetSize()
+        let ctx = Unmanaged<CoreAudioReadContext>.fromOpaque(clientData).takeUnretainedValue()
+        return ctx.stream.handleCoreAudioGetSize()
     }
 
     private func handleCoreAudioRead(
         position: Int64,
         requestCount: UInt32,
         buffer: UnsafeMutableRawPointer,
-        actualCount: UnsafeMutablePointer<UInt32>
+        actualCount: UnsafeMutablePointer<UInt32>,
+        shouldAbort: () -> Bool
     ) -> OSStatus {
         guard position >= 0 else {
             actualCount.pointee = 0
@@ -618,8 +837,10 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         condition.lock()
         var lastProgressBytes = receivedBytes
         var stallDeadline = Date().addingTimeInterval(15.0)
-        while !isCancelled && streamError == nil && !isFinished && receivedBytes < wantedEnd {
-            if receivedBytes > lastProgressBytes {
+        while !isCancelled && !shouldAbort() && streamError == nil && !isFinished && receivedBytes < wantedEnd {
+            if isDownloadSuspended {
+                stallDeadline = Date().addingTimeInterval(15.0)
+            } else if receivedBytes > lastProgressBytes {
                 lastProgressBytes = receivedBytes
                 stallDeadline = Date().addingTimeInterval(15.0)
             } else if Date() >= stallDeadline {
@@ -628,7 +849,7 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
             }
             condition.wait(until: Date().addingTimeInterval(0.05))
         }
-        if isCancelled {
+        if isCancelled || shouldAbort() {
             condition.unlock()
             actualCount.pointee = 0
             return kAudioFileOperationNotSupportedError
@@ -636,7 +857,7 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         if streamError != nil && position >= receivedBytes {
             condition.unlock()
             actualCount.pointee = 0
-            return kAudioFileEndOfFileError
+            return kAudioFileUnspecifiedError
         }
         let available = max(Int64(0), receivedBytes - position)
         let toRead = Int(min(Int64(requestCount), available))
@@ -648,7 +869,7 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
             return noErr
         }
 
-        let n = pread(fd, buffer, toRead, off_t(position))
+        let n = Self.preadRetry(fd: fd, buffer: buffer, count: toRead, offset: off_t(position))
         if n < 0 {
             actualCount.pointee = 0
             return kAudioFileUnspecifiedError
@@ -717,10 +938,17 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
 
         var entries: [(url: URL, size: Int64, date: Date)] = []
         var totalSize: Int64 = 0
-        for u in urls where !u.pathExtension.lowercased().hasSuffix("part") {
+        let staleCutoff = Date().addingTimeInterval(-stalePartFileAgeSeconds)
+        for u in urls {
             let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = Int64(vals?.fileSize ?? 0)
             let date = vals?.contentModificationDate ?? .distantPast
+            if u.pathExtension.lowercased().hasSuffix("part") {
+                if date < staleCutoff {
+                    try? fm.removeItem(at: u)
+                }
+                continue
+            }
+            let size = Int64(vals?.fileSize ?? 0)
             entries.append((u, size, date))
             totalSize += size
         }

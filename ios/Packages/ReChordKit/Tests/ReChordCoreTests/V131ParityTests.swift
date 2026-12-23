@@ -393,7 +393,13 @@ struct V131ParityTests {
         src.secureDnsMode = .quad9
         src.secureDnsCustomUrl = "https://dns.example.com/dns-query"
 
-        let snapshot = ReChordBackupCodec.exportSnapshot(settings: src, stats: ListeningStatsStore())
+        let tempStatsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord_v131_stats_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempStatsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempStatsDir) }
+
+        let srcStats = ListeningStatsStore(storageURL: tempStatsDir.appendingPathComponent("src_stats.json"))
+        let snapshot = ReChordBackupCodec.exportSnapshot(settings: src, stats: srcStats)
         let data = try ReChordBackupCodec.encode(snapshot)
         let decoded = try ReChordBackupCodec.decode(data)
 
@@ -408,7 +414,8 @@ struct V131ParityTests {
         defer { dstDefaults.removePersistentDomain(forName: dstSuite) }
 
         let dst = AppSettings(defaults: dstDefaults)
-        _ = ReChordBackupCodec.apply(decoded, to: dst, stats: ListeningStatsStore())
+        let dstStats = ListeningStatsStore(storageURL: tempStatsDir.appendingPathComponent("dst_stats.json"))
+        _ = ReChordBackupCodec.apply(decoded, to: dst, stats: dstStats)
 
         #expect(dst.nowPlayingSkin == .speaker)
         #expect(dst.speakerConeFinish == .aluminum)

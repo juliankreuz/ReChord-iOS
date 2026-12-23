@@ -16,7 +16,9 @@ public struct MarqueeText: View {
     public let alignment: Alignment
     public let reduceMotion: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @State private var textWidth: CGFloat = 0
+    @State private var textHeight: CGFloat = 24
     @State private var containerWidth: CGFloat = 0
     @State private var offset: CGFloat = 0
     @State private var animationID = UUID()
@@ -37,8 +39,12 @@ public struct MarqueeText: View {
         self.reduceMotion = reduceMotion
     }
 
+    private var effectiveReduceMotion: Bool {
+        reduceMotion || systemReduceMotion
+    }
+
     private var overflows: Bool {
-        textWidth > containerWidth + 2 && containerWidth > 0 && !reduceMotion
+        textWidth > containerWidth + 2 && containerWidth > 0 && !effectiveReduceMotion
     }
 
     public var body: some View {
@@ -83,17 +89,25 @@ public struct MarqueeText: View {
             .background {
                 Text(text)
                     .font(font)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: true, vertical: true)
                     .hidden()
                     .background(
                         GeometryReader { textGeo in
-                            Color.clear.preference(key: MarqueeTextWidthKey.self, value: textGeo.size.width)
+                            Color.clear
+                                .preference(key: MarqueeTextWidthKey.self, value: textGeo.size.width)
+                                .preference(key: MarqueeTextHeightKey.self, value: textGeo.size.height)
                         }
                     )
             }
             .onPreferenceChange(MarqueeTextWidthKey.self) { measured in
                 if abs(measured - textWidth) > 0.5 {
                     textWidth = measured
+                }
+            }
+            .onPreferenceChange(MarqueeTextHeightKey.self) { measured in
+                let clamped = max(18, ceil(measured))
+                if abs(clamped - textHeight) > 0.5 {
+                    textHeight = clamped
                 }
             }
             .onAppear {
@@ -103,8 +117,8 @@ public struct MarqueeText: View {
                 containerWidth = newWidth
             }
         }
-        .frame(height: estimatedHeight)
-        .task(id: "\(text)|\(Int(textWidth))|\(Int(containerWidth))|\(reduceMotion)") {
+        .frame(minHeight: estimatedHeight, maxHeight: estimatedHeight)
+        .task(id: "\(text)|\(Int(textWidth.isFinite ? textWidth : 0))|\(Int(containerWidth.isFinite ? containerWidth : 0))|\(effectiveReduceMotion)") {
             offset = 0
             guard overflows else { return }
             let cycleDistance = textWidth + gap
@@ -123,12 +137,18 @@ public struct MarqueeText: View {
     }
 
     private var estimatedHeight: CGFloat {
-        // Ensures GeometryReader never expands vertically beyond a single text line
-        26
+        max(22, textHeight + 2)
     }
 }
 
 private struct MarqueeTextWidthKey: PreferenceKey {
+    nonisolated(unsafe) static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct MarqueeTextHeightKey: PreferenceKey {
     nonisolated(unsafe) static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())

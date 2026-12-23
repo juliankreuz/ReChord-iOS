@@ -954,6 +954,9 @@ struct StorageSettingsSubmenu: View {
                         }
                         Button {
                             settings.maxArtworkCacheMb = mb
+                            Task {
+                                await ArtworkCache.shared.updateDiskCacheLimit(megabytes: mb)
+                            }
                         } label: {
                             HStack {
                                 Text("Max Artwork Cache: \(mb) MB")
@@ -1385,28 +1388,31 @@ struct LanguageSettingsSubmenu: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
 
-    private let locales: [(code: String, label: String)] = [
-        ("system", "System Default"),
-        ("en", "English"),
-        ("es", "Español"),
-        ("fr", "Français"),
-        ("de", "Deutsch"),
-        ("it", "Italiano"),
-        ("pt", "Português"),
-        ("ja", "日本語"),
-        ("ko", "한국어"),
-        ("zh-Hans", "简体中文"),
-        ("zh-Hant", "繁體中文"),
-        ("ru", "Русский"),
-        ("ar", "العربية"),
-        ("hi", "हिन्दी"),
-        ("id", "Bahasa Indonesia"),
-        ("vi", "Tiếng Việt"),
-        ("th", "ไทย"),
-        ("tr", "Türkçe"),
-        ("pl", "Polski"),
-        ("uk", "Українська"),
-    ]
+    private var locales: [(code: String, label: String)] {
+        [
+            ("system", ReChordL10n.string("system_default", fallback: "System Default")),
+            ("en", "English"),
+            ("de", "Deutsch"),
+            ("es", "Español"),
+            ("fr", "Français"),
+            ("he", "עברית"),
+            ("hi", "हिन्दी"),
+            ("id", "Bahasa Indonesia"),
+            ("it", "Italiano"),
+            ("ja", "日本語"),
+            ("ko", "한국어"),
+            ("pl", "Polski"),
+            ("pt", "Português"),
+            ("ru", "Русский"),
+            ("th", "ไทย"),
+            ("tr", "Türkçe"),
+            ("vi", "Tiếng Việt"),
+            ("zh-Hans", "简体中文"),
+            ("zh-Hant", "繁體中文"),
+            ("zh-HK", "繁體中文（香港）"),
+            ("zh-TW", "繁體中文（台灣）"),
+        ]
+    }
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
@@ -1415,14 +1421,17 @@ struct LanguageSettingsSubmenu: View {
                 #if os(iOS)
                 if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                     ReChordSettingsGroup(
-                        header: "iOS Per-App Language",
-                        footer: "iOS applies full system localization immediately via Settings › ReChord › Language.",
+                        header: ReChordL10n.string("ios_per_app_language", fallback: "iOS App Language"),
+                        footer: ReChordL10n.string(
+                            "ios_per_app_language_footer",
+                            fallback: "iOS applies app interface localization via Settings › ReChord › Language."
+                        ),
                         colors: colors
                     ) {
                         Link(destination: settingsURL) {
                             ReChordSettingsRow(
                                 icon: "gear",
-                                title: "Open iOS Language Settings",
+                                title: ReChordL10n.string("open_ios_language_settings", fallback: "Open iOS Language Settings"),
                                 showChevron: true,
                                 colors: colors
                             )
@@ -1431,7 +1440,14 @@ struct LanguageSettingsSubmenu: View {
                 }
                 #endif
 
-                ReChordSettingsGroup(header: "Preferred App Language", colors: colors) {
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("preferred_content_language", fallback: "Preferred Content & Lyrics Language"),
+                    footer: ReChordL10n.string(
+                        "preferred_content_language_footer",
+                        fallback: "Sets your preferred language for music metadata and lyrics. Change the app interface language in iOS Settings above."
+                    ),
+                    colors: colors
+                ) {
                     ForEach(Array(locales.enumerated()), id: \.element.code) { idx, item in
                         if idx > 0 {
                             ReChordRowDivider(startInset: 16, colors: colors)
@@ -1461,7 +1477,7 @@ struct LanguageSettingsSubmenu: View {
             .padding(.bottom, 24)
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Language")
+        .navigationTitle(ReChordL10n.string("language", fallback: "Language"))
     }
 }
 

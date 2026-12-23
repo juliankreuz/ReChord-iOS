@@ -326,6 +326,10 @@ private final class SendableImageRAMCache: @unchecked Sendable {
         storage.setObject(image, forKey: key as NSString, cost: cost)
     }
 
+    func removeObject(forKey key: String) {
+        storage.removeObject(forKey: key as NSString)
+    }
+
     func removeAllObjects() {
         storage.removeAllObjects()
     }
@@ -340,7 +344,9 @@ public actor ArtworkCache {
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
     private var tintCache: [String: ArtworkTintSample] = [:]
     private var tintOrder: [String] = []
+    private var purgeGeneration: UInt64 = 0
     private static let maxTintEntries = 256
+    private static let maxRemoteArtworkBytes = 16 * 1024 * 1024
 
     public init(maxBytes: Int = 64 * 1024 * 1024, maxCount: Int = 320, session: URLSession? = nil) {
         self.ramCache = SendableImageRAMCache(maxBytes: maxBytes, maxCount: maxCount)
@@ -426,16 +432,61 @@ public actor ArtworkCache {
     }
 
     public func purgeAll() {
+        purgeGeneration &+= 1
+        for (_, task) in inFlight {
+            task.cancel()
+        }
+        inFlight.removeAll()
         ramCache.removeAllObjects()
         tintCache.removeAll()
         tintOrder.removeAll()
         session.configuration.urlCache?.removeAllCachedResponses()
     }
 
+    /// Updates the disk cache budget in megabytes (wired to `AppSettings.maxArtworkCacheMb`).
+    public func updateDiskCacheLimit(megabytes: Int) {
+        let clampedMb = max(32, min(2048, megabytes))
+        session.configuration.urlCache?.diskCapacity = clampedMb * 1024 * 1024
+    }
+
+    /// Invalidates all cached thumbnail buckets and extracted tint samples for a local audio file.
+    public func invalidate(forAudioURL url: URL) {
+        purgeGeneration &+= 1
+        let pathPrefix = url.standardizedFileURL.path
+        let fileKeyPrefix = "file:\(pathPrefix)#"
+        for px in [32, 64, 128, 256, 512, 1024] {
+            let key = Self.fileCacheKey(for: url, maxPixelSize: px)
+            ramCache.removeObject(forKey: key)
+        }
+        for key in Array(inFlight.keys) where key.hasPrefix(fileKeyPrefix) {
+            inFlight[key]?.cancel()
+            inFlight[key] = nil
+            ramCache.removeObject(forKey: key)
+        }
+        tintCache = tintCache.filter { !$0.key.contains(pathPrefix) }
+        tintOrder.removeAll { $0.contains(pathPrefix) }
+    }
+
+    /// Invalidates all cached thumbnail buckets for a remote artwork URL.
+    public func invalidate(forRemoteURL url: URL) {
+        purgeGeneration &+= 1
+        let buckets = [32, 64, 128, 256, 512, 1024]
+        var prefixes = Set<String>(["url:\(url.absoluteString)#"])
+        for px in buckets {
+            let key = Self.remoteCacheKey(for: url, maxPixelSize: px)
+            ramCache.removeObject(forKey: key)
+            let normalized = Self.normalizedRemoteURL(url, targetPixels: px)
+            prefixes.insert("url:\(normalized.absoluteString)#")
+        }
+        for key in Array(inFlight.keys) where prefixes.contains(where: { key.hasPrefix($0) }) {
+            inFlight[key]?.cancel()
+            inFlight[key] = nil
+            ramCache.removeObject(forKey: key)
+        }
+    }
+
     public func diskUsageBytes() -> Int64 {
-        let disk = Int64(session.configuration.urlCache?.currentDiskUsage ?? 0)
-        let mem = Int64(session.configuration.urlCache?.currentMemoryUsage ?? 0)
-        return disk + mem
+        Int64(session.configuration.urlCache?.currentDiskUsage ?? 0)
     }
 
     /// Loads artwork from a local audio file first, falling back to a remote thumbnail URL.
@@ -465,7 +516,8 @@ public actor ArtworkCache {
             return await existing.value
         }
 
-        let task = Task<CGImage?, Never>(priority: .utility) {
+        let generation = purgeGeneration
+        let task = Task.detached(priority: .utility) { () -> CGImage? in
             let scoped = url.startAccessingSecurityScopedResource()
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
@@ -473,7 +525,9 @@ public actor ArtworkCache {
             let asset = AVURLAsset(url: url)
             guard let metadata = try? await asset.load(.commonMetadata) else { return nil }
             for item in metadata where item.commonKey == .commonKeyArtwork {
+                if Task.isCancelled { return nil }
                 if let data = try? await item.load(.dataValue),
+                   data.count <= Self.maxRemoteArtworkBytes,
                    let image = Self.downsample(data: data, maxPixelSize: boundedSize) {
                     return image
                 }
@@ -482,10 +536,14 @@ public actor ArtworkCache {
         }
 
         inFlight[key] = task
-        defer { inFlight[key] = nil }
+        defer {
+            if inFlight[key] == task {
+                inFlight[key] = nil
+            }
+        }
         let result = await task.value
 
-        if let result {
+        if let result, purgeGeneration == generation {
             store(result, forKey: key)
         }
         return result
@@ -503,8 +561,9 @@ public actor ArtworkCache {
             return await existing.value
         }
 
+        let generation = purgeGeneration
         let urlSession = self.session
-        let task = Task<CGImage?, Never>(priority: .utility) {
+        let task = Task.detached(priority: .utility) { () -> CGImage? in
             var request = URLRequest(url: effectiveURL)
             request.cachePolicy = .returnCacheDataElseLoad
             request.setValue(
@@ -512,20 +571,25 @@ public actor ArtworkCache {
                 forHTTPHeaderField: "User-Agent"
             )
             do {
-                let (data, response) = try await urlSession.data(for: request)
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    return nil
-                }
-                if let decoded = Self.downsample(data: data, maxPixelSize: boundedSize) {
+                let (data, response) = try await Self.fetchBoundedImageData(session: urlSession, request: request)
+                let primaryOK = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? true
+                if primaryOK, let data, let decoded = Self.downsample(data: data, maxPixelSize: boundedSize) {
                     return decoded
+                }
+                if !primaryOK && effectiveURL == url {
+                    return nil
                 }
                 // Fallback to original URL if resized googleusercontent variant failed
                 if effectiveURL != url {
-                    let (fallbackData, fallbackResp) = try await urlSession.data(from: url)
+                    var fallbackReq = URLRequest(url: url)
+                    fallbackReq.cachePolicy = .returnCacheDataElseLoad
+                    let (fallbackData, fallbackResp) = try await Self.fetchBoundedImageData(session: urlSession, request: fallbackReq)
                     if let http = fallbackResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                         return nil
                     }
-                    return Self.downsample(data: fallbackData, maxPixelSize: boundedSize)
+                    if let fallbackData {
+                        return Self.downsample(data: fallbackData, maxPixelSize: boundedSize)
+                    }
                 }
                 return nil
             } catch {
@@ -534,10 +598,14 @@ public actor ArtworkCache {
         }
 
         inFlight[key] = task
-        defer { inFlight[key] = nil }
+        defer {
+            if inFlight[key] == task {
+                inFlight[key] = nil
+            }
+        }
         let result = await task.value
 
-        if let result {
+        if let result, purgeGeneration == generation {
             store(result, forKey: key)
         }
         return result
@@ -572,24 +640,48 @@ public actor ArtworkCache {
         ramCache.setObject(image, forKey: key, cost: cost)
     }
 
+    private static func fetchBoundedImageData(
+        session: URLSession,
+        request: URLRequest
+    ) async throws -> (Data?, URLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        if let http = response as? HTTPURLResponse {
+            if !(200..<300).contains(http.statusCode) {
+                return (nil, response)
+            }
+            if http.expectedContentLength > Int64(maxRemoteArtworkBytes) {
+                return (nil, response)
+            }
+        }
+        var data = Data()
+        if response.expectedContentLength > 0, response.expectedContentLength <= Int64(maxRemoteArtworkBytes) {
+            data.reserveCapacity(Int(response.expectedContentLength))
+        }
+        for try await byte in bytes {
+            if data.count >= maxRemoteArtworkBytes {
+                return (nil, response)
+            }
+            data.append(byte)
+        }
+        return (data, response)
+    }
+
     /// Upgrades tiny YouTube Music / Googleusercontent thumbnails (e.g. `=w60-h60`) to match requested size.
+    /// Only rewrites resize directives on the URL path, never mutating `?query=` parameters.
     public static func normalizedRemoteURL(_ url: URL, targetPixels: Int) -> URL {
         guard let host = url.host?.lowercased(),
-              host.contains("googleusercontent.com") || host.contains("ggpht.com") else {
+              host.contains("googleusercontent.com") || host.contains("ggpht.com"),
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url
         }
-        let raw = url.absoluteString
+        let path = comps.percentEncodedPath
         let desired = targetPixels >= 512 ? 720 : (targetPixels >= 240 ? 544 : 256)
-        // Match trailing Google image resize suffix like `=w120-h120-l90-rj` or `=s120-c`
-        if let eqRange = raw.range(of: "=", options: .backwards) {
-            let suffix = String(raw[eqRange.upperBound...])
-            if suffix.contains("w") && suffix.contains("h") {
-                let updated = String(raw[..<eqRange.lowerBound]) + "=w\(desired)-h\(desired)-l90-rj"
-                return URL(string: updated) ?? url
-            }
-            if suffix.hasPrefix("s") {
-                let updated = String(raw[..<eqRange.lowerBound]) + "=w\(desired)-h\(desired)-l90-rj"
-                return URL(string: updated) ?? url
+        // Match trailing Google image resize suffix on the path like `=w120-h120-l90-rj` or `=s120-c`
+        if let eqRange = path.range(of: "=", options: .backwards) {
+            let suffix = String(path[eqRange.upperBound...])
+            if (suffix.contains("w") && suffix.contains("h")) || suffix.hasPrefix("s") {
+                comps.percentEncodedPath = String(path[..<eqRange.lowerBound]) + "=w\(desired)-h\(desired)-l90-rj"
+                return comps.url ?? url
             }
         }
         return url

@@ -147,10 +147,10 @@ public enum LibrarySortEngine {
                 albums.insert(alb)
             }
             if let dur = song.durationSeconds, dur.isFinite, dur > 0 {
-                durations.insert(Int(dur.rounded()))
+                durations.insert(ReChordSafeMath.safeRoundedInt(dur, min: 0, max: 86_400 * 7))
             }
             if let added = song.dateAdded {
-                dates.insert(Int64(added.timeIntervalSince1970.rounded()))
+                dates.insert(ReChordSafeMath.safeRoundedInt64(added.timeIntervalSince1970))
             }
             if let year = song.year, year > 0 {
                 years.insert(year)
@@ -226,8 +226,8 @@ public enum LibrarySortEngine {
                 let a = lhs.albumKey.localizedCaseInsensitiveCompare(rhs.albumKey)
                 cmp = a != .orderedSame ? a : lhs.titleKey.localizedCaseInsensitiveCompare(rhs.titleKey)
             case .duration:
-                let ld = lhs.song.durationSeconds ?? 0
-                let rd = rhs.song.durationSeconds ?? 0
+                let ld: Double = if let d = lhs.song.durationSeconds, d.isFinite { d } else { 0 }
+                let rd: Double = if let d = rhs.song.durationSeconds, d.isFinite { d } else { 0 }
                 cmp = ld == rd ? .orderedSame : (ld < rd ? .orderedAscending : .orderedDescending)
             case .dateAdded:
                 let ld = lhs.song.dateAdded ?? .distantPast

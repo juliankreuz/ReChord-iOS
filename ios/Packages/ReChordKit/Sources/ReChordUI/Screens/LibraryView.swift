@@ -35,6 +35,7 @@ public struct LibraryView: View {
     @State private var isSpotifyConnected = false
     @State private var transientNotice: String?
     @State private var noticeDismissTask: Task<Void, Never>?
+    @State private var pendingDeleteImportedPlaylist: (id: String, title: String)?
 
     public init(
         player: ReChordPlayerEngine,
@@ -264,6 +265,25 @@ public struct LibraryView: View {
                     player: player,
                     online: online
                 )
+            }
+            .confirmationDialog(
+                ReChordL10n.string("delete_playlist", fallback: "Delete playlist"),
+                isPresented: Binding(
+                    get: { pendingDeleteImportedPlaylist != nil },
+                    set: { if !$0 { pendingDeleteImportedPlaylist = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingDeleteImportedPlaylist
+            ) { target in
+                Button(ReChordL10n.string("delete_playlist", fallback: "Delete playlist"), role: .destructive) {
+                    online.importedPlaylists.deletePlaylist(id: target.id)
+                    pendingDeleteImportedPlaylist = nil
+                }
+                Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {
+                    pendingDeleteImportedPlaylist = nil
+                }
+            } message: { target in
+                Text(target.title)
             }
             .sheet(item: $infoSong) { song in
                 SongInfoSheet(song: song)
@@ -535,7 +555,7 @@ public struct LibraryView: View {
                             if let importedId = col.importedPlaylistId {
                                 Divider()
                                 Button(role: .destructive) {
-                                    online.importedPlaylists.deletePlaylist(id: importedId)
+                                    pendingDeleteImportedPlaylist = (id: importedId, title: col.title)
                                 } label: {
                                     Label(
                                         ReChordL10n.string("delete_playlist", fallback: "Delete playlist"),
@@ -714,7 +734,7 @@ public struct LibraryView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(Array(songs.prefix(12).enumerated()), id: \.element.id) { index, song in
+                    ForEach(Array(songs.prefix(12).enumerated()), id: \.offset) { index, song in
                         Button {
                             player.playCollection(songs, startIndex: index)
                         } label: {
@@ -848,21 +868,13 @@ public struct LibraryView: View {
         } label: {
             VStack(alignment: circular ? .center : .leading, spacing: 6) {
                 ZStack(alignment: .topTrailing) {
-                    Group {
-                        if let url = item.thumbnailURL {
-                            AsyncImage(url: url) { phase in
-                                switch phase {
-                                case .success(let image):
-                                    image.resizable().scaledToFill()
-                                default:
-                                    artworkPlaceholder(circular: circular)
-                                }
-                            }
-                        } else {
-                            artworkPlaceholder(circular: circular)
-                        }
-                    }
-                    .frame(width: 140, height: 140)
+                    SongArtworkView(
+                        remoteURL: item.thumbnailURL,
+                        size: 140,
+                        cornerRadius: circular ? 70 : 10,
+                        placeholderSymbol: circular ? "person.fill" : "music.note",
+                        showBorder: false
+                    )
                     .clipShape(
                         circular
                             ? AnyShape(Circle())
@@ -1056,6 +1068,7 @@ private struct OnDeviceCollectionDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var infoSong: Song?
+    @State private var showDeleteConfirm = false
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
@@ -1098,7 +1111,7 @@ private struct OnDeviceCollectionDetailView: View {
             .listRowBackground(Color.clear)
 
             Section("\(collection.songs.count) tracks") {
-                ForEach(Array(collection.songs.enumerated()), id: \.element.id) { index, song in
+                ForEach(Array(collection.songs.enumerated()), id: \.offset) { index, song in
                     HStack(spacing: 12) {
                         Button {
                             player.playCollection(collection.songs, startIndex: index)
@@ -1148,17 +1161,31 @@ private struct OnDeviceCollectionDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            if let importedId = collection.importedPlaylistId {
+            if collection.importedPlaylistId != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(role: .destructive) {
-                        online.importedPlaylists.deletePlaylist(id: importedId)
-                        dismiss()
+                        showDeleteConfirm = true
                     } label: {
                         Image(systemName: "trash")
                     }
                     .accessibilityLabel(ReChordL10n.string("delete", fallback: "Delete"))
                 }
             }
+        }
+        .confirmationDialog(
+            ReChordL10n.string("delete_playlist", fallback: "Delete playlist"),
+            isPresented: $showDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            if let importedId = collection.importedPlaylistId {
+                Button(ReChordL10n.string("delete", fallback: "Delete"), role: .destructive) {
+                    online.importedPlaylists.deletePlaylist(id: importedId)
+                    dismiss()
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        } message: {
+            Text(collection.title)
         }
         .sheet(item: $infoSong) { song in
             SongInfoSheet(song: song)
@@ -1423,21 +1450,13 @@ private struct LibraryShelfGridView: View {
                             GeometryReader { geo in
                                 let side = geo.size.width
                                 ZStack(alignment: .topTrailing) {
-                                    Group {
-                                        if let url = item.thumbnailURL {
-                                            AsyncImage(url: url) { phase in
-                                                switch phase {
-                                                case .success(let image):
-                                                    image.resizable().scaledToFill()
-                                                default:
-                                                    gridPlaceholder
-                                                }
-                                            }
-                                        } else {
-                                            gridPlaceholder
-                                        }
-                                    }
-                                    .frame(width: side, height: side)
+                                    SongArtworkView(
+                                        remoteURL: item.thumbnailURL,
+                                        size: side,
+                                        cornerRadius: isCircular ? side * 0.5 : 10,
+                                        placeholderSymbol: isCircular ? "person.fill" : "music.note",
+                                        showBorder: false
+                                    )
                                     .clipShape(
                                         isCircular
                                             ? AnyShape(Circle())
@@ -1810,7 +1829,7 @@ public struct LikedSongsDetailView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
 
-                    ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
+                    ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
                         HStack(spacing: 12) {
                             Button {
                                 player.playCollection(songs, startIndex: index)

@@ -31,12 +31,18 @@ public struct PosterSkinView: View {
     public let onSkipPrevious: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @GestureState private var isRimDragActive = false
     @State private var isScrubbing = false
     @State private var scrubProgress: Double = 0
     @State private var activeRimClaimed: Bool? = nil
     @State private var rimExpand: Double = 0
     @State private var releaseHoldTask: Task<Void, Never>?
     @State private var swipeState = TrackSwipeState()
+
+    private var effectiveReduceAnimation: Bool {
+        reduceAnimation || systemReduceMotion
+    }
 
     public init(
         song: Song?,
@@ -74,11 +80,6 @@ public struct PosterSkinView: View {
         self.onSeek = onSeek
         self.onSkipNext = onSkipNext
         self.onSkipPrevious = onSkipPrevious
-    }
-
-    private var effectiveProgress: Double {
-        if isScrubbing { return scrubProgress }
-        return clock?.progress ?? 0.30
     }
 
     private var durationSeconds: Double {
@@ -135,7 +136,7 @@ public struct PosterSkinView: View {
                     seekGap: PosterRimGeometry.seekRimGap
                 )
                 : []
-            let pauseTimeline = scenePhase != .active || !isPlaying || isBuffering || reduceAnimation || !showVisualizer
+            let pauseTimeline = scenePhase != .active || !isPlaying || isBuffering || effectiveReduceAnimation || !showVisualizer
 
             ZStack(alignment: .topLeading) {
                 // 1. Curved-edge full-bleed poster artwork over tonal gradient placeholder (zero music.note icon)
@@ -181,56 +182,31 @@ public struct PosterSkinView: View {
                     }
                 }
 
-                // 3. Curved rim seek track + expanding thumb + tangential rotated endpoint timestamps
-                Canvas { ctx, _ in
-                    drawCurvedSeekRim(
-                        ctx: &ctx,
-                        rim: rim,
-                        progress: effectiveProgress,
-                        arcStart: arcStart,
-                        arcEnd: arcEnd,
-                        expand: rimExpand,
-                        isScrubbing: isScrubbing
-                    )
-                    if showsRimTimestamps {
-                        drawRimEndpointTimestamps(
-                            ctx: &ctx,
-                            rim: rim,
-                            arcStart: arcStart,
-                            arcEnd: arcEnd,
-                            progress: effectiveProgress,
-                            duration: durationSeconds,
-                            showTotal: showTotalDuration,
-                            expand: rimExpand
-                        )
-                    }
-                }
-                .allowsHitTesting(false)
-
-                // 4. Scrub time pill along curved rim
-                if isScrubbing && durationSeconds > 0 {
-                    let mappedT = arcStart + (arcEnd - arcStart) * effectiveProgress
-                    let pt = rim.seekPoint(at: mappedT)
-                    let scrubbedSec = effectiveProgress * durationSeconds
-                    Text(formatTime(scrubbedSec))
-                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.76), in: Capsule())
-                        .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.75))
-                        .position(
-                            x: max(46, min(size.width - 46, CGFloat(pt.x) - (sideways ? 44 : 0))),
-                            y: max(28, min(size.height - 28, CGFloat(pt.y) - (sideways ? 0 : 34)))
-                        )
-                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
-                        .allowsHitTesting(false)
-                }
+                // 3 & 4. Isolated curved seek rim, endpoint timestamps, scrub pill, and VoiceOver slider
+                // (ONLY this leaf subscribes to `clock?.progress` so 60Hz ticks never rebuild the poster artwork.)
+                PosterSeekRimOverlay(
+                    clock: clock,
+                    fallbackDuration: song?.durationSeconds ?? 0,
+                    isScrubbing: isScrubbing,
+                    scrubProgress: scrubProgress,
+                    rim: rim,
+                    size: size,
+                    sideways: sideways,
+                    arcStart: arcStart,
+                    arcEnd: arcEnd,
+                    rimExpand: rimExpand,
+                    showTotalDuration: showTotalDuration,
+                    previewOnly: previewOnly,
+                    onSeek: onSeek
+                )
             }
             .contentShape(Rectangle())
             // Rim-restricted scrub gesture: ONLY claims drags starting within POSTER_RIM_TOUCH_TOLERANCE of the curve
             .gesture(
                 DragGesture(minimumDistance: 4, coordinateSpace: .local)
+                    .updating($isRimDragActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         guard !previewOnly, onSeek != nil else { return }
                         if activeRimClaimed == nil {
@@ -267,10 +243,17 @@ public struct PosterSkinView: View {
                         }
                     }
             )
+            .onChange(of: isRimDragActive) { _, active in
+                if !active && (isScrubbing || activeRimClaimed != nil) {
+                    activeRimClaimed = nil
+                    isScrubbing = false
+                    animateRimExpand(to: 0.0, spring: false)
+                }
+            }
             // Horizontal AlternateTrackSwipe across the poster body
             .alternateTrackSwipe(
                 enabled: !previewOnly && !isScrubbing && (onSkipNext != nil || onSkipPrevious != nil),
-                reduceMotion: reduceAnimation,
+                reduceMotion: effectiveReduceAnimation,
                 hapticEnabled: hapticEnabled,
                 state: $swipeState,
                 onSkipNext: { onSkipNext?() },
@@ -282,7 +265,7 @@ public struct PosterSkinView: View {
             swipeState = TrackSwipeState()
             isScrubbing = false
             activeRimClaimed = nil
-            guard !previewOnly, !reduceAnimation, onSeek != nil else { return }
+            guard !previewOnly, !effectiveReduceAnimation, onSeek != nil else { return }
             releaseHoldTask?.cancel()
             animateRimExpand(to: 1.0, spring: true)
             try? await Task.sleep(for: .seconds(3.0))
@@ -300,7 +283,7 @@ public struct PosterSkinView: View {
     }
 
     private func animateRimExpand(to target: Double, spring: Bool) {
-        if reduceAnimation {
+        if effectiveReduceAnimation {
             rimExpand = target
         } else if spring {
             withAnimation(.spring(response: 0.34, dampingFraction: 0.70)) {
@@ -369,6 +352,94 @@ public struct PosterSkinView: View {
                 with: .color(.white.opacity(0.28 + level * 0.54)),
                 style: StrokeStyle(lineWidth: strokeW, lineCap: .round)
             )
+        }
+    }
+
+}
+
+// MARK: - Isolated Curved Seek Rim Overlay (60Hz Clock Observer)
+
+private struct PosterSeekRimOverlay: View {
+    let clock: PlaybackClock?
+    let fallbackDuration: Double
+    let isScrubbing: Bool
+    let scrubProgress: Double
+    let rim: PosterRimGeometry
+    let size: CGSize
+    let sideways: Bool
+    let arcStart: Double
+    let arcEnd: Double
+    let rimExpand: Double
+    let showTotalDuration: Bool
+    let previewOnly: Bool
+    let onSeek: ((Double) -> Void)?
+
+    var body: some View {
+        let duration = max(clock?.duration ?? fallbackDuration, 0)
+        let displayProgress = isScrubbing ? scrubProgress : (clock?.progress ?? (previewOnly ? 0.30 : 0))
+        let elapsed = max(0, min(duration, displayProgress * duration))
+
+        ZStack {
+            Canvas { ctx, _ in
+                drawCurvedSeekRim(
+                    ctx: &ctx,
+                    rim: rim,
+                    progress: displayProgress,
+                    arcStart: arcStart,
+                    arcEnd: arcEnd,
+                    expand: rimExpand,
+                    isScrubbing: isScrubbing
+                )
+                if !previewOnly && duration > 0 {
+                    drawRimEndpointTimestamps(
+                        ctx: &ctx,
+                        rim: rim,
+                        arcStart: arcStart,
+                        arcEnd: arcEnd,
+                        progress: displayProgress,
+                        duration: duration,
+                        showTotal: showTotalDuration,
+                        expand: rimExpand
+                    )
+                }
+            }
+            .allowsHitTesting(false)
+
+            if isScrubbing {
+                let clamped = max(0.0, min(1.0, scrubProgress))
+                let activeEnd = arcStart + (arcEnd - arcStart) * clamped
+                let pt = rim.seekPoint(at: activeEnd)
+                Text(formatTime(elapsed))
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.72), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.75))
+                    .position(
+                        x: max(42, min(size.width - 42, CGFloat(pt.x) + (sideways ? -44 : 0))),
+                        y: max(28, min(size.height - 28, CGFloat(pt.y) + (sideways ? 0 : -32)))
+                    )
+                    .allowsHitTesting(false)
+            }
+
+            if !previewOnly, let onSeek, duration > 0 {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .accessibilityElement()
+                    .accessibilityLabel(ReChordL10n.string("playback_position", fallback: "Playback position"))
+                    .accessibilityValue("\(formatTime(elapsed)) of \(formatTime(duration))")
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment:
+                            onSeek(min(duration, elapsed + 10))
+                        case .decrement:
+                            onSeek(max(0, elapsed - 10))
+                        @unknown default:
+                            break
+                        }
+                    }
+            }
         }
     }
 
@@ -498,7 +569,7 @@ public struct PosterSkinView: View {
     }
 
     private func formatTime(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.rounded()))
+        let total = ReChordSafeMath.safeRoundedInt(seconds, min: 0, max: 359_999)
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

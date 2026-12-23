@@ -151,7 +151,10 @@ public struct PosterExpressiveLyricsView: View {
         stageHeight: CGFloat,
         maxBase: Double
     ) -> some View {
-        let posMs = Int64((clock.currentTime * 1000.0).rounded()) + offsetMs
+        let posMs = ReChordSafeMath.saturatingAdd(
+            ReChordSafeMath.safeRoundedInt64(clock.currentTime * 1000.0, min: 0, max: 86_400_000 * 7),
+            offsetMs
+        )
         let activeIdx = max(0, PosterExpressiveMath.lastAtOrBefore(entries.map(\.line.timeMs), at: posMs))
         let current = entries[min(activeIdx, entries.count - 1)]
         let next = (activeIdx + 1 < entries.count) ? entries[activeIdx + 1] : nil
@@ -286,7 +289,10 @@ private struct PosterTimedStage: View {
         let paused = !sceneActive || !isPlaying
 
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: paused)) { frame in
-            let nowMs = Int64((clock.currentTime * 1000.0).rounded()) + offsetMs
+            let nowMs = ReChordSafeMath.saturatingAdd(
+                ReChordSafeMath.safeRoundedInt64(clock.currentTime * 1000.0, min: 0, max: 86_400_000 * 7),
+                offsetMs
+            )
             let wallMs = frame.date.timeIntervalSinceReferenceDate * 1000.0
             stageContent(model: model, nowMs: nowMs, wallMs: wallMs)
         }
@@ -808,8 +814,49 @@ private struct PosterMeasuredLayout {
     let maxWidth: Double
     let side: PosterLineSide
 
+    private struct LayoutCacheKey: Hashable {
+        let isTitle: Bool
+        let widthPx: Int
+        let heightPx: Int
+        let maxBasePx: Int
+        let side: PosterLineSide
+        let alphaKey: Int
+        let titleWords: [String]
+        let timedWords: [PosterTimedWord]
+        let subText: String?
+
+        static func == (lhs: LayoutCacheKey, rhs: LayoutCacheKey) -> Bool {
+            lhs.isTitle == rhs.isTitle
+                && lhs.widthPx == rhs.widthPx
+                && lhs.heightPx == rhs.heightPx
+                && lhs.maxBasePx == rhs.maxBasePx
+                && lhs.side == rhs.side
+                && lhs.alphaKey == rhs.alphaKey
+                && lhs.subText == rhs.subText
+                && lhs.titleWords == rhs.titleWords
+                && lhs.timedWords == rhs.timedWords
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(isTitle)
+            hasher.combine(widthPx)
+            hasher.combine(heightPx)
+            hasher.combine(maxBasePx)
+            hasher.combine(side)
+            hasher.combine(alphaKey)
+            hasher.combine(subText)
+            hasher.combine(titleWords)
+            hasher.combine(timedWords.count)
+            for w in timedWords {
+                hasher.combine(w.text)
+                hasher.combine(w.startMs)
+                hasher.combine(w.endMs)
+            }
+        }
+    }
+
     @MainActor
-    private static var layoutCache: [String: PosterMeasuredLayout] = [:]
+    private static var layoutCache: [LayoutCacheKey: PosterMeasuredLayout] = [:]
 
     @MainActor
     static func measureTitle(
@@ -820,7 +867,17 @@ private struct PosterMeasuredLayout {
         maxHeight: Double,
         side: PosterLineSide
     ) -> PosterMeasuredLayout {
-        let key = "T|\(Int(maxWidth.rounded()))x\(Int(maxHeight.rounded()))|\(Int(maxBase.rounded()))|\(side)|\(words.joined(separator: "\u{1F}"))"
+        let key = LayoutCacheKey(
+            isTitle: true,
+            widthPx: ReChordSafeMath.safeRoundedInt(maxWidth, min: 0, max: 16_384),
+            heightPx: ReChordSafeMath.safeRoundedInt(maxHeight, min: 0, max: 16_384),
+            maxBasePx: ReChordSafeMath.safeRoundedInt(maxBase, min: 0, max: 4_096),
+            side: side,
+            alphaKey: 56,
+            titleWords: words,
+            timedWords: [],
+            subText: nil
+        )
         if let hit = layoutCache[key] { return hit }
         let timed = words.map { PosterTimedWord(text: $0, startMs: 0, endMs: 1_000) }
         let measured = measureCore(
@@ -848,9 +905,18 @@ private struct PosterMeasuredLayout {
         maxHeight: Double,
         side: PosterLineSide
     ) -> PosterMeasuredLayout {
-        let wordSig = words.map { "\($0.text)@\($0.startMs)-\($0.endMs)" }.joined(separator: "\u{1F}")
-        let alphaKey = Int((subAlpha * 100.0).rounded())
-        let key = "L|\(Int(maxWidth.rounded()))x\(Int(maxHeight.rounded()))|\(Int(maxBase.rounded()))|\(side)|\(alphaKey)|\(wordSig)|\(subText ?? "")"
+        let alphaKey = ReChordSafeMath.safeRoundedInt(subAlpha * 100.0, min: 0, max: 100)
+        let key = LayoutCacheKey(
+            isTitle: false,
+            widthPx: ReChordSafeMath.safeRoundedInt(maxWidth, min: 0, max: 16_384),
+            heightPx: ReChordSafeMath.safeRoundedInt(maxHeight, min: 0, max: 16_384),
+            maxBasePx: ReChordSafeMath.safeRoundedInt(maxBase, min: 0, max: 4_096),
+            side: side,
+            alphaKey: alphaKey,
+            titleWords: [],
+            timedWords: words,
+            subText: subText
+        )
         if let hit = layoutCache[key] { return hit }
         let scales = PosterExpressiveMath.wordScales(for: words.map(\.text))
         let measured = measureCore(
@@ -869,7 +935,7 @@ private struct PosterMeasuredLayout {
     }
 
     @MainActor
-    private static func storeInCache(key: String, value: PosterMeasuredLayout) {
+    private static func storeInCache(key: LayoutCacheKey, value: PosterMeasuredLayout) {
         if layoutCache.count >= 64 {
             layoutCache.removeAll(keepingCapacity: true)
         }

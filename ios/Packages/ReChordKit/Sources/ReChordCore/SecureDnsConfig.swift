@@ -3,6 +3,11 @@
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Built-in DNS-over-HTTPS (DoH) provider options matching Android `SecureDnsMode`.
 public enum SecureDnsMode: String, Codable, Sendable, CaseIterable, Identifiable {
@@ -147,15 +152,33 @@ public enum SecureDnsConfig: Sendable {
         return false
     }
 
-    /// True if `host` is an IPv4 or IPv6 literal (including bracketed IPv6).
+    /// True if `host` is a strict IPv4 or IPv6 literal (including bracketed IPv6 and optional link-local zone ID).
     public static func isIPLiteral(_ host: String) -> Bool {
-        let stripped = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if stripped.contains(":") { return true }
-        let parts = stripped.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4 else { return false }
-        return parts.allSatisfy { part in
-            !part.isEmpty && part.count <= 3 && part.allSatisfy(\.isASCII) && part.allSatisfy(\.isNumber)
-                && (Int(part) ?? 256) <= 255
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped: String
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count >= 2 {
+            stripped = String(trimmed.dropFirst().dropLast())
+        } else {
+            stripped = trimmed
         }
+        guard !stripped.isEmpty else { return false }
+
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, stripped, &ipv4) == 1 {
+            return true
+        }
+
+        let ipv6Candidate: String
+        if let zoneIndex = stripped.firstIndex(of: "%") {
+            ipv6Candidate = String(stripped[..<zoneIndex])
+        } else {
+            ipv6Candidate = stripped
+        }
+        guard !ipv6Candidate.isEmpty else { return false }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, ipv6Candidate, &ipv6) == 1 {
+            return true
+        }
+        return false
     }
 }

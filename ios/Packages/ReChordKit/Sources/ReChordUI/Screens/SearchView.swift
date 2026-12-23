@@ -21,11 +21,12 @@ public struct SearchView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     @State private var query = ""
     @State private var scope: OnlineMusicStore.SearchScope = .youtube
     @State private var filter: InnerTubeSearchFilter = .all
-    @State private var history = SearchHistoryStore()
+    @State private var history = SearchHistoryStore.shared
     @State private var typeahead = SearchTypeaheadResult()
     @State private var richResults = OnlineSearchResults()
     @State private var flatSongs: [Song] = []
@@ -82,7 +83,7 @@ public struct SearchView: View {
     }
 
     private var reduceMotion: Bool {
-        player.settings.reduceAnimation || player.settings.highPerformanceMode
+        systemReduceMotion || player.settings.reduceAnimation || player.settings.highPerformanceMode
     }
 
     private var availableFilters: [InnerTubeSearchFilter] {
@@ -193,6 +194,14 @@ public struct SearchView: View {
             }
             .onAppear {
                 reconcileActiveScope()
+            }
+            .onDisappear {
+                typeaheadTask?.cancel()
+                typeaheadTask = nil
+                searchTask?.cancel()
+                searchTask = nil
+                paginationTask?.cancel()
+                paginationTask = nil
             }
             .onChange(of: player.settings.appMode) { _, _ in
                 reconcileActiveScope()
@@ -358,7 +367,7 @@ public struct SearchView: View {
                                 SearchPlayingBarsOverlay(
                                     isPlaying: player.isPlaying,
                                     cornerRadius: isArtist ? 26 : 8,
-                                    reduceMotion: player.settings.reduceAnimation || player.settings.highPerformanceMode
+                                    reduceMotion: reduceMotion
                                 )
                             }
                         }
@@ -550,7 +559,7 @@ public struct SearchView: View {
 
             if !richResults.songs.isEmpty {
                 Section {
-                    ForEach(Array(richResults.songs.enumerated()), id: \.element.id) { index, song in
+                    ForEach(Array(richResults.songs.enumerated()), id: \.offset) { index, song in
                         songResultRow(song, collection: richResults.songs, index: index, recordHistory: true)
                             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 8))
                             .listRowBackground(colors.background)
@@ -651,7 +660,7 @@ public struct SearchView: View {
     @ViewBuilder
     private var flatSongsResultsBody: some View {
         List {
-            ForEach(Array(flatSongs.enumerated()), id: \.element.id) { index, song in
+            ForEach(Array(flatSongs.enumerated()), id: \.offset) { index, song in
                 songResultRow(song, collection: flatSongs, index: index, recordHistory: scope != .local)
                     .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 8))
                     .listRowBackground(colors.background)
@@ -1701,12 +1710,13 @@ private struct SearchPlayingBarsOverlay: View {
     var reduceMotion: Bool = false
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(Color.black.opacity(0.48))
-            if isPlaying && !reduceMotion {
+            if isPlaying && !reduceMotion && !systemReduceMotion {
                 TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: scenePhase != .active)) { context in
                     let t = context.date.timeIntervalSinceReferenceDate
                     HStack(alignment: .bottom, spacing: 2.5) {

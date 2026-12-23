@@ -25,6 +25,9 @@ public struct AccountAndIntegrationsSettingsView: View {
     @State private var hasListenBrainzToken = false
     @State private var openListenBrainz = false
     @State private var showSwitchAccountOverlay = false
+    @State private var showYouTubeSignOutConfirm = false
+    @State private var showSpotifyDisconnectConfirm = false
+    @State private var refreshTask: Task<Void, Never>?
 
     public init(
         online: OnlineMusicStore,
@@ -113,7 +116,7 @@ public struct AccountAndIntegrationsSettingsView: View {
                                 ReChordRowDivider(startInset: 0, colors: colors)
 
                                 Button {
-                                    Task { await online.saveYouTubeCookie(nil) }
+                                    showYouTubeSignOutConfirm = true
                                 } label: {
                                     HStack(spacing: 14) {
                                         Image(systemName: "rectangle.portrait.and.arrow.right")
@@ -158,10 +161,7 @@ public struct AccountAndIntegrationsSettingsView: View {
                             if isSpotifyConnected {
                                 ReChordRowDivider(startInset: 0, colors: colors)
                                 Button {
-                                    Task {
-                                        await SpotifyAccountStore.shared.setCookie(nil)
-                                        isSpotifyConnected = false
-                                    }
+                                    showSpotifyDisconnectConfirm = true
                                 } label: {
                                     HStack(spacing: 14) {
                                         Image(systemName: "rectangle.portrait.and.arrow.right")
@@ -241,7 +241,7 @@ public struct AccountAndIntegrationsSettingsView: View {
                             }
                             .buttonStyle(.plain)
 
-                            Toggle("", isOn: Binding(
+                            Toggle("ListenBrainz scrobbling", isOn: Binding(
                                 get: { settings.listenBrainzEnabled && hasListenBrainzToken },
                                 set: { wantOn in
                                     if wantOn {
@@ -315,7 +315,37 @@ public struct AccountAndIntegrationsSettingsView: View {
             await refreshIntegrationStates()
         }
         .onChange(of: online.authRevision) { _, _ in
-            Task { await refreshIntegrationStates() }
+            refreshTask?.cancel()
+            refreshTask = Task { await refreshIntegrationStates() }
+        }
+        .onDisappear {
+            refreshTask?.cancel()
+            refreshTask = nil
+        }
+        .confirmationDialog(
+            ReChordL10n.string("sign_out", fallback: "Sign Out"),
+            isPresented: $showYouTubeSignOutConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(ReChordL10n.string("sign_out", fallback: "Sign Out"), role: .destructive) {
+                Task { await online.saveYouTubeCookie(nil) }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        } message: {
+            Text(ReChordL10n.string("sign_out_youtube_message", fallback: "Sign out of your YouTube Music account on this device?"))
+        }
+        .confirmationDialog(
+            "Disconnect Spotify?",
+            isPresented: $showSpotifyDisconnectConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Disconnect Spotify", role: .destructive) {
+                Task {
+                    await SpotifyAccountStore.shared.setCookie(nil)
+                    isSpotifyConnected = false
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
         }
     }
 
@@ -408,19 +438,17 @@ private struct ReChordAccountCard: View {
             Circle()
                 .fill(colors.isAmoled ? Color(white: 0.14) : colors.onBackground.opacity(0.08))
 
+            fallbackAvatarIcon
+
             if isSignedIn, let avatarURL {
-                AsyncImage(url: avatarURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        fallbackAvatarIcon
-                    }
-                }
-            } else {
-                fallbackAvatarIcon
+                SongArtworkView(
+                    remoteURL: avatarURL,
+                    size: 52,
+                    cornerRadius: 26,
+                    showsPlaceholderSymbol: false,
+                    placeholderColor: .clear,
+                    showBorder: false
+                )
             }
         }
         .frame(width: 52, height: 52)
@@ -453,6 +481,8 @@ public struct DiscordSettingsView: View {
     @State private var authMode: DiscordAuthMode = .disconnected
     @State private var isAuthenticating = false
     @State private var statusMessage: String?
+    @State private var showDisconnectDiscordConfirm = false
+    @State private var authTask: Task<Void, Never>?
 
     public init(settings: AppSettings, onStatusChanged: ((Bool) -> Void)? = nil) {
         self.settings = settings
@@ -553,16 +583,7 @@ public struct DiscordSettingsView: View {
                         )
                         ReChordRowDivider(startInset: 0, colors: colors)
                         Button {
-                            Task {
-                                await DiscordOAuthClient.shared.clearTokens()
-                                await DiscordAccountStore.shared.setToken(nil)
-                                settings.discordRpcEnabled = false
-                                settings.discordUsername = ""
-                                tokenInput = ""
-                                authMode = .disconnected
-                                statusMessage = "Disconnected from Discord."
-                                onStatusChanged?(false)
-                            }
+                            showDisconnectDiscordConfirm = true
                         } label: {
                             HStack(spacing: 14) {
                                 Image(systemName: "rectangle.portrait.and.arrow.right")
@@ -749,6 +770,31 @@ public struct DiscordSettingsView: View {
         .task {
             await loadConnectionState()
         }
+        .onDisappear {
+            authTask?.cancel()
+            authTask = nil
+        }
+        .confirmationDialog(
+            "Disconnect Discord?",
+            isPresented: $showDisconnectDiscordConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Disconnect Discord", role: .destructive) {
+                authTask?.cancel()
+                authTask = Task {
+                    await DiscordOAuthClient.shared.clearTokens()
+                    await DiscordAccountStore.shared.setToken(nil)
+                    guard !Task.isCancelled else { return }
+                    settings.discordRpcEnabled = false
+                    settings.discordUsername = ""
+                    tokenInput = ""
+                    authMode = .disconnected
+                    statusMessage = "Disconnected from Discord."
+                    onStatusChanged?(false)
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        }
     }
 
     private func loadConnectionState() async {
@@ -793,13 +839,15 @@ public struct DiscordSettingsView: View {
         }
         isAuthenticating = true
         statusMessage = nil
-        Task {
+        authTask?.cancel()
+        authTask = Task {
             defer { isAuthenticating = false }
             do {
                 let callbackURL = try await webAuthenticationSession.authenticate(
                     using: session.authorizeURL,
                     callbackURLScheme: DiscordApplication.redirectScheme
                 )
+                guard !Task.isCancelled else { return }
                 switch DiscordOAuthClient.parseCallback(url: callbackURL, expectedState: session.state) {
                 case .code(let code):
                     let tokens = try await DiscordOAuthClient.shared.exchangeCode(
@@ -809,6 +857,7 @@ public struct DiscordSettingsView: View {
                     )
                     let profile = try await DiscordOAuthClient.shared.fetchUserProfile(accessToken: tokens.accessToken)
                     await DiscordAccountStore.shared.setToken(nil)
+                    guard !Task.isCancelled else { return }
                     settings.discordUsername = profile.displayName
                     settings.discordRpcEnabled = true
                     authMode = .oauth
@@ -822,7 +871,9 @@ public struct DiscordSettingsView: View {
             } catch ASWebAuthenticationSessionError.canceledLogin {
                 statusMessage = nil
             } catch {
-                statusMessage = "Discord sign-in failed: \(error.localizedDescription)"
+                if !Task.isCancelled {
+                    statusMessage = "Discord sign-in failed: \(error.localizedDescription)"
+                }
             }
         }
     }
@@ -832,10 +883,12 @@ public struct DiscordSettingsView: View {
         guard !trimmed.isEmpty else { return }
         isAuthenticating = true
         statusMessage = nil
-        Task {
+        authTask?.cancel()
+        authTask = Task {
             defer { isAuthenticating = false }
             do {
                 let username = try await DiscordAccountStore.shared.verifyToken(trimmed)
+                guard !Task.isCancelled else { return }
                 await DiscordAccountStore.shared.setToken(trimmed)
                 settings.discordUsername = username
                 settings.discordRpcEnabled = true
@@ -843,8 +896,10 @@ public struct DiscordSettingsView: View {
                 statusMessage = "Connected as \(username)."
                 onStatusChanged?(true)
             } catch {
-                // Save only if verified — fail closed on invalid token
-                statusMessage = "Could not verify Discord token. Check the token and try again."
+                if !Task.isCancelled {
+                    // Save only if verified — fail closed on invalid token
+                    statusMessage = "Could not verify Discord token. Check the token and try again."
+                }
             }
         }
     }
@@ -892,6 +947,7 @@ public struct SpotifyConnectView: View {
     @State private var cookieInput = ""
     @State private var isConnected = false
     @State private var statusMessage: String?
+    @State private var showDisconnectConfirm = false
 
     public init(onStatusChanged: ((Bool) -> Void)? = nil) {
         self.onStatusChanged = onStatusChanged
@@ -954,13 +1010,7 @@ public struct SpotifyConnectView: View {
                     if isConnected {
                         ReChordRowDivider(startInset: 0, colors: colors)
                         Button {
-                            Task {
-                                await SpotifyAccountStore.shared.setCookie(nil)
-                                cookieInput = ""
-                                isConnected = false
-                                statusMessage = "Disconnected Spotify."
-                                onStatusChanged?(false)
-                            }
+                            showDisconnectConfirm = true
                         } label: {
                             HStack(spacing: 14) {
                                 Image(systemName: "rectangle.portrait.and.arrow.right")
@@ -1002,6 +1052,22 @@ public struct SpotifyConnectView: View {
             cookieInput = saved
             isConnected = !saved.isEmpty
             onStatusChanged?(isConnected)
+        }
+        .confirmationDialog(
+            "Disconnect Spotify?",
+            isPresented: $showDisconnectConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Disconnect Spotify", role: .destructive) {
+                Task {
+                    await SpotifyAccountStore.shared.setCookie(nil)
+                    cookieInput = ""
+                    isConnected = false
+                    statusMessage = "Disconnected Spotify."
+                    onStatusChanged?(false)
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
         }
     }
 }

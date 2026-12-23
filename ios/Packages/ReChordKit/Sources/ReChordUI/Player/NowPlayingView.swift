@@ -32,9 +32,11 @@ public struct NowPlayingView: View {
     public let player: ReChordPlayerEngine
     public let online: OnlineMusicStore?
     public let listenTogether: ListenTogetherStore?
+    public let library: LocalLibraryStore?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.rechordReduceDynamicBlur) private var envReduceDynamicBlur
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     @State private var showAudioOutput = false
     @State private var showAudioPipeline = false
@@ -58,11 +60,13 @@ public struct NowPlayingView: View {
     @State private var lyricsStore = LyricsStore()
     @State private var tintSample: ArtworkTintSample = .neutral
     @State private var defaultArtLoaded = false
-    @State private var dragDismissOffset: CGFloat = 0
+    @GestureState private var dragDismissOffset: CGFloat = 0
     @State private var defaultSwipeState = TrackSwipeState()
     @State private var prevNudge: CGFloat = 0
     @State private var nextNudge: CGFloat = 0
     @State private var heartPopScale: CGFloat = 1.0
+    @State private var skipNudgeTask: Task<Void, Never>?
+    @State private var heartPopTask: Task<Void, Never>?
     @State private var alternatePortraitCreditsTopY: CGFloat? = nil
     @State private var vinylSkipDirection: Int = 0
     @State private var vinylSkipNonce: UInt64 = 0
@@ -70,11 +74,13 @@ public struct NowPlayingView: View {
     public init(
         player: ReChordPlayerEngine,
         online: OnlineMusicStore? = nil,
-        listenTogether: ListenTogetherStore? = nil
+        listenTogether: ListenTogetherStore? = nil,
+        library: LocalLibraryStore? = nil
     ) {
         self.player = player
         self.online = online
         self.listenTogether = listenTogether
+        self.library = library
     }
 
     private var skin: NowPlayingSkin {
@@ -82,7 +88,7 @@ public struct NowPlayingView: View {
     }
 
     private var reduceMotion: Bool {
-        player.settings.reduceAnimation || player.settings.highPerformanceMode
+        systemReduceMotion || player.settings.reduceAnimation || player.settings.highPerformanceMode
     }
 
     private var reduceBlur: Bool {
@@ -191,26 +197,23 @@ public struct NowPlayingView: View {
             }
         }
         .offset(y: max(0, dragDismissOffset))
+        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82), value: dragDismissOffset)
         .gesture(
             DragGesture(minimumDistance: 24)
-                .onChanged { value in
+                .updating($dragDismissOffset) { value, state, _ in
                     guard !showContextMenu && !showAudioOutput && !showAudioPipeline else { return }
                     if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.45 {
-                        dragDismissOffset = value.translation.height * 0.62
+                        state = value.translation.height * 0.62
                     }
                 }
                 .onEnded { value in
                     guard !showContextMenu && !showAudioOutput && !showAudioPipeline else { return }
                     if value.translation.height > 110 {
                         dismiss()
-                    } else {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
-                            dragDismissOffset = 0
-                        }
                     }
                 }
         )
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         #if os(iOS)
         .statusBarHidden(player.settings.hideStatusBarInPlayer)
         #endif
@@ -218,6 +221,7 @@ public struct NowPlayingView: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showQueue)
         .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showMusicVideo)
         .task(id: backdropTintTaskKey) {
+            lyricsStore.isLocalOnlyMode = (player.settings.appMode == .localOnly)
             lyricsStore.setAutoRomanize(
                 player.settings.autoRomanizeLyrics,
                 targetLanguageTag: effectiveLyricsLanguageTag
@@ -255,7 +259,14 @@ public struct NowPlayingView: View {
         .onChange(of: shouldRunSpectrum) { _, active in
             player.setSpectrumActive(active)
         }
+        .onChange(of: player.settings.appMode) { _, mode in
+            lyricsStore.isLocalOnlyMode = (mode == .localOnly)
+            if player.settings.syncedLyricsEnabled, let song = player.currentSong {
+                lyricsStore.reload(for: song)
+            }
+        }
         .onChange(of: player.settings.syncedLyricsEnabled) { _, enabled in
+            lyricsStore.isLocalOnlyMode = (player.settings.appMode == .localOnly)
             if enabled {
                 lyricsStore.loadIfNeeded(for: player.currentSong)
             }
@@ -305,6 +316,7 @@ public struct NowPlayingView: View {
                 }
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
+            .environment(\.rechordReduceDynamicBlur, reduceBlur)
             .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
         .sheet(isPresented: $showListenTogether) {
@@ -331,24 +343,42 @@ public struct NowPlayingView: View {
         }
         .sheet(isPresented: $showEqualizer) {
             EqualizerSheet(player: player)
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
         .sheet(isPresented: $showSleepTimer) {
             SleepTimerSheet(player: player)
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
         .sheet(isPresented: $showSongInfo) {
             if let song = infoSongOverride ?? player.currentSong {
                 SongInfoSheet(song: song, activeFormat: player.activeFormat)
+                    .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                    .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             }
         }
         .sheet(isPresented: $showLyricsOffsetSheet) {
             LyricsOffsetSheet(store: lyricsStore)
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
         .sheet(isPresented: $showAutoMixOverview) {
             AutoMixOverviewSheet(player: player)
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
         .sheet(isPresented: $showTagEditor) {
-            if let song = player.currentSong, song.localURL != nil {
-                TagEditorSheet(song: song)
+            if let song = player.currentSong, AudioTagEditor.canEditTags(for: song) {
+                TagEditorSheet(song: song, library: library)
+                    .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                    .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             }
         }
         .sheet(item: $relatedBrowse) { request in
@@ -358,11 +388,15 @@ public struct NowPlayingView: View {
                 player: player,
                 online: online
             )
+            .environment(\.rechordThemePreference, player.settings.preferredTheme)
+            .environment(\.rechordReduceDynamicBlur, reduceBlur)
+            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
         #if os(iOS)
         .sheet(item: $sharePayload) { payload in
             ActivityShareSheet(text: payload.text)
                 .presentationDetents([.medium, .large])
+                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
         #endif
     }
@@ -378,7 +412,7 @@ public struct NowPlayingView: View {
             },
             onOpenEqualizer: { showEqualizer = true },
             onOpenAudioPipeline: { showAudioPipeline = true },
-            onEditTags: song?.localURL != nil ? { showTagEditor = true } : nil,
+            onEditTags: song.map(AudioTagEditor.canEditTags(for:)) == true ? { showTagEditor = true } : nil,
             onOpenAlbum: {
                 guard let album = song?.albumName, !album.isEmpty else { return nil }
                 return {
@@ -2121,11 +2155,13 @@ public struct NowPlayingView: View {
 
     private func triggerSkipNudge(isNext: Bool) {
         guard !reduceMotion else { return }
+        skipNudgeTask?.cancel()
         withAnimation(.spring(response: 0.16, dampingFraction: 0.56)) {
             if isNext { nextNudge = 6 } else { prevNudge = -6 }
         }
-        Task { @MainActor in
+        skipNudgeTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
             withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
                 if isNext { nextNudge = 0 } else { prevNudge = 0 }
             }
@@ -2134,11 +2170,13 @@ public struct NowPlayingView: View {
 
     private func triggerHeartPop() {
         guard !reduceMotion else { return }
+        heartPopTask?.cancel()
         withAnimation(.spring(response: 0.20, dampingFraction: 0.45)) {
             heartPopScale = 1.24
         }
-        Task { @MainActor in
+        heartPopTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled else { return }
             withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
                 heartPopScale = 1.0
             }
@@ -2222,13 +2260,14 @@ private struct ThinScrubberRow: View {
     let onTapSleepTimer: () -> Void
     let onToggleDurationMode: () -> Void
 
-    @State private var isDragging = false
+    @GestureState private var isDragging = false
     @State private var dragFraction: Double = 0
     @State private var shimmerPhase: CGFloat = -0.5
 
     var body: some View {
-        let duration = max(0, player.clock.duration)
-        let current = isDragging ? (duration * dragFraction) : player.clock.currentTime
+        let duration = max(0, player.clock.duration.isFinite ? player.clock.duration : 0)
+        let rawCurrent = player.clock.currentTime.isFinite ? player.clock.currentTime : 0
+        let current = isDragging ? (duration * dragFraction) : rawCurrent
         let progress = duration > 0 ? min(1, max(0, current / duration)) : 0
         let remaining = max(0, duration - current)
 
@@ -2251,9 +2290,13 @@ private struct ThinScrubberRow: View {
                             )
                             .frame(height: trackHeight)
                             .onAppear {
+                                shimmerPhase = -0.5
                                 withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) {
                                     shimmerPhase = 1.2
                                 }
+                            }
+                            .onDisappear {
+                                shimmerPhase = -0.5
                             }
                     }
 
@@ -2265,21 +2308,20 @@ private struct ThinScrubberRow: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
-                        .onChanged { value in
+                        .updating($isDragging) { _, state, _ in
                             guard duration > 0 else { return }
-                            if !isDragging {
+                            if !state {
                                 ReChordHaptics.tap(enabled: hapticEnabled)
                             }
-                            isDragging = true
+                            state = true
+                        }
+                        .onChanged { value in
+                            guard duration > 0 else { return }
                             dragFraction = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
                         }
                         .onEnded { value in
-                            guard duration > 0 else {
-                                isDragging = false
-                                return
-                            }
+                            guard duration > 0 else { return }
                             let frac = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
-                            isDragging = false
                             player.seek(to: duration * frac)
                         }
                 )
@@ -2287,6 +2329,21 @@ private struct ThinScrubberRow: View {
             }
             .frame(height: 44)
             .padding(.vertical, -10)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Playback position")
+            .accessibilityValue("\(Self.formatTime(current)) of \(Self.formatTime(duration))")
+            .accessibilityAdjustableAction { direction in
+                guard duration > 0 else { return }
+                let step = max(5.0, min(15.0, duration * 0.05))
+                switch direction {
+                case .increment:
+                    player.seek(to: min(duration, rawCurrent + step))
+                case .decrement:
+                    player.seek(to: max(0, rawCurrent - step))
+                @unknown default:
+                    break
+                }
+            }
 
             HStack(alignment: .center, spacing: 6) {
                 Text(Self.formatTime(current))
@@ -2339,7 +2396,7 @@ private struct ThinScrubberRow: View {
 
     private static func formatTime(_ seconds: Double) -> String {
         guard seconds.isFinite && seconds >= 0 else { return "0:00" }
-        let total = Int(seconds.rounded(.down))
+        let total = ReChordSafeMath.safeInt(seconds.rounded(.down), min: 0, max: 359_999)
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
@@ -2555,7 +2612,7 @@ private struct InlineLiveLyricLine: View {
     let reduceMotion: Bool
 
     var body: some View {
-        let posMs = Int64((clock.currentTime * 1_000.0).rounded())
+        let posMs = ReChordSafeMath.safeRoundedInt64(clock.currentTime * 1_000.0, min: 0, max: 86_400_000 * 7)
         let activeIdx = lyrics.activeLineIndex(at: posMs, offsetMs: offsetMs)
         let activeLine = activeIdx.flatMap { $0 < lyrics.lines.count ? lyrics.lines[$0] : nil }
         let lineText = (activeLine?.isGap == false) ? (activeLine?.text ?? "") : ""

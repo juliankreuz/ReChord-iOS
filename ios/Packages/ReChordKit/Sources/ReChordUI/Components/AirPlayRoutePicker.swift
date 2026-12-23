@@ -93,13 +93,16 @@ public struct AirPlayRoutePicker: UIViewRepresentable {
     public func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = false
-        picker.tintColor = UIColor(tintColor)
-        picker.activeTintColor = UIColor.white
+        let resolved = UIColor(tintColor)
+        picker.tintColor = resolved
+        picker.activeTintColor = resolved
         return picker
     }
 
     public func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
-        uiView.tintColor = UIColor(tintColor)
+        let resolved = UIColor(tintColor)
+        uiView.tintColor = resolved
+        uiView.activeTintColor = resolved
     }
 }
 
@@ -212,7 +215,7 @@ struct ThinVolumeRow: View {
     let hapticEnabled: Bool
     var showTrailingSpeaker: Bool = true
     @State private var volume: Double = Self.readSystemVolume()
-    @State private var isDragging = false
+    @GestureState private var isDragging = false
 
     private static func readSystemVolume() -> Double {
         #if os(iOS)
@@ -222,18 +225,47 @@ struct ThinVolumeRow: View {
         #endif
     }
 
+    #if os(iOS)
+    private final class VolumeObservationBox: @unchecked Sendable {
+        let token: NSKeyValueObservation
+        init(_ token: NSKeyValueObservation) {
+            self.token = token
+        }
+        func invalidate() {
+            token.invalidate()
+        }
+    }
+
+    private static func systemVolumeStream() -> AsyncStream<Double> {
+        AsyncStream { continuation in
+            let session = AVAudioSession.sharedInstance()
+            let token = session.observe(\.outputVolume, options: [.initial, .new]) { audioSession, _ in
+                continuation.yield(Double(audioSession.outputVolume))
+            }
+            let box = VolumeObservationBox(token)
+            continuation.onTermination = { _ in
+                box.invalidate()
+            }
+        }
+    }
+    #endif
+
+    private func applyVolume(_ next: Double) {
+        let clamped = next.isFinite ? min(1, max(0, next)) : 0
+        volume = clamped
+        SystemVolumeBridge.shared.setVolume(Float(clamped))
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
             Button {
                 ReChordHaptics.tap(enabled: hapticEnabled)
-                let next = max(0, volume - 0.10)
-                volume = next
-                SystemVolumeBridge.shared.setVolume(Float(next))
+                applyVolume(volume - 0.10)
             } label: {
                 Image(systemName: volume <= 0.01 ? "speaker.slash.fill" : (showTrailingSpeaker ? "speaker.fill" : "speaker.wave.2.fill"))
                     .font(.system(size: showTrailingSpeaker ? 13 : 16))
                     .foregroundStyle(.white.opacity(0.60))
-                    .frame(width: 28, height: 44)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -241,49 +273,60 @@ struct ThinVolumeRow: View {
 
             GeometryReader { geo in
                 let trackHeight: CGFloat = isDragging ? 10 : 6
+                let clampedVolume = volume.isFinite ? min(1, max(0, volume)) : 0
                 ZStack(alignment: .leading) {
                     Capsule(style: .continuous)
                         .fill(.white.opacity(0.20))
                         .frame(height: trackHeight)
                     Capsule(style: .continuous)
                         .fill(.white.opacity(isDragging ? 0.96 : 0.82))
-                        .frame(width: max(trackHeight, geo.size.width * min(1, max(0, volume))), height: trackHeight)
+                        .frame(width: max(trackHeight, geo.size.width * clampedVolume), height: trackHeight)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            if !isDragging {
+                        .updating($isDragging) { _, state, _ in
+                            if !state {
                                 ReChordHaptics.tap(enabled: hapticEnabled)
                             }
-                            isDragging = true
-                            let next = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
-                            volume = next
-                            SystemVolumeBridge.shared.setVolume(Float(next))
+                            state = true
+                        }
+                        .onChanged { value in
+                            let next = Double(value.location.x / max(1, geo.size.width))
+                            applyVolume(next)
                         }
                         .onEnded { value in
-                            let next = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
-                            volume = next
-                            SystemVolumeBridge.shared.setVolume(Float(next))
-                            isDragging = false
+                            let next = Double(value.location.x / max(1, geo.size.width))
+                            applyVolume(next)
                         }
                 )
                 .animation(.easeOut(duration: 0.14), value: isDragging)
             }
             .frame(height: 44)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(ReChordL10n.string("volume", fallback: "Volume"))
+            .accessibilityValue("\(Int(((volume.isFinite ? min(1, max(0, volume)) : 0) * 100).rounded()))%")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment:
+                    applyVolume(volume + 0.05)
+                case .decrement:
+                    applyVolume(volume - 0.05)
+                @unknown default:
+                    break
+                }
+            }
 
             if showTrailingSpeaker {
                 Button {
                     ReChordHaptics.tap(enabled: hapticEnabled)
-                    let next = min(1, volume + 0.10)
-                    volume = next
-                    SystemVolumeBridge.shared.setVolume(Float(next))
+                    applyVolume(volume + 0.10)
                 } label: {
                     Image(systemName: "speaker.wave.3.fill")
                         .font(.system(size: 13))
                         .foregroundStyle(.white.opacity(0.60))
-                        .frame(width: 28, height: 44)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -299,14 +342,19 @@ struct ThinVolumeRow: View {
                 .allowsHitTesting(false)
             #endif
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("AVSystemController_SystemVolumeDidChangeNotification"))) { _ in
-            if !isDragging {
-                volume = Self.readSystemVolume()
+        #if os(iOS)
+        .task {
+            for await nextVolume in Self.systemVolumeStream() {
+                if !isDragging {
+                    volume = nextVolume
+                }
             }
         }
+        #else
         .onAppear {
             volume = Self.readSystemVolume()
         }
+        #endif
     }
 }
 
@@ -334,7 +382,7 @@ final class SystemVolumeBridge {
 
     func setVolume(_ value: Float) {
         #if os(iOS)
-        let clamped = min(1, max(0, value))
+        let clamped = value.isFinite ? min(1, max(0, value)) : 0
         if let slider = volumeView.subviews.first(where: { $0 is UISlider }) as? UISlider {
             slider.value = clamped
             slider.sendActions(for: .valueChanged)

@@ -160,7 +160,7 @@ internal final class SpeakerTextureCache: NSObject {
             points: CGSize(width: canvasSide, height: canvasSide),
             displayScale: displayScale
         )
-        let screwTurnHalfDeg = Int((screwTurn * 2.0).rounded())
+        let screwTurnHalfDeg = ReChordSafeMath.safeRoundedInt(screwTurn * 2.0, min: -720, max: 720)
         let key = ChassisKey(
             isLargeBucket: isLargeBucket,
             screwTurnHalfDeg: screwTurnHalfDeg,
@@ -568,6 +568,8 @@ public struct SpeakerSkinView: View {
 
     @Environment(\.displayScale) private var displayScale
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @GestureState private var isArcDragActive: Bool = false
     @State private var motionDriver = SpeakerMotionDriver()
     @State private var hasActiveImpulse: Bool = false
     @State private var isScrubbingArc: Bool = false
@@ -577,6 +579,10 @@ public struct SpeakerSkinView: View {
     @State private var swapOutgoingSong: Song? = nil
     @State private var swipeState = TrackSwipeState()
     @State private var cachedPortraitScrewTurn: Double = 0.0
+
+    private var effectiveReduceAnimation: Bool {
+        reduceAnimation || systemReduceMotion
+    }
 
     static func coneCanvasSide(coneRadius: CGFloat) -> CGFloat {
         coneRadius * SpeakerTextureCache.coneCanvasFactor
@@ -702,7 +708,7 @@ public struct SpeakerSkinView: View {
                     tapFlashOpacity: tapFlashOpacity,
                     isPlaying: isPlaying,
                     moveWithMusic: moveWithMusic,
-                    reduceAnimation: reduceAnimation,
+                    reduceAnimation: effectiveReduceAnimation,
                     previewOnly: previewOnly,
                     landscapeStyle: landscapeStyle,
                     sceneActive: scenePhase == .active,
@@ -730,9 +736,10 @@ public struct SpeakerSkinView: View {
                         geometry: geometry,
                         landscapeStyle: landscapeStyle,
                         accentColor: tintSample.lyricAccent,
-                        durationSeconds: clock?.duration ?? song?.durationSeconds ?? 0
+                        durationSeconds: clock?.duration ?? song?.durationSeconds ?? 0,
+                        previewOnly: previewOnly,
+                        onSeekProgress: onSeekProgress
                     )
-                    .allowsHitTesting(false)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -754,8 +761,11 @@ public struct SpeakerSkinView: View {
                     currentlyLandscape: landscapeStyle
                 )
             }
-            .gesture(
+            .simultaneousGesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isArcDragActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         guard !previewOnly else { return }
                         let pt = SkinPoint(x: value.location.x, y: value.location.y)
@@ -793,10 +803,17 @@ public struct SpeakerSkinView: View {
                         }
                     }
             )
+            .onChange(of: isArcDragActive) { _, active in
+                if !active && isScrubbingArc {
+                    isScrubbingArc = false
+                    scrubPreviewProgress = nil
+                    onScrubChanged?(false)
+                }
+            }
             // Landscape-only horizontal track swipe (cabinet holds still while playing SpeakerSwap!)
             .alternateTrackSwipe(
                 enabled: landscapeStyle && !previewOnly && !isScrubbingArc && (onSkipNext != nil || onSkipPrevious != nil),
-                reduceMotion: reduceAnimation,
+                reduceMotion: effectiveReduceAnimation,
                 hapticEnabled: hapticEnabled,
                 state: $swipeState,
                 onSkipNext: { onSkipNext?() },
@@ -810,7 +827,7 @@ public struct SpeakerSkinView: View {
             let previous = lastObservedSong
             lastObservedSong = song
             motionDriver.onTrackChanged()
-            guard !reduceAnimation, moveWithMusic, !previewOnly else { return }
+            guard !effectiveReduceAnimation, moveWithMusic, !previewOnly else { return }
             if useLandscapeStyle, let prev = previous, let curr = song, prev.id != curr.id {
                 swapOutgoingSong = prev
                 motionDriver.startLandscapeSwap(at: Date.timeIntervalSinceReferenceDate)
@@ -823,7 +840,7 @@ public struct SpeakerSkinView: View {
         .onChange(of: isPlaying) { _, playing in
             if !playing {
                 motionDriver.onPause()
-                if !motionDriver.isSettled && !reduceAnimation && moveWithMusic && !previewOnly {
+                if !motionDriver.isSettled && !effectiveReduceAnimation && moveWithMusic && !previewOnly {
                     hasActiveImpulse = true
                 }
             } else {
@@ -841,7 +858,7 @@ public struct SpeakerSkinView: View {
     }
 
     private func triggerConePunch(normX: Double = 0, normY: Double = 0) {
-        if reduceAnimation {
+        if effectiveReduceAnimation {
             tapFlashOpacity = 0.26
             withAnimation(.easeOut(duration: 0.26)) {
                 tapFlashOpacity = 0
@@ -1012,6 +1029,7 @@ private struct SpeakerCenterCapView: View, Equatable {
             lhs.bezelDiameter == rhs.bezelDiameter &&
             lhs.tapFlashOpacity == rhs.tapFlashOpacity &&
             lhs.landscapeStyle == rhs.landscapeStyle &&
+            lhs.glowAccent == rhs.glowAccent &&
             abs(lhs.screenNewAlpha - rhs.screenNewAlpha) < 0.005 &&
             abs(lhs.screenOldAlpha - rhs.screenOldAlpha) < 0.005
     }
@@ -1136,6 +1154,8 @@ private struct SpeakerSeekArcLayer: View {
     let landscapeStyle: Bool
     let accentColor: Color
     let durationSeconds: Double
+    let previewOnly: Bool
+    let onSeekProgress: ((Double) -> Void)?
 
     var body: some View {
         let effectiveProgress = scrubPreviewProgress ?? clock?.progress ?? fallbackProgress
@@ -1185,6 +1205,7 @@ private struct SpeakerSeekArcLayer: View {
                 )
                 ctx.fill(Path(ellipseIn: knobRect), with: .color(.white))
             }
+            .allowsHitTesting(false)
 
             // Landscape Android parity: scrub time pill centered in the bottom gap (180°) of SPEAKER_FULL_ARC
             if landscapeStyle && isScrubbingArc && durationSeconds > 0 {
@@ -1199,12 +1220,30 @@ private struct SpeakerSeekArcLayer: View {
                     .padding(.vertical, 4)
                     .background(Color.black.opacity(0.64), in: Capsule())
                     .position(x: bottomPt.x, y: bottomPt.y)
+                    .allowsHitTesting(false)
+            }
+
+            if !previewOnly, let onSeekProgress {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(ReChordL10n.string("playback_position", fallback: "Playback position"))
+                    .accessibilityValue(
+                        durationSeconds > 0
+                            ? "\(formatTime(durationSeconds * effectiveProgress)) of \(formatTime(durationSeconds))"
+                            : "\(ReChordSafeMath.safeRoundedInt(effectiveProgress * 100, min: 0, max: 100))%"
+                    )
+                    .accessibilityAdjustableAction { direction in
+                        let step = durationSeconds > 0 ? max(0.02, min(0.10, 10.0 / durationSeconds)) : 0.05
+                        let delta = direction == .increment ? step : -step
+                        onSeekProgress(max(0, min(1, effectiveProgress + delta)))
+                    }
             }
         }
     }
 
     private func formatTime(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.rounded()))
+        let total = ReChordSafeMath.safeRoundedInt(seconds, min: 0, max: 359_999)
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

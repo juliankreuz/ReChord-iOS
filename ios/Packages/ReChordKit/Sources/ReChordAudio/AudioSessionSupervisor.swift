@@ -54,9 +54,7 @@ public final class AudioSessionSupervisor {
     private nonisolated(unsafe) var volumeObservation: NSKeyValueObservation?
     #endif
 
-    public init() {
-        refreshRouteSnapshot()
-    }
+    public init() {}
 
     deinit {
         #if os(iOS)
@@ -84,11 +82,11 @@ public final class AudioSessionSupervisor {
             ) { [weak self] notification in
                 let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
                 let reason = rawReason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
-                MainActor.assumeIsolated {
+                let disconnected = (reason == .oldDeviceUnavailable)
+                Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.refreshRouteSnapshot()
-                    let disconnected = (reason == .oldDeviceUnavailable)
-                    self.onEvent?(.routeChanged(snapshot: self.currentRoute, shouldPauseForDisconnect: disconnected))
+                    let snapshot = await self.refreshRouteSnapshotAsync()
+                    self.onEvent?(.routeChanged(snapshot: snapshot, shouldPauseForDisconnect: disconnected))
                 }
             }
         )
@@ -123,25 +121,32 @@ public final class AudioSessionSupervisor {
                 object: session,
                 queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated {
+                Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.refreshRouteSnapshot()
+                    // mediaserverd reset invalidates existing KVO observers — re-register outputVolume KVO.
+                    self.reattachVolumeObservation()
+                    _ = await self.refreshRouteSnapshotAsync()
                     self.onEvent?(.mediaServicesReset)
                 }
             }
         )
 
-        volumeObservation = Self.observeOutputVolume(on: session) { [weak self] newVolume in
-            guard let supervisor = self else { return }
-            Task { @MainActor in
-                supervisor.refreshRouteSnapshot()
-                supervisor.onEvent?(.volumeChanged(newVolume))
-            }
-        }
+        reattachVolumeObservation()
         #endif
     }
 
     #if os(iOS)
+    private func reattachVolumeObservation() {
+        volumeObservation?.invalidate()
+        let session = AVAudioSession.sharedInstance()
+        volumeObservation = Self.observeOutputVolume(on: session) { [weak self] newVolume in
+            guard let supervisor = self else { return }
+            Task { @MainActor in
+                _ = await supervisor.refreshRouteSnapshotAsync()
+                supervisor.onEvent?(.volumeChanged(newVolume))
+            }
+        }
+    }
     /// Registers `AVAudioSession.outputVolume` KVO strictly outside `@MainActor` isolation so
     /// CoreAudio/mediaserverd background KVO callbacks never trigger a Swift 6 main-queue assertion.
     nonisolated internal static func observeOutputVolume(
@@ -216,6 +221,19 @@ public final class AudioSessionSupervisor {
 
     public func refreshRouteSnapshot() {
         currentRoute = Self.readRouteSnapshot()
+    }
+
+    /// Reads the current CoreAudio hardware route snapshot off `@MainActor` on the serial session queue
+    /// so cold launch and background observer updates never block the UI thread on `mediaserverd` XPC.
+    @discardableResult
+    public func refreshRouteSnapshotAsync() async -> AudioRouteSnapshot {
+        let snapshot = await withCheckedContinuation { continuation in
+            Self.sessionQueue.async {
+                continuation.resume(returning: Self.readRouteSnapshot())
+            }
+        }
+        currentRoute = snapshot
+        return snapshot
     }
 
     nonisolated private static func performActivate(

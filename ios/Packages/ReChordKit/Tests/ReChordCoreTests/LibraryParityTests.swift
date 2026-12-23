@@ -190,4 +190,83 @@ struct LibraryParityTests {
         let diskAfter = try Data(contentsOf: fileURL)
         #expect(diskAfter == corruptBytes)
     }
+
+    @Test("ListeningStatsStore deferred hydration merges pre-hydration plays and respects clears")
+    @MainActor
+    func listeningStatsDeferredHydrationMergesWithoutClobbering() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord_stats_deferred_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let statsURL = dir.appendingPathComponent("listening_stats_v1.json")
+        let songDisk = Song(videoId: "disk1", title: "Disk Track", artist: "Artist A", durationSeconds: 180)
+        let songEarly = Song(videoId: "early1", title: "Early Track", artist: "Artist B", durationSeconds: 200)
+        let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
+
+        let seedStore = ListeningStatsStore(storageURL: statsURL)
+        seedStore.recordPlay(song: songDisk, listenedSeconds: 180, at: fixedDate)
+        #expect(seedStore.buckets.first?.totalPlays == 1)
+
+        // Deferred load starts empty (no sync disk I/O), records an early play before hydration,
+        // and merges both disk + early plays cleanly without overwriting the file with partial state.
+        let deferred = ListeningStatsStore(storageURL: statsURL, deferDiskLoad: true)
+        #expect(deferred.buckets.isEmpty)
+        #expect(deferred.recentPlays.isEmpty)
+
+        deferred.recordPlay(song: songEarly, listenedSeconds: 200, at: fixedDate.addingTimeInterval(60))
+        await deferred.hydrateFromDiskIfNeeded()
+
+        #expect(deferred.summary.totalPlays == 2)
+        #expect(deferred.recentPlays.count == 2)
+        #expect(deferred.recentPlays.first?.song.videoId == "early1")
+
+        // Reload synchronously to confirm the merged state was persisted cleanly.
+        let verified = ListeningStatsStore(storageURL: statsURL)
+        #expect(verified.summary.totalPlays == 2)
+        #expect(verified.recentPlays.count == 2)
+
+        // Clear before hydration must not resurrect disk stats.
+        let clearedDeferred = ListeningStatsStore(storageURL: statsURL, deferDiskLoad: true)
+        clearedDeferred.clearAll()
+        await clearedDeferred.hydrateFromDiskIfNeeded()
+        #expect(clearedDeferred.buckets.isEmpty)
+        #expect(clearedDeferred.recentPlays.isEmpty)
+    }
+
+    @Test("ImportedPlaylistStore deferred hydration merges early saves and preserves corrupt files")
+    @MainActor
+    func importedPlaylistStoreDeferredHydrationSafety() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord_imported_deferred_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("imported.json")
+        let song = Song(videoId: "s1", title: "Sunset", artist: "The Midnight", durationSeconds: 210)
+
+        let seed = ImportedPlaylistStore(storageURL: fileURL)
+        let persisted = seed.savePlaylist(title: "Persisted Mix", songs: [song])
+
+        let deferred = ImportedPlaylistStore(storageURL: fileURL, deferDiskLoad: true)
+        #expect(deferred.playlists.isEmpty)
+        let early = deferred.savePlaylist(title: "Early Launch Mix", songs: [song])
+        await deferred.hydrateFromDiskIfNeeded()
+
+        #expect(deferred.playlists.count == 2)
+        #expect(deferred.playlists.first?.id == early.id)
+        #expect(deferred.playlists.contains(where: { $0.id == persisted.id }))
+
+        let reloaded = ImportedPlaylistStore(storageURL: fileURL)
+        #expect(reloaded.playlists.count == 2)
+
+        // Corrupt file protection still holds under deferred hydration.
+        let corruptBytes = Data("{corrupt".utf8)
+        try corruptBytes.write(to: fileURL)
+        let corruptDeferred = ImportedPlaylistStore(storageURL: fileURL, deferDiskLoad: true)
+        _ = corruptDeferred.savePlaylist(title: "Must Not Overwrite", songs: [song])
+        await corruptDeferred.hydrateFromDiskIfNeeded()
+        let diskAfter = try Data(contentsOf: fileURL)
+        #expect(diskAfter == corruptBytes)
+    }
 }

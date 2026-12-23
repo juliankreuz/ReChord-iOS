@@ -5,6 +5,7 @@
 
 import ReChordAudio
 import ReChordCore
+import ReChordLibrary
 import ReChordNetwork
 import SwiftUI
 #if os(iOS)
@@ -88,13 +89,20 @@ public struct NowPlayingContextMenuOverlay: View {
     public let callbacks: NowPlayingMenuCallbacks
     public let onDismiss: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
     @State private var showingSleepTimerPanel = false
     @State private var showingCustomSleepInput = false
     @State private var customMinutesText = "25"
     @State private var appeared = false
+    @State private var isDismissing = false
 
     private let panelWidth: CGFloat = 256
     private let panelCornerRadius: CGFloat = 30
+
+    private var effectiveReduceMotion: Bool {
+        reduceMotion || systemReduceMotion
+    }
 
     public init(
         song: Song?,
@@ -157,8 +165,12 @@ public struct NowPlayingContextMenuOverlay: View {
                     .opacity(appeared ? 1.0 : 0.0)
             }
         }
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) {
+            dismissAnimated()
+        }
         .onAppear {
-            if reduceMotion {
+            if effectiveReduceMotion {
                 appeared = true
             } else {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
@@ -169,7 +181,9 @@ public struct NowPlayingContextMenuOverlay: View {
     }
 
     private func dismissAnimated(_ after: (() -> Void)? = nil) {
-        if reduceMotion {
+        guard !isDismissing else { return }
+        isDismissing = true
+        if effectiveReduceMotion {
             onDismiss()
             after?()
             return
@@ -220,7 +234,7 @@ public struct NowPlayingContextMenuOverlay: View {
             shape.strokeBorder(.white.opacity(0.11), lineWidth: 0.75)
         )
         .shadow(color: .black.opacity(0.45), radius: 28, y: 12)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: showingSleepTimerPanel)
+        .animation(effectiveReduceMotion ? nil : .snappy(duration: 0.24), value: showingSleepTimerPanel)
     }
 
     // MARK: - Main Now Playing Menu (Exact Android SongActionsMenu.kt Order)
@@ -334,7 +348,7 @@ public struct NowPlayingContextMenuOverlay: View {
                         dismissAnimated(onUpload)
                     }
                 }
-                if let onEditTags = callbacks.onEditTags {
+                if !song.isCueSplitTrack, AudioTagEditor.canEditTags(for: song), let onEditTags = callbacks.onEditTags {
                     menuRow(
                         title: ReChordL10n.string("local_edit_tags", fallback: "Edit tags"),
                         systemImage: "pencil"
@@ -342,7 +356,7 @@ public struct NowPlayingContextMenuOverlay: View {
                         dismissAnimated(onEditTags)
                     }
                 }
-                if let onChangeArtwork = callbacks.onChangeArtwork {
+                if !song.isCueSplitTrack, let onChangeArtwork = callbacks.onChangeArtwork {
                     menuRow(
                         title: ReChordL10n.string("change_artwork", fallback: "Change artwork"),
                         systemImage: "photo"
@@ -358,7 +372,7 @@ public struct NowPlayingContextMenuOverlay: View {
                         dismissAnimated(onRemoveFromLibrary)
                     }
                 }
-                if let onDeleteFromDevice = callbacks.onDeleteFromDevice {
+                if !song.isCueSplitTrack, let onDeleteFromDevice = callbacks.onDeleteFromDevice {
                     menuRow(
                         title: ReChordL10n.string("local_delete_from_device", fallback: "Delete from device"),
                         systemImage: "trash",
@@ -529,7 +543,7 @@ public struct NowPlayingContextMenuOverlay: View {
                 dismissAnimated()
             }
         } else if case .downloading(let progress) = state {
-            let pct = Int((progress * 100).rounded())
+            let pct = ReChordSafeMath.safeRoundedInt(progress * 100.0, min: 0, max: 100)
             menuRow(
                 title: "\(ReChordL10n.string("downloading", fallback: "Downloading")) \(pct)%",
                 subtitle: ReChordL10n.string("cancel", fallback: "Cancel"),
@@ -594,7 +608,7 @@ public struct NowPlayingContextMenuOverlay: View {
             dismissAnimated()
         }
 
-        ForEach([15, 30, 45, 60], id: \.self) { mins in
+        ForEach([5, 10, 15, 30, 45, 60], id: \.self) { mins in
             menuRow(
                 title: "\(mins) min",
                 systemImage: "clock"

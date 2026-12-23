@@ -17,6 +17,7 @@ public struct AccountProfileSelectorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var isManaging: Bool = false
+    @State private var pendingSignOutAccount: GoogleAccountSession?
 
     public init(
         online: OnlineMusicStore,
@@ -53,6 +54,39 @@ public struct AccountProfileSelectorView: View {
                 .padding(.top, 56)
                 .padding(.horizontal, 16)
                 .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
+        }
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) {
+            onDismiss()
+        }
+        .confirmationDialog(
+            ReChordL10n.string("sign_out", fallback: "Sign out"),
+            isPresented: Binding(
+                get: { pendingSignOutAccount != nil },
+                set: { if !$0 { pendingSignOutAccount = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let account = pendingSignOutAccount {
+                Button(ReChordL10n.string("sign_out", fallback: "Sign out"), role: .destructive) {
+                    let id = account.accountId
+                    pendingSignOutAccount = nil
+                    Task {
+                        await online.removeAccount(accountId: id)
+                        if online.googleAccounts.isEmpty {
+                            onDismiss()
+                        }
+                    }
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {
+                pendingSignOutAccount = nil
+            }
+        } message: {
+            if let account = pendingSignOutAccount {
+                let label = !account.email.isEmpty ? account.email : (account.name.isEmpty ? "YouTube Music" : account.name)
+                Text("Sign out of \(label)?")
+            }
         }
         .task {
             await online.loadChannels()
@@ -97,15 +131,18 @@ public struct AccountProfileSelectorView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(colors.onSurfaceVariant)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
                         .background(Circle().fill(colors.surfaceVariant.opacity(0.85)))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Close")
+                .accessibilityLabel(ReChordL10n.string("close", fallback: "Close"))
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 12)
+            .padding(.leading, 18)
+            .padding(.trailing, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
 
             if totalProfileRowCount > 4 {
                 ScrollView {
@@ -132,7 +169,7 @@ public struct AccountProfileSelectorView: View {
 
                 actionRow(
                     icon: isManaging ? "checkmark" : "xmark.circle",
-                    title: isManaging ? "Done" : "Manage accounts"
+                    title: isManaging ? ReChordL10n.string("done", fallback: "Done") : "Manage accounts"
                 ) {
                     withAnimation(.snappy(duration: 0.2)) {
                         isManaging.toggle()
@@ -143,7 +180,7 @@ public struct AccountProfileSelectorView: View {
                     .overlay(colors.outline.opacity(0.45))
                     .padding(.leading, 50)
 
-                actionRow(icon: "gearshape", title: "Settings") {
+                actionRow(icon: "gearshape", title: ReChordL10n.string("settings", fallback: "Settings")) {
                     onDismiss()
                     onOpenSettings()
                 }
@@ -170,21 +207,18 @@ public struct AccountProfileSelectorView: View {
                 Spacer()
                 if isManaging {
                     Button {
-                        Task {
-                            await online.removeAccount(accountId: account.accountId)
-                            if online.googleAccounts.isEmpty {
-                                onDismiss()
-                            }
-                        }
+                        pendingSignOutAccount = account
                     } label: {
-                        Text("Sign out")
+                        Text(ReChordL10n.string("sign_out", fallback: "Sign out"))
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(ReChordPalette.accentRed)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 6)
                             .background(
                                 Capsule().fill(ReChordPalette.accentRed.opacity(0.14))
                             )
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -249,6 +283,7 @@ public struct AccountProfileSelectorView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 9)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -300,6 +335,7 @@ public struct AccountProfileSelectorView: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 13)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

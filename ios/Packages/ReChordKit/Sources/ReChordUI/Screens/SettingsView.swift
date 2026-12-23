@@ -85,7 +85,12 @@ public struct SettingsView: View {
 
                     // Top Group 1: App Mode Card (Android SettingsSheet.kt exact structure:
                     // icon + title + subtitle row + indented pill segmented control inside one card)
-                    if matches("App mode", "App Mode", "Online", "Local only", "Local Only", "Offline", "Mode", "Streaming") {
+                    if matches(
+                        ReChordL10n.string("app_mode_title", fallback: "App mode"),
+                        ReChordL10n.string("app_mode_online_local", fallback: "Online & Local"),
+                        ReChordL10n.string("app_mode_local_only", fallback: "Local only"),
+                        "App mode", "App Mode", "Online", "Local only", "Local Only", "Offline", "Mode", "Streaming"
+                    ) {
                         appModeCard
                     }
 
@@ -110,14 +115,16 @@ public struct SettingsView: View {
                     }
 
                     // Group 5: Support the developer (Android SupportDeveloperGroup parity)
-                    if matches("Support the developer", "Support", "Developer", "Coffee", "Buy me a coffee", "Donate", "Tip") {
+                    let supportTitle = ReChordL10n.string("support_developer", fallback: "Support the developer")
+                    let supportSubtitle = ReChordL10n.string("support_developer_subtitle", fallback: "Buy me a coffee")
+                    if matches(supportTitle, supportSubtitle, "Support the developer", "Support", "Developer", "Coffee", "Buy me a coffee", "Donate", "Tip") {
                         ReChordSettingsGroup(colors: colors) {
                             if let supportURL = URL(string: "https://buymeacoffee.com/dabestakoh") {
                                 Link(destination: supportURL) {
                                     ReChordSettingsRow(
                                         icon: "heart",
-                                        title: "Support the developer",
-                                        subtitle: "Buy me a coffee",
+                                        title: supportTitle,
+                                        subtitle: supportSubtitle,
                                         showChevron: true,
                                         colors: colors
                                     )
@@ -135,14 +142,14 @@ public struct SettingsView: View {
                 .padding(.bottom, 24)
             }
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle("Settings")
+            .navigationTitle(ReChordL10n.string("settings", fallback: "Settings"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.large)
             #endif
             .toolbar {
                 if showDoneButton {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
+                        Button(ReChordL10n.string("done", fallback: "Done")) { dismiss() }
                             .fontWeight(.semibold)
                     }
                 }
@@ -167,14 +174,19 @@ public struct SettingsView: View {
             VStack(spacing: 0) {
                 ReChordSettingsRow(
                     icon: "slider.horizontal.3",
-                    title: "App mode",
-                    subtitle: "Choose between online streaming with local music, or local files only",
+                    title: ReChordL10n.string("app_mode_title", fallback: "App mode"),
+                    subtitle: ReChordL10n.string(
+                        "app_mode_subtitle",
+                        fallback: "Choose between online streaming with local music, or local files only"
+                    ),
                     colors: colors
                 )
                 HStack(spacing: 4) {
                     ForEach(AppMode.allCases) { mode in
                         let selected = player.settings.appMode == mode
-                        let labelText = mode == .localOnly ? "Local only" : "Online & Local"
+                        let labelText = mode == .localOnly
+                            ? ReChordL10n.string("app_mode_local_only", fallback: "Local only")
+                            : ReChordL10n.string("app_mode_online_local", fallback: "Online & Local")
                         Button {
                             withAnimation(.snappy(duration: 0.22)) {
                                 player.settings.appMode = mode
@@ -211,8 +223,10 @@ public struct SettingsView: View {
 
     @ViewBuilder
     private var accountAndPartyGroup: some View {
-        let showAccount = matches("Account & Integrations", "Account", "YouTube", "Spotify", "ListenBrainz", "Scrobbling", "Discord", "Rich Presence", "Integrations")
-        let showParty = !isLocalOnly && matches("Listen Together", "Jam", "Party", "Server", "Sync", "Friends")
+        let accountTitle = ReChordL10n.string("account_integrations", fallback: "Account & Integrations")
+        let partyTitle = ReChordL10n.string("listen_together", fallback: "Listen Together")
+        let showAccount = matches(accountTitle, "Account & Integrations", "Account", "YouTube", "Spotify", "ListenBrainz", "Scrobbling", "Discord", "Rich Presence", "Integrations")
+        let showParty = !isLocalOnly && matches(partyTitle, "Listen Together", "Jam", "Party", "Server", "Sync", "Friends")
 
         if showAccount || showParty {
             ReChordSettingsGroup(colors: colors) {
@@ -226,10 +240,12 @@ public struct SettingsView: View {
                     } label: {
                         ReChordSettingsRow(
                             icon: "person.crop.circle",
-                            title: "Account & Integrations",
+                            title: accountTitle,
                             subtitle: isLocalOnly
                                 ? "Discord & ListenBrainz"
-                                : (online.isSignedInToYouTube ? (online.activeAccountDisplayName ?? "Signed in") : "Not signed in"),
+                                : (online.isSignedInToYouTube
+                                    ? (online.activeAccountDisplayName ?? ReChordL10n.string("signed_in", fallback: "Signed in"))
+                                    : ReChordL10n.string("not_signed_in", fallback: "Not signed in")),
                             showChevron: true,
                             colors: colors
                         )
@@ -252,10 +268,10 @@ public struct SettingsView: View {
                     } label: {
                         ReChordSettingsRow(
                             icon: "person.2",
-                            title: "Listen Together",
+                            title: partyTitle,
                             subtitle: inListenTogetherParty
                                 ? "In party · \(listenTogether.party.roomCode)"
-                                : "Share a code and play the same music, in time",
+                                : ReChordL10n.string("listen_together_subtitle", fallback: "Share a code and play the same music, in time"),
                             badge: inListenTogetherParty && listenTogether.party.members.count > 1
                                 ? "\(listenTogether.party.members.count)"
                                 : nil,
@@ -464,14 +480,15 @@ public struct SettingsView: View {
         var list: [CategoryRowEntry] = []
 
         // 1. Downloads (hidden in Local Only)
-        if !isLocalOnly && matches("Downloads", "Offline", "Wi-Fi", "Auto-Download", "Quality", "Save to", "Folder", "Template", "Naming", "Sync", "Liked") {
+        let downloadsTitle = ReChordL10n.string("downloads", fallback: "Downloads")
+        if !isLocalOnly && matches(downloadsTitle, "Downloads", "Offline", "Wi-Fi", "Auto-Download", "Quality", "Save to", "Folder", "Template", "Naming", "Sync", "Liked") {
             list.append(CategoryRowEntry(id: "downloads", view: AnyView(
                 NavigationLink {
                     DownloadsSettingsSubmenu(player: player, online: online)
                 } label: {
                     ReChordSettingsRow(
                         icon: "arrow.down.circle",
-                        title: "Downloads",
+                        title: downloadsTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -481,7 +498,8 @@ public struct SettingsView: View {
         }
 
         // 2. Playback
-        if matches("Playback", "Pure Path", "USB", "DAC", "DoP", "ReplayGain", "Preamp", "Clipping", "Crossfade", "Gapless", "Skip Silence", "Shuffle", "Fade", "Sleep Timer", "Equalizer", "EQ") {
+        let playbackTitle = ReChordL10n.string("playback", fallback: "Playback")
+        if matches(playbackTitle, "Playback", "Pure Path", "USB", "DAC", "DoP", "ReplayGain", "Preamp", "Clipping", "Crossfade", "Gapless", "Skip Silence", "Shuffle", "Fade", "Sleep Timer", "Equalizer", "EQ") {
             list.append(CategoryRowEntry(id: "playback", view: AnyView(
                 NavigationLink {
                     PlaybackSettingsSubmenu(
@@ -492,7 +510,7 @@ public struct SettingsView: View {
                 } label: {
                     ReChordSettingsRow(
                         icon: "play.circle",
-                        title: "Playback",
+                        title: playbackTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -502,14 +520,15 @@ public struct SettingsView: View {
         }
 
         // 3. Content Preferences (hidden in Local Only)
-        if !isLocalOnly && matches("Content Preferences", "Content", "Region", "Explicit", "Audio Only", "Videos", "Thumbnails") {
+        let contentTitle = ReChordL10n.string("content_preferences", fallback: "Content Preferences")
+        if !isLocalOnly && matches(contentTitle, "Content Preferences", "Content", "Region", "Explicit", "Audio Only", "Videos", "Thumbnails") {
             list.append(CategoryRowEntry(id: "content", view: AnyView(
                 NavigationLink {
                     ContentPreferencesSettingsSubmenu(settings: player.settings)
                 } label: {
                     ReChordSettingsRow(
                         icon: "film",
-                        title: "Content Preferences",
+                        title: contentTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -519,14 +538,15 @@ public struct SettingsView: View {
         }
 
         // 4. Appearance
-        if matches("Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Full-screen", "Cover Art", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Lyrics", "Romanize", "Swap", "Blur", "Volume Bar", "Status Bar", "Visualizer") {
+        let appearanceTitle = ReChordL10n.string("appearance", fallback: "Appearance")
+        if matches(appearanceTitle, "Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Full-screen", "Cover Art", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Lyrics", "Romanize", "Swap", "Blur", "Volume Bar", "Status Bar", "Visualizer") {
             list.append(CategoryRowEntry(id: "appearance", view: AnyView(
                 NavigationLink {
                     AppearanceSettingsSubmenu(player: player)
                 } label: {
                     ReChordSettingsRow(
                         icon: "circle.lefthalf.filled",
-                        title: "Appearance",
+                        title: appearanceTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -536,14 +556,15 @@ public struct SettingsView: View {
         }
 
         // 5. Performance
-        if matches("Performance", "120Hz", "Blur", "Animation", "Preload", "Battery") {
+        let performanceTitle = ReChordL10n.string("performance", fallback: "Performance")
+        if matches(performanceTitle, "Performance", "120Hz", "Blur", "Animation", "Preload", "Battery") {
             list.append(CategoryRowEntry(id: "performance", view: AnyView(
                 NavigationLink {
                     PerformanceSettingsSubmenu(player: player)
                 } label: {
                     ReChordSettingsRow(
                         icon: "bolt",
-                        title: "Performance",
+                        title: performanceTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -553,7 +574,9 @@ public struct SettingsView: View {
         }
 
         // 6. Local Music
+        let localMusicTitle = ReChordL10n.string("local_music", fallback: "Local Music")
         if matches(
+            localMusicTitle,
             "Local Music", "Folders", "Select music folders", "FLAC", "Hi-Res",
             "Menu", "Hub", "Tabs", "Articles", "Ignore short audio",
             "Scan", "Full rescan", "Clear library"
@@ -564,7 +587,7 @@ public struct SettingsView: View {
                 } label: {
                     ReChordSettingsRow(
                         icon: "music.note.house",
-                        title: "Local Music",
+                        title: localMusicTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -574,14 +597,15 @@ public struct SettingsView: View {
         }
 
         // 7. Storage
-        if matches("Storage", "Cache", "Artwork", "Disk", "Clear") {
+        let storageTitle = ReChordL10n.string("storage", fallback: "Storage")
+        if matches(storageTitle, "Storage", "Cache", "Artwork", "Disk", "Clear") {
             list.append(CategoryRowEntry(id: "storage", view: AnyView(
                 NavigationLink {
                     StorageSettingsSubmenu(settings: player.settings, online: online)
                 } label: {
                     ReChordSettingsRow(
                         icon: "internaldrive",
-                        title: "Storage",
+                        title: storageTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -591,14 +615,15 @@ public struct SettingsView: View {
         }
 
         // 8. Your Data
-        if matches("Your Data", "Replay", "Stats", "History", "Backup", "Restore") {
+        let yourDataTitle = ReChordL10n.string("your_data", fallback: "Your Data")
+        if matches(yourDataTitle, "Your Data", "Replay", "Stats", "History", "Backup", "Restore") {
             list.append(CategoryRowEntry(id: "data", view: AnyView(
                 NavigationLink {
                     YourDataSettingsSubmenu(player: player, online: online, stats: statsStore)
                 } label: {
                     ReChordSettingsRow(
                         icon: "chart.bar",
-                        title: "Your Data",
+                        title: yourDataTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -608,14 +633,15 @@ public struct SettingsView: View {
         }
 
         // 9. Miscellaneous
-        if matches("Miscellaneous", "Misc", "Keep Screen On", "Nerd Stats", "Haptic", "Swipe", "Queue", "Repeat", "Status") {
+        let miscTitle = ReChordL10n.string("miscellaneous", fallback: "Miscellaneous")
+        if matches(miscTitle, "Miscellaneous", "Misc", "Keep Screen On", "Nerd Stats", "Haptic", "Swipe", "Queue", "Repeat", "Status") {
             list.append(CategoryRowEntry(id: "misc", view: AnyView(
                 NavigationLink {
                     MiscellaneousSettingsSubmenu(settings: player.settings)
                 } label: {
                     ReChordSettingsRow(
                         icon: "ellipsis.circle",
-                        title: "Miscellaneous",
+                        title: miscTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -625,14 +651,15 @@ public struct SettingsView: View {
         }
 
         // 10. Diagnostics
-        if matches("Diagnostics", "Logs", "MetricKit", "Crash", "Telemetry", "Report") {
+        let diagnosticsTitle = ReChordL10n.string("diagnostics", fallback: "Diagnostics")
+        if matches(diagnosticsTitle, "Diagnostics", "Logs", "MetricKit", "Crash", "Telemetry", "Report") {
             list.append(CategoryRowEntry(id: "diagnostics", view: AnyView(
                 NavigationLink {
                     DiagnosticsSettingsSubmenu(player: player)
                 } label: {
                     ReChordSettingsRow(
                         icon: "stethoscope",
-                        title: "Diagnostics",
+                        title: diagnosticsTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -642,14 +669,15 @@ public struct SettingsView: View {
         }
 
         // 11. Language
-        if matches("Language", "Locale", "Translation") {
+        let languageTitle = ReChordL10n.string("language", fallback: "Language")
+        if matches(languageTitle, "Language", "Locale", "Translation") {
             list.append(CategoryRowEntry(id: "language", view: AnyView(
                 NavigationLink {
                     LanguageSettingsSubmenu(settings: player.settings)
                 } label: {
                     ReChordSettingsRow(
                         icon: "globe",
-                        title: "Language",
+                        title: languageTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -659,14 +687,15 @@ public struct SettingsView: View {
         }
 
         // 12. Credits
-        if matches("Credits", "About", "GitHub", "Version", "License") {
+        let creditsTitle = ReChordL10n.string("credits", fallback: "Credits")
+        if matches(creditsTitle, "Credits", "About", "GitHub", "Version", "License") {
             list.append(CategoryRowEntry(id: "credits", view: AnyView(
                 NavigationLink {
                     AboutAndCreditsSettingsSubmenu()
                 } label: {
                     ReChordSettingsRow(
                         icon: "person.2",
-                        title: "Credits",
+                        title: creditsTitle,
                         showChevron: true,
                         colors: colors
                     )
@@ -956,7 +985,7 @@ public struct ReChordSettingsSubRow: View {
                 isOn.toggle()
             }
 
-            Toggle("", isOn: $isOn)
+            Toggle(title, isOn: $isOn)
                 .labelsHidden()
                 .tint(colors.isDark ? Color(white: 0.45) : .black)
                 .disabled(disabled)
@@ -1019,7 +1048,7 @@ public struct ReChordSettingsToggleRow: View {
 
             Spacer(minLength: 10)
 
-            Toggle("", isOn: $isOn)
+            Toggle(title, isOn: $isOn)
                 .labelsHidden()
                 .tint(colors.isDark ? Color(white: 0.45) : .black)
                 .disabled(disabled)
@@ -1040,7 +1069,7 @@ private struct ReChordSettingsSearchField: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(colors.onSurfaceVariant)
-            TextField("Search settings", text: $query)
+            TextField(ReChordL10n.string("settings_search_hint", fallback: "Search settings"), text: $query)
                 .font(.system(size: 15))
                 .foregroundStyle(colors.onBackground)
                 .autocorrectionDisabled()
@@ -1052,6 +1081,7 @@ private struct ReChordSettingsSearchField: View {
                         .foregroundStyle(colors.onSurfaceVariant)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(ReChordL10n.string("clear_search", fallback: "Clear search"))
             }
         }
         .padding(.horizontal, 12)
@@ -2100,7 +2130,7 @@ private struct YourDataSettingsSubmenu: View {
                     .buttonStyle(.plain)
                     ReChordRowDivider(colors: colors)
                     NavigationLink {
-                        BackupAndRestoreView(settings: player.settings, stats: stats)
+                        BackupAndRestoreView(settings: player.settings, stats: stats, player: player)
                     } label: {
                         ReChordSettingsRow(
                             icon: "externaldrive",

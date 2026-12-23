@@ -33,7 +33,7 @@ public enum TrackMatcher: Sendable {
             self.artist = song.artist
             self.albumName = song.albumName
             if let dur = song.durationSeconds, dur.isFinite, dur > 0 {
-                self.durationSeconds = Int(dur.rounded())
+                self.durationSeconds = ReChordSafeMath.safeRoundedInt(dur, min: 1, max: 86_400 * 7)
             } else {
                 self.durationSeconds = nil
             }
@@ -154,7 +154,9 @@ public enum TrackMatcher: Sendable {
                 if (actualSec < 60 && expectedSec >= 120) || (expectedSec < 60 && actualSec >= 120) {
                     return nil
                 }
-                if max(expectedSec, actualSec) > min(expectedSec, actualSec) * 3 {
+                let lo = Int64(min(expectedSec, actualSec))
+                let hi = Int64(max(expectedSec, actualSec))
+                if lo <= Int64.max / 3 && hi > lo * 3 {
                     return nil
                 }
             }
@@ -162,7 +164,9 @@ public enum TrackMatcher: Sendable {
             let durationPts: Int
             if let expectedSec = target.durationSeconds, expectedSec > 0 {
                 if let actualSec = candidate.durationSeconds, actualSec > 0 {
-                    durationPts = -abs(expectedSec - actualSec)
+                    let rawDiff = ReChordSafeMath.saturatingSubtract(Int64(expectedSec), Int64(actualSec))
+                    let diff64 = rawDiff == Int64.min ? Int64.max : abs(rawDiff)
+                    durationPts = -Int(min(diff64, 1_000_000))
                 } else {
                     durationPts = -120
                 }
@@ -247,10 +251,12 @@ public enum TrackMatcher: Sendable {
         var durationBonus = 0
         if let expected = target.durationSeconds, expected > 0,
            let actual = candidate.durationSeconds, actual > 0 {
-            let diff = abs(expected - actual)
-            if diff > driftSeconds {
+            let rawDiff = ReChordSafeMath.saturatingSubtract(Int64(expected), Int64(actual))
+            let diff64 = rawDiff == Int64.min ? Int64.max : abs(rawDiff)
+            if diff64 > Int64(max(0, driftSeconds)) {
                 return nil
             }
+            let diff = Int(diff64)
             if diff <= 2 {
                 durationBonus = 40
             } else if diff <= 5 {
@@ -268,9 +274,12 @@ public enum TrackMatcher: Sendable {
             // Allow uncredited/different artist ONLY when exact title + tight runtime (<= 2s)
             guard wanted.core == got.core,
                   let expected = target.durationSeconds, expected > 45,
-                  let actual = candidate.durationSeconds, abs(expected - actual) <= 2 else {
+                  let actual = candidate.durationSeconds, actual > 0 else {
                 return nil
             }
+            let rawDiff = ReChordSafeMath.saturatingSubtract(Int64(expected), Int64(actual))
+            let diff64 = rawDiff == Int64.min ? Int64.max : abs(rawDiff)
+            guard diff64 <= 2 else { return nil }
             artistPts = 0
         } else {
             artistPts = 10
@@ -410,7 +419,7 @@ public enum TrackMatcher: Sendable {
     private static func normalize(_ text: String) -> String {
         text
             .precomposedStringWithCompatibilityMapping
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
             .replacingOccurrences(of: "’", with: "'")
             .replacingOccurrences(of: "‘", with: "'")
             .replacingOccurrences(of: "“", with: "\"")

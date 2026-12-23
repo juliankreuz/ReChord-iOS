@@ -87,7 +87,7 @@ public enum WebMOpusDemuxer {
 
     /// Reads an EBML Element ID (1–4 bytes, preserving leading marker bit).
     public static func readElementID(from bytes: [UInt8], at offset: Int) -> (id: UInt32, length: Int)? {
-        guard offset < bytes.count else { return nil }
+        guard offset >= 0, offset < bytes.count else { return nil }
         let first = bytes[offset]
         guard first != 0 else { return nil }
         let length = first.leadingZeroBitCount + 1
@@ -102,7 +102,7 @@ public enum WebMOpusDemuxer {
     /// Reads an EBML VINT data size (1–8 bytes, stripping leading marker bit).
     /// Returns `size == nil` when the size encodes Matroska's "unknown size" (all data bits 1).
     public static func readVINTSize(from bytes: [UInt8], at offset: Int) -> (size: UInt64?, length: Int)? {
-        guard offset < bytes.count else { return nil }
+        guard offset >= 0, offset < bytes.count else { return nil }
         let first = bytes[offset]
         guard first != 0 else { return nil }
         let length = first.leadingZeroBitCount + 1
@@ -129,7 +129,7 @@ public enum WebMOpusDemuxer {
 
     /// Reads a big-endian unsigned integer of length 1...8 bytes.
     public static func readUIntBE(_ bytes: [UInt8], at offset: Int, length: Int) -> UInt64 {
-        guard length > 0, length <= 8, offset + length <= bytes.count else { return 0 }
+        guard offset >= 0, length > 0, length <= 8, offset + length <= bytes.count else { return 0 }
         var out: UInt64 = 0
         for i in 0..<length {
             out = (out << 8) | UInt64(bytes[offset + i])
@@ -139,6 +139,7 @@ public enum WebMOpusDemuxer {
 
     /// Reads a big-endian IEEE-754 float (4 or 8 bytes).
     public static func readFloatBE(_ bytes: [UInt8], at offset: Int, length: Int) -> Double {
+        guard offset >= 0 else { return 0 }
         if length == 4, offset + 4 <= bytes.count {
             let bits = UInt32(readUIntBE(bytes, at: offset, length: 4))
             return Double(Float(bitPattern: bits))
@@ -178,9 +179,10 @@ public enum WebMOpusDemuxer {
         default:
             guard packet.count >= 2 else { return frameSamples }
             let countByte = packet[packet.index(after: packet.startIndex)]
-            frameCount = max(1, Int(countByte & 0x3F))
+            frameCount = max(1, min(48, Int(countByte & 0x3F)))
         }
-        return frameSamples * frameCount
+        // RFC 6716 caps any single Opus packet to 120 ms (5760 samples at 48 kHz).
+        return min(5_760, frameSamples * frameCount)
     }
 
     /// Parses an `OpusHead` CodecPrivate blob (RFC 7845 Section 5.1).
@@ -213,10 +215,13 @@ public enum WebMOpusDemuxer {
         guard let (ebmlId, ebmlIdLen) = readElementID(from: bytes, at: pos),
               ebmlId == idEBML,
               let (ebmlSizeOpt, ebmlSizeLen) = readVINTSize(from: bytes, at: pos + ebmlIdLen),
-              let ebmlSize = ebmlSizeOpt else {
+              let ebmlSize = ebmlSizeOpt,
+              ebmlSize <= UInt64(bytes.count) else {
             return nil
         }
-        pos += ebmlIdLen + ebmlSizeLen + Int(ebmlSize)
+        let headerHeaderLen = ebmlIdLen + ebmlSizeLen
+        guard Int(ebmlSize) <= bytes.count - headerHeaderLen else { return nil }
+        pos += headerHeaderLen + Int(ebmlSize)
         guard pos < bytes.count else { return nil }
 
         // 2. Segment element
@@ -285,8 +290,10 @@ public enum WebMOpusDemuxer {
 
         guard foundOpusTrack else { return nil }
         let durationSeconds: Double? = rawDuration.flatMap { raw in
-            guard raw > 0 else { return nil }
-            return raw * Double(timestampScaleNs) / 1_000_000_000.0
+            guard raw.isFinite, raw > 0 else { return nil }
+            let seconds = raw * Double(timestampScaleNs) / 1_000_000_000.0
+            guard seconds.isFinite, seconds > 0, seconds <= 86_400.0 * 7 else { return nil }
+            return seconds
         }
         return WebMOpusHeaderInfo(
             audioTrackNumber: trackNumber,
@@ -339,16 +346,27 @@ public enum WebMOpusDemuxer {
             var sizes: [Int] = []
             sizes.reserveCapacity(frameCount)
             var sumSizes = 0
-            for _ in 0..<(frameCount - 1) {
-                var size = 0
-                while cursor < payload.count {
-                    let b = Int(payload[cursor])
-                    cursor += 1
-                    size += b
-                    if b < 255 { break }
+            if frameCount >= 2 {
+                for _ in 0..<(frameCount - 1) {
+                    var size = 0
+                    var terminated = false
+                    while cursor < payload.count {
+                        let b = Int(payload[cursor])
+                        cursor += 1
+                        let (nextSize, ov) = size.addingReportingOverflow(b)
+                        guard !ov, nextSize <= payload.count - cursor else { return [] }
+                        size = nextSize
+                        if b < 255 {
+                            terminated = true
+                            break
+                        }
+                    }
+                    guard terminated else { return [] }
+                    let (nextSum, sumOv) = sumSizes.addingReportingOverflow(size)
+                    guard !sumOv, nextSum <= payload.count - cursor else { return [] }
+                    sizes.append(size)
+                    sumSizes = nextSum
                 }
-                sizes.append(size)
-                sumSizes += size
             }
             let lastSize = payload.count - cursor - sumSizes
             guard lastSize >= 0 else { return [] }
@@ -369,21 +387,36 @@ public enum WebMOpusDemuxer {
             guard frameStart < payload.count else { return [] }
             let frameCount = Int(payload[frameStart]) + 1
             var cursor = frameStart + 1
+            if frameCount == 1 {
+                let remaining = payload.count - cursor
+                guard remaining > 0 else { return [] }
+                return sliceLacedPackets(payload: payload, start: cursor, sizes: [remaining], baseTimestampMs: baseTimestampMs)
+            }
             guard let (firstSizeOpt, firstLen) = readVINTSize(from: payload, at: cursor),
                   let firstSize = firstSizeOpt else {
                 return []
             }
             cursor += firstLen
-            var sizes: [Int] = [Int(firstSize)]
-            var prevSize = Int64(firstSize)
-            var sumSizes = Int(firstSize)
-            for _ in 1..<(frameCount - 1) {
-                guard let (delta, dLen) = readSignedVINT(from: payload, at: cursor) else { return [] }
-                cursor += dLen
-                prevSize += delta
-                guard prevSize >= 0 else { return [] }
-                sizes.append(Int(prevSize))
-                sumSizes += Int(prevSize)
+            guard cursor <= payload.count, firstSize <= UInt64(payload.count - cursor) else { return [] }
+            let firstSizeInt = Int(firstSize)
+            var sizes: [Int] = [firstSizeInt]
+            sizes.reserveCapacity(frameCount)
+            var prevSize = Int64(firstSizeInt)
+            var sumSizes = firstSizeInt
+            if frameCount > 2 {
+                for _ in 1..<(frameCount - 1) {
+                    guard let (delta, dLen) = readSignedVINT(from: payload, at: cursor) else { return [] }
+                    cursor += dLen
+                    guard cursor <= payload.count else { return [] }
+                    let (nextSize64, ov) = prevSize.addingReportingOverflow(delta)
+                    guard !ov, nextSize64 >= 0, nextSize64 <= Int64(payload.count - cursor) else { return [] }
+                    prevSize = nextSize64
+                    let frameSize = Int(nextSize64)
+                    let (nextSum, sumOv) = sumSizes.addingReportingOverflow(frameSize)
+                    guard !sumOv, nextSum <= payload.count - cursor else { return [] }
+                    sizes.append(frameSize)
+                    sumSizes = nextSum
+                }
             }
             let lastSize = payload.count - cursor - sumSizes
             guard lastSize >= 0 else { return [] }
@@ -501,13 +534,22 @@ public enum WebMOpusDemuxer {
                                 break
                             }
                             let aStart = aPos + aidLen + aSizeLen
+                            guard aSize <= UInt64(max(0, cEnd - aStart)) else { break }
                             let aEnd = aStart + Int(aSize)
                             guard aEnd <= cEnd else { break }
                             if aid == idChannels {
-                                audioCh = max(1, min(2, Int(readUIntBE(bytes, at: aStart, length: Int(aSize)))))
+                                let rawCh = readUIntBE(bytes, at: aStart, length: Int(aSize))
+                                audioCh = max(1, min(2, Int(min(rawCh, 2))))
                             } else if aid == idSamplingFrequency {
-                                let sr = Int(readFloatBE(bytes, at: aStart, length: Int(aSize)).rounded())
-                                if sr > 0 { audioRate = sr }
+                                let rawSr = readFloatBE(bytes, at: aStart, length: Int(aSize))
+                                if rawSr.isFinite, rawSr >= 8_000, rawSr <= 384_000 {
+                                    audioRate = ReChordSafeMath.safeRoundedInt(
+                                        rawSr,
+                                        min: 8_000,
+                                        max: 384_000,
+                                        default: audioRate
+                                    )
+                                }
                             }
                             aPos = aEnd
                         }
@@ -592,9 +634,15 @@ public final class CoreAudioOpusDecoder {
     private let outputABL: UnsafeMutableAudioBufferListPointer
 
     public init(inputChannels: Int, outputSampleRate: Double, outputGainLinear: Float = 1.0) throws {
-        self.inputChannels = max(1, min(2, inputChannels))
-        self.outputSampleRate = outputSampleRate > 0 ? outputSampleRate : 48_000
-        self.outputGainLinear = outputGainLinear
+        guard (1...2).contains(inputChannels),
+              outputSampleRate.isFinite,
+              outputSampleRate >= 8_000,
+              outputSampleRate <= 384_000 else {
+            throw RemoteLosslessStreamError.coreAudioFormatFailed(kAudio_ParamError)
+        }
+        self.inputChannels = inputChannels
+        self.outputSampleRate = outputSampleRate
+        self.outputGainLinear = outputGainLinear.isFinite ? outputGainLinear : 1.0
         self.outputABL = AudioBufferList.allocate(maximumBuffers: self.inputChannels)
 
         var outASBD = AudioStreamBasicDescription(
@@ -630,7 +678,7 @@ public final class CoreAudioOpusDecoder {
             }
         }
         guard status == noErr, let conv = created else {
-            free(self.outputABL.unsafeMutablePointer)
+            // `deinit` runs because all stored properties are initialized; `deinit` is the sole owner of `outputABL`.
             throw RemoteLosslessStreamError.coreAudioFormatFailed(status)
         }
         self.converter = conv
@@ -754,10 +802,19 @@ public final class CoreAudioOpusDecoder {
 public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.rechord.app", category: "WebMOpusStream")
     private static let maxCacheBytes: Int64 = 150 * 1024 * 1024 // 150 MB bounded LRU cache
+    internal static let defaultMaxDownloadBytes: Int64 = 150 * 1024 * 1024 // 150 MB hard per-track cap
+    private static let stalePartFileAgeSeconds: TimeInterval = 3600 // 1 hour orphan sweep threshold
+    private static let prepareQueue = DispatchQueue(
+        label: "com.rechord.webmopus.prepare",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private static var defaultUserAgent: String { ReChordVersion.userAgent }
 
     public let sourceURL: URL
     public let headers: [String: String]
+    private let maxDownloadBytes: Int64
+    private let customSessionConfiguration: URLSessionConfiguration?
 
     private let condition = NSCondition()
     private var session: URLSession?
@@ -776,22 +833,47 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
     private var httpStatusCode: Int?
     private var isFinished: Bool = false
     private var isCancelled: Bool = false
+    private var isDownloadSuspended: Bool = false
+    private var headerVerified: Bool = false
     private var streamError: Error?
     private var didMoveToFinalCache: Bool = false
     private var parsedHeader: WebMOpusHeaderInfo?
 
-    public init(url: URL, headers: [String: String] = [:]) {
+    public convenience init(url: URL, headers: [String: String] = [:]) {
+        self.init(
+            url: url,
+            headers: headers,
+            cacheDirectory: nil,
+            maxDownloadBytes: Self.defaultMaxDownloadBytes,
+            sessionConfiguration: nil
+        )
+    }
+
+    internal init(
+        url: URL,
+        headers: [String: String] = [:],
+        cacheDirectory: URL? = nil,
+        maxDownloadBytes: Int64 = ProgressiveWebMOpusStream.defaultMaxDownloadBytes,
+        sessionConfiguration: URLSessionConfiguration? = nil
+    ) {
         self.sourceURL = url
         self.headers = headers
+        self.maxDownloadBytes = max(1024, maxDownloadBytes)
+        self.customSessionConfiguration = sessionConfiguration
 
         let queue = OperationQueue()
         queue.name = "com.rechord.webmopus.net"
         queue.maxConcurrentOperationCount = 1
         self.delegateQueue = queue
 
-        let cachesRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = cachesRoot.appendingPathComponent("ReChordOpusCache", isDirectory: true)
+        let dir: URL
+        if let cacheDirectory {
+            dir = cacheDirectory
+        } else {
+            let cachesRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            dir = cachesRoot.appendingPathComponent("ReChordOpusCache", isDirectory: true)
+        }
         self.cacheDirectory = dir
 
         let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
@@ -835,12 +917,53 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
 
     public func prepare(minBufferBytes: Int64 = 65_536, timeoutSeconds: Double = 10.0) async throws -> PreparedLosslessStreamInfo {
         let isCacheHit = try beginStreamOrCacheHit()
-        return try await Task.detached(priority: .userInitiated) {
-            if !isCacheHit {
-                try self.waitForInitialBuffer(minBytes: minBufferBytes, timeoutSeconds: timeoutSeconds)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                Self.prepareQueue.async {
+                    do {
+                        if !isCacheHit {
+                            try self.waitForInitialBuffer(minBytes: minBufferBytes, timeoutSeconds: timeoutSeconds)
+                        }
+                        let info = try self.probeWebMHeader()
+                        continuation.resume(returning: info)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
             }
-            return try self.probeWebMHeader()
-        }.value
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    /// Suspends the underlying progressive HTTP download while playback is paused.
+    public func suspendDownload() {
+        condition.lock()
+        let task = (!isCancelled && !isFinished && !isDownloadSuspended) ? dataTask : nil
+        if task != nil {
+            isDownloadSuspended = true
+        }
+        condition.unlock()
+        task?.suspend()
+    }
+
+    /// Resumes a suspended progressive HTTP download when playback resumes or seeks.
+    public func resumeDownload() {
+        condition.lock()
+        let task = (!isCancelled && !isFinished && isDownloadSuspended) ? dataTask : nil
+        if task != nil {
+            isDownloadSuspended = false
+            condition.broadcast()
+        }
+        condition.unlock()
+        task?.resume()
+    }
+
+    /// Wakes any blocked reader waiting on progressive download bytes (e.g. on decode task cancellation).
+    public func wakeReaders() {
+        condition.lock()
+        condition.broadcast()
+        condition.unlock()
     }
 
     private func beginStreamOrCacheHit() throws -> Bool {
@@ -883,9 +1006,12 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         }
         condition.unlock()
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 600
+        let config = customSessionConfiguration ?? {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 15
+            cfg.timeoutIntervalForResource = 600
+            return cfg
+        }()
         let urlSession = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
 
         var request = URLRequest(url: sourceURL)
@@ -929,20 +1055,28 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
 
     /// Runs the progressive EBML demux + CoreAudio Opus decode loop on a dedicated non-cooperative decode queue,
     /// pushing planar Float32 stereo PCM into `renderState.ring`.
+    /// Only calls `renderState.markEOF` on clean normal EOF (never on cancel, generation change, or errors).
     func decodeLoop(
         startSeconds: Double,
         targetSampleRate: Double,
         generation: UInt64,
         renderState: PlaybackRenderState,
         cancellationToken: DecodeCancellationToken = DecodeCancellationToken(),
-        onDurationUpdated: (@Sendable (Double) -> Void)? = nil
+        onDurationUpdated: (@Sendable (Double) -> Void)? = nil,
+        onError: (@Sendable (String) -> Void)? = nil
     ) {
+        let isAborted: () -> Bool = {
+            cancellationToken.isCancelled || renderState.currentGeneration() != generation
+        }
+
         condition.lock()
         let header = parsedHeader
         condition.unlock()
 
         guard let header else {
-            renderState.markEOF(generation: generation)
+            if !isAborted() && !checkCancelled() {
+                onError?(currentStreamError()?.localizedDescription ?? "WebM Opus header unavailable.")
+            }
             return
         }
         if let dur = header.durationSeconds, dur > 0 {
@@ -958,42 +1092,74 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             )
         } catch {
             Self.logger.error("CoreAudio Opus decoder init failed: \(error.localizedDescription, privacy: .public)")
-            renderState.markEOF(generation: generation)
+            if !isAborted() && !checkCancelled() {
+                onError?("CoreAudio Opus decoder init failed: \(error.localizedDescription)")
+            }
             return
         }
 
-        let targetMs = max(0, startSeconds * 1000.0)
+        let targetMs = ReChordSafeMath.clampedFinite(startSeconds * 1000.0, min: 0, max: 86_400_000.0 * 7, default: 0)
         // Opus pre-roll on seek: start decoding ~80 ms earlier so decoder state converges cleanly
         let decodeFromMs = targetMs > 0.5 ? max(0, targetMs - 80.0) : 0.0
         var remainingPreSkipFrames: Int = targetMs < 0.5
-            ? Int((Double(header.preSkipSamples48k) * (targetSampleRate / 48_000.0)).rounded())
+            ? ReChordSafeMath.safeRoundedInt(Double(header.preSkipSamples48k) * (targetSampleRate / 48_000.0), min: 0, max: 1_000_000, default: 0)
             : 0
 
-        var filePos = header.firstClusterOffset
+        var filePos = max(0, header.firstClusterOffset)
         var leftBuf = [Float](repeating: 0, count: 4096)
         var rightBuf = [Float](repeating: 0, count: 4096)
         let scaleMs = Double(header.timestampScaleNs) / 1_000_000.0
+        let maxBlockPayloadBytes: UInt64 = 4 * 1024 * 1024
 
-        while !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
-            guard let (elemId, elemSizeOpt, payloadOffset) = readElementHeader(at: filePos) else {
+        var reachedNormalEOF = false
+
+        while !isAborted() && !checkCancelled() {
+            guard let (elemId, elemSizeOpt, payloadOffset) = readElementHeader(at: filePos, shouldCancel: isAborted) else {
+                if !isAborted() && !checkCancelled() && currentStreamError() == nil {
+                    reachedNormalEOF = true
+                }
                 break
             }
 
             if elemId != WebMOpusDemuxer.idCluster {
-                guard let elemSize = elemSizeOpt else { break }
-                filePos = payloadOffset + Int64(elemSize)
+                guard let elemSize = elemSizeOpt,
+                      let elemSize64 = Int64(exactly: elemSize) else {
+                    if !isAborted() && !checkCancelled() && currentStreamError() == nil {
+                        reachedNormalEOF = true
+                    }
+                    break
+                }
+                let (nextPos, ov) = payloadOffset.addingReportingOverflow(elemSize64)
+                guard !ov, nextPos > filePos else {
+                    if !isAborted() && !checkCancelled() && currentStreamError() == nil {
+                        reachedNormalEOF = true
+                    }
+                    break
+                }
+                filePos = nextPos
                 continue
             }
 
-            let clusterEnd: Int64? = elemSizeOpt.map { payloadOffset + Int64($0) }
+            let clusterEnd: Int64?
+            if let elemSize = elemSizeOpt {
+                guard let elemSize64 = Int64(exactly: elemSize) else { break }
+                let (endPos, ov) = payloadOffset.addingReportingOverflow(elemSize64)
+                guard !ov, endPos >= payloadOffset else { break }
+                clusterEnd = endPos
+            } else {
+                clusterEnd = nil
+            }
             var clusterPos = payloadOffset
             var clusterTimestampMs: Double = 0
 
-            while !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
+            while !isAborted() && !checkCancelled() {
                 if let end = clusterEnd, clusterPos >= end {
                     break
                 }
-                guard let (childId, childSizeOpt, childPayloadOffset) = readElementHeader(at: clusterPos) else {
+                guard let (childId, childSizeOpt, childPayloadOffset) = readElementHeader(at: clusterPos, shouldCancel: isAborted) else {
+                    if !isAborted() && !checkCancelled() && currentStreamError() == nil {
+                        reachedNormalEOF = true
+                    }
                     filePos = Int64.max
                     break
                 }
@@ -1002,19 +1168,29 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                     filePos = clusterPos
                     break
                 }
-                guard let childSize = childSizeOpt else {
+                guard let childSize = childSizeOpt,
+                      let childSize64 = Int64(exactly: childSize) else {
                     filePos = Int64.max
                     break
                 }
-                let childNextPos = childPayloadOffset + Int64(childSize)
+                let (childNextPos, childOv) = childPayloadOffset.addingReportingOverflow(childSize64)
+                guard !childOv, childNextPos >= childPayloadOffset else {
+                    filePos = Int64.max
+                    break
+                }
 
                 if childId == WebMOpusDemuxer.idClusterTimestamp {
-                    if let tsBytes = readExactBytes(at: childPayloadOffset, count: Int(childSize)) {
+                    if childSize <= 8,
+                       let tsBytes = readExactBytes(at: childPayloadOffset, count: Int(childSize), shouldCancel: isAborted) {
                         let rawTs = WebMOpusDemuxer.readUIntBE(tsBytes, at: 0, length: tsBytes.count)
-                        clusterTimestampMs = Double(rawTs) * scaleMs
+                        let tsMs = Double(rawTs) * scaleMs
+                        if tsMs.isFinite {
+                            clusterTimestampMs = tsMs
+                        }
                     }
                 } else if childId == WebMOpusDemuxer.idSimpleBlock {
-                    if let blockBytes = readExactBytes(at: childPayloadOffset, count: Int(childSize)) {
+                    if childSize <= maxBlockPayloadBytes,
+                       let blockBytes = readExactBytes(at: childPayloadOffset, count: Int(childSize), shouldCancel: isAborted) {
                         processBlock(
                             payload: blockBytes,
                             header: header,
@@ -1032,7 +1208,8 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                         )
                     }
                 } else if childId == WebMOpusDemuxer.idBlockGroup {
-                    if let groupBytes = readExactBytes(at: childPayloadOffset, count: Int(childSize)) {
+                    if childSize <= maxBlockPayloadBytes,
+                       let groupBytes = readExactBytes(at: childPayloadOffset, count: Int(childSize), shouldCancel: isAborted) {
                         var gPos = 0
                         while gPos < groupBytes.count {
                             guard let (gid, gidLen) = WebMOpusDemuxer.readElementID(from: groupBytes, at: gPos),
@@ -1041,6 +1218,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                                 break
                             }
                             let gStart = gPos + gidLen + gSizeLen
+                            guard gSize <= UInt64(max(0, groupBytes.count - gStart)) else { break }
                             let gEnd = gStart + Int(gSize)
                             guard gEnd <= groupBytes.count else { break }
                             if gid == WebMOpusDemuxer.idBlock {
@@ -1078,7 +1256,16 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             }
         }
 
-        renderState.markEOF(generation: generation)
+        if let err = currentStreamError() {
+            if !isAborted() && !checkCancelled() {
+                onError?(err.localizedDescription)
+            }
+            return
+        }
+
+        if reachedNormalEOF && !isAborted() && !checkCancelled() {
+            renderState.markEOF(generation: generation)
+        }
     }
 
     private func processBlock(
@@ -1133,8 +1320,9 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             let framesToWrite = decodedFrames - startOffset
             guard framesToWrite > 0 else { continue }
 
-            // Backpressure on SPSC ring buffer
-            while renderState.ring.availableWriteFrames < framesToWrite {
+            // Backpressure on SPSC ring buffer (capped threshold prevents deadlock if framesToWrite > ring capacity).
+            let waitThreshold = min(framesToWrite, 4096)
+            while renderState.ring.availableWriteFrames < waitThreshold {
                 if cancellationToken.isCancelled || renderState.currentGeneration() != generation || checkCancelled() {
                     return
                 }
@@ -1150,7 +1338,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             leftBuf.withUnsafeBufferPointer { lPtr in
                 rightBuf.withUnsafeBufferPointer { rPtr in
                     guard let lBase = lPtr.baseAddress, let rBase = rPtr.baseAddress else { return }
-                    while written < framesToWrite && !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
+                    while written < framesToWrite && !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
                         let n = renderState.ring.writePlanar(
                             left: lBase.advanced(by: startOffset + written),
                             right: rBase.advanced(by: startOffset + written),
@@ -1168,34 +1356,53 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
 
     // MARK: - Progressive File Reader Helpers
 
-    private func readElementHeader(at position: Int64) -> (id: UInt32, size: UInt64?, payloadOffset: Int64)? {
-        guard let peek = readAvailableBytes(at: position, maxCount: 16), !peek.isEmpty else {
+    private func readElementHeader(
+        at position: Int64,
+        shouldCancel: () -> Bool = { false }
+    ) -> (id: UInt32, size: UInt64?, payloadOffset: Int64)? {
+        guard position >= 0,
+              let peek = readAvailableBytes(at: position, maxCount: 16, shouldCancel: shouldCancel),
+              !peek.isEmpty else {
             return nil
         }
         guard let (elemId, idLen) = WebMOpusDemuxer.readElementID(from: peek, at: 0),
               let (elemSize, sizeLen) = WebMOpusDemuxer.readVINTSize(from: peek, at: idLen) else {
             return nil
         }
-        return (elemId, elemSize, position + Int64(idLen + sizeLen))
+        let (payloadOffset, ov) = position.addingReportingOverflow(Int64(idLen + sizeLen))
+        guard !ov else { return nil }
+        return (elemId, elemSize, payloadOffset)
     }
 
-    private func readExactBytes(at position: Int64, count: Int) -> [UInt8]? {
+    private func readExactBytes(
+        at position: Int64,
+        count: Int,
+        shouldCancel: () -> Bool = { false }
+    ) -> [UInt8]? {
         guard count > 0 else { return [] }
-        guard let buf = readAvailableBytes(at: position, maxCount: count), buf.count == count else {
+        guard let buf = readAvailableBytes(at: position, maxCount: count, shouldCancel: shouldCancel),
+              buf.count == count else {
             return nil
         }
         return buf
     }
 
-    private func readAvailableBytes(at position: Int64, maxCount: Int) -> [UInt8]? {
+    private func readAvailableBytes(
+        at position: Int64,
+        maxCount: Int,
+        shouldCancel: () -> Bool = { false }
+    ) -> [UInt8]? {
         guard position >= 0, maxCount > 0 else { return nil }
-        let wantedEnd = position + Int64(maxCount)
+        let (wantedEnd, ov) = position.addingReportingOverflow(Int64(maxCount))
+        guard !ov else { return nil }
 
         condition.lock()
         var lastProgress = receivedBytes
         var stallDeadline = Date().addingTimeInterval(15.0)
-        while !isCancelled && streamError == nil && !isFinished && receivedBytes < wantedEnd {
-            if receivedBytes > lastProgress {
+        while !isCancelled && !shouldCancel() && streamError == nil && !isFinished && receivedBytes < wantedEnd {
+            if isDownloadSuspended {
+                stallDeadline = Date().addingTimeInterval(15.0)
+            } else if receivedBytes > lastProgress {
                 lastProgress = receivedBytes
                 stallDeadline = Date().addingTimeInterval(15.0)
             } else if Date() >= stallDeadline {
@@ -1204,7 +1411,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             }
             condition.wait(until: Date().addingTimeInterval(0.04))
         }
-        if isCancelled {
+        if isCancelled || shouldCancel() {
             condition.unlock()
             return nil
         }
@@ -1217,7 +1424,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         var out = [UInt8](repeating: 0, count: toRead)
         let n = out.withUnsafeMutableBytes { buf -> Int in
             guard let base = buf.baseAddress else { return -1 }
-            return pread(fd, base, toRead, off_t(position))
+            return Self.preadRetry(fd: fd, buffer: base, count: toRead, offset: off_t(position))
         }
         guard n > 0 else { return nil }
         if n < toRead {
@@ -1261,7 +1468,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         var headerBytes = [UInt8](repeating: 0, count: available)
         let n = headerBytes.withUnsafeMutableBytes { buf -> Int in
             guard let base = buf.baseAddress else { return -1 }
-            return pread(fd, base, available, 0)
+            return Self.preadRetry(fd: fd, buffer: base, count: available, offset: 0)
         }
         guard n >= 32,
               let info = WebMOpusDemuxer.parseHeader(from: Data(headerBytes.prefix(n))) else {
@@ -1277,7 +1484,22 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
 
         condition.lock()
         self.parsedHeader = info
+        self.headerVerified = true
+        let promoteNow = (
+            self.isFinished
+            && self.streamError == nil
+            && !self.isCancelled
+            && !self.didMoveToFinalCache
+            && self.receivedBytes > 0
+            && (self.expectedTotalBytes <= 0 || self.receivedBytes == self.expectedTotalBytes)
+        )
+        if promoteNow {
+            self.didMoveToFinalCache = true
+        }
         condition.unlock()
+        if promoteNow {
+            promotePartFileToCache()
+        }
 
         Self.logger.notice("CoreAudio verified WebM Opus: \(info.sampleRateHz, privacy: .public) Hz (\(info.channelCount, privacy: .public)ch, preSkip=\(info.preSkipSamples48k, privacy: .public))")
 
@@ -1315,6 +1537,14 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                 completionHandler(.cancel)
                 return
             }
+            if expectedTotalBytes > maxDownloadBytes {
+                streamError = RemoteLosslessStreamError.fileIOFailed("Opus stream exceeds maximum download limit.")
+                isFinished = true
+                condition.broadcast()
+                condition.unlock()
+                completionHandler(.cancel)
+                return
+            }
             condition.broadcast()
             condition.unlock()
         }
@@ -1328,6 +1558,16 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             condition.unlock()
             return
         }
+        if receivedBytes + Int64(data.count) > maxDownloadBytes {
+            streamError = RemoteLosslessStreamError.fileIOFailed("Opus stream exceeded maximum download limit.")
+            isFinished = true
+            close(writeFd)
+            writeFd = -1
+            condition.broadcast()
+            condition.unlock()
+            dataTask.cancel()
+            return
+        }
         let fd = writeFd
         condition.unlock()
 
@@ -1336,20 +1576,31 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             guard let base = rawBuf.baseAddress else { return }
             while totalWritten < data.count {
                 let n = Darwin.write(fd, base.advanced(by: totalWritten), data.count - totalWritten)
-                if n <= 0 { break }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
                 totalWritten += n
             }
         }
 
+        var taskToCancel: URLSessionDataTask?
         condition.lock()
         if totalWritten == data.count {
             receivedBytes += Int64(totalWritten)
         } else if !isCancelled {
             streamError = RemoteLosslessStreamError.fileIOFailed("Short write to Opus cache.")
             isFinished = true
+            if writeFd >= 0 {
+                close(writeFd)
+                writeFd = -1
+            }
+            taskToCancel = dataTask
         }
         condition.broadcast()
         condition.unlock()
+        taskToCancel?.cancel()
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -1363,25 +1614,39 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                 streamError = error
             }
         }
-        let succeeded = (streamError == nil && !isCancelled && receivedBytes > 0)
+        if streamError == nil && !isCancelled && expectedTotalBytes > 0 && receivedBytes != expectedTotalBytes {
+            streamError = RemoteLosslessStreamError.fileIOFailed("Truncated WebM Opus download (\(receivedBytes)/\(expectedTotalBytes) bytes).")
+        }
+        let isCompleteValid = (
+            streamError == nil
+            && !isCancelled
+            && receivedBytes > 0
+            && (expectedTotalBytes <= 0 || receivedBytes == expectedTotalBytes)
+        )
         isFinished = true
-        let shouldPromote = succeeded && !didMoveToFinalCache
+        let shouldPromote = isCompleteValid && headerVerified && !didMoveToFinalCache
+        let shouldDeletePart = (!isCompleteValid || isCancelled) && !didMoveToFinalCache
         if shouldPromote {
             didMoveToFinalCache = true
         }
         self.dataTask = nil
         self.session = nil
+        self.isDownloadSuspended = false
         condition.broadcast()
         condition.unlock()
 
         if shouldPromote {
-            try? FileManager.default.removeItem(at: finalCacheURL)
-            try? FileManager.default.moveItem(at: partFileURL, to: finalCacheURL)
-            Self.evictCacheIfNeeded(in: cacheDirectory)
-        } else if !didMoveToFinalCache {
+            promotePartFileToCache()
+        } else if shouldDeletePart {
             try? FileManager.default.removeItem(at: partFileURL)
         }
         session.finishTasksAndInvalidate()
+    }
+
+    private func promotePartFileToCache() {
+        try? FileManager.default.removeItem(at: finalCacheURL)
+        try? FileManager.default.moveItem(at: partFileURL, to: finalCacheURL)
+        Self.evictCacheIfNeeded(in: cacheDirectory)
     }
 
     private func checkCancelled() -> Bool {
@@ -1389,6 +1654,21 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         let c = isCancelled
         condition.unlock()
         return c
+    }
+
+    private func currentStreamError() -> Error? {
+        condition.lock()
+        let err = streamError
+        condition.unlock()
+        return err
+    }
+
+    private static func preadRetry(fd: Int32, buffer: UnsafeMutableRawPointer, count: Int, offset: off_t) -> Int {
+        while true {
+            let n = pread(fd, buffer, count, offset)
+            if n < 0 && errno == EINTR { continue }
+            return n
+        }
     }
 
     private func closeFileDescriptors() {
@@ -1422,10 +1702,17 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
 
         var entries: [(url: URL, size: Int64, date: Date)] = []
         var totalSize: Int64 = 0
-        for u in urls where !u.pathExtension.lowercased().hasSuffix("part") {
+        let staleCutoff = Date().addingTimeInterval(-stalePartFileAgeSeconds)
+        for u in urls {
             let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = Int64(vals?.fileSize ?? 0)
             let date = vals?.contentModificationDate ?? .distantPast
+            if u.pathExtension.lowercased().hasSuffix("part") {
+                if date < staleCutoff {
+                    try? fm.removeItem(at: u)
+                }
+                continue
+            }
+            let size = Int64(vals?.fileSize ?? 0)
             entries.append((u, size, date))
             totalSize += size
         }

@@ -13,7 +13,11 @@ public actor LyricsService {
     private let session: URLSession
     private var cache: [String: LyricsResult] = [:]
     private var cacheOrder: [String] = []
+    private var negativeCache: [String: Date] = [:]
+    private var inFlight: [String: Task<LyricsResult?, Never>] = [:]
+    private var cacheGeneration: UInt64 = 0
     private static let maxCacheEntries = 128
+    private static let negativeCacheTTLSeconds: TimeInterval = 600
     private var lastGoodLyricsPlusHost: String?
 
     private static let lyricsPlusMirrors = [
@@ -32,7 +36,10 @@ public actor LyricsService {
         if let session {
             self.session = session
         } else {
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieStorage = nil
+            config.urlCache = nil
             config.timeoutIntervalForRequest = 7
             config.timeoutIntervalForResource = 12
             config.httpAdditionalHeaders = [
@@ -41,6 +48,21 @@ public actor LyricsService {
             ]
             self.session = URLSession(configuration: config)
         }
+    }
+
+    /// Computes a stable identity key for lyrics caching, offset persistence, and romanization,
+    /// avoiding ephemeral per-queue-entry UUIDs (`Song.queueEntryId`).
+    public nonisolated static func stableSongKey(for song: Song) -> String {
+        let vid = song.videoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !vid.isEmpty {
+            return vid
+        }
+        if let localURL = song.localURL {
+            return "local:\(localURL.standardizedFileURL.path)"
+        }
+        let title = song.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let artist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "meta:\(title)|\(artist)"
     }
 
     // MARK: - Per-Song Timing Offset Persistence
@@ -62,9 +84,11 @@ public actor LyricsService {
 
     public func lyrics(
         for song: Song,
-        provider: LyricsProviderKind = .auto
+        provider: LyricsProviderKind = .auto,
+        allowNetwork: Bool = true
     ) async -> LyricsResult? {
-        let cacheKey = "\(song.id)#\(provider.rawValue)"
+        let stableKey = Self.stableSongKey(for: song)
+        let cacheKey = "\(stableKey)#\(provider.rawValue)#\(allowNetwork ? "net" : "local")"
         if let cached = cache[cacheKey] {
             if let idx = cacheOrder.firstIndex(of: cacheKey) {
                 cacheOrder.remove(at: idx)
@@ -72,32 +96,77 @@ public actor LyricsService {
             cacheOrder.append(cacheKey)
             return cached
         }
-
-        let fetched: LyricsResult?
-        switch provider {
-        case .auto:
-            fetched = await fetchWaterfall(for: song)
-        case .localLrc:
-            fetched = loadLocalSidecar(for: song)
-        case .betterLyrics:
-            fetched = await fetchBetterLyrics(for: song)
-        case .lyricsPlus:
-            fetched = await fetchLyricsPlus(for: song)
-        case .simpMusic:
-            fetched = await fetchSimpMusic(for: song)
-        case .lrcLib:
-            fetched = await fetchLrcLib(for: song)
+        if let missedAt = negativeCache[cacheKey] {
+            if Date().timeIntervalSince(missedAt) < Self.negativeCacheTTLSeconds {
+                return nil
+            }
+            negativeCache.removeValue(forKey: cacheKey)
+        }
+        if let existingTask = inFlight[cacheKey] {
+            return await existingTask.value
         }
 
-        if let fetched {
-            storeInCache(fetched, forKey: cacheKey)
+        let gen = cacheGeneration
+        let task = Task<LyricsResult?, Never> {
+            await self.performFetch(for: song, stableKey: stableKey, provider: provider, allowNetwork: allowNetwork)
+        }
+        inFlight[cacheKey] = task
+        let fetched = await task.value
+        if inFlight[cacheKey] == task {
+            inFlight.removeValue(forKey: cacheKey)
+        }
+
+        if gen == cacheGeneration && !Task.isCancelled {
+            if let fetched {
+                negativeCache.removeValue(forKey: cacheKey)
+                storeInCache(fetched, forKey: cacheKey)
+            } else if allowNetwork {
+                storeNegativeCache(forKey: cacheKey)
+            }
         }
         return fetched
     }
 
+    private func performFetch(
+        for song: Song,
+        stableKey: String,
+        provider: LyricsProviderKind,
+        allowNetwork: Bool
+    ) async -> LyricsResult? {
+        if !allowNetwork {
+            switch provider {
+            case .auto, .localLrc:
+                return loadLocalSidecar(for: song, stableKey: stableKey)
+            case .betterLyrics, .lyricsPlus, .simpMusic, .lrcLib:
+                return nil
+            }
+        }
+        switch provider {
+        case .auto:
+            return await fetchWaterfall(for: song, stableKey: stableKey)
+        case .localLrc:
+            return loadLocalSidecar(for: song, stableKey: stableKey)
+        case .betterLyrics:
+            return await fetchBetterLyrics(for: song, stableKey: stableKey)
+        case .lyricsPlus:
+            return await fetchLyricsPlus(for: song, stableKey: stableKey)
+        case .simpMusic:
+            return await fetchSimpMusic(for: song, stableKey: stableKey)
+        case .lrcLib:
+            return await fetchLrcLib(for: song, stableKey: stableKey)
+        }
+    }
+
     public func clearCache() {
+        cacheGeneration &+= 1
+        let pending = inFlight.values
+        inFlight.removeAll()
+        for task in pending {
+            task.cancel()
+        }
         cache.removeAll()
         cacheOrder.removeAll()
+        negativeCache.removeAll()
     }
 
     public func purgeMemoryCache() {
@@ -119,12 +188,21 @@ public actor LyricsService {
         }
     }
 
-    private func fetchWaterfall(for song: Song) async -> LyricsResult? {
-        if let local = loadLocalSidecar(for: song) {
+    private func storeNegativeCache(forKey key: String) {
+        negativeCache[key] = Date()
+        if negativeCache.count > Self.maxCacheEntries {
+            if let oldestKey = negativeCache.min(by: { $0.value < $1.value })?.key {
+                negativeCache.removeValue(forKey: oldestKey)
+            }
+        }
+    }
+
+    private func fetchWaterfall(for song: Song, stableKey: String) async -> LyricsResult? {
+        if let local = loadLocalSidecar(for: song, stableKey: stableKey) {
             return local
         }
 
-        if let primary = await fetchOnlineWaterfall(for: song) {
+        if let primary = await fetchOnlineWaterfall(for: song, stableKey: stableKey) {
             return primary
         }
 
@@ -140,32 +218,32 @@ public actor LyricsService {
                 albumName: nil,
                 sourceKind: song.sourceKind
             )
-            if let hit = await fetchOnlineWaterfall(for: synthetic, skipVideoIdLookup: true) {
-                return LyricsResult(songId: song.id, lines: hit.lines, provider: hit.provider)
+            if let hit = await fetchOnlineWaterfall(for: synthetic, stableKey: stableKey, skipVideoIdLookup: true) {
+                return LyricsResult(songId: stableKey, lines: hit.lines, provider: hit.provider)
             }
         }
         return nil
     }
 
-    private func fetchOnlineWaterfall(for song: Song, skipVideoIdLookup: Bool = false) async -> LyricsResult? {
+    private func fetchOnlineWaterfall(for song: Song, stableKey: String, skipVideoIdLookup: Bool = false) async -> LyricsResult? {
         // 1. BetterLyrics (Apple TTML word/syllable-synced)
-        let better = await fetchBetterLyrics(for: song)
+        let better = await fetchBetterLyrics(for: song, stableKey: stableKey)
         if let better, better.isWordSynced {
             return better
         }
 
         // 2. LyricsPlus (multi-mirror race, syllable-synced JSON)
-        if let plus = await fetchLyricsPlus(for: song), plus.isSynced {
+        if let plus = await fetchLyricsPlus(for: song, stableKey: stableKey), plus.isSynced {
             return plus
         }
 
         // 3. SimpMusic (exact YouTube videoId lookup, richSync/synced)
-        if !skipVideoIdLookup, let simp = await fetchSimpMusic(for: song), simp.isSynced {
+        if !skipVideoIdLookup, let simp = await fetchSimpMusic(for: song, stableKey: stableKey), simp.isSynced {
             return simp
         }
 
         // 4. LRCLIB (line-synced or plain fallback)
-        if let lrc = await fetchLrcLib(for: song) {
+        if let lrc = await fetchLrcLib(for: song, stableKey: stableKey) {
             return lrc
         }
 
@@ -175,7 +253,7 @@ public actor LyricsService {
 
     // MARK: - Provider 1: Local .lrc Sidecar
 
-    private func loadLocalSidecar(for song: Song) -> LyricsResult? {
+    private func loadLocalSidecar(for song: Song, stableKey: String) -> LyricsResult? {
         guard let localURL = song.localURL else { return nil }
         let lrcURL = localURL.deletingPathExtension().appendingPathExtension("lrc")
         guard FileManager.default.fileExists(atPath: lrcURL.path) else { return nil }
@@ -184,19 +262,20 @@ public actor LyricsService {
         guard let text else { return nil }
         let lines = LyricsParser.parseAuto(text)
         guard !lines.isEmpty else { return nil }
-        return LyricsResult(songId: song.id, lines: lines, provider: .localLrc)
+        return LyricsResult(songId: stableKey, lines: lines, provider: .localLrc)
     }
 
     // MARK: - Provider 2: BetterLyrics (Apple TTML)
 
-    private func fetchBetterLyrics(for song: Song) async -> LyricsResult? {
+    private func fetchBetterLyrics(for song: Song, stableKey: String) async -> LyricsResult? {
         guard var components = URLComponents(string: Self.betterLyricsBase) else { return nil }
         var items = [
             URLQueryItem(name: "s", value: LyricsQueryHelper.forLyricsSearch(song.title)),
             URLQueryItem(name: "a", value: LyricsQueryHelper.artistForLyricsSearch(song.artist)),
         ]
-        if let dur = song.durationSeconds, dur > 0 {
-            items.append(URLQueryItem(name: "d", value: String(Int(dur))))
+        if let dur = song.durationSeconds, dur.isFinite, dur > 0 {
+            let safeDur = ReChordSafeMath.safeInt(dur, min: 1, max: 86_400)
+            items.append(URLQueryItem(name: "d", value: String(safeDur)))
         }
         if let album = song.albumName, !album.isEmpty {
             items.append(URLQueryItem(name: "al", value: album))
@@ -205,12 +284,12 @@ public actor LyricsService {
         guard let url = components.url, let body = await httpGetString(url) else { return nil }
         let lines = LyricsParser.parseAuto(body)
         guard !lines.isEmpty else { return nil }
-        return LyricsResult(songId: song.id, lines: lines, provider: .betterLyrics)
+        return LyricsResult(songId: stableKey, lines: lines, provider: .betterLyrics)
     }
 
     // MARK: - Provider 3: LyricsPlus (Concurrent Mirror Race)
 
-    private func fetchLyricsPlus(for song: Song) async -> LyricsResult? {
+    private func fetchLyricsPlus(for song: Song, stableKey: String) async -> LyricsResult? {
         let hosts: [String]
         if let sticky = lastGoodLyricsPlusHost {
             hosts = [sticky] + Self.lyricsPlusMirrors.filter { $0 != sticky }
@@ -229,7 +308,7 @@ public actor LyricsService {
                 if let (host, optLines) = result, let lines = optLines, !lines.isEmpty {
                     lastGoodLyricsPlusHost = host
                     group.cancelAll()
-                    return LyricsResult(songId: song.id, lines: lines, provider: .lyricsPlus)
+                    return LyricsResult(songId: stableKey, lines: lines, provider: .lyricsPlus)
                 }
             }
             return nil
@@ -238,7 +317,10 @@ public actor LyricsService {
 
     private static func fetchLyricsPlusMirror(host: String, song: Song, session: URLSession) async -> [LyricLine]? {
         guard var comps = URLComponents(string: "\(host)/v2/lyrics/get") else { return nil }
-        let secs = (song.durationSeconds ?? 0) > 0 ? Int(song.durationSeconds ?? 0) : -1
+        let secs: Int = {
+            guard let d = song.durationSeconds, d.isFinite, d > 0 else { return -1 }
+            return ReChordSafeMath.safeInt(d, min: 1, max: 86_400)
+        }()
         var items = [
             URLQueryItem(name: "title", value: LyricsQueryHelper.forLyricsSearch(song.title)),
             URLQueryItem(name: "artist", value: LyricsQueryHelper.artistForLyricsSearch(song.artist)),
@@ -287,7 +369,7 @@ public actor LyricsService {
                             timeMs: min(startMs, words[0].startMs),
                             text: words.map(\.text).joined(separator: " "),
                             words: words,
-                            sungUntilMs: durationMs.map { startMs + $0 }
+                            sungUntilMs: durationMs.map { ReChordSafeMath.saturatingAdd(startMs, max(0, $0)) }
                         )
                     )
                 } else if !text.isEmpty {
@@ -296,7 +378,7 @@ public actor LyricsService {
                             id: lines.count,
                             timeMs: startMs,
                             text: text,
-                            sungUntilMs: durationMs.flatMap { $0 > 0 ? startMs + $0 : nil }
+                            sungUntilMs: durationMs.flatMap { $0 > 0 ? ReChordSafeMath.saturatingAdd(startMs, $0) : nil }
                         )
                     )
                 }
@@ -341,7 +423,7 @@ public actor LyricsService {
                 continue
             }
             let dur = int64Value(item["duration"]) ?? 250
-            let end = start + max(1, dur)
+            let end = ReChordSafeMath.saturatingAdd(start, max(1, dur))
             let hasLeadingSpace = rawText.first?.isWhitespace == true
             let hasTrailingSpace = rawText.last?.isWhitespace == true
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -358,9 +440,17 @@ public actor LyricsService {
 
     // MARK: - Provider 4: SimpMusic (Exact YouTube videoId)
 
-    private func fetchSimpMusic(for song: Song) async -> LyricsResult? {
+    private func fetchSimpMusic(for song: Song, stableKey: String) async -> LyricsResult? {
         let videoId = song.videoId
-        guard videoId.count == 11 else { return nil }
+        guard videoId.count == 11,
+              videoId.unicodeScalars.allSatisfy({
+                  ($0.value >= 48 && $0.value <= 57) // 0-9
+                  || ($0.value >= 65 && $0.value <= 90) // A-Z
+                  || ($0.value >= 97 && $0.value <= 122) // a-z
+                  || $0 == "_" || $0 == "-"
+              }) else {
+            return nil
+        }
         for base in Self.simpMusicMirrors {
             guard let url = URL(string: base + videoId),
                   let body = await httpGetString(url),
@@ -370,28 +460,31 @@ public actor LyricsService {
                   let tracks = json["data"] as? [[String: Any]] else {
                 continue
             }
-            let targetSec = Int(song.durationSeconds ?? 0)
+            let targetSec = song.durationSeconds.flatMap {
+                ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeInt($0, min: 1, max: 86_400) : nil
+            } ?? 0
             let filtered = tracks.filter { track in
                 guard targetSec > 0, let dur = track["duration"] as? Int else { return true }
-                return abs(dur - targetSec) <= 10
+                let diff = ReChordSafeMath.saturatingSubtract(Int64(dur), Int64(targetSec))
+                return diff >= -10 && diff <= 10
             }
             for track in filtered {
                 if let rich = track["richSyncLyrics"] as? String {
                     let lines = LyricsParser.parseAuto(rich)
                     if !lines.isEmpty {
-                        return LyricsResult(songId: song.id, lines: lines, provider: .simpMusic)
+                        return LyricsResult(songId: stableKey, lines: lines, provider: .simpMusic)
                     }
                 }
                 if let synced = track["syncedLyrics"] as? String {
                     let lines = LyricsParser.parseAuto(synced)
                     if !lines.isEmpty {
-                        return LyricsResult(songId: song.id, lines: lines, provider: .simpMusic)
+                        return LyricsResult(songId: stableKey, lines: lines, provider: .simpMusic)
                     }
                 }
                 if let plain = track["plainLyrics"] as? String {
                     let lines = LyricsParser.parsePlain(plain)
                     if !lines.isEmpty {
-                        return LyricsResult(songId: song.id, lines: lines, provider: .simpMusic)
+                        return LyricsResult(songId: stableKey, lines: lines, provider: .simpMusic)
                     }
                 }
             }
@@ -401,7 +494,7 @@ public actor LyricsService {
 
     // MARK: - Provider 5: LRCLIB
 
-    private func fetchLrcLib(for song: Song) async -> LyricsResult? {
+    private func fetchLrcLib(for song: Song, stableKey: String) async -> LyricsResult? {
         // Direct exact get first
         if var comps = URLComponents(string: "\(Self.lrcLibBase)/get") {
             var items = [
@@ -411,12 +504,13 @@ public actor LyricsService {
             if let album = song.albumName, !album.isEmpty {
                 items.append(URLQueryItem(name: "album_name", value: album))
             }
-            if let dur = song.durationSeconds, dur > 0 {
-                items.append(URLQueryItem(name: "duration", value: String(Int(dur))))
+            if let dur = song.durationSeconds, dur.isFinite, dur > 0 {
+                let safeDur = ReChordSafeMath.safeInt(dur, min: 1, max: 86_400)
+                items.append(URLQueryItem(name: "duration", value: String(safeDur)))
             }
             comps.queryItems = items
             if let url = comps.url, let body = await httpGetString(url),
-               let result = parseLrcLibSingle(body, songId: song.id) {
+               let result = parseLrcLibSingle(body, songId: stableKey) {
                 return result
             }
         }
@@ -429,26 +523,31 @@ public actor LyricsService {
             if let url = comps.url, let body = await httpGetString(url),
                let data = body.data(using: .utf8),
                let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
-                let targetSec = song.durationSeconds ?? 0
+                let targetSec: Double = if let d = song.durationSeconds, d.isFinite, d > 0 { d } else { 0 }
                 let sorted = list.sorted { a, b in
                     let aSynced = (a["syncedLyrics"] as? String)?.isEmpty == false ? 1 : 0
                     let bSynced = (b["syncedLyrics"] as? String)?.isEmpty == false ? 1 : 0
                     if aSynced != bSynced { return aSynced > bSynced }
-                    let aDiff = abs((a["duration"] as? Double ?? targetSec) - targetSec)
-                    let bDiff = abs((b["duration"] as? Double ?? targetSec) - targetSec)
-                    return aDiff < bDiff
+                    let durationDiff: ([String: Any]) -> Double = { item in
+                        guard let d = item["duration"] as? Double, d.isFinite else {
+                            return .greatestFiniteMagnitude
+                        }
+                        let diff = abs(d - targetSec)
+                        return diff.isFinite ? diff : .greatestFiniteMagnitude
+                    }
+                    return durationDiff(a) < durationDiff(b)
                 }
                 for item in sorted {
                     if let synced = item["syncedLyrics"] as? String, !synced.isEmpty {
                         let lines = LyricsParser.parseAuto(synced)
                         if !lines.isEmpty {
-                            return LyricsResult(songId: song.id, lines: lines, provider: .lrcLib)
+                            return LyricsResult(songId: stableKey, lines: lines, provider: .lrcLib)
                         }
                     }
                     if let plain = item["plainLyrics"] as? String, !plain.isEmpty {
                         let lines = LyricsParser.parsePlain(plain)
                         if !lines.isEmpty {
-                            return LyricsResult(songId: song.id, lines: lines, provider: .lrcLib)
+                            return LyricsResult(songId: stableKey, lines: lines, provider: .lrcLib)
                         }
                     }
                 }
@@ -487,10 +586,17 @@ public actor LyricsService {
     }
 
     private static func int64Value(_ raw: Any?) -> Int64? {
-        if let i = raw as? Int64 { return i }
-        if let i = raw as? Int { return Int64(i) }
-        if let d = raw as? Double { return Int64(d.rounded()) }
-        if let s = raw as? String, let d = Double(s) { return Int64(d.rounded()) }
+        let maxTimeMs: Int64 = 86_400_000 * 7
+        if let i = raw as? Int64 { return max(0, min(maxTimeMs, i)) }
+        if let i = raw as? Int { return max(0, min(maxTimeMs, Int64(i))) }
+        if let d = raw as? Double {
+            guard d.isFinite else { return nil }
+            return ReChordSafeMath.safeRoundedInt64(d, min: 0, max: maxTimeMs)
+        }
+        if let s = raw as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            guard d.isFinite else { return nil }
+            return ReChordSafeMath.safeRoundedInt64(d, min: 0, max: maxTimeMs)
+        }
         return nil
     }
 }
@@ -510,6 +616,7 @@ public final class LyricsStore {
     public private(set) var romanizationState: LyricsRomanizationState = .idle
     public var autoRomanizeEnabled: Bool = true
     public var targetLanguageTag: String = Locale.current.identifier
+    public var isLocalOnlyMode: Bool = false
 
     public var showTranslation: Bool {
         get { displayMode == .translated }
@@ -652,13 +759,14 @@ public final class LyricsStore {
             isLoading = false
             return
         }
-        if currentSongId == song.id && (result != nil || isLoading) {
+        let stableKey = LyricsService.stableSongKey(for: song)
+        if currentSongId == stableKey && (result != nil || isLoading) {
             if autoRomanizeEnabled,
                displayMode == .original,
                romanizationState == .idle,
                let lines = result?.lines,
                !lines.isEmpty {
-                startAutoRomanization(songId: song.id, lines: lines)
+                startAutoRomanization(songId: stableKey, lines: lines)
             }
             return
         }
@@ -668,8 +776,9 @@ public final class LyricsStore {
     public func reload(for song: Song) {
         loadTask?.cancel()
         romanizationTask?.cancel()
-        currentSongId = song.id
-        offsetMs = LyricsService.savedOffsetMs(forSongId: song.id)
+        let stableKey = LyricsService.stableSongKey(for: song)
+        currentSongId = stableKey
+        offsetMs = LyricsService.savedOffsetMs(forSongId: stableKey)
         result = nil
         translatedLines = [:]
         displayMode = .original
@@ -677,9 +786,10 @@ public final class LyricsStore {
         isLoading = true
 
         let provider = preferredProvider
+        let allowNetwork = !isLocalOnlyMode
         loadTask = Task { [weak self, service] in
-            let fetched = await service.lyrics(for: song, provider: provider)
-            guard !Task.isCancelled, let self, self.currentSongId == song.id else { return }
+            let fetched = await service.lyrics(for: song, provider: provider, allowNetwork: allowNetwork)
+            guard !Task.isCancelled, let self, self.currentSongId == stableKey else { return }
             self.result = fetched
             self.isLoading = false
             if self.autoRomanizeEnabled,
@@ -687,7 +797,7 @@ public final class LyricsStore {
                self.romanizationState == .idle,
                let lines = fetched?.lines,
                !lines.isEmpty {
-                self.startAutoRomanization(songId: song.id, lines: lines)
+                self.startAutoRomanization(songId: stableKey, lines: lines)
             }
         }
     }
@@ -707,12 +817,14 @@ public final class LyricsStore {
             romanizationTask?.cancel()
             romanizationState = .loading
             let target = targetLanguageTag
+            let allowNetwork = !isLocalOnlyMode
             let romanizer = self.romanizer
             romanizationTask = Task { [weak self] in
                 let outcome = await romanizer.romanize(
                     trackId: songId,
                     lines: lines,
-                    targetLanguageTag: target
+                    targetLanguageTag: target,
+                    allowNetwork: allowNetwork
                 )
                 guard !Task.isCancelled,
                       let self,
@@ -747,12 +859,14 @@ public final class LyricsStore {
         romanizationTask?.cancel()
         romanizationState = .loading
         let target = targetLanguageTag
+        let allowNetwork = !isLocalOnlyMode
         let romanizer = self.romanizer
         romanizationTask = Task { [weak self] in
             let outcome = await romanizer.romanize(
                 trackId: songId,
                 lines: lines,
-                targetLanguageTag: target
+                targetLanguageTag: target,
+                allowNetwork: allowNetwork
             )
             guard let self, self.currentSongId == songId, self.result?.lines == lines else { return }
             if Task.isCancelled {

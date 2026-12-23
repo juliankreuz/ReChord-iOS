@@ -141,6 +141,8 @@ public struct SyncedLyricsView: View {
             if let song = player.currentSong, store.result != nil {
                 let shareLines = store.resolvedLines(swapped: player.settings.swapTranslatedLyrics).primary
                 LyricsShareCardSheet(song: song, lines: shareLines)
+                    .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             }
         }
     }
@@ -284,7 +286,7 @@ private struct IsolatedSyncedLyricsScroller: View {
     @State private var lastScrolledIndex: Int?
 
     var body: some View {
-        let positionMs = Int64((player.clock.currentTime * 1_000.0).rounded())
+        let positionMs = ReChordSafeMath.safeRoundedInt64(player.clock.currentTime * 1_000.0, min: 0, max: 86_400_000 * 7)
         let activeIdx = result.activeLineIndex(at: positionMs, offsetMs: offsetMs)
 
         ScrollViewReader { proxy in

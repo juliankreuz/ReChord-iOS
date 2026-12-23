@@ -147,4 +147,25 @@ struct LocalOnlyAndLifecycleTests {
         #expect(weakRemotePlayer == nil)
         #expect(weakEngine == nil)
     }
+
+    @Test("ReChordPlayerEngine deferred audio bootstrap refreshes route off-main and deallocates cleanly")
+    @MainActor
+    func deferredAudioBootstrapAndLeakCheck() async {
+        let suite = "rechord.test.deferred.boot.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        weak var weakEngine: ReChordPlayerEngine?
+        do {
+            let settings = AppSettings(defaults: defaults)
+            let engine = ReChordPlayerEngine(settings: settings, deferAudioSetup: true)
+            weakEngine = engine
+            await engine.bootstrapAudioSystemAsync()
+            // Idempotent repeat call must remain safe.
+            await engine.bootstrapAudioSystemAsync()
+            #expect(engine.currentRouteSnapshot.hardwareSampleRateHz > 0)
+            #expect(engine.currentRouteSnapshot.outputChannels >= 1)
+        }
+        #expect(weakEngine == nil)
+    }
 }

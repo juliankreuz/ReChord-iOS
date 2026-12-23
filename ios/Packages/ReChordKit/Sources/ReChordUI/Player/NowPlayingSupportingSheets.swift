@@ -17,6 +17,8 @@ public struct InlineQueuePaneView: View {
     public let online: OnlineMusicStore?
     public let onOpenSongInfo: (Song) -> Void
 
+    @State private var isReordering = false
+
     public init(
         player: ReChordPlayerEngine,
         online: OnlineMusicStore? = nil,
@@ -37,87 +39,122 @@ public struct InlineQueuePaneView: View {
                     Image(systemName: "list.bullet")
                         .font(.system(size: 32, weight: .light))
                         .foregroundStyle(.white.opacity(0.45))
-                    Text("Queue is Empty")
+                    Text(ReChordL10n.string("queue_empty", fallback: "Queue is Empty"))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.82))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List {
-                    ForEach(Array(items.enumerated()), id: \.element.queueEntryId) { index, song in
-                        let isCurrent = index == currentIdx
-                        VStack(alignment: .leading, spacing: 4) {
-                            if let header = tierHeader(at: index, items: items, currentIdx: currentIdx) {
-                                Text(header.uppercased())
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .tracking(0.4)
-                                    .foregroundStyle(.white.opacity(0.52))
-                                    .padding(.top, index == 0 ? 4 : 10)
-                                    .padding(.bottom, 2)
-                                    .padding(.horizontal, 4)
-                            }
-
-                            HStack(spacing: 12) {
-                                Button {
-                                    ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
-                                    player.jumpToQueueIndex(index)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        SongArtworkView(song: song, size: 46, cornerRadius: 8)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(song.title)
-                                                .font(.system(size: 15, weight: isCurrent ? .bold : .medium))
-                                                .foregroundStyle(.white)
-                                                .lineLimit(1)
-                                            Text(song.artist)
-                                                .font(.system(size: 13))
-                                                .foregroundStyle(.white.opacity(0.64))
-                                                .lineLimit(1)
-                                        }
-                                        Spacer(minLength: 4)
-                                        if isCurrent {
-                                            Image(systemName: player.isPlaying ? "waveform" : "pause.fill")
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundStyle(.white)
-                                        }
-                                    }
-                                    .contentShape(Rectangle())
+                VStack(spacing: 6) {
+                    if items.count > 1 {
+                        HStack {
+                            Spacer()
+                            Button {
+                                ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    isReordering.toggle()
                                 }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
-                                    player.removeFromQueue(at: index)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.48))
-                                        .frame(width: 32, height: 32)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Remove \(song.title) from Queue")
+                            } label: {
+                                Label(
+                                    isReordering
+                                        ? ReChordL10n.string("done", fallback: "Done")
+                                        : ReChordL10n.string("reorder", fallback: "Reorder"),
+                                    systemImage: isReordering ? "checkmark" : "line.3.horizontal"
+                                )
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule().fill(Color.white.opacity(isReordering ? 0.22 : 0.10))
+                                )
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(
-                                isCurrent ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            )
+                            .buttonStyle(.plain)
                         }
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 3, leading: 0, bottom: 3, trailing: 0))
+                        .padding(.horizontal, 4)
                     }
-                    .onMove { sourceOffsets, destination in
-                        guard let fromIndex = sourceOffsets.first else { return }
-                        let target = destination > fromIndex ? destination - 1 : destination
-                        player.moveQueueItem(from: fromIndex, to: target)
+
+                    List {
+                        ForEach(Array(items.enumerated()), id: \.element.queueEntryId) { index, song in
+                            let isCurrent = index == currentIdx
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let header = tierHeader(at: index, items: items, currentIdx: currentIdx) {
+                                    Text(header.uppercased())
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .tracking(0.4)
+                                        .foregroundStyle(.white.opacity(0.52))
+                                        .padding(.top, index == 0 ? 4 : 10)
+                                        .padding(.bottom, 2)
+                                        .padding(.horizontal, 4)
+                                }
+
+                                HStack(spacing: 12) {
+                                    Button {
+                                        ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                                        player.jumpToQueueIndex(index)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            SongArtworkView(song: song, size: 46, cornerRadius: 8)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(song.title)
+                                                    .font(.system(size: 15, weight: isCurrent ? .bold : .medium))
+                                                    .foregroundStyle(.white)
+                                                    .lineLimit(1)
+                                                Text(song.artist)
+                                                    .font(.system(size: 13))
+                                                    .foregroundStyle(.white.opacity(0.64))
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer(minLength: 4)
+                                            if isCurrent {
+                                                Image(systemName: player.isPlaying ? "waveform" : "pause.fill")
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundStyle(.white)
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    if !isReordering {
+                                        Button {
+                                            ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                                            player.removeFromQueue(at: index)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(.white.opacity(0.48))
+                                                .frame(width: 44, height: 44)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("Remove \(song.title) from Queue")
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    isCurrent ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                            }
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 3, leading: 0, bottom: 3, trailing: 0))
+                        }
+                        .onMove { sourceOffsets, destination in
+                            guard let fromIndex = sourceOffsets.first else { return }
+                            let target = destination > fromIndex ? destination - 1 : destination
+                            player.moveQueueItem(from: fromIndex, to: target)
+                        }
                     }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .scrollIndicators(.hidden)
+                    #if os(iOS)
+                    .environment(\.editMode, .constant(isReordering ? .active : .inactive))
+                    #endif
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
-                .scrollIndicators(.hidden)
             }
         }
     }

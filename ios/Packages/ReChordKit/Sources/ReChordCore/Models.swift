@@ -173,8 +173,62 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.dateAdded = dateAdded
     }
 
+    /// True when this track is a virtual slice of a monolithic album image defined by a `.cue` sheet.
+    /// Tag writers and file deleters must never mutate the shared backing image from a CUE-split track.
+    public var isCueSplitTrack: Bool {
+        cueStartSeconds != nil || cueEndSeconds != nil || videoId.hasPrefix("cue::")
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let videoId = try c.decode(String.self, forKey: .videoId)
+        let title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        let artist = try c.decodeIfPresent(String.self, forKey: .artist) ?? ""
+        let isVideo = try c.decodeIfPresent(Bool.self, forKey: .isVideo) ?? false
+        let rawDuration = try c.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        let rawRgTrack = try c.decodeIfPresent(Float.self, forKey: .replayGainTrackDb)
+        let rawRgAlbum = try c.decodeIfPresent(Float.self, forKey: .replayGainAlbumDb)
+        let rawCueStart = try c.decodeIfPresent(Double.self, forKey: .cueStartSeconds)
+        let rawCueEnd = try c.decodeIfPresent(Double.self, forKey: .cueEndSeconds)
+
+        self.videoId = videoId
+        self.title = title
+        self.artist = artist
+        self.thumbnailURL = try c.decodeIfPresent(URL.self, forKey: .thumbnailURL)
+        self.durationSeconds = rawDuration.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.artistId = try c.decodeIfPresent(String.self, forKey: .artistId)
+        self.artists = (try? c.decodeIfPresent([ArtistRef].self, forKey: .artists)) ?? []
+        self.albumId = try c.decodeIfPresent(String.self, forKey: .albumId)
+        self.albumName = try c.decodeIfPresent(String.self, forKey: .albumName)
+        self.albumArtist = try c.decodeIfPresent(String.self, forKey: .albumArtist)
+        self.genre = try c.decodeIfPresent(String.self, forKey: .genre)
+        self.trackNumber = try c.decodeIfPresent(Int.self, forKey: .trackNumber)
+        self.discNumber = try c.decodeIfPresent(Int.self, forKey: .discNumber)
+        self.year = try c.decodeIfPresent(Int.self, forKey: .year)
+        self.isVideo = isVideo
+        self.isVideoOrigin = (try? c.decodeIfPresent(Bool.self, forKey: .isVideoOrigin)) ?? isVideo
+        self.setVideoId = try c.decodeIfPresent(String.self, forKey: .setVideoId)
+        self.queueTier = (try? c.decodeIfPresent(QueueTier.self, forKey: .queueTier)) ?? .context
+        self.queueEntryId = try c.decodeIfPresent(String.self, forKey: .queueEntryId)
+        self.radioName = try c.decodeIfPresent(String.self, forKey: .radioName)
+        self.localURL = try c.decodeIfPresent(URL.self, forKey: .localURL)
+        self.sourceKind = (try? c.decodeIfPresent(TrackSourceKind.self, forKey: .sourceKind))
+            ?? (self.localURL != nil ? .local : .youtube)
+        self.codecName = try c.decodeIfPresent(String.self, forKey: .codecName)
+        self.sampleRateHz = try c.decodeIfPresent(Int.self, forKey: .sampleRateHz)
+        self.bitDepth = try c.decodeIfPresent(Int.self, forKey: .bitDepth)
+        self.channelCount = try c.decodeIfPresent(Int.self, forKey: .channelCount)
+        self.bitrateKbps = try c.decodeIfPresent(Int.self, forKey: .bitrateKbps)
+        self.replayGainTrackDb = rawRgTrack.flatMap { $0.isFinite ? $0 : nil }
+        self.replayGainAlbumDb = rawRgAlbum.flatMap { $0.isFinite ? $0 : nil }
+        self.cueStartSeconds = rawCueStart.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.cueEndSeconds = rawCueEnd.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.dateAdded = try c.decodeIfPresent(Date.self, forKey: .dateAdded)
+    }
+
     public var isLossless: Bool {
         guard let codec = codecName?.lowercased() else { return false }
+        if codec.contains("adpcm") { return false }
         return ["flac", "alac", "wav", "aiff", "pcm", "dsd", "dsf", "dff", "ape", "wavpack"].contains {
             codec.contains($0)
         }
@@ -191,7 +245,7 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         guard let durationSeconds, durationSeconds.isFinite, durationSeconds >= 0 else {
             return "--:--"
         }
-        let total = Int(durationSeconds.rounded())
+        let total = ReChordSafeMath.safeRoundedInt(durationSeconds, min: 0, max: 359_999)
         let hours = total / 3600
         let minutes = (total % 3600) / 60
         let seconds = total % 60
@@ -565,6 +619,7 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
 
     public var isLossless: Bool {
         guard let codec = codecName?.lowercased() else { return false }
+        if codec.contains("adpcm") { return false }
         return ["flac", "alac", "wav", "aiff", "pcm", "dsd", "dsf", "dff", "ape", "wavpack"].contains {
             codec.contains($0)
         }

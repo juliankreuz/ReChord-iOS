@@ -134,10 +134,10 @@ public final class VinylTextureCache: NSObject {
     }
 
     private static func pack(_ c: Color.Resolved) -> UInt32 {
-        let r = UInt32(max(0, min(255, Int((Double(c.red) * 255.0).rounded()))))
-        let g = UInt32(max(0, min(255, Int((Double(c.green) * 255.0).rounded()))))
-        let b = UInt32(max(0, min(255, Int((Double(c.blue) * 255.0).rounded()))))
-        let a = UInt32(max(0, min(255, Int((Double(c.opacity) * 255.0).rounded()))))
+        let r = UInt32(ReChordSafeMath.safeRoundedInt(Double(c.red) * 255.0, min: 0, max: 255))
+        let g = UInt32(ReChordSafeMath.safeRoundedInt(Double(c.green) * 255.0, min: 0, max: 255))
+        let b = UInt32(ReChordSafeMath.safeRoundedInt(Double(c.blue) * 255.0, min: 0, max: 255))
+        let a = UInt32(ReChordSafeMath.safeRoundedInt(Double(c.opacity) * 255.0, min: 0, max: 255))
         return (r << 24) | (g << 16) | (b << 8) | a
     }
 
@@ -163,7 +163,8 @@ public final class VinylTextureCache: NSObject {
         pictureGroovesOnly: Bool
     ) -> CGImage? {
         let sidePt = radius * 2.0
-        let pixelSide = max(32, min(maxPixelSide, Int((sidePt * scale).rounded(.up))))
+        guard sidePt.isFinite, sidePt > 0, scale.isFinite, scale > 0 else { return nil }
+        let pixelSide = ReChordSafeMath.safeInt(Double((sidePt * scale).rounded(.up)), min: 32, max: max(32, maxPixelSide), default: 32)
         let actualScale = CGFloat(pixelSide) / sidePt
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let cg = CGContext(
@@ -493,6 +494,8 @@ public struct VinylSkinView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @GestureState private var isTonearmDragActive = false
     @State private var spinDriver = VinylSpinDriver()
     @State private var swapDriver = VinylSwapDriver()
     @State private var isCoasting = false
@@ -504,6 +507,10 @@ public struct VinylSkinView: View {
     @State private var swipeState = TrackSwipeState()
     @State private var stageWidthForSwipe: CGFloat = 390
     @State private var swapFinishNonce: UInt64 = 0
+
+    private var effectiveReduceAnimation: Bool {
+        reduceAnimation || systemReduceMotion
+    }
 
     public init(
         song: Song?,
@@ -598,9 +605,9 @@ public struct VinylSkinView: View {
             skipSignalDirection: skipSignalDirection,
             skipSignalNonce: skipSignalNonce,
             currentPlatterAngle: spinDriver.physics.angleDegrees,
-            currentArmProgress: effectiveProgress,
+            currentArmProgress: isScrubbing ? scrubProgress : swapDriver.lastObservedArmProgress,
             initialArmLift: restingArmLiftFactor,
-            reduceAnimation: reduceAnimation,
+            reduceAnimation: effectiveReduceAnimation,
             previewOnly: previewOnly,
             now: Date.timeIntervalSinceReferenceDate
         )
@@ -634,7 +641,7 @@ public struct VinylSkinView: View {
             )
             let swapActiveAtBuild = swapDriver.isActive
             let canSpinAtBuild = deckActivelyPlaying && !swipeState.isSwiping && !swapActiveAtBuild
-            let pauseTimeline = previewOnly || scenePhase != .active || reduceAnimation
+            let pauseTimeline = previewOnly || scenePhase != .active || effectiveReduceAnimation
                 || (!canSpinAtBuild && !isCoasting && !isScrubbing && !swapActiveAtBuild)
 
             ZStack(alignment: .topLeading) {
@@ -677,6 +684,14 @@ public struct VinylSkinView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                         .allowsHitTesting(false)
                 }
+
+                if !previewOnly, let onSeek {
+                    VinylAccessibilityScrubOverlay(
+                        clock: clock,
+                        fallbackDuration: song?.durationSeconds ?? 0,
+                        onSeek: onSeek
+                    )
+                }
             }
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .contentShape(Rectangle())
@@ -691,6 +706,9 @@ public struct VinylSkinView: View {
             // Hit-tested tonearm scrub: ONLY claims gestures starting on/near tonearm or stylus!
             .gesture(
                 DragGesture(minimumDistance: 6, coordinateSpace: .local)
+                    .updating($isTonearmDragActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         guard !previewOnly, onSeek != nil else { return }
                         if activeScrubClaimed == nil {
@@ -723,10 +741,16 @@ public struct VinylSkinView: View {
                         }
                     }
             )
+            .onChange(of: isTonearmDragActive) { _, active in
+                if !active && (isScrubbing || activeScrubClaimed != nil) {
+                    activeScrubClaimed = nil
+                    isScrubbing = false
+                }
+            }
             // Horizontal AlternateTrackSwipe works cleanly everywhere outside the tonearm scrub grab!
             .alternateTrackSwipe(
                 enabled: !previewOnly && !isScrubbing && (onSkipNext != nil || onSkipPrevious != nil),
-                reduceMotion: reduceAnimation,
+                reduceMotion: effectiveReduceAnimation,
                 hapticEnabled: hapticEnabled,
                 state: $swipeState,
                 onSkipNext: {
@@ -747,7 +771,7 @@ public struct VinylSkinView: View {
         }
         .onAppear {
             swapDriver.updateNeighbors(previousId: previousSong?.id, nextId: nextSong?.id)
-            if deckActivelyPlaying && !reduceAnimation {
+            if deckActivelyPlaying && !effectiveReduceAnimation {
                 spinDriver.markMotionStarted()
                 isCoasting = true
             }
@@ -774,10 +798,10 @@ public struct VinylSkinView: View {
             seekArcPeekAlpha = 0
         }
         .onChange(of: deckActivelyPlaying) { _, playing in
-            if playing && !reduceAnimation {
+            if playing && !effectiveReduceAnimation {
                 spinDriver.markMotionStarted()
                 isCoasting = true
-            } else if !playing && spinDriver.isMoving && !reduceAnimation {
+            } else if !playing && spinDriver.isMoving && !effectiveReduceAnimation {
                 isCoasting = true
             }
         }
@@ -805,6 +829,45 @@ public struct VinylSkinView: View {
         }
     }
 
+    private struct VinylAccessibilityScrubOverlay: View {
+        let clock: PlaybackClock?
+        let fallbackDuration: Double
+        let onSeek: (Double) -> Void
+
+        private var duration: Double {
+            clock?.duration ?? fallbackDuration
+        }
+
+        private var elapsed: Double {
+            guard duration > 0 else { return 0 }
+            let progress = max(0, min(1, clock?.progress ?? 0))
+            return progress * duration
+        }
+
+        private func formatAccessibleTime(_ seconds: Double) -> String {
+            let total = ReChordSafeMath.safeRoundedInt(seconds, min: 0, max: 359_999)
+            return String(format: "%d:%02d", total / 60, total % 60)
+        }
+
+        var body: some View {
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(ReChordL10n.string("playback_position", fallback: "Playback position"))
+                .accessibilityValue(
+                    duration > 0
+                        ? "\(formatAccessibleTime(elapsed)) of \(formatAccessibleTime(duration))"
+                        : formatAccessibleTime(elapsed)
+                )
+                .accessibilityAdjustableAction { direction in
+                    guard duration > 0 else { return }
+                    let step = max(5.0, min(15.0, duration * 0.05))
+                    let delta = direction == .increment ? step : -step
+                    onSeek(max(0, min(duration, elapsed + delta)))
+                }
+        }
+    }
+
     private struct VinylTimelineFrameState {
         let swapFrame: VinylDiscSwapTimeline.Frame?
         let isSwappingNow: Bool
@@ -828,7 +891,7 @@ public struct VinylSkinView: View {
             now: now,
             isPlaying: canSpinNow,
             isScrubbing: isScrubbing,
-            reduceAnimation: reduceAnimation
+            reduceAnimation: effectiveReduceAnimation
         )
         _ = notifySwapOrCoastSettledIfNeeded(now: now, isSwappingNow: isSwappingNow)
 
@@ -1227,7 +1290,7 @@ public struct VinylSkinView: View {
     }
 
     private func formatTime(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.rounded()))
+        let total = ReChordSafeMath.safeRoundedInt(seconds, min: 0, max: 359_999)
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

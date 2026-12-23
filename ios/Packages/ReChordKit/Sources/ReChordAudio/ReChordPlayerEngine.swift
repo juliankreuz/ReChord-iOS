@@ -65,6 +65,8 @@ public final class ReChordPlayerEngine {
     public var autoplayRefillProvider: (@MainActor (Song, [Song]) async -> [Song])?
     /// Optional hook invoked whenever a track starts playing (used for Listening History & Replay stats).
     public var onTrackStarted: (@MainActor (Song) -> Void)?
+    /// Optional async artwork data provider used to populate iOS Lock Screen & Control Center artwork.
+    public var artworkDataProvider: (@MainActor (Song) async -> Data?)?
     /// True while connected to a Listen Together party (keeps YouTube sync consistent and skips add-on swaps / video autoplay).
     public var isInListenTogetherParty: Bool = false
 
@@ -130,13 +132,28 @@ public final class ReChordPlayerEngine {
     public var sleepTimerFadeDuration: Duration = .seconds(3)
 
     private static let logger = Logger(subsystem: "com.rechord.app", category: "PlayerEngine")
-    /// Dedicated non-cooperative queue for blocking PCM/Opus/FLAC decode loops so `Thread.sleep`
-    /// and `NSCondition.wait` never occupy Swift's cooperative concurrency thread pool.
+    /// Dedicated non-cooperative serial queue for blocking PCM/Opus/FLAC decode loops so `Thread.sleep`
+    /// and `NSCondition.wait` never occupy Swift's cooperative thread pool and the SPSC ring buffer
+    /// strictly maintains single-producer ownership across rapid seeks/skips.
     nonisolated private static let decodeQueue = DispatchQueue(
         label: "com.rechord.audio.decode",
-        qos: .userInitiated,
-        attributes: .concurrent
+        qos: .userInitiated
     )
+
+    private struct ActiveLocalTrackMetadata: Sendable {
+        let url: URL
+        let songVideoId: String
+        let fileSampleRate: Double
+        let sourceRateInt: Int
+        let fileLength: AVAudioFramePosition
+        let detectedCodec: String
+        let fileBitDepth: Int?
+        let channelCount: Int
+        let isDolbyAtmos: Bool
+        let cueStart: Double
+        let cueEnd: Double?
+        let trackDuration: Double
+    }
 
     private struct ManagedHandles: Sendable {
         var activeProgressiveStream: ProgressiveLosslessStream?
@@ -147,6 +164,7 @@ public final class ReChordPlayerEngine {
         var sleepTimerTask: Task<Void, Never>?
         var autoplayRefillTask: Task<Void, Never>?
         var videoResolveTask: Task<Void, Never>?
+        var nowPlayingArtworkTask: Task<Void, Never>?
         var decodeTask: DecodeCancellationToken?
         var clockTask: Task<Void, Never>?
         var idleReleaseTask: Task<Void, Never>?
@@ -163,6 +181,12 @@ public final class ReChordPlayerEngine {
     private var videoDisplayRequested: Bool = false
     private var spectrumRequested: Bool = false
     private var hasAttemptedFallbackForCurrentTrack: Bool = false
+    private var wasPlayingBeforeInterruption: Bool = false
+    private var needsEngineReconfigureOnResume: Bool = false
+    private var needsSeekOnResume: Bool = false
+    private var cachedNowPlayingArtworkSongId: String? = nil
+    private var activeLocalMetadata: ActiveLocalTrackMetadata? = nil
+    @ObservationIgnored private var hasBootstrappedAudioSystem: Bool = false
     private var activeLocalPlaybackURL: URL?
     private var trackLoadGeneration: UInt64 = 0
     // Mutated strictly on @MainActor; stopped/removed in deinit when no other references exist.
@@ -203,6 +227,10 @@ public final class ReChordPlayerEngine {
         get { managedHandles.withLock { $0.videoResolveTask } }
         set { managedHandles.withLock { $0.videoResolveTask = newValue } }
     }
+    private var nowPlayingArtworkTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.nowPlayingArtworkTask } }
+        set { managedHandles.withLock { $0.nowPlayingArtworkTask = newValue } }
+    }
     private var decodeTask: DecodeCancellationToken? {
         get { managedHandles.withLock { $0.decodeTask } }
         set { managedHandles.withLock { $0.decodeTask = newValue } }
@@ -220,7 +248,7 @@ public final class ReChordPlayerEngine {
         set { managedHandles.withLock { $0.activeSecurityScopedURL = newValue } }
     }
 
-    public init(settings: AppSettings) {
+    public init(settings: AppSettings, deferAudioSetup: Bool = false) {
         self.settings = settings
         self.renderState = PlaybackRenderState(sampleRate: 48_000)
         self.fidelityAssessment = AudioFidelity.assess(AudioFidelity.Inputs(routeKind: .speaker))
@@ -257,6 +285,11 @@ public final class ReChordPlayerEngine {
                 isDolbyAtmos: measured.isDolbyAtmos || self.activeFormat.isDolbyAtmos
             )
             self.recomputeFidelity()
+            let dur = self.remotePlayer.durationSeconds()
+            if dur.isFinite && dur > 0 && abs(dur - self.clock.duration) >= 0.05 {
+                self.clock.duration = dur
+                self.updateNowPlayingMetadata()
+            }
         }
         remotePlayer.onPlaybackError = { [weak self] message in
             guard let self else { return }
@@ -267,19 +300,33 @@ public final class ReChordPlayerEngine {
                song.sourceKind == .youtube,
                let fallbackResolver = self.remoteFallbackStreamResolver {
                 self.hasAttemptedFallbackForCurrentTrack = true
+                let loadGen = self.trackLoadGeneration
                 let resumeAt = self.clock.currentTime > 1.0 ? self.clock.currentTime : nil
+                let shouldPlay = self.wantsPlayback
                 self.remotePlayer.stop()
                 self.isBuffering = true
                 self.lastError = nil
                 self.resolveTask?.cancel()
                 self.resolveTask = Task { @MainActor [weak self] in
                     guard let self else { return }
+                    defer {
+                        if self.trackLoadGeneration == loadGen {
+                            self.resolveTask = nil
+                        }
+                    }
                     do {
                         let fallback = try await fallbackResolver(song)
-                        if Task.isCancelled || self.currentSong?.videoId != song.videoId { return }
-                        await self.activateAndPlayRemote(resolved: fallback, for: song, startAtSeconds: resumeAt, notifyStarted: false)
+                        if Task.isCancelled || self.trackLoadGeneration != loadGen || self.currentSong?.videoId != song.videoId { return }
+                        await self.activateAndPlayRemote(
+                            resolved: fallback,
+                            for: song,
+                            startAtSeconds: resumeAt,
+                            notifyStarted: false,
+                            autoPlay: shouldPlay,
+                            loadGeneration: loadGen
+                        )
                     } catch {
-                        if Task.isCancelled { return }
+                        if Task.isCancelled || self.trackLoadGeneration != loadGen { return }
                         self.isPlaying = false
                         self.isBuffering = false
                         self.lastError = message
@@ -298,6 +345,19 @@ public final class ReChordPlayerEngine {
             self.updateNowPlayingMetadata()
         }
 
+        if !deferAudioSetup {
+            bootstrapAudioSystemIfNeeded()
+        }
+        syncDspSettings()
+        recomputeFidelity()
+    }
+
+    /// Idempotently attaches audio session observers and remote lock-screen command targets.
+    /// Deferred until after frame 1 on app launch so `AVAudioSession` and `MPRemoteCommandCenter`
+    /// XPC calls never block startup, and invoked lazily if playback starts first.
+    public func bootstrapAudioSystemIfNeeded() {
+        guard !hasBootstrappedAudioSystem else { return }
+        hasBootstrappedAudioSystem = true
         setupObservers()
         nowPlayingBridge.configureRemoteCommands(RemoteCommandHandlers(
             play: { [weak self] in self?.resume() },
@@ -307,8 +367,14 @@ public final class ReChordPlayerEngine {
             previous: { [weak self] in self?.skipPrevious() },
             seek: { [weak self] seconds in self?.seek(to: seconds) }
         ))
-        syncDspSettings()
-        recomputeFidelity()
+    }
+
+    /// Post-first-frame async bootstrap: wires observers and remote commands, then refreshes the
+    /// initial hardware audio route snapshot off `@MainActor` on `AudioSessionSupervisor`'s serial queue.
+    public func bootstrapAudioSystemAsync() async {
+        bootstrapAudioSystemIfNeeded()
+        _ = await sessionSupervisor.refreshRouteSnapshotAsync()
+        updateActiveRouteSnapshot()
     }
 
     deinit {
@@ -326,6 +392,7 @@ public final class ReChordPlayerEngine {
         handles.sleepTimerTask?.cancel()
         handles.autoplayRefillTask?.cancel()
         handles.videoResolveTask?.cancel()
+        handles.nowPlayingArtworkTask?.cancel()
         handles.decodeTask?.cancel()
         handles.clockTask?.cancel()
         handles.idleReleaseTask?.cancel()
@@ -687,6 +754,13 @@ public final class ReChordPlayerEngine {
     }
 
     public func pause() {
+        pauseInternal(fromInterruption: false)
+    }
+
+    private func pauseInternal(fromInterruption: Bool) {
+        if !fromInterruption {
+            wasPlayingBeforeInterruption = false
+        }
         wantsPlayback = false
         sessionActivationTask?.cancel()
         sessionActivationTask = nil
@@ -696,6 +770,9 @@ public final class ReChordPlayerEngine {
             resolveTask?.cancel()
             resolveTask = nil
         }
+        seamlessUpgradeTask?.cancel()
+        seamlessUpgradeTask = nil
+        isUpgradingQuality = false
         isBuffering = false
         isPlaying = false
         clockTask?.cancel()
@@ -704,6 +781,8 @@ public final class ReChordPlayerEngine {
             remotePlayer.pause()
         } else {
             renderState.setPlaying(false)
+            activeProgressiveStream?.suspendDownload()
+            activeWebMOpusStream?.suspendDownload()
             remotePlayer.syncVideoToExternalClock(seconds: clock.currentTime, playing: false)
         }
         updateNowPlayingMetadata()
@@ -718,6 +797,7 @@ public final class ReChordPlayerEngine {
             purgeOnlineTracksForLocalOnlyMode()
             return
         }
+        wasPlayingBeforeInterruption = false
         wantsPlayback = true
         cancelIdleHardwareRelease()
         sessionActivationTask?.cancel()
@@ -729,8 +809,7 @@ public final class ReChordPlayerEngine {
                 return
             }
             isPlaying = true
-            if isAudioHardwareSuspendedForIdle {
-                isAudioHardwareSuspendedForIdle = false
+            if isAudioHardwareSuspendedForIdle || needsEngineReconfigureOnResume {
                 let preferredRate = activeFormat.sourceSampleRateHz
                 sessionActivationTask = Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -739,6 +818,8 @@ public final class ReChordPlayerEngine {
                         matchNativeRate: false
                     )
                     guard !Task.isCancelled, self.isPlaying, self.usingRemoteTransport else { return }
+                    self.isAudioHardwareSuspendedForIdle = false
+                    self.needsEngineReconfigureOnResume = false
                     self.remotePlayer.play()
                     self.startClockLoop()
                     self.updateNowPlayingMetadata()
@@ -750,23 +831,83 @@ public final class ReChordPlayerEngine {
             updateNowPlayingMetadata()
             return
         }
-        if engine == nil {
+        if engine == nil && !needsEngineReconfigureOnResume && !needsSeekOnResume {
             loadAndPlayCurrent()
             return
         }
         isPlaying = true
-        if isAudioHardwareSuspendedForIdle {
-            isAudioHardwareSuspendedForIdle = false
+        if isAudioHardwareSuspendedForIdle || needsEngineReconfigureOnResume || needsSeekOnResume {
             let preferredRate = activeFormat.sourceSampleRateHz
             let matchRate = settings.nativeSampleRateMatching || settings.purePathBitPerfect
             sessionActivationTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                _ = await self.sessionSupervisor.activateAsync(
+                let route = await self.sessionSupervisor.activateAsync(
                     preferredSampleRateHz: preferredRate,
                     matchNativeRate: matchRate
                 )
                 guard !Task.isCancelled, self.isPlaying, !self.usingRemoteTransport else { return }
+                let needsRebuild = self.needsEngineReconfigureOnResume || self.engine == nil
+                let needsDeferredSeek = self.needsSeekOnResume
+                let resumePos = self.clock.currentTime
+                self.isAudioHardwareSuspendedForIdle = false
+                self.needsEngineReconfigureOnResume = false
+                self.needsSeekOnResume = false
+                let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : (preferredRate ?? 48_000))
+                if needsRebuild || needsDeferredSeek || abs(self.engineSampleRate - targetRate) >= 1.0 {
+                    if let progressive = self.activeProgressiveStream {
+                        do {
+                            try self.ensureEngineConfigured(sampleRate: targetRate)
+                            progressive.resumeDownload()
+                            self.restartProgressiveDecode(stream: progressive, startOffsetSeconds: resumePos, autoPlay: true)
+                            self.updateActiveRouteSnapshot()
+                            self.updateNowPlayingMetadata()
+                        } catch {
+                            self.handleDecodeError("Unable to configure audio engine: \(error.localizedDescription)")
+                        }
+                        return
+                    }
+                    if let webmOpus = self.activeWebMOpusStream {
+                        do {
+                            try self.ensureEngineConfigured(sampleRate: targetRate)
+                            webmOpus.resumeDownload()
+                            self.restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: resumePos, autoPlay: true)
+                            self.updateActiveRouteSnapshot()
+                            self.updateNowPlayingMetadata()
+                        } catch {
+                            self.handleDecodeError("Unable to configure audio engine: \(error.localizedDescription)")
+                        }
+                        return
+                    }
+                    if let meta = self.activeLocalMetadata, meta.songVideoId == song.videoId {
+                        do {
+                            try self.ensureEngineConfigured(sampleRate: targetRate)
+                            self.restartLocalDecode(metadata: meta, startOffsetSeconds: resumePos, autoPlay: true)
+                            self.updateActiveRouteSnapshot()
+                            self.updateNowPlayingMetadata()
+                        } catch {
+                            self.handleDecodeError("Unable to configure audio engine: \(error.localizedDescription)")
+                        }
+                        return
+                    }
+                    if let url = self.activeLocalPlaybackURL ?? song.localURL {
+                        self.startDecoding(url: url, song: song, startOffsetSeconds: resumePos, autoPlay: true)
+                        return
+                    }
+                    if self.engine == nil {
+                        self.loadAndPlayCurrent()
+                        return
+                    }
+                }
+                self.activeProgressiveStream?.resumeDownload()
+                self.activeWebMOpusStream?.resumeDownload()
                 self.startEngineIfNeeded()
+                guard self.engine?.isRunning == true else {
+                    self.isPlaying = false
+                    self.wantsPlayback = false
+                    self.renderState.setPlaying(false)
+                    self.updateNowPlayingMetadata()
+                    return
+                }
                 self.renderState.setPlaying(true)
                 self.remotePlayer.syncVideoToExternalClock(seconds: self.clock.currentTime, playing: true, forceSeek: true)
                 self.startClockLoop()
@@ -774,7 +915,16 @@ public final class ReChordPlayerEngine {
             }
             return
         }
+        activeProgressiveStream?.resumeDownload()
+        activeWebMOpusStream?.resumeDownload()
         startEngineIfNeeded()
+        guard engine?.isRunning == true else {
+            isPlaying = false
+            wantsPlayback = false
+            renderState.setPlaying(false)
+            updateNowPlayingMetadata()
+            return
+        }
         renderState.setPlaying(true)
         remotePlayer.syncVideoToExternalClock(seconds: clock.currentTime, playing: true, forceSeek: true)
         startClockLoop()
@@ -782,6 +932,9 @@ public final class ReChordPlayerEngine {
     }
 
     public func stop() {
+        wasPlayingBeforeInterruption = false
+        needsEngineReconfigureOnResume = false
+        needsSeekOnResume = false
         wantsPlayback = false
         trackLoadGeneration &+= 1
         cancelIdleHardwareRelease()
@@ -795,6 +948,9 @@ public final class ReChordPlayerEngine {
         autoplayRefillTask = nil
         videoResolveTask?.cancel()
         videoResolveTask = nil
+        nowPlayingArtworkTask?.cancel()
+        nowPlayingArtworkTask = nil
+        cachedNowPlayingArtworkSongId = nil
         hasAttemptedFallbackForCurrentTrack = false
         isUpgradingQuality = false
         isBuffering = false
@@ -805,6 +961,7 @@ public final class ReChordPlayerEngine {
         activeWebMOpusStream?.cancel()
         activeWebMOpusStream = nil
         activeLocalPlaybackURL = nil
+        activeLocalMetadata = nil
         decodeTask?.cancel()
         decodeTask = nil
         clockTask?.cancel()
@@ -847,6 +1004,12 @@ public final class ReChordPlayerEngine {
             isBuffering = true
             isPlaying = false
             wantsPlayback = true
+            // Silence BOTH AVPlayer and CoreAudio decode paths while fetching Autoplay additions.
+            decodeTask?.cancel()
+            decodeTask = nil
+            renderState.setPlaying(false)
+            activeProgressiveStream?.suspendDownload()
+            activeWebMOpusStream?.suspendDownload()
             remotePlayer.stop()
             clockTask?.cancel()
             clockTask = nil
@@ -890,23 +1053,42 @@ public final class ReChordPlayerEngine {
     }
 
     public func seek(to seconds: Double) {
-        guard let song = currentSong else { return }
-        let clamped = max(0, min(clock.duration > 0 ? clock.duration : seconds, seconds))
+        guard let song = currentSong, seconds.isFinite else { return }
+        let safeDuration = ReChordSafeMath.clampedFinite(clock.duration, min: 0, max: 86_400.0 * 7, default: 0)
+        let upper = safeDuration > 0 ? safeDuration : min(max(0, seconds), 86_400.0 * 7)
+        let clamped = ReChordSafeMath.clampedFinite(seconds, min: 0, max: upper, default: 0)
         clock.currentTime = clamped
         if usingRemoteTransport {
             remotePlayer.seek(to: clamped)
             updateNowPlayingMetadata()
             return
         }
+        // Never wake AVAudioEngine against a deactivated AVAudioSession when seeking while paused & idle-suspended.
+        if !isPlaying && (isAudioHardwareSuspendedForIdle || needsEngineReconfigureOnResume || engine == nil) {
+            decodeTask?.cancel()
+            decodeTask = nil
+            renderState.setPlaying(false)
+            needsSeekOnResume = true
+            remotePlayer.syncVideoToExternalClock(seconds: clamped, playing: false, forceSeek: true)
+            updateNowPlayingMetadata()
+            return
+        }
         if let progressive = activeProgressiveStream {
+            if isPlaying { progressive.resumeDownload() }
             restartProgressiveDecode(stream: progressive, startOffsetSeconds: clamped, autoPlay: isPlaying)
             remotePlayer.syncVideoToExternalClock(seconds: clamped, playing: isPlaying, forceSeek: true)
             updateNowPlayingMetadata()
             return
         }
         if let webmOpus = activeWebMOpusStream {
+            if isPlaying { webmOpus.resumeDownload() }
             restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: clamped, autoPlay: isPlaying)
             remotePlayer.syncVideoToExternalClock(seconds: clamped, playing: isPlaying, forceSeek: true)
+            updateNowPlayingMetadata()
+            return
+        }
+        if let meta = activeLocalMetadata, meta.songVideoId == song.videoId {
+            restartLocalDecode(metadata: meta, startOffsetSeconds: clamped, autoPlay: isPlaying)
             updateNowPlayingMetadata()
             return
         }
@@ -955,12 +1137,15 @@ public final class ReChordPlayerEngine {
     // MARK: - Internal Playback Pipeline
 
     private func loadAndPlayCurrent() {
+        bootstrapAudioSystemIfNeeded()
         trackLoadGeneration &+= 1
         let loadGen = trackLoadGeneration
         cancelIdleHardwareRelease()
         sessionActivationTask?.cancel()
         sessionActivationTask = nil
         isAudioHardwareSuspendedForIdle = false
+        needsEngineReconfigureOnResume = false
+        needsSeekOnResume = false
         lastError = nil
         resolveTask?.cancel()
         resolveTask = nil
@@ -1080,7 +1265,9 @@ public final class ReChordPlayerEngine {
                     self.isUpgradingQuality = true
                     self.seamlessUpgradeTask = Task { @MainActor [weak self] in
                         defer {
-                            self?.isUpgradingQuality = false
+                            if let self, self.trackLoadGeneration == loadGen {
+                                self.isUpgradingQuality = false
+                            }
                         }
                         guard let self else { return }
                         guard let upgraded = await upgrader(song) else { return }
@@ -1096,7 +1283,8 @@ public final class ReChordPlayerEngine {
                             startAtSeconds: resumePos > 0.5 ? resumePos : nil,
                             notifyStarted: false,
                             autoPlay: wasPlaying,
-                            loadGeneration: loadGen
+                            loadGeneration: loadGen,
+                            seamlessUpgrade: true
                         )
                     }
                 }
@@ -1118,7 +1306,8 @@ public final class ReChordPlayerEngine {
         startAtSeconds: Double?,
         notifyStarted: Bool,
         autoPlay: Bool = true,
-        loadGeneration: UInt64? = nil
+        loadGeneration: UInt64? = nil,
+        seamlessUpgrade: Bool = false
     ) async {
         guard settings.appMode != .localOnly else { return }
         // Route verified remote lossless streams (FLAC / ALAC / WAV / AIFF) through CoreAudio AVAudioEngine
@@ -1130,7 +1319,8 @@ public final class ReChordPlayerEngine {
                 startAtSeconds: startAtSeconds,
                 notifyStarted: notifyStarted,
                 autoPlay: autoPlay,
-                loadGeneration: loadGeneration
+                loadGeneration: loadGeneration,
+                seamlessUpgrade: seamlessUpgrade
             )
             return
         }
@@ -1149,7 +1339,8 @@ public final class ReChordPlayerEngine {
                 startAtSeconds: startAtSeconds,
                 notifyStarted: notifyStarted,
                 autoPlay: autoPlay,
-                loadGeneration: loadGeneration
+                loadGeneration: loadGeneration,
+                seamlessUpgrade: seamlessUpgrade
             )
             return
         }
@@ -1159,6 +1350,7 @@ public final class ReChordPlayerEngine {
         activeWebMOpusStream?.cancel()
         activeWebMOpusStream = nil
         activeLocalPlaybackURL = nil
+        activeLocalMetadata = nil
         decodeTask?.cancel()
         decodeTask = nil
         renderState.setPlaying(false)
@@ -1209,28 +1401,36 @@ public final class ReChordPlayerEngine {
         startAtSeconds: Double?,
         notifyStarted: Bool,
         autoPlay: Bool,
-        loadGeneration: UInt64? = nil
+        loadGeneration: UInt64? = nil,
+        seamlessUpgrade: Bool = false
     ) async {
-        remotePlayer.stop()
-        activeProgressiveStream?.cancel()
-        activeProgressiveStream = nil
-        activeWebMOpusStream?.cancel()
-        activeWebMOpusStream = nil
-        activeLocalPlaybackURL = nil
-        decodeTask?.cancel()
-        decodeTask = nil
-        isBuffering = true
-
+        // For non-upgrade loads, immediately silence any outgoing stream before buffering the new track.
+        // For Seamless Quality Upgrade, keep the live stream playing until the candidate stream prepares cleanly!
         let stream = ProgressiveLosslessStream(
             url: resolved.url,
             headers: resolved.headers,
             codecName: resolved.codecName
         )
-        activeProgressiveStream = stream
+        if !seamlessUpgrade {
+            remotePlayer.stop()
+            activeProgressiveStream?.cancel()
+            activeProgressiveStream = stream
+            activeWebMOpusStream?.cancel()
+            activeWebMOpusStream = nil
+            activeLocalPlaybackURL = nil
+            activeLocalMetadata = nil
+            decodeTask?.cancel()
+            decodeTask = nil
+            isBuffering = true
+        }
 
         do {
             let info = try await stream.prepare()
-            if Task.isCancelled || currentSong?.videoId != song.videoId || activeProgressiveStream !== stream || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
+            if Task.isCancelled
+                || currentSong?.videoId != song.videoId
+                || (!seamlessUpgrade && activeProgressiveStream !== stream)
+                || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
+                || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
                 stream.cancel()
                 return
             }
@@ -1240,20 +1440,44 @@ public final class ReChordPlayerEngine {
                 preferredSampleRateHz: info.sampleRateHz,
                 matchNativeRate: matchNativeRate
             )
-            if Task.isCancelled || currentSong?.videoId != song.videoId || activeProgressiveStream !== stream || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
+            if Task.isCancelled
+                || currentSong?.videoId != song.videoId
+                || (!seamlessUpgrade && activeProgressiveStream !== stream)
+                || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
+                || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
                 stream.cancel()
                 return
             }
-            let effectiveAutoPlay = autoPlay && wantsPlayback
+
+            // Capture fresh playback position & play intent right before swapping seamless upgrade streams.
+            let swapOffsetSeconds: Double
+            let effectiveAutoPlay: Bool
+            if seamlessUpgrade {
+                swapOffsetSeconds = clock.currentTime
+                effectiveAutoPlay = isPlaying && wantsPlayback
+                remotePlayer.stop()
+                activeProgressiveStream?.cancel()
+                activeProgressiveStream = stream
+                activeWebMOpusStream?.cancel()
+                activeWebMOpusStream = nil
+                activeLocalPlaybackURL = nil
+                activeLocalMetadata = nil
+                decodeTask?.cancel()
+                decodeTask = nil
+            } else {
+                swapOffsetSeconds = startAtSeconds ?? 0
+                effectiveAutoPlay = autoPlay && wantsPlayback
+            }
 
             let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : info.sampleRateHz)
-            try ensureEngineConfigured(sampleRate: targetGraphRate)
+            try ensureEngineConfigured(sampleRate: targetGraphRate, startImmediately: effectiveAutoPlay)
             restoreUnityOutputVolume()
 
-            let trackDuration = info.durationSeconds ?? song.durationSeconds ?? 0
-            let startOffset = max(0, startAtSeconds ?? 0)
-            let totalOutputFrames = Int64((trackDuration * targetGraphRate).rounded())
-            let startOutputFrame = Int64((startOffset * targetGraphRate).rounded())
+            let rawTrackDuration = info.durationSeconds ?? song.durationSeconds ?? 0
+            let trackDuration = ReChordSafeMath.clampedFinite(rawTrackDuration, min: 0, max: 86_400.0 * 7, default: 0)
+            let startOffset = ReChordSafeMath.clampedFinite(swapOffsetSeconds, min: 0, max: max(trackDuration, 86_400.0 * 7), default: 0)
+            let totalOutputFrames = ReChordSafeMath.safeRoundedInt64(trackDuration * targetGraphRate, min: 0, default: 0)
+            let startOutputFrame = ReChordSafeMath.safeRoundedInt64(startOffset * targetGraphRate, min: 0, default: 0)
             let generation = renderState.configureTrack(
                 sampleRate: targetGraphRate,
                 startFrame: startOutputFrame,
@@ -1289,15 +1513,28 @@ public final class ReChordPlayerEngine {
                 startOffset: startOffset,
                 targetGraphRate: targetGraphRate,
                 generation: generation,
-                renderState: renderState
-            ) { [weak self] measuredDuration in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeProgressiveStream === stream, measuredDuration > 0 else { return }
-                    self.clock.duration = measuredDuration
+                renderState: renderState,
+                onDurationUpdated: { [weak self] measuredDuration in
+                    Task { @MainActor [weak self] in
+                        let safeMeasured = ReChordSafeMath.clampedFinite(measuredDuration, min: 0, max: 86_400.0 * 7, default: 0)
+                        guard let self, self.activeProgressiveStream === stream, safeMeasured > 0 else { return }
+                        self.clock.duration = safeMeasured
+                        self.updateNowPlayingMetadata()
+                    }
+                },
+                onError: { [weak self] errorMessage in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeProgressiveStream === stream else { return }
+                        self.handleDecodeError(errorMessage)
+                    }
                 }
-            }
+            )
 
-            startEngineIfNeeded()
+            if effectiveAutoPlay {
+                startEngineIfNeeded()
+            } else {
+                stream.suspendDownload()
+            }
             isBuffering = false
             isPlaying = effectiveAutoPlay
             renderState.setPlaying(effectiveAutoPlay)
@@ -1307,12 +1544,16 @@ public final class ReChordPlayerEngine {
             startClockLoop()
             updateNowPlayingMetadata()
         } catch {
-            if Task.isCancelled || currentSong?.videoId != song.videoId {
-                stream.cancel()
+            stream.cancel()
+            // If a background seamless upgrade failed before swap, keep the live stream playing undisturbed.
+            if seamlessUpgrade && activeProgressiveStream !== stream {
+                Self.logger.warning("Seamless quality upgrade failed before swap (keeping active stream): \(error.localizedDescription, privacy: .public)")
+                return
+            }
+            if Task.isCancelled || currentSong?.videoId != song.videoId || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
                 return
             }
             Self.logger.error("Progressive lossless playback failed (\(resolved.codecName, privacy: .public)): \(error.localizedDescription, privacy: .public)")
-            stream.cancel()
             if activeProgressiveStream === stream {
                 activeProgressiveStream = nil
             }
@@ -1324,13 +1565,14 @@ public final class ReChordPlayerEngine {
                 hasAttemptedFallbackForCurrentTrack = true
                 do {
                     let fallback = try await fallbackResolver(song)
-                    if Task.isCancelled || currentSong?.videoId != song.videoId { return }
+                    if Task.isCancelled || currentSong?.videoId != song.videoId || (loadGeneration != nil && trackLoadGeneration != loadGeneration) { return }
                     await activateAndPlayRemote(
                         resolved: fallback,
                         for: song,
                         startAtSeconds: startAtSeconds,
                         notifyStarted: notifyStarted,
-                        autoPlay: autoPlay
+                        autoPlay: autoPlay,
+                        loadGeneration: loadGeneration
                     )
                     return
                 } catch {
@@ -1352,9 +1594,12 @@ public final class ReChordPlayerEngine {
     ) {
         decodeTask?.cancel()
         decodeTask = nil
+        stream.wakeReaders()
         let targetGraphRate = engineSampleRate > 0 ? engineSampleRate : 48_000
-        let totalOutputFrames = Int64((clock.duration * targetGraphRate).rounded())
-        let startOutputFrame = Int64((startOffsetSeconds * targetGraphRate).rounded())
+        let safeDuration = ReChordSafeMath.clampedFinite(clock.duration, min: 0, max: 86_400.0 * 7, default: 0)
+        let safeOffset = ReChordSafeMath.clampedFinite(startOffsetSeconds, min: 0, max: 86_400.0 * 7, default: 0)
+        let totalOutputFrames = ReChordSafeMath.safeRoundedInt64(safeDuration * targetGraphRate, min: 0, default: 0)
+        let startOutputFrame = ReChordSafeMath.safeRoundedInt64(safeOffset * targetGraphRate, min: 0, default: 0)
         let generation = renderState.configureTrack(
             sampleRate: targetGraphRate,
             startFrame: startOutputFrame,
@@ -1362,13 +1607,21 @@ public final class ReChordPlayerEngine {
         )
         decodeTask = Self.makeProgressiveDecodeTask(
             stream: stream,
-            startOffset: startOffsetSeconds,
+            startOffset: safeOffset,
             targetGraphRate: targetGraphRate,
             generation: generation,
             renderState: renderState,
-            onDurationUpdated: nil
+            onDurationUpdated: nil,
+            onError: { [weak self] errorMessage in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeProgressiveStream === stream else { return }
+                    self.handleDecodeError(errorMessage)
+                }
+            }
         )
-        startEngineIfNeeded()
+        if autoPlay {
+            startEngineIfNeeded()
+        }
         isPlaying = autoPlay
         renderState.setPlaying(autoPlay)
         startClockLoop()
@@ -1380,27 +1633,33 @@ public final class ReChordPlayerEngine {
         startAtSeconds: Double?,
         notifyStarted: Bool,
         autoPlay: Bool,
-        loadGeneration: UInt64? = nil
+        loadGeneration: UInt64? = nil,
+        seamlessUpgrade: Bool = false
     ) async {
-        remotePlayer.stop()
-        activeProgressiveStream?.cancel()
-        activeProgressiveStream = nil
-        activeWebMOpusStream?.cancel()
-        activeWebMOpusStream = nil
-        activeLocalPlaybackURL = nil
-        decodeTask?.cancel()
-        decodeTask = nil
-        isBuffering = true
-
         let stream = ProgressiveWebMOpusStream(
             url: resolved.url,
             headers: resolved.headers
         )
-        activeWebMOpusStream = stream
+        if !seamlessUpgrade {
+            remotePlayer.stop()
+            activeProgressiveStream?.cancel()
+            activeProgressiveStream = nil
+            activeWebMOpusStream?.cancel()
+            activeWebMOpusStream = stream
+            activeLocalPlaybackURL = nil
+            activeLocalMetadata = nil
+            decodeTask?.cancel()
+            decodeTask = nil
+            isBuffering = true
+        }
 
         do {
             let info = try await stream.prepare()
-            if Task.isCancelled || currentSong?.videoId != song.videoId || activeWebMOpusStream !== stream || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
+            if Task.isCancelled
+                || currentSong?.videoId != song.videoId
+                || (!seamlessUpgrade && activeWebMOpusStream !== stream)
+                || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
+                || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
                 stream.cancel()
                 return
             }
@@ -1410,22 +1669,51 @@ public final class ReChordPlayerEngine {
                 preferredSampleRateHz: info.sampleRateHz,
                 matchNativeRate: matchNativeRate
             )
-            if Task.isCancelled || currentSong?.videoId != song.videoId || activeWebMOpusStream !== stream || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
+            if Task.isCancelled
+                || currentSong?.videoId != song.videoId
+                || (!seamlessUpgrade && activeWebMOpusStream !== stream)
+                || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
+                || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
                 stream.cancel()
                 return
             }
-            let effectiveAutoPlay = autoPlay && wantsPlayback
 
             let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : info.sampleRateHz)
             // Preflight AudioToolbox Opus decoder before committing so any unsupported environment falls back cleanly to MP4/AAC.
             _ = try CoreAudioOpusDecoder(inputChannels: info.channelCount, outputSampleRate: targetGraphRate)
-            try ensureEngineConfigured(sampleRate: targetGraphRate)
+
+            let swapOffsetSeconds: Double
+            let effectiveAutoPlay: Bool
+            if seamlessUpgrade {
+                swapOffsetSeconds = clock.currentTime
+                effectiveAutoPlay = isPlaying && wantsPlayback
+                remotePlayer.stop()
+                activeProgressiveStream?.cancel()
+                activeProgressiveStream = nil
+                activeWebMOpusStream?.cancel()
+                activeWebMOpusStream = stream
+                activeLocalPlaybackURL = nil
+                activeLocalMetadata = nil
+                decodeTask?.cancel()
+                decodeTask = nil
+            } else {
+                swapOffsetSeconds = startAtSeconds ?? 0
+                effectiveAutoPlay = autoPlay && wantsPlayback
+            }
+
+            try ensureEngineConfigured(sampleRate: targetGraphRate, startImmediately: effectiveAutoPlay)
             restoreUnityOutputVolume()
 
-            let trackDuration = info.durationSeconds ?? song.durationSeconds ?? 0
-            let startOffset = max(0, startAtSeconds ?? 0)
-            let totalOutputFrames = Int64((trackDuration * targetGraphRate).rounded())
-            let startOutputFrame = Int64((startOffset * targetGraphRate).rounded())
+            let rawDuration = info.durationSeconds ?? song.durationSeconds ?? 0
+            let trackDuration = ReChordSafeMath.clampedFinite(rawDuration, min: 0, max: 86_400.0 * 7, default: 0)
+            let startOffset = ReChordSafeMath.clampedFinite(
+                swapOffsetSeconds,
+                min: 0,
+                max: trackDuration > 0 ? trackDuration : 86_400.0 * 7,
+                default: 0
+            )
+            let totalOutputFrames = ReChordSafeMath.safeRoundedInt64(trackDuration * targetGraphRate, min: 0, default: 0)
+            let startOutputFrame = ReChordSafeMath.safeRoundedInt64(startOffset * targetGraphRate, min: 0, default: 0)
             let generation = renderState.configureTrack(
                 sampleRate: targetGraphRate,
                 startFrame: startOutputFrame,
@@ -1461,13 +1749,22 @@ public final class ReChordPlayerEngine {
                 startOffset: startOffset,
                 targetGraphRate: targetGraphRate,
                 generation: generation,
-                renderState: renderState
-            ) { [weak self] measuredDuration in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeWebMOpusStream === stream, measuredDuration > 0 else { return }
-                    self.clock.duration = measuredDuration
+                renderState: renderState,
+                onDurationUpdated: { [weak self] measuredDuration in
+                    Task { @MainActor [weak self] in
+                        let safeMeasured = ReChordSafeMath.clampedFinite(measuredDuration, min: 0, max: 86_400.0 * 7, default: 0)
+                        guard let self, self.activeWebMOpusStream === stream, safeMeasured > 0 else { return }
+                        self.clock.duration = safeMeasured
+                        self.updateNowPlayingMetadata()
+                    }
+                },
+                onError: { [weak self] errorMessage in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeWebMOpusStream === stream else { return }
+                        self.handleDecodeError(errorMessage)
+                    }
                 }
-            }
+            )
 
             if let videoURL = resolved.videoURL {
                 remotePlayer.attachOnDemandVideo(
@@ -1478,7 +1775,11 @@ public final class ReChordPlayerEngine {
                 )
             }
 
-            startEngineIfNeeded()
+            if effectiveAutoPlay {
+                startEngineIfNeeded()
+            } else {
+                stream.suspendDownload()
+            }
             isBuffering = false
             isPlaying = effectiveAutoPlay
             renderState.setPlaying(effectiveAutoPlay)
@@ -1488,12 +1789,15 @@ public final class ReChordPlayerEngine {
             startClockLoop()
             updateNowPlayingMetadata()
         } catch {
-            if Task.isCancelled || currentSong?.videoId != song.videoId {
-                stream.cancel()
+            stream.cancel()
+            if seamlessUpgrade && activeWebMOpusStream !== stream {
+                Self.logger.warning("Seamless Opus upgrade failed before swap: \(error.localizedDescription, privacy: .public)")
+                return
+            }
+            if Task.isCancelled || currentSong?.videoId != song.videoId || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
                 return
             }
             Self.logger.error("WebM Opus playback failed: \(error.localizedDescription, privacy: .public)")
-            stream.cancel()
             if activeWebMOpusStream === stream {
                 activeWebMOpusStream = nil
             }
@@ -1503,7 +1807,7 @@ public final class ReChordPlayerEngine {
                 hasAttemptedFallbackForCurrentTrack = true
                 do {
                     let fallback = try await fallbackResolver(song)
-                    if Task.isCancelled || currentSong?.videoId != song.videoId { return }
+                    if Task.isCancelled || currentSong?.videoId != song.videoId || (loadGeneration != nil && trackLoadGeneration != loadGeneration) { return }
                     await activateAndPlayRemote(
                         resolved: fallback,
                         for: song,
@@ -1532,9 +1836,12 @@ public final class ReChordPlayerEngine {
     ) {
         decodeTask?.cancel()
         decodeTask = nil
+        stream.wakeReaders()
         let targetGraphRate = engineSampleRate > 0 ? engineSampleRate : 48_000
-        let totalOutputFrames = Int64((clock.duration * targetGraphRate).rounded())
-        let startOutputFrame = Int64((startOffsetSeconds * targetGraphRate).rounded())
+        let safeDuration = ReChordSafeMath.clampedFinite(clock.duration, min: 0, max: 86_400.0 * 7, default: 0)
+        let safeOffset = ReChordSafeMath.clampedFinite(startOffsetSeconds, min: 0, max: 86_400.0 * 7, default: 0)
+        let totalOutputFrames = ReChordSafeMath.safeRoundedInt64(safeDuration * targetGraphRate, min: 0, default: 0)
+        let startOutputFrame = ReChordSafeMath.safeRoundedInt64(safeOffset * targetGraphRate, min: 0, default: 0)
         let generation = renderState.configureTrack(
             sampleRate: targetGraphRate,
             startFrame: startOutputFrame,
@@ -1542,13 +1849,21 @@ public final class ReChordPlayerEngine {
         )
         decodeTask = Self.makeWebMOpusDecodeTask(
             stream: stream,
-            startOffset: startOffsetSeconds,
+            startOffset: safeOffset,
             targetGraphRate: targetGraphRate,
             generation: generation,
             renderState: renderState,
-            onDurationUpdated: nil
+            onDurationUpdated: nil,
+            onError: { [weak self] errorMessage in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeWebMOpusStream === stream else { return }
+                    self.handleDecodeError(errorMessage)
+                }
+            }
         )
-        startEngineIfNeeded()
+        if autoPlay {
+            startEngineIfNeeded()
+        }
         isPlaying = autoPlay
         renderState.setPlaying(autoPlay)
         startClockLoop()
@@ -1564,148 +1879,224 @@ public final class ReChordPlayerEngine {
         activeWebMOpusStream?.cancel()
         activeWebMOpusStream = nil
         activeLocalPlaybackURL = url
+        activeLocalMetadata = nil
         isBuffering = true
         restoreUnityOutputVolume()
-        releaseSecurityScopedResource()
-
-        if url.startAccessingSecurityScopedResource() {
-            activeSecurityScopedURL = url
+        if activeSecurityScopedURL != url {
+            releaseSecurityScopedResource()
+            if url.startAccessingSecurityScopedResource() {
+                activeSecurityScopedURL = url
+            }
         }
 
-        do {
-            let file = try AVAudioFile(forReading: url)
-            let fileFormat = file.processingFormat
-            let fileSampleRate = fileFormat.sampleRate
-            let sourceRateInt = Int(fileSampleRate.rounded())
-            let probed = StreamFormatProbe.probe(fileURL: url)
-            let asbd = file.fileFormat.streamDescription.pointee
-            let detectedCodec: String = {
-                if let p = probed?.codecName { return p }
-                switch asbd.mFormatID {
-                case kAudioFormatFLAC: return "FLAC"
-                case kAudioFormatAppleLossless: return "ALAC"
-                case kAudioFormatLinearPCM: return url.pathExtension.lowercased().hasPrefix("aif") ? "AIFF" : "WAV"
-                case kAudioFormatMPEGLayer3: return "MP3"
-                case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2: return "AAC"
-                case kAudioFormatOpus: return "OPUS"
-                case kAudioFormatEnhancedAC3: return "EAC3"
-                default: return song.codecName ?? url.pathExtension.uppercased()
-                }
-            }()
-            let isLosslessDetected = probed?.isLossless ?? ["flac", "alac", "wav", "aiff", "pcm", "dsd"].contains {
-                detectedCodec.lowercased().contains($0)
-            }
-            let fileBitDepth: Int? = {
-                guard isLosslessDetected else { return nil }
-                if let pb = probed?.bitDepth, pb > 0 { return pb }
-                if let d = file.fileFormat.settings[AVLinearPCMBitDepthKey] as? Int, d > 0 { return d }
-                if asbd.mBitsPerChannel > 0 { return Int(asbd.mBitsPerChannel) }
-                return song.bitDepth ?? 16
-            }()
-            let channelCount = Int(fileFormat.channelCount)
-            let fileLength = file.length
-            let matchNativeRate = settings.nativeSampleRateMatching || settings.purePathBitPerfect
+        let loadGen = trackLoadGeneration
+        let matchNativeRate = settings.nativeSampleRateMatching || settings.purePathBitPerfect
+        let songSnapshot = song
 
-            sessionActivationTask = Task { @MainActor [weak self] in
-                guard let self else { return }
+        sessionActivationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                // Probe format and open AVAudioFile off @MainActor so disk I/O never stalls the UI thread.
+                let metadata = try await Task.detached(priority: .userInitiated) { () throws -> ActiveLocalTrackMetadata in
+                    let file = try AVAudioFile(forReading: url)
+                    let fileFormat = file.processingFormat
+                    let rawFileSampleRate = fileFormat.sampleRate
+                    guard rawFileSampleRate.isFinite, rawFileSampleRate >= 8_000, rawFileSampleRate <= 1_536_000 else {
+                        throw NSError(domain: "ReChordPlayerEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid audio sample rate."])
+                    }
+                    let fileSampleRate = rawFileSampleRate
+                    let sourceRateInt = ReChordSafeMath.safeRoundedInt(fileSampleRate, min: 8_000, max: 1_536_000, default: 48_000)
+                    let probed = StreamFormatProbe.probe(fileURL: url)
+                    let asbd = file.fileFormat.streamDescription.pointee
+                    let detectedCodec: String = {
+                        if let p = probed?.codecName { return p }
+                        switch asbd.mFormatID {
+                        case kAudioFormatFLAC: return "FLAC"
+                        case kAudioFormatAppleLossless: return "ALAC"
+                        case kAudioFormatLinearPCM: return url.pathExtension.lowercased().hasPrefix("aif") ? "AIFF" : "WAV"
+                        case kAudioFormatMPEGLayer3: return "MP3"
+                        case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2: return "AAC"
+                        case kAudioFormatOpus: return "OPUS"
+                        case kAudioFormatEnhancedAC3: return "EAC3"
+                        default: return songSnapshot.codecName ?? url.pathExtension.uppercased()
+                        }
+                    }()
+                    let isLosslessDetected = probed?.isLossless ?? ["flac", "alac", "wav", "aiff", "pcm", "dsd"].contains {
+                        detectedCodec.lowercased().contains($0)
+                    }
+                    let fileBitDepth: Int? = {
+                        guard isLosslessDetected else { return nil }
+                        if let pb = probed?.bitDepth, pb > 0 { return pb }
+                        if let d = file.fileFormat.settings[AVLinearPCMBitDepthKey] as? Int, d > 0 { return d }
+                        if asbd.mBitsPerChannel > 0 { return Int(asbd.mBitsPerChannel) }
+                        return songSnapshot.bitDepth ?? 16
+                    }()
+                    let channelCount = Int(fileFormat.channelCount)
+                    let fileLength = file.length
+                    let cueStart = ReChordSafeMath.clampedFinite(songSnapshot.cueStartSeconds ?? 0, min: 0, max: 86_400.0 * 7, default: 0)
+                    let fileDuration = max(0, Double(fileLength) / fileSampleRate)
+                    let cueEndClean: Double? = {
+                        guard let end = songSnapshot.cueEndSeconds, end.isFinite, end > cueStart else { return nil }
+                        return min(end, fileDuration)
+                    }()
+                    let trackDuration: Double = {
+                        if let end = cueEndClean {
+                            return max(0, end - cueStart)
+                        }
+                        return max(0, fileDuration - cueStart)
+                    }()
+                    return ActiveLocalTrackMetadata(
+                        url: url,
+                        songVideoId: songSnapshot.videoId,
+                        fileSampleRate: fileSampleRate,
+                        sourceRateInt: sourceRateInt,
+                        fileLength: fileLength,
+                        detectedCodec: detectedCodec,
+                        fileBitDepth: fileBitDepth,
+                        channelCount: channelCount,
+                        isDolbyAtmos: probed?.isDolbyAtmos ?? false,
+                        cueStart: cueStart,
+                        cueEnd: cueEndClean,
+                        trackDuration: trackDuration
+                    )
+                }.value
+
+                guard !Task.isCancelled, self.trackLoadGeneration == loadGen, self.currentSong?.videoId == songSnapshot.videoId else {
+                    if self.activeLocalPlaybackURL == url && self.trackLoadGeneration != loadGen {
+                        self.releaseSecurityScopedResource()
+                    }
+                    return
+                }
+
                 // Negotiate CoreAudio hardware sample rate off the main thread (native bit-exact USB DAC switching)
                 let route = await self.sessionSupervisor.activateAsync(
-                    preferredSampleRateHz: sourceRateInt,
+                    preferredSampleRateHz: metadata.sourceRateInt,
                     matchNativeRate: matchNativeRate
                 )
-                guard !Task.isCancelled else { return }
-
-                do {
-                    let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : sourceRateInt)
-                    try self.ensureEngineConfigured(sampleRate: targetGraphRate)
-                    self.restoreUnityOutputVolume()
-
-                    let cueStart = song.cueStartSeconds ?? 0
-                    let fileDuration = Double(fileLength) / fileSampleRate
-                    let trackDuration: Double
-                    if let cueEnd = song.cueEndSeconds, cueEnd > cueStart {
-                        trackDuration = min(cueEnd, fileDuration) - cueStart
-                    } else {
-                        trackDuration = max(0, fileDuration - cueStart)
-                    }
-
-                    let startSecondsInFile = cueStart + max(0, min(trackDuration, startOffsetSeconds))
-                    let startFrameInFile = AVAudioFramePosition((startSecondsInFile * fileSampleRate).rounded())
-                    let endFrameInFile: AVAudioFramePosition = {
-                        if let cueEnd = song.cueEndSeconds, cueEnd > cueStart {
-                            return min(fileLength, AVAudioFramePosition((cueEnd * fileSampleRate).rounded()))
-                        }
-                        return fileLength
-                    }()
-
-                    let totalOutputFrames = Int64((trackDuration * targetGraphRate).rounded())
-                    let startOutputFrame = Int64((startOffsetSeconds * targetGraphRate).rounded())
-                    let generation = self.renderState.configureTrack(
-                        sampleRate: targetGraphRate,
-                        startFrame: startOutputFrame,
-                        totalFrames: totalOutputFrames
-                    )
-
-                    self.activeFormat = PlaybackAudioFormat(
-                        codecName: detectedCodec,
-                        sourceSampleRateHz: sourceRateInt,
-                        outputSampleRateHz: Int(targetGraphRate.rounded()),
-                        sourceBitDepth: fileBitDepth,
-                        outputBitDepth: 32,
-                        bitrateKbps: song.bitrateKbps,
-                        channelCount: channelCount,
-                        routeKind: route.routeKind,
-                        outputPortName: route.portName,
-                        systemOutputVolume: route.systemOutputVolume,
-                        isDSD: detectedCodec.uppercased() == "DSD",
-                        isDoPActive: false,
-                        isDolbyAtmos: probed?.isDolbyAtmos ?? false
-                    )
-
-                    self.clock.duration = trackDuration
-                    self.clock.currentTime = startOffsetSeconds
-                    self.syncDspSettings()
-                    self.recomputeFidelity()
-
-                    let renderStateRef = self.renderState
-                    let targetRate = targetGraphRate
-
-                    self.decodeTask = Self.makeLocalDecodeTask(
-                        url: url,
-                        startFrame: startFrameInFile,
-                        endFrame: endFrameInFile,
-                        targetGraphRate: targetRate,
-                        generation: generation,
-                        renderState: renderStateRef
-                    )
-
-                    self.startEngineIfNeeded()
-                    self.isBuffering = false
-                    self.isPlaying = autoPlay
-                    self.renderState.setPlaying(autoPlay)
-                    if autoPlay && startOffsetSeconds == 0 {
-                        self.onTrackStarted?(song)
-                    }
-                    self.startClockLoop()
-                    self.updateNowPlayingMetadata()
-                } catch {
-                    self.isBuffering = false
-                    self.isPlaying = false
-                    self.renderState.setPlaying(false)
-                    self.lastError = "Unable to configure audio engine: \(error.localizedDescription)"
+                guard !Task.isCancelled, self.trackLoadGeneration == loadGen, self.currentSong?.videoId == songSnapshot.videoId else {
+                    return
                 }
+
+                let effectiveAutoPlay = autoPlay && self.wantsPlayback
+                let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : metadata.sourceRateInt)
+                try self.ensureEngineConfigured(sampleRate: targetGraphRate, startImmediately: effectiveAutoPlay)
+                self.restoreUnityOutputVolume()
+
+                self.activeLocalMetadata = metadata
+                self.activeFormat = PlaybackAudioFormat(
+                    codecName: metadata.detectedCodec,
+                    sourceSampleRateHz: metadata.sourceRateInt,
+                    outputSampleRateHz: Int(targetGraphRate.rounded()),
+                    sourceBitDepth: metadata.fileBitDepth,
+                    outputBitDepth: 32,
+                    bitrateKbps: songSnapshot.bitrateKbps,
+                    channelCount: metadata.channelCount,
+                    routeKind: route.routeKind,
+                    outputPortName: route.portName,
+                    systemOutputVolume: route.systemOutputVolume,
+                    isDSD: metadata.detectedCodec.uppercased() == "DSD",
+                    isDoPActive: false,
+                    isDolbyAtmos: metadata.isDolbyAtmos
+                )
+
+                self.clock.duration = metadata.trackDuration
+                self.restartLocalDecode(
+                    metadata: metadata,
+                    startOffsetSeconds: startOffsetSeconds,
+                    autoPlay: effectiveAutoPlay
+                )
+                self.isBuffering = false
+                if effectiveAutoPlay && startOffsetSeconds == 0 {
+                    self.onTrackStarted?(songSnapshot)
+                }
+                self.updateNowPlayingMetadata()
+            } catch {
+                guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
+                self.releaseSecurityScopedResource()
+                self.activeLocalMetadata = nil
+                self.isBuffering = false
+                self.isPlaying = false
+                self.renderState.setPlaying(false)
+                self.lastError = "Unable to open audio file: \(error.localizedDescription)"
+                self.updateNowPlayingMetadata()
             }
-        } catch {
-            isBuffering = false
-            isPlaying = false
-            renderState.setPlaying(false)
-            lastError = "Unable to open audio file: \(error.localizedDescription)"
         }
     }
 
-    private func ensureEngineConfigured(sampleRate: Double) throws {
+    /// Lightweight seek/reconfigure path for local files using cached metadata (zero synchronous main-thread I/O).
+    private func restartLocalDecode(
+        metadata: ActiveLocalTrackMetadata,
+        startOffsetSeconds: Double,
+        autoPlay: Bool
+    ) {
+        decodeTask?.cancel()
+        decodeTask = nil
+        let targetGraphRate = engineSampleRate > 0 ? engineSampleRate : Double(metadata.sourceRateInt)
+        let safeOffset = ReChordSafeMath.clampedFinite(startOffsetSeconds, min: 0, max: metadata.trackDuration, default: 0)
+        let startSecondsInFile = metadata.cueStart + safeOffset
+        let startFrameInFile = AVAudioFramePosition(
+            ReChordSafeMath.safeRoundedInt64(startSecondsInFile * metadata.fileSampleRate, min: 0, max: metadata.fileLength, default: 0)
+        )
+        let endFrameInFile: AVAudioFramePosition = {
+            if let cueEnd = metadata.cueEnd {
+                let endPos = AVAudioFramePosition(
+                    ReChordSafeMath.safeRoundedInt64(cueEnd * metadata.fileSampleRate, min: 0, max: metadata.fileLength, default: metadata.fileLength)
+                )
+                return min(metadata.fileLength, endPos)
+            }
+            return metadata.fileLength
+        }()
+
+        let totalOutputFrames = ReChordSafeMath.safeRoundedInt64(metadata.trackDuration * targetGraphRate, min: 0, default: 0)
+        let startOutputFrame = ReChordSafeMath.safeRoundedInt64(safeOffset * targetGraphRate, min: 0, default: 0)
+        let generation = renderState.configureTrack(
+            sampleRate: targetGraphRate,
+            startFrame: startOutputFrame,
+            totalFrames: totalOutputFrames
+        )
+
+        clock.currentTime = safeOffset
+        syncDspSettings()
+        recomputeFidelity()
+
+        let expectedVideoId = metadata.songVideoId
+        decodeTask = Self.makeLocalDecodeTask(
+            url: metadata.url,
+            startFrame: startFrameInFile,
+            endFrame: endFrameInFile,
+            targetGraphRate: targetGraphRate,
+            generation: generation,
+            renderState: renderState,
+            onError: { [weak self] errorMessage in
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentSong?.videoId == expectedVideoId else { return }
+                    self.handleDecodeError(errorMessage)
+                }
+            }
+        )
+
+        if autoPlay {
+            startEngineIfNeeded()
+        }
+        isPlaying = autoPlay
+        renderState.setPlaying(autoPlay)
+        startClockLoop()
+    }
+
+    private func handleDecodeError(_ message: String) {
+        isBuffering = false
+        isPlaying = false
+        wantsPlayback = false
+        renderState.setPlaying(false)
+        clockTask?.cancel()
+        clockTask = nil
+        lastError = message
+        updateNowPlayingMetadata()
+    }
+
+    private func ensureEngineConfigured(sampleRate: Double, startImmediately: Bool = true) throws {
         if let existing = engine, abs(engineSampleRate - sampleRate) < 1.0 {
-            if !existing.isRunning {
+            if startImmediately && !existing.isRunning {
                 try existing.start()
             }
             syncOutputLatency()
@@ -1721,7 +2112,11 @@ public final class ReChordPlayerEngine {
             channels: 2,
             interleaved: false
         ) else {
-            return
+            throw NSError(
+                domain: "ReChordPlayerEngine",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Unsupported audio output sample rate (\(Int(sampleRate.rounded())) Hz)."]
+            )
         }
 
         let node = Self.makeSourceNode(format: stereoFormat, renderState: renderState)
@@ -1730,7 +2125,9 @@ public final class ReChordPlayerEngine {
         newEngine.connect(node, to: newEngine.mainMixerNode, format: stereoFormat)
         newEngine.mainMixerNode.outputVolume = 1.0
         newEngine.prepare()
-        try newEngine.start()
+        if startImmediately {
+            try newEngine.start()
+        }
 
         self.engine = newEngine
         self.sourceNode = node
@@ -1784,7 +2181,8 @@ public final class ReChordPlayerEngine {
         endFrame: AVAudioFramePosition,
         targetGraphRate: Double,
         generation: UInt64,
-        renderState: PlaybackRenderState
+        renderState: PlaybackRenderState,
+        onError: (@Sendable (String) -> Void)? = nil
     ) -> DecodeCancellationToken {
         let token = DecodeCancellationToken()
         decodeQueue.async {
@@ -1795,7 +2193,8 @@ public final class ReChordPlayerEngine {
                 targetSampleRate: targetGraphRate,
                 generation: generation,
                 renderState: renderState,
-                cancellationToken: token
+                cancellationToken: token,
+                onError: onError
             )
         }
         return token
@@ -1808,7 +2207,8 @@ public final class ReChordPlayerEngine {
         targetGraphRate: Double,
         generation: UInt64,
         renderState: PlaybackRenderState,
-        onDurationUpdated: (@Sendable (Double) -> Void)?
+        onDurationUpdated: (@Sendable (Double) -> Void)?,
+        onError: (@Sendable (String) -> Void)? = nil
     ) -> DecodeCancellationToken {
         let token = DecodeCancellationToken()
         decodeQueue.async {
@@ -1818,7 +2218,8 @@ public final class ReChordPlayerEngine {
                 generation: generation,
                 renderState: renderState,
                 cancellationToken: token,
-                onDurationUpdated: onDurationUpdated
+                onDurationUpdated: onDurationUpdated,
+                onError: onError
             )
         }
         return token
@@ -1831,7 +2232,8 @@ public final class ReChordPlayerEngine {
         targetGraphRate: Double,
         generation: UInt64,
         renderState: PlaybackRenderState,
-        onDurationUpdated: (@Sendable (Double) -> Void)?
+        onDurationUpdated: (@Sendable (Double) -> Void)?,
+        onError: (@Sendable (String) -> Void)? = nil
     ) -> DecodeCancellationToken {
         let token = DecodeCancellationToken()
         decodeQueue.async {
@@ -1841,7 +2243,8 @@ public final class ReChordPlayerEngine {
                 generation: generation,
                 renderState: renderState,
                 cancellationToken: token,
-                onDurationUpdated: onDurationUpdated
+                onDurationUpdated: onDurationUpdated,
+                onError: onError
             )
         }
         return token
@@ -1873,64 +2276,111 @@ public final class ReChordPlayerEngine {
     }
 
     private func handleEngineConfigurationChange() {
-        sessionSupervisor.refreshRouteSnapshot()
-        let wasPlaying = isPlaying
+        let wasPlaying = isPlaying && wantsPlayback
         let resumePos = clock.currentTime
-        if let progressive = activeProgressiveStream {
-            let route = sessionSupervisor.currentRoute
-            let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : (activeFormat.sourceSampleRateHz ?? 48_000))
-            do {
-                try ensureEngineConfigured(sampleRate: targetRate)
-                restartProgressiveDecode(stream: progressive, startOffsetSeconds: resumePos, autoPlay: wasPlaying)
-                updateActiveRouteSnapshot()
-                return
-            } catch {
-                Self.logger.error("Failed to reconfigure engine for progressive lossless stream: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-        if let webmOpus = activeWebMOpusStream {
-            let route = sessionSupervisor.currentRoute
-            let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : 48_000)
-            do {
-                try ensureEngineConfigured(sampleRate: targetRate)
-                restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: resumePos, autoPlay: wasPlaying)
-                updateActiveRouteSnapshot()
-                return
-            } catch {
-                Self.logger.error("Failed to reconfigure engine for WebM/Opus stream: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-        if let song = currentSong, let url = activeLocalPlaybackURL ?? song.localURL {
-            startDecoding(url: url, song: song, startOffsetSeconds: resumePos, autoPlay: wasPlaying)
-        } else {
+        if !wasPlaying {
+            // Defer AVAudioEngine rebuild until resume so route/config churn while paused never wakes hardware.
+            needsEngineReconfigureOnResume = true
             teardownEngine()
-            recomputeFidelity()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.sessionSupervisor.refreshRouteSnapshotAsync()
+                self.updateActiveRouteSnapshot()
+            }
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let route = await self.sessionSupervisor.refreshRouteSnapshotAsync()
+            guard self.isPlaying && self.wantsPlayback else {
+                self.needsEngineReconfigureOnResume = true
+                self.teardownEngine()
+                self.updateActiveRouteSnapshot()
+                return
+            }
+            let currentPos = self.clock.currentTime > 0 ? self.clock.currentTime : resumePos
+            if let progressive = self.activeProgressiveStream {
+                let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : (self.activeFormat.sourceSampleRateHz ?? 48_000))
+                do {
+                    try self.ensureEngineConfigured(sampleRate: targetRate)
+                    self.restartProgressiveDecode(stream: progressive, startOffsetSeconds: currentPos, autoPlay: true)
+                    self.updateActiveRouteSnapshot()
+                    return
+                } catch {
+                    Self.logger.error("Failed to reconfigure engine for progressive lossless stream: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            if let webmOpus = self.activeWebMOpusStream {
+                let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : 48_000)
+                do {
+                    try self.ensureEngineConfigured(sampleRate: targetRate)
+                    self.restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: currentPos, autoPlay: true)
+                    self.updateActiveRouteSnapshot()
+                    return
+                } catch {
+                    Self.logger.error("Failed to reconfigure engine for WebM/Opus stream: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            if let meta = self.activeLocalMetadata, meta.songVideoId == self.currentSong?.videoId {
+                let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : meta.sourceRateInt)
+                do {
+                    try self.ensureEngineConfigured(sampleRate: targetRate)
+                    self.restartLocalDecode(metadata: meta, startOffsetSeconds: currentPos, autoPlay: true)
+                    self.updateActiveRouteSnapshot()
+                    return
+                } catch {
+                    Self.logger.error("Failed to reconfigure engine for local track: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            if let song = self.currentSong, let url = self.activeLocalPlaybackURL ?? song.localURL {
+                self.startDecoding(url: url, song: song, startOffsetSeconds: currentPos, autoPlay: true)
+            } else {
+                self.teardownEngine()
+                self.updateActiveRouteSnapshot()
+            }
         }
     }
 
     private func setupObservers() {
         sessionSupervisor.onEvent = { [weak self] event in
-            guard let self else { return }
-            switch event {
-            case .routeChanged(_, let shouldPause):
-                if shouldPause {
-                    self.pause()
-                }
-                self.updateActiveRouteSnapshot()
-            case .interruptionBegan:
-                self.pause()
-            case .interruptionEnded(let shouldResume):
-                if shouldResume {
-                    self.resume()
-                }
-            case .mediaServicesReset:
-                self.teardownEngine()
-                self.pause()
-            case .volumeChanged:
-                self.updateActiveRouteSnapshot()
-            }
+            self?.handleAudioSessionEvent(event)
         }
         sessionSupervisor.startObserving()
+    }
+
+    /// Handles audio session interruption, route-change, and media-services-reset events cleanly.
+    internal func handleAudioSessionEvent(_ event: AudioSessionEvent) {
+        switch event {
+        case .routeChanged(_, let shouldPause):
+            if shouldPause {
+                pause()
+            }
+            updateActiveRouteSnapshot()
+        case .interruptionBegan:
+            if isPlaying || wantsPlayback {
+                wasPlayingBeforeInterruption = true
+            }
+            pauseInternal(fromInterruption: true)
+        case .interruptionEnded(let shouldResume):
+            let shouldAutoResume = shouldResume && wasPlayingBeforeInterruption
+            wasPlayingBeforeInterruption = false
+            if shouldAutoResume {
+                // Force AVAudioSession re-activation even after brief interruptions (< idleHardwareReleaseDelay).
+                isAudioHardwareSuspendedForIdle = true
+                resume()
+            }
+        case .mediaServicesReset:
+            wasPlayingBeforeInterruption = false
+            needsEngineReconfigureOnResume = true
+            isAudioHardwareSuspendedForIdle = true
+            decodeTask?.cancel()
+            decodeTask = nil
+            teardownEngine()
+            remotePlayer.stop()
+            pauseInternal(fromInterruption: false)
+        case .volumeChanged:
+            updateActiveRouteSnapshot()
+        }
     }
 
     public func updateActiveRouteSnapshot() {
@@ -1957,6 +2407,10 @@ public final class ReChordPlayerEngine {
     private func recomputeFidelity() {
         // AVPlayer bypasses our AVAudioEngine DSP graph, so only count DSP penalties on the local/CoreAudio path.
         let bypass = settings.purePathBitPerfect || usingRemoteTransport
+        let rgActive = !bypass
+            && settings.replayGainEnabled
+            && settings.replayGainMode != .off
+            && abs(activeLoudnessGainDb ?? 0) > 0.001
         let inputs = AudioFidelity.Inputs(
             routeKind: activeFormat.routeKind,
             outputPortName: activeFormat.outputPortName,
@@ -1966,7 +2420,7 @@ public final class ReChordPlayerEngine {
             outputBitDepth: activeFormat.outputBitDepth,
             dspBypassed: bypass,
             equalizerActive: !bypass && settings.eqEnabled && settings.activeEqCurve != .flat,
-            replayGainActive: !bypass && settings.replayGainEnabled && (currentSong?.replayGainTrackDb ?? 0) != 0,
+            replayGainActive: rgActive,
             crossfadeOrAutomixActive: !bypass && settings.crossfadeSeconds > 0,
             playbackRateModified: false,
             isDSD: activeFormat.isDSD,
@@ -2000,11 +2454,16 @@ public final class ReChordPlayerEngine {
     private func refreshClockImmediately() {
         if usingRemoteTransport {
             let dur = remotePlayer.durationSeconds()
-            if dur > 0 { clock.duration = dur }
+            if dur > 0 {
+                let changed = abs(dur - clock.duration) >= 0.05
+                clock.duration = dur
+                if changed { updateNowPlayingMetadata() }
+            }
             clock.currentTime = remotePlayer.currentSeconds()
         } else {
             let snap = renderState.playbackSnapshot()
-            clock.currentTime = min(clock.duration, max(0, snap.seconds))
+            let elapsed = max(0, snap.seconds)
+            clock.currentTime = clock.duration > 0 ? min(clock.duration, elapsed) : elapsed
         }
     }
 
@@ -2029,6 +2488,7 @@ public final class ReChordPlayerEngine {
                     let dur = self.remotePlayer.durationSeconds()
                     if dur > 0 && abs(dur - self.clock.duration) >= 0.05 {
                         self.clock.duration = dur
+                        self.updateNowPlayingMetadata()
                     }
                     let nextTime = self.remotePlayer.currentSeconds()
                     if abs(nextTime - self.clock.currentTime) >= 0.02 {
@@ -2041,7 +2501,8 @@ public final class ReChordPlayerEngine {
                 } else {
                     let snap = self.renderState.playbackSnapshot()
                     if snap.isPlaying {
-                        let nextTime = min(self.clock.duration, max(0, snap.seconds))
+                        let elapsed = max(0, snap.seconds)
+                        let nextTime = self.clock.duration > 0 ? min(self.clock.duration, elapsed) : elapsed
                         if abs(nextTime - self.clock.currentTime) >= 0.02 {
                             self.clock.currentTime = nextTime
                         }
@@ -2068,12 +2529,44 @@ public final class ReChordPlayerEngine {
     }
 
     private func updateNowPlayingMetadata() {
+        let song = currentSong
         nowPlayingBridge.updateNowPlaying(
-            song: currentSong,
+            song: song,
             elapsedSeconds: clock.currentTime,
             durationSeconds: clock.duration,
             isPlaying: isPlaying
         )
+        guard let song else {
+            nowPlayingArtworkTask?.cancel()
+            nowPlayingArtworkTask = nil
+            cachedNowPlayingArtworkSongId = nil
+            return
+        }
+        guard cachedNowPlayingArtworkSongId != song.videoId,
+              let provider = artworkDataProvider else {
+            return
+        }
+        cachedNowPlayingArtworkSongId = song.videoId
+        nowPlayingArtworkTask?.cancel()
+        let songSnapshot = song
+        nowPlayingArtworkTask = Task { @MainActor [weak self] in
+            let data = await provider(songSnapshot)
+            guard let self, !Task.isCancelled, self.currentSong?.videoId == songSnapshot.videoId else { return }
+            if let data {
+                self.nowPlayingBridge.updateNowPlaying(
+                    song: songSnapshot,
+                    elapsedSeconds: self.clock.currentTime,
+                    durationSeconds: self.clock.duration,
+                    isPlaying: self.isPlaying,
+                    artworkData: data
+                )
+            } else {
+                // Allow retry on next metadata refresh if artwork was still loading.
+                if self.cachedNowPlayingArtworkSongId == songSnapshot.videoId {
+                    self.cachedNowPlayingArtworkSongId = nil
+                }
+            }
+        }
     }
 
     private func releaseSecurityScopedResource() {

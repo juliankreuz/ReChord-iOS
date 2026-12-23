@@ -5,6 +5,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import ReChordAudio
 import ReChordCore
+import ReChordLibrary
 import ReChordNetwork
 import SwiftUI
 import UniformTypeIdentifiers
@@ -226,6 +227,9 @@ public struct ListenTogetherView: View {
     @State private var activeSheet: PartySheet?
     @State private var showServerEditor = false
     @State private var copiedRoomCode = false
+    @State private var showLeavePartyConfirm = false
+    @State private var inviteFollowupTask: Task<Void, Never>?
+    @State private var copyCodeResetTask: Task<Void, Never>?
 
     public init(
         store: ListenTogetherStore,
@@ -287,8 +291,10 @@ public struct ListenTogetherView: View {
                     colors: colors
                 ) {
                     activeSheet = nil
-                    Task { @MainActor in
+                    inviteFollowupTask?.cancel()
+                    inviteFollowupTask = Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(380))
+                        guard !Task.isCancelled else { return }
                         if store.inParty {
                             activeSheet = .invite
                         }
@@ -321,6 +327,26 @@ public struct ListenTogetherView: View {
         }
         .sheet(isPresented: $showServerEditor) {
             PartyServerEditorSheet(store: store, colors: colors)
+        }
+        .confirmationDialog(
+            ReChordL10n.string("leave_party", fallback: "Leave party?"),
+            isPresented: $showLeavePartyConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(ReChordL10n.string("leave_party", fallback: "Leave party"), role: .destructive) {
+                store.leaveParty()
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        } message: {
+            Text(store.isHost
+                ? ReChordL10n.string("leave_party_host_message", fallback: "Leaving will end or transfer the active listening session.")
+                : ReChordL10n.string("leave_party_guest_message", fallback: "You will disconnect from the current Listen Together room."))
+        }
+        .onDisappear {
+            inviteFollowupTask?.cancel()
+            inviteFollowupTask = nil
+            copyCodeResetTask?.cancel()
+            copyCodeResetTask = nil
         }
     }
 
@@ -437,8 +463,10 @@ public struct ListenTogetherView: View {
                     Button {
                         copyTextToPasteboard(store.party.roomCode)
                         copiedRoomCode = true
-                        Task { @MainActor in
+                        copyCodeResetTask?.cancel()
+                        copyCodeResetTask = Task { @MainActor in
                             try? await Task.sleep(for: .seconds(1.8))
+                            guard !Task.isCancelled else { return }
                             copiedRoomCode = false
                         }
                     } label: {
@@ -481,7 +509,7 @@ public struct ListenTogetherView: View {
             let trackTitle = store.party.trackTitle ?? player.currentSong?.title ?? "Nothing playing yet"
             let trackArtist = store.party.trackArtist ?? player.currentSong?.artist ?? "Start a track to sync with the room"
             let rttText: String? = store.clock.sampleCount > 0
-                ? "\(Int(store.clock.bestRttMs.rounded())) ms"
+                ? "\(ReChordSafeMath.safeRoundedInt(store.clock.bestRttMs, min: 0, max: 99_999)) ms"
                 : nil
 
             ReChordSettingsRow(
@@ -585,12 +613,12 @@ public struct ListenTogetherView: View {
 
                     Spacer(minLength: 8)
 
-                    Toggle("", isOn: Binding(
+                    Toggle("Host-only controls", isOn: Binding(
                         get: { store.hostOnlyControls },
                         set: { store.setHostOnlyControls($0) }
                     ))
                     .labelsHidden()
-                    .tint(colors.primary)
+                    .tint(colors.isDark ? Color(white: 0.45) : .black)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -617,12 +645,12 @@ public struct ListenTogetherView: View {
 
                     Spacer(minLength: 8)
 
-                    Toggle("", isOn: Binding(
+                    Toggle(ReChordL10n.string("party_autoplay", fallback: "Party autoplay"), isOn: Binding(
                         get: { store.partyAutoplayEnabled },
                         set: { store.setPartyAutoplayEnabled($0) }
                     ))
                     .labelsHidden()
-                    .tint(colors.primary)
+                    .tint(colors.isDark ? Color(white: 0.45) : .black)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -694,7 +722,7 @@ public struct ListenTogetherView: View {
 
         ReChordSettingsGroup(colors: colors) {
             Button(role: .destructive) {
-                store.leaveParty()
+                showLeavePartyConfirm = true
             } label: {
                 HStack(spacing: 14) {
                     Image(systemName: "rectangle.portrait.and.arrow.right")
@@ -893,17 +921,16 @@ private struct GlowingPartyAvatar: View {
             ZStack {
                 Circle()
                     .fill(colors.surfaceVariant)
+                fallbackGlyph
                 if let avatarURL {
-                    AsyncImage(url: avatarURL) { phase in
-                        switch phase {
-                        case .success(let img):
-                            img.resizable().scaledToFill()
-                        default:
-                            fallbackGlyph
-                        }
-                    }
-                } else {
-                    fallbackGlyph
+                    SongArtworkView(
+                        remoteURL: avatarURL,
+                        size: 78,
+                        cornerRadius: 39,
+                        showsPlaceholderSymbol: false,
+                        placeholderColor: .clear,
+                        showBorder: false
+                    )
                 }
             }
             .frame(width: 78, height: 78)
@@ -956,21 +983,18 @@ private struct PartyMemberAvatar: View {
         ZStack {
             Circle()
                 .fill(colors.background.opacity(0.75))
+            Text(initial)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(colors.onBackground)
             if let avatarURL {
-                AsyncImage(url: avatarURL) { phase in
-                    switch phase {
-                    case .success(let img):
-                        img.resizable().scaledToFill()
-                    default:
-                        Text(initial)
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(colors.onBackground)
-                    }
-                }
-            } else {
-                Text(initial)
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(colors.onBackground)
+                SongArtworkView(
+                    remoteURL: avatarURL,
+                    size: 32,
+                    cornerRadius: 16,
+                    showsPlaceholderSymbol: false,
+                    placeholderColor: .clear,
+                    showBorder: false
+                )
             }
         }
         .frame(width: 32, height: 32)
@@ -1419,6 +1443,8 @@ private struct InviteSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
+    @State private var cachedQRImage: Image?
+    @State private var copyResetTask: Task<Void, Never>?
 
     private var code: String { store.party.roomCode }
     private var inviteLink: String { store.inviteLink(for: code) }
@@ -1432,7 +1458,7 @@ private struct InviteSheet: View {
                     .tracking(2)
                     .padding(.top, 8)
 
-                if let qrImage = generatePartyQRCodeImage(from: inviteLink) {
+                if let qrImage = cachedQRImage {
                     qrImage
                         .interpolation(.none)
                         .resizable()
@@ -1455,8 +1481,10 @@ private struct InviteSheet: View {
                     Button {
                         copyTextToPasteboard(code)
                         copied = true
-                        Task { @MainActor in
+                        copyResetTask?.cancel()
+                        copyResetTask = Task { @MainActor in
                             try? await Task.sleep(for: .seconds(1.8))
+                            guard !Task.isCancelled else { return }
                             copied = false
                         }
                     } label: {
@@ -1496,6 +1524,13 @@ private struct InviteSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .task(id: inviteLink) {
+            cachedQRImage = PartyQRCodeGenerator.makeImage(from: inviteLink)
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
     }
 }
 
@@ -1510,6 +1545,8 @@ private struct PartyServerEditorSheet: View {
     @State private var statusMessage: String?
     @State private var statusIsGood = false
     @State private var isBusy = false
+    @State private var showRemoveConfirm = false
+    @State private var activeTask: Task<Void, Never>?
 
     private var hasStoredCustomServer: Bool {
         !store.customServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1594,13 +1631,7 @@ private struct PartyServerEditorSheet: View {
 
                 if hasStoredCustomServer && !store.inParty {
                     Button(role: .destructive) {
-                        isBusy = true
-                        statusMessage = nil
-                        Task {
-                            _ = await store.setCustomServerURL("")
-                            isBusy = false
-                            dismiss()
-                        }
+                        showRemoveConfirm = true
                     } label: {
                         Text("Remove custom server")
                             .font(.system(size: 15, weight: .semibold))
@@ -1627,8 +1658,30 @@ private struct PartyServerEditorSheet: View {
             }
         }
         .presentationDetents([.medium])
+        .confirmationDialog(
+            "Remove custom server?",
+            isPresented: $showRemoveConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Remove custom server", role: .destructive) {
+                isBusy = true
+                statusMessage = nil
+                activeTask?.cancel()
+                activeTask = Task {
+                    _ = await store.setCustomServerURL("")
+                    guard !Task.isCancelled else { return }
+                    isBusy = false
+                    dismiss()
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        }
         .onAppear {
             input = store.customServerURL
+        }
+        .onDisappear {
+            activeTask?.cancel()
+            activeTask = nil
         }
     }
 
@@ -1640,8 +1693,10 @@ private struct PartyServerEditorSheet: View {
         case .valid:
             isBusy = true
             statusMessage = nil
-            Task {
+            activeTask?.cancel()
+            activeTask = Task {
                 let probe = await store.probeHealthWithLatency(urlString: input, timeoutSeconds: 5.0)
+                guard !Task.isCancelled else { return }
                 isBusy = false
                 if probe.isOnline {
                     statusMessage = "Online · \(probe.latencyMs) ms"
@@ -1662,8 +1717,10 @@ private struct PartyServerEditorSheet: View {
         case .valid:
             isBusy = true
             statusMessage = nil
-            Task {
+            activeTask?.cancel()
+            activeTask = Task {
                 _ = await store.setCustomServerURL(input)
+                guard !Task.isCancelled else { return }
                 isBusy = false
                 dismiss()
             }
@@ -1673,22 +1730,26 @@ private struct PartyServerEditorSheet: View {
 
 // MARK: - Cross-Platform Helpers (QR & Pasteboard)
 
-private func generatePartyQRCodeImage(from string: String) -> Image? {
-    let context = CIContext()
-    let filter = CIFilter.qrCodeGenerator()
-    filter.message = Data(string.utf8)
-    filter.correctionLevel = "M"
-    guard let outputImage = filter.outputImage,
-          let cgImage = context.createCGImage(outputImage, from: outputImage.extent) else {
+@MainActor
+private enum PartyQRCodeGenerator {
+    private static let context = CIContext()
+
+    static func makeImage(from string: String) -> Image? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(string.utf8)
+        filter.correctionLevel = "M"
+        guard let outputImage = filter.outputImage,
+              let cgImage = context.createCGImage(outputImage, from: outputImage.extent) else {
+            return nil
+        }
+        #if canImport(UIKit)
+        return Image(uiImage: UIImage(cgImage: cgImage))
+        #elseif canImport(AppKit)
+        return Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
+        #else
         return nil
+        #endif
     }
-    #if canImport(UIKit)
-    return Image(uiImage: UIImage(cgImage: cgImage))
-    #elseif canImport(AppKit)
-    return Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
-    #else
-    return nil
-    #endif
 }
 
 private func copyTextToPasteboard(_ text: String) {
@@ -1850,17 +1911,22 @@ public struct ReChordBackupDocument: FileDocument {
 public struct BackupAndRestoreView: View {
     public let settings: AppSettings
     public let stats: ListeningStatsStore
+    public let player: ReChordPlayerEngine?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var exportDocument: ReChordBackupDocument?
     @State private var showExporter = false
     @State private var showImporter = false
+    @State private var pendingImportFile: ReChordBackupFile?
+    @State private var showRestoreConfirm = false
+    @State private var isReadingBackup = false
     @State private var statusMessage: String?
 
-    public init(settings: AppSettings, stats: ListeningStatsStore) {
+    public init(settings: AppSettings, stats: ListeningStatsStore, player: ReChordPlayerEngine? = nil) {
         self.settings = settings
         self.stats = stats
+        self.player = player
     }
 
     private var colors: ReChordColors {
@@ -1923,16 +1989,75 @@ public struct BackupAndRestoreView: View {
             allowsMultipleSelection: false
         ) { result in
             guard case .success(let urls) = result, let url = urls.first else { return }
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let data = try Data(contentsOf: url)
-                let decoded = try ReChordBackupCodec.decode(data)
-                let summary = ReChordBackupCodec.apply(decoded, to: settings, stats: stats)
-                statusMessage = "Restored \(summary.settingsCount) settings & \(summary.months) Replay month(s) from \(summary.versionName)."
-            } catch {
-                statusMessage = "Import rejected: \(error.localizedDescription)"
+            isReadingBackup = true
+            statusMessage = "Reading backup file…"
+            Task {
+                let decodeOutcome: Result<ReChordBackupFile, Error> = await Task.detached(priority: .userInitiated) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        let maxBackupBytes = 32 * 1024 * 1024
+                        if let fileSize = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                           fileSize > maxBackupBytes {
+                            throw BackupError.invalidFormat
+                        }
+                        let handle = try FileHandle(forReadingFrom: url)
+                        defer { try? handle.close() }
+                        let data = try handle.read(upToCount: maxBackupBytes + 1) ?? Data()
+                        guard !data.isEmpty, data.count <= maxBackupBytes else {
+                            throw BackupError.invalidFormat
+                        }
+                        let decoded = try ReChordBackupCodec.decode(data)
+                        return .success(decoded)
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+
+                isReadingBackup = false
+                switch decodeOutcome {
+                case .success(let decoded):
+                    pendingImportFile = decoded
+                    showRestoreConfirm = true
+                    statusMessage = nil
+                case .failure(let error):
+                    statusMessage = "Import rejected: \(error.localizedDescription)"
+                }
             }
         }
+        .confirmationDialog(
+            "Restore ReChord Backup?",
+            isPresented: $showRestoreConfirm,
+            titleVisibility: .visible,
+            presenting: pendingImportFile
+        ) { file in
+            Button("Merge Listening History & Restore Settings") {
+                applyBackup(file, mode: .merge)
+            }
+            Button("Replace Listening History & Restore Settings", role: .destructive) {
+                applyBackup(file, mode: .replace)
+            }
+            Button("Cancel", role: .cancel) {
+                pendingImportFile = nil
+            }
+        } message: { file in
+            Text("Backup from \(file.versionName) (\(file.exportedAt)) contains \(file.settings.count) settings and \(file.listening.count) Replay month(s). Settings will be updated; choose whether to merge or replace your listening history.")
+        }
+    }
+
+    @MainActor
+    private func applyBackup(_ file: ReChordBackupFile, mode: BackupListeningRestoreMode) {
+        let summary = ReChordBackupCodec.apply(file, to: settings, stats: stats, listeningMode: mode)
+        pendingImportFile = nil
+        player?.syncDspSettings()
+        let cacheLimitMb = settings.maxArtworkCacheMb
+        let dnsMode = settings.secureDnsMode
+        let dnsCustomUrl = settings.secureDnsCustomUrl
+        Task {
+            await ArtworkCache.shared.updateDiskCacheLimit(megabytes: cacheLimitMb)
+            _ = await SecureDnsManager.shared.applyAsync(mode: dnsMode, customUrl: dnsCustomUrl)
+        }
+        let actionVerb = mode == .merge ? "Merged" : "Replaced"
+        statusMessage = "Restored \(summary.settingsCount) settings & \(actionVerb.lowercased()) \(summary.months) Replay month(s) from \(summary.versionName)."
     }
 }

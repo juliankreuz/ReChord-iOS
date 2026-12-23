@@ -45,6 +45,23 @@ public enum StreamFormatProbe {
         guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
         defer { try? handle.close() }
         guard let data = try? handle.read(upToCount: maxBytes), !data.isEmpty else { return nil }
+
+        // If the file begins with an ID3v2 tag larger than `maxBytes` (e.g., an ID3-tagged FLAC
+        // with large embedded cover art), seek past the ID3v2 header to probe the actual audio payload.
+        if let id3End = id3v2PayloadOffset(Array(data.prefix(10))),
+           id3End > data.count - 4,
+           id3End <= 128 * 1024 * 1024 {
+            do {
+                try handle.seek(toOffset: UInt64(id3End))
+                if let afterTag = try handle.read(upToCount: min(maxBytes, 65_536)),
+                   afterTag.count >= 4,
+                   let probedAfterTag = probe(data: afterTag, contentType: nil, url: fileURL) {
+                    return probedAfterTag
+                }
+            } catch {
+                // Fall back to probing the initial header chunk below.
+            }
+        }
         return probe(data: data, contentType: nil, url: fileURL)
     }
 
@@ -132,17 +149,26 @@ public enum StreamFormatProbe {
 
     // MARK: - Container / Codec Parsers
 
+    private static func id3v2PayloadOffset(_ bytes: [UInt8]) -> Int? {
+        guard bytes.count >= 10, bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 else { // "ID3"
+            return nil
+        }
+        guard (bytes[6] & 0x80) == 0, (bytes[7] & 0x80) == 0,
+              (bytes[8] & 0x80) == 0, (bytes[9] & 0x80) == 0 else {
+            return nil
+        }
+        let tagSize = (Int(bytes[6]) << 21)
+            | (Int(bytes[7]) << 14)
+            | (Int(bytes[8]) << 7)
+            | Int(bytes[9])
+        let footerSize = (bytes[5] & 0x10) != 0 ? 10 : 0
+        return 10 + tagSize + footerSize
+    }
+
     private static func parseFLAC(_ bytes: [UInt8]) -> ProbedAudioFormat? {
         // Handle optional ID3v2 header prepended before "fLaC"
-        var offset = 0
-        if bytes.count >= 10, bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 { // "ID3"
-            let tagSize = (Int(bytes[6] & 0x7F) << 21)
-                | (Int(bytes[7] & 0x7F) << 14)
-                | (Int(bytes[8] & 0x7F) << 7)
-                | Int(bytes[9] & 0x7F)
-            offset = 10 + tagSize
-        }
-        guard offset + 4 <= bytes.count else { return nil }
+        let offset = id3v2PayloadOffset(bytes) ?? 0
+        guard offset >= 0, offset + 4 <= bytes.count else { return nil }
         guard bytes[offset] == 0x66, bytes[offset + 1] == 0x4C,
               bytes[offset + 2] == 0x61, bytes[offset + 3] == 0x43 else { // "fLaC"
             return nil
@@ -222,8 +248,9 @@ public enum StreamFormatProbe {
                 if bps >= 8 && bps <= 64 { bitDepth = bps }
                 break
             }
-            let step = Int(chunkSize) + (Int(chunkSize) % 2)
-            if step <= 0 || pos + 8 + step > bytes.count { break }
+            guard chunkSize <= UInt32(bytes.count) else { break }
+            let step = Int(chunkSize) + (Int(chunkSize) & 1)
+            if step < 0 || step > bytes.count - (pos + 8) { break }
             pos += 8 + step
         }
 
@@ -251,7 +278,7 @@ public enum StreamFormatProbe {
 
         var pos = 12
         while pos + 8 <= bytes.count {
-            let chunkSize = Int(readUInt32BE(bytes, at: pos + 4))
+            let chunkSize = readUInt32BE(bytes, at: pos + 4)
             if matchesASCII(bytes, at: pos, "COMM"), pos + 26 <= bytes.count {
                 let ch = Int(readUInt16BE(bytes, at: pos + 8))
                 let bps = Int(readUInt16BE(bytes, at: pos + 14))
@@ -261,8 +288,9 @@ public enum StreamFormatProbe {
                 if let sr, sr >= 8_000 && sr <= 768_000 { sampleRate = sr }
                 break
             }
-            let step = chunkSize + (chunkSize % 2)
-            if step <= 0 || pos + 8 + step > bytes.count { break }
+            guard chunkSize <= UInt32(bytes.count) else { break }
+            let step = Int(chunkSize) + (Int(chunkSize) & 1)
+            if step < 0 || step > bytes.count - (pos + 8) { break }
             pos += 8 + step
         }
 
@@ -316,63 +344,55 @@ public enum StreamFormatProbe {
             return nil
         }
 
-        if let alacOffset = findALACConfigOffset(bytes) {
-            let cfg = alacOffset
-            var bitDepth: Int? = nil
-            var channels: Int? = nil
-            var sampleRate: Int? = nil
-            if cfg + 24 <= bytes.count {
-                let bps = Int(bytes[cfg + 5])
-                let ch = Int(bytes[cfg + 9])
-                let sr = Int(readUInt32BE(bytes, at: cfg + 20))
-                if bps == 16 || bps == 20 || bps == 24 || bps == 32 { bitDepth = bps }
-                if ch >= 1 && ch <= 8 { channels = ch }
-                if sr >= 8_000 && sr <= 384_000 { sampleRate = sr }
+        // 1. Structural ISO-BMFF walk: moov -> trak -> mdia -> minf -> stbl -> stsd.
+        // Skips metadata boxes (udta/meta/ilst/free/mdat) so track titles like "Palace" never
+        // spoof an "alac" codec badge.
+        var structuralResult: ProbedAudioFormat? = nil
+        var sawStsd = false
+        var sawAACSampleEntry = false
+        var visitedBoxes = 0
+        walkMP4Boxes(
+            bytes,
+            range: 0..<bytes.count,
+            depth: 0,
+            visitedBoxes: &visitedBoxes,
+            sawStsd: &sawStsd,
+            sawAACSampleEntry: &sawAACSampleEntry,
+            result: &structuralResult
+        )
+        if let structuralResult {
+            return structuralResult
+        }
+        if sawStsd {
+            return ProbedAudioFormat(
+                codecName: "AAC",
+                isLossless: false,
+                isDolbyAtmos: false,
+                fileExtension: "m4a"
+            )
+        }
+
+        // 2. Fallback when `moov`/`stsd` is truncated or absent from the initial stream chunk:
+        //    only accept a strictly validated 36-byte ALACSpecificConfig box, or 4-byte-aligned
+        //    codec brands in the `ftyp` box header (never arbitrary substring matches in text).
+        if let alacOffset = findValidALACConfigOffset(bytes) {
+            return makeALACFormat(bytes: bytes, configOffset: alacOffset)
+        }
+
+        let ftypSize = Int(readUInt32BE(bytes, at: 0))
+        let ftypEnd = (ftypSize >= 12 && ftypSize <= bytes.count) ? ftypSize : min(bytes.count, 64)
+        var pos = 8
+        while pos + 4 <= ftypEnd {
+            if matchesASCII(bytes, at: pos, "ec-3") || matchesASCII(bytes, at: pos, "ac-4") {
+                return ProbedAudioFormat(codecName: "EAC3", isLossless: false, isDolbyAtmos: true, fileExtension: "m4a")
             }
-            return ProbedAudioFormat(
-                codecName: "ALAC",
-                sampleRateHz: sampleRate,
-                bitDepth: bitDepth,
-                channelCount: channels,
-                isLossless: true,
-                isDolbyAtmos: false,
-                fileExtension: "m4a"
-            )
-        }
-
-        if containsASCII(bytes, "dfLa") || containsASCII(bytes, "fLaC") {
-            return ProbedAudioFormat(
-                codecName: "FLAC",
-                isLossless: true,
-                isDolbyAtmos: false,
-                fileExtension: "m4a"
-            )
-        }
-
-        if containsASCII(bytes, "ec-3") || containsASCII(bytes, "dec3") || containsASCII(bytes, "ac-4") {
-            return ProbedAudioFormat(
-                codecName: "EAC3",
-                isLossless: false,
-                isDolbyAtmos: true,
-                fileExtension: "m4a"
-            )
-        }
-        if containsASCII(bytes, "ac-3") || containsASCII(bytes, "dac3") {
-            return ProbedAudioFormat(
-                codecName: "AC3",
-                isLossless: false,
-                isDolbyAtmos: false,
-                fileExtension: "m4a"
-            )
-        }
-
-        if containsASCII(bytes, "dOps") {
-            return ProbedAudioFormat(
-                codecName: "OPUS",
-                isLossless: false,
-                isDolbyAtmos: false,
-                fileExtension: "m4a"
-            )
+            if matchesASCII(bytes, at: pos, "ac-3") {
+                return ProbedAudioFormat(codecName: "AC3", isLossless: false, isDolbyAtmos: false, fileExtension: "m4a")
+            }
+            if matchesASCII(bytes, at: pos, "Opus") {
+                return ProbedAudioFormat(codecName: "OPUS", isLossless: false, isDolbyAtmos: false, fileExtension: "m4a")
+            }
+            pos += 4
         }
 
         return ProbedAudioFormat(
@@ -383,27 +403,178 @@ public enum StreamFormatProbe {
         )
     }
 
-    private static func findALACConfigOffset(_ bytes: [UInt8]) -> Int? {
-        guard bytes.count >= 36 else { return nil }
-        var firstAlacHit: Int? = nil
-        for i in 4...(bytes.count - 32) {
+    private static func makeALACFormat(bytes: [UInt8], configOffset cfg: Int?) -> ProbedAudioFormat {
+        var bitDepth: Int? = nil
+        var channels: Int? = nil
+        var sampleRate: Int? = nil
+        if let cfg, cfg >= 0, cfg + 24 <= bytes.count {
+            let bps = Int(bytes[cfg + 5])
+            let ch = Int(bytes[cfg + 9])
+            let sr = Int(readUInt32BE(bytes, at: cfg + 20))
+            if bps == 16 || bps == 20 || bps == 24 || bps == 32 { bitDepth = bps }
+            if ch >= 1 && ch <= 8 { channels = ch }
+            if sr >= 8_000 && sr <= 384_000 { sampleRate = sr }
+        }
+        return ProbedAudioFormat(
+            codecName: "ALAC",
+            sampleRateHz: sampleRate,
+            bitDepth: bitDepth,
+            channelCount: channels,
+            isLossless: true,
+            isDolbyAtmos: false,
+            fileExtension: "m4a"
+        )
+    }
+
+    private static func walkMP4Boxes(
+        _ bytes: [UInt8],
+        range: Range<Int>,
+        depth: Int,
+        visitedBoxes: inout Int,
+        sawStsd: inout Bool,
+        sawAACSampleEntry: inout Bool,
+        result: inout ProbedAudioFormat?
+    ) {
+        guard depth <= 12, result == nil else { return }
+        var pos = range.lowerBound
+        while pos + 8 <= range.upperBound, visitedBoxes < 256, result == nil {
+            visitedBoxes += 1
+            let rawSize = readUInt32BE(bytes, at: pos)
+            let headerLen: Int
+            let boxEnd: Int
+            if rawSize == 0 {
+                headerLen = 8
+                boxEnd = range.upperBound
+            } else if rawSize == 1 {
+                guard pos + 16 <= range.upperBound else { break }
+                let hi = UInt64(readUInt32BE(bytes, at: pos + 8))
+                let lo = UInt64(readUInt32BE(bytes, at: pos + 12))
+                let extSize = (hi << 32) | lo
+                guard extSize >= 16 else { break }
+                headerLen = 16
+                let remaining = UInt64(range.upperBound - pos)
+                boxEnd = extSize >= remaining ? range.upperBound : pos + Int(extSize)
+            } else if rawSize >= 8 {
+                headerLen = 8
+                let remaining = UInt64(range.upperBound - pos)
+                let size64 = UInt64(rawSize)
+                boxEnd = size64 >= remaining ? range.upperBound : pos + Int(size64)
+            } else {
+                break
+            }
+
+            let payloadStart = pos + headerLen
+            guard payloadStart <= boxEnd else { break }
+
+            if matchesASCII(bytes, at: pos + 4, "stsd") {
+                sawStsd = true
+                parseStsdPayload(
+                    bytes,
+                    range: payloadStart..<boxEnd,
+                    sawAACSampleEntry: &sawAACSampleEntry,
+                    result: &result
+                )
+            } else if matchesASCII(bytes, at: pos + 4, "moov")
+                || matchesASCII(bytes, at: pos + 4, "trak")
+                || matchesASCII(bytes, at: pos + 4, "mdia")
+                || matchesASCII(bytes, at: pos + 4, "minf")
+                || matchesASCII(bytes, at: pos + 4, "stbl")
+                || matchesASCII(bytes, at: pos + 4, "wave") {
+                walkMP4Boxes(
+                    bytes,
+                    range: payloadStart..<boxEnd,
+                    depth: depth + 1,
+                    visitedBoxes: &visitedBoxes,
+                    sawStsd: &sawStsd,
+                    sawAACSampleEntry: &sawAACSampleEntry,
+                    result: &result
+                )
+            }
+
+            if boxEnd <= pos { break }
+            pos = boxEnd
+        }
+    }
+
+    private static func parseStsdPayload(
+        _ bytes: [UInt8],
+        range: Range<Int>,
+        sawAACSampleEntry: inout Bool,
+        result: inout ProbedAudioFormat?
+    ) {
+        // FullBox header: version(1) + flags(3) + entry_count(4) = 8 bytes
+        guard range.lowerBound + 8 <= range.upperBound else { return }
+        let entryCount = min(Int(readUInt32BE(bytes, at: range.lowerBound + 4)), 32)
+        var pos = range.lowerBound + 8
+        for _ in 0..<entryCount {
+            guard pos + 8 <= range.upperBound, result == nil else { break }
+            let rawSize = readUInt32BE(bytes, at: pos)
+            guard rawSize >= 8 else { break }
+            let remaining = UInt64(range.upperBound - pos)
+            let entryEnd = UInt64(rawSize) >= remaining ? range.upperBound : pos + Int(rawSize)
+            let fourccOffset = pos + 4
+
+            if matchesASCII(bytes, at: fourccOffset, "alac") {
+                let configOffset = findValidALACConfigOffset(bytes, in: (pos + 8)..<entryEnd)
+                result = makeALACFormat(bytes: bytes, configOffset: configOffset)
+                return
+            }
+            if matchesASCII(bytes, at: fourccOffset, "fLaC") {
+                result = ProbedAudioFormat(codecName: "FLAC", isLossless: true, isDolbyAtmos: false, fileExtension: "m4a")
+                return
+            }
+            if matchesASCII(bytes, at: fourccOffset, "ec-3") || matchesASCII(bytes, at: fourccOffset, "ac-4") {
+                result = ProbedAudioFormat(codecName: "EAC3", isLossless: false, isDolbyAtmos: true, fileExtension: "m4a")
+                return
+            }
+            if matchesASCII(bytes, at: fourccOffset, "ac-3") {
+                result = ProbedAudioFormat(codecName: "AC3", isLossless: false, isDolbyAtmos: false, fileExtension: "m4a")
+                return
+            }
+            if matchesASCII(bytes, at: fourccOffset, "Opus") {
+                result = ProbedAudioFormat(codecName: "OPUS", isLossless: false, isDolbyAtmos: false, fileExtension: "m4a")
+                return
+            }
+            if matchesASCII(bytes, at: fourccOffset, "mp4a") {
+                sawAACSampleEntry = true
+            }
+
+            if entryEnd <= pos { break }
+            pos = entryEnd
+        }
+    }
+
+    private static func findValidALACConfigOffset(_ bytes: [UInt8], in range: Range<Int>? = nil) -> Int? {
+        let lo = max(4, range?.lowerBound ?? 4)
+        let hi = min(bytes.count, range?.upperBound ?? bytes.count)
+        guard hi - lo >= 32 else { return nil }
+        for i in lo...(hi - 32) {
             if bytes[i] == 0x61, bytes[i + 1] == 0x6C, bytes[i + 2] == 0x61, bytes[i + 3] == 0x63 { // "alac"
-                if firstAlacHit == nil { firstAlacHit = i }
                 let boxSize = readUInt32BE(bytes, at: i - 4)
-                if boxSize == 36 && i + 8 + 24 <= bytes.count {
-                    return i + 8
+                let versionFlags = readUInt32BE(bytes, at: i + 4)
+                let cfg = i + 8
+                guard boxSize == 36, versionFlags == 0, cfg + 24 <= hi else { continue }
+                let bps = Int(bytes[cfg + 5])
+                let ch = Int(bytes[cfg + 9])
+                let sr = Int(readUInt32BE(bytes, at: cfg + 20))
+                if (bps == 16 || bps == 20 || bps == 24 || bps == 32),
+                   (1...8).contains(ch),
+                   (8_000...384_000).contains(sr) {
+                    return cfg
                 }
             }
-        }
-        if firstAlacHit != nil {
-            return bytes.count
         }
         return nil
     }
 
     private static func parseOgg(_ bytes: [UInt8]) -> ProbedAudioFormat? {
         guard bytes.count >= 28, matchesASCII(bytes, at: 0, "OggS") else { return nil }
-        if containsASCII(bytes, "OpusHead") {
+        let pageSegments = Int(bytes[26])
+        let payloadStart = 27 + pageSegments
+        guard payloadStart < bytes.count else {
+            return ProbedAudioFormat(codecName: "OGG", isLossless: false, isDolbyAtmos: false, fileExtension: "ogg")
+        }
+        if matchesASCII(bytes, at: payloadStart, "OpusHead") {
             return ProbedAudioFormat(
                 codecName: "OPUS",
                 sampleRateHz: 48_000,
@@ -412,7 +583,9 @@ public enum StreamFormatProbe {
                 fileExtension: "opus"
             )
         }
-        if containsASCII(bytes, "FLAC") {
+        if payloadStart + 5 <= bytes.count,
+           bytes[payloadStart] == 0x7F,
+           matchesASCII(bytes, at: payloadStart + 1, "FLAC") {
             return ProbedAudioFormat(
                 codecName: "FLAC",
                 isLossless: true,
@@ -420,7 +593,9 @@ public enum StreamFormatProbe {
                 fileExtension: "oga"
             )
         }
-        if containsASCII(bytes, "vorbis") {
+        if payloadStart + 7 <= bytes.count,
+           bytes[payloadStart] == 0x01,
+           matchesASCII(bytes, at: payloadStart + 1, "vorbis") {
             return ProbedAudioFormat(
                 codecName: "VORBIS",
                 isLossless: false,
@@ -512,10 +687,11 @@ public enum StreamFormatProbe {
         guard offset + 10 <= bytes.count else { return nil }
         let expRaw = Int(readUInt16BE(bytes, at: offset)) & 0x7FFF
         let hiMantissa = readUInt32BE(bytes, at: offset + 2)
-        guard expRaw != 0, hiMantissa != 0 else { return nil }
+        guard expRaw != 0, expRaw != 0x7FFF, hiMantissa != 0 else { return nil }
         let exponent = expRaw - 16383
+        guard exponent >= 10 && exponent <= 22 else { return nil }
         let value = Double(hiMantissa) * pow(2.0, Double(exponent - 31))
-        guard value.isFinite, value > 0 else { return nil }
-        return Int(value.rounded())
+        guard value.isFinite, value >= 8_000, value <= 1_536_000 else { return nil }
+        return ReChordSafeMath.safeRoundedInt(value, min: 8_000, max: 1_536_000)
     }
 }

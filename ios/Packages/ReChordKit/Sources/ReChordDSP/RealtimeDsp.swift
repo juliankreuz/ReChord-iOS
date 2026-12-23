@@ -12,7 +12,8 @@ public final class RealtimeEqualizer: @unchecked Sendable {
     public let rawHandle: OpaquePointer
 
     public init(sampleRate: Double = 48_000) {
-        guard let handle = rechord_eq_create(sampleRate) else {
+        let safeRate = (sampleRate.isFinite && sampleRate >= 8_000) ? sampleRate : 48_000
+        guard let handle = rechord_eq_create(safeRate) else {
             preconditionFailure("Failed to allocate ReChordEqEngine")
         }
         self.rawHandle = handle
@@ -23,11 +24,16 @@ public final class RealtimeEqualizer: @unchecked Sendable {
     }
 
     public func setSampleRate(_ sampleRate: Double) {
-        rechord_eq_set_sample_rate(rawHandle, sampleRate)
+        guard sampleRate.isFinite, sampleRate >= 8_000 else { return }
+        withExtendedLifetime(self) {
+            rechord_eq_set_sample_rate(rawHandle, sampleRate)
+        }
     }
 
     public func resetState() {
-        rechord_eq_reset_state(rawHandle)
+        withExtendedLifetime(self) {
+            rechord_eq_reset_state(rawHandle)
+        }
     }
 
     public func apply(enabled: Bool, curve: EqCurve, replayGainDb: Float = 0) {
@@ -44,15 +50,20 @@ public final class RealtimeEqualizer: @unchecked Sendable {
                 q: q
             ))
         }
-        cSlots.withUnsafeBufferPointer { ptr in
-            rechord_eq_update(rawHandle, enabled, curve.preampDb, replayGainDb, ptr.baseAddress, ptr.count)
+        withExtendedLifetime(self) {
+            cSlots.withUnsafeBufferPointer { ptr in
+                rechord_eq_update(rawHandle, enabled, curve.preampDb, replayGainDb, ptr.baseAddress, ptr.count)
+            }
         }
     }
 
     /// Real-time audio thread entry point — strictly lock-free and allocation-free.
     @inline(__always)
     public func processPlanar(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frameCount: Int) {
-        rechord_eq_process_planar(rawHandle, left, right, frameCount)
+        guard frameCount > 0 else { return }
+        withExtendedLifetime(self) {
+            rechord_eq_process_planar(rawHandle, left, right, frameCount)
+        }
     }
 }
 
@@ -61,7 +72,8 @@ public final class AudioRingBuffer: @unchecked Sendable {
     public let rawHandle: OpaquePointer
 
     public init(minFrameCapacity: Int = 65_536) {
-        guard let handle = rechord_ring_create(minFrameCapacity) else {
+        let clampedCap = max(256, minFrameCapacity)
+        guard let handle = rechord_ring_create(clampedCap) else {
             preconditionFailure("Failed to allocate ReChordRingBuffer")
         }
         self.rawHandle = handle
@@ -71,30 +83,52 @@ public final class AudioRingBuffer: @unchecked Sendable {
         rechord_ring_destroy(rawHandle)
     }
 
+    /// Requests a consumer-owned flush of all currently buffered frames (lock-free, safe from control thread).
     public func reset() {
-        rechord_ring_reset(rawHandle)
+        withExtendedLifetime(self) {
+            rechord_ring_reset(rawHandle)
+        }
+    }
+
+    /// Applies any pending flush on the consumer (audio) thread (also applied automatically in `readPlanar`).
+    @inline(__always)
+    public func applyPendingFlush() {
+        withExtendedLifetime(self) {
+            rechord_ring_apply_pending_flush(rawHandle)
+        }
     }
 
     public var availableReadFrames: Int {
-        rechord_ring_available_read(rawHandle)
+        withExtendedLifetime(self) {
+            rechord_ring_available_read(rawHandle)
+        }
     }
 
     public var availableWriteFrames: Int {
-        rechord_ring_available_write(rawHandle)
+        withExtendedLifetime(self) {
+            rechord_ring_available_write(rawHandle)
+        }
     }
 
     @inline(__always)
     public func writePlanar(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: Int) -> Int {
-        rechord_ring_write_planar(rawHandle, left, right, frameCount)
+        guard frameCount > 0 else { return 0 }
+        return withExtendedLifetime(self) {
+            rechord_ring_write_planar(rawHandle, left, right, frameCount)
+        }
     }
 
     @inline(__always)
     public func readPlanar(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frameCount: Int) -> Int {
-        rechord_ring_read_planar(rawHandle, left, right, frameCount)
+        guard frameCount > 0 else { return 0 }
+        return withExtendedLifetime(self) {
+            rechord_ring_read_planar(rawHandle, left, right, frameCount)
+        }
     }
 }
 
 /// Lock-free FFT spectrum analyzer powered by Apple Accelerate (`vDSP`) for Poster Rim Visualizer.
+/// Audio thread calls `pushPlanar(...)`; UI thread calls `computeBands()` / `computeBassEnergy()` on one thread.
 public final class SpectrumAnalyzer: @unchecked Sendable {
     public let tapHandle: OpaquePointer
     public let fftSize: Int
@@ -113,14 +147,21 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
     private var smoothedBands: [Float]
 
     public init(fftSize: Int = 1024, bandCount: Int = 32) {
-        let clampedFFT = max(256, fftSize)
-        self.fftSize = clampedFFT
-        self.bandCount = max(8, bandCount)
-        self.log2n = vDSP_Length(round(log2(Double(clampedFFT))))
+        // Strictly enforce a bounded power-of-two FFT size in [256, 16384] so (1 << log2n) == self.fftSize.
+        let requested = max(256, min(16_384, fftSize))
+        var powerOfTwo = 256
+        var log2Value: vDSP_Length = 8
+        while powerOfTwo < requested && powerOfTwo < 16_384 {
+            powerOfTwo <<= 1
+            log2Value += 1
+        }
+        self.fftSize = powerOfTwo
+        self.bandCount = max(8, min(128, bandCount))
+        self.log2n = log2Value
         self.fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
 
         // Precompute log-frequency bin ranges once (avoids 64+ exp() calls per UI frame).
-        let half = clampedFFT / 2
+        let half = powerOfTwo / 2
         let minBin = 1
         let maxBin = max(minBin + 1, half - 1)
         let logMin = log(Double(minBin))
@@ -139,14 +180,14 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
         let lastBassEnd = self.bassBandCount > 0 ? ranges[self.bassBandCount - 1].end : min(half, 8)
         self.bassBinLimit = min(half, max(1, lastBassEnd))
 
-        guard let handle = rechord_spectrum_create(clampedFFT * 4) else {
+        guard let handle = rechord_spectrum_create(powerOfTwo * 4) else {
             preconditionFailure("Failed to allocate ReChordSpectrumTap")
         }
         self.tapHandle = handle
-        self.window = Array(repeating: 0, count: clampedFFT)
-        vDSP_hann_window(&self.window, vDSP_Length(clampedFFT), Int32(vDSP_HANN_NORM))
+        self.window = Array(repeating: 0, count: powerOfTwo)
+        vDSP_hann_window(&self.window, vDSP_Length(powerOfTwo), Int32(vDSP_HANN_NORM))
 
-        self.timeBuffer = Array(repeating: 0, count: clampedFFT)
+        self.timeBuffer = Array(repeating: 0, count: powerOfTwo)
         self.realBuffer = Array(repeating: 0, count: half)
         self.imagBuffer = Array(repeating: 0, count: half)
         self.magnitudes = Array(repeating: 0, count: half)
@@ -163,19 +204,30 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
     /// Real-time audio thread push — lock-free and allocation-free.
     @inline(__always)
     public func pushPlanar(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: Int) {
-        rechord_spectrum_push_planar(tapHandle, left, right, frameCount)
+        guard frameCount > 0 else { return }
+        withExtendedLifetime(self) {
+            rechord_spectrum_push_planar(tapHandle, left, right, frameCount)
+        }
     }
 
     @inline(__always)
     private func runForwardFFT(magnitudeBinCount: Int) -> Bool {
         guard let setup = fftSetup else { return false }
-        let copied = timeBuffer.withUnsafeMutableBufferPointer { dst in
-            rechord_spectrum_copy_latest(tapHandle, dst.baseAddress, fftSize)
+        let copied = withExtendedLifetime(self) {
+            timeBuffer.withUnsafeMutableBufferPointer { dst in
+                rechord_spectrum_copy_latest(tapHandle, dst.baseAddress, fftSize)
+            }
         }
         guard copied == fftSize else { return false }
 
-        // Apply Hann window
-        vDSP_vmul(timeBuffer, 1, window, 1, &timeBuffer, 1, vDSP_Length(fftSize))
+        // Apply Hann window in-place via raw buffer pointers to avoid Swift Array COW copies on every UI frame.
+        let n = vDSP_Length(fftSize)
+        timeBuffer.withUnsafeMutableBufferPointer { timeBuf in
+            window.withUnsafeBufferPointer { winBuf in
+                guard let tBase = timeBuf.baseAddress, let wBase = winBuf.baseAddress else { return }
+                vDSP_vmul(tBase, 1, wBase, 1, tBase, 1, n)
+            }
+        }
 
         let half = fftSize / 2
         let magCount = min(half, max(1, magnitudeBinCount))
@@ -203,15 +255,16 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
         var peak: Float = 0
         let invN = 1.0 / Float(fftSize)
         for bin in range.start..<range.end {
-            let mag = sqrt(magnitudes[bin]) * invN
+            let rawMag = magnitudes[bin]
+            let mag = (rawMag.isFinite && rawMag > 0) ? (sqrt(rawMag) * invN) : 0
             if mag > peak { peak = mag }
         }
         let db = 20.0 * log10(max(peak, 1e-5))
-        let normalized = max(0, min(1, (db + 60.0) / 54.0))
+        let normalized = db.isFinite ? max(0, min(1, (db + 60.0) / 54.0)) : 0
         let prev = smoothedBands[index]
         let next = normalized > prev ? (prev + (normalized - prev) * 0.65) : (prev * 0.84)
-        smoothedBands[index] = next
-        return next
+        smoothedBands[index] = next.isFinite ? next : 0
+        return smoothedBands[index]
     }
 
     /// Computes normalized logarithmic frequency bands `[0...1]` on the UI/timer thread at <= 60 Hz.
@@ -237,7 +290,7 @@ public final class SpectrumAnalyzer: @unchecked Sendable {
             + smoothedBands[2] * 0.22
             + smoothedBands[3] * 0.12
             + smoothedBands[4] * 0.08
-        return min(1.0, max(0.0, weighted))
+        return weighted.isFinite ? min(1.0, max(0.0, weighted)) : 0
     }
 }
 
@@ -260,7 +313,9 @@ public final class HeardBassAnalyzer: @unchecked Sendable {
     }
 
     public func clear() {
-        rechord_heard_bass_clear(rawHandle)
+        withExtendedLifetime(self) {
+            rechord_heard_bass_clear(rawHandle)
+        }
     }
 
     /// Real-time audio thread entry point — strictly lock-free and allocation-free.
@@ -272,8 +327,10 @@ public final class HeardBassAnalyzer: @unchecked Sendable {
         sampleRate: Double,
         firstFrameTimeUs: Int64
     ) {
-        guard frameCount > 0 else { return }
-        rechord_heard_bass_observe_planar(rawHandle, left, right, frameCount, sampleRate, firstFrameTimeUs)
+        guard frameCount > 0, sampleRate.isFinite, sampleRate > 0 else { return }
+        withExtendedLifetime(self) {
+            rechord_heard_bass_observe_planar(rawHandle, left, right, frameCount, sampleRate, firstFrameTimeUs)
+        }
     }
 
     /// Real-time audio thread entry point — strictly lock-free and allocation-free.
@@ -285,95 +342,116 @@ public final class HeardBassAnalyzer: @unchecked Sendable {
         sampleRate: Double,
         firstFrameTimeUs: Int64
     ) {
-        guard frameCount > 0, channelCount > 0 else { return }
-        rechord_heard_bass_observe_interleaved(rawHandle, samples, channelCount, frameCount, sampleRate, firstFrameTimeUs)
+        guard frameCount > 0, channelCount > 0, sampleRate.isFinite, sampleRate > 0 else { return }
+        withExtendedLifetime(self) {
+            rechord_heard_bass_observe_interleaved(rawHandle, samples, channelCount, frameCount, sampleRate, firstFrameTimeUs)
+        }
     }
 
     /// Returns heard bass loudness in `[0...1]` at `queryTimeUs`, or `-1` when unheard/stale.
     @inline(__always)
     public func readBass(atTimeUs queryTimeUs: Int64) -> Float {
-        rechord_heard_bass_read(rawHandle, queryTimeUs)
+        withExtendedLifetime(self) {
+            rechord_heard_bass_read(rawHandle, queryTimeUs)
+        }
     }
 }
-
 
 /// Lock-free C++17 `std::atomic` transport counters compatible back to iOS 17.0 / macOS 14.0.
 /// Guaranteed lock-free, wait-free, allocation-free, and ARC-free on CoreAudio's real-time render thread.
 public final class AtomicTransportCounters: @unchecked Sendable {
-    private let handle: OpaquePointer?
+    private let handle: OpaquePointer
 
     public init(sampleRate: Double) {
-        self.handle = rechord_transport_create(sampleRate)
+        let safeRate = (sampleRate.isFinite && sampleRate >= 8_000) ? sampleRate : 48_000
+        guard let created = rechord_transport_create(safeRate) else {
+            preconditionFailure("Failed to allocate ReChordTransportAtomics")
+        }
+        self.handle = created
     }
 
     deinit {
-        if let handle {
-            rechord_transport_destroy(handle)
-        }
+        rechord_transport_destroy(handle)
     }
 
     @discardableResult
     public func configure(sampleRate: Double, startFrame: Int64, totalFrames: Int64) -> UInt64 {
-        guard let handle else { return 0 }
-        return rechord_transport_configure(handle, sampleRate, startFrame, totalFrames)
+        let safeRate = (sampleRate.isFinite && sampleRate >= 8_000) ? sampleRate : 48_000
+        return withExtendedLifetime(self) {
+            rechord_transport_configure(handle, safeRate, max(0, startFrame), max(0, totalFrames))
+        }
     }
 
     public func setPlaying(_ playing: Bool) {
-        guard let handle else { return }
-        rechord_transport_set_playing(handle, playing)
+        withExtendedLifetime(self) {
+            rechord_transport_set_playing(handle, playing)
+        }
     }
 
     public var isPlaying: Bool {
-        guard let handle else { return false }
-        return rechord_transport_is_playing(handle)
+        withExtendedLifetime(self) {
+            rechord_transport_is_playing(handle)
+        }
     }
 
     public func setSpectrumEnabled(_ enabled: Bool) {
-        guard let handle else { return }
-        rechord_transport_set_spectrum_enabled(handle, enabled)
+        withExtendedLifetime(self) {
+            rechord_transport_set_spectrum_enabled(handle, enabled)
+        }
     }
 
     public var isSpectrumEnabled: Bool {
-        guard let handle else { return false }
-        return rechord_transport_is_spectrum_enabled(handle)
+        withExtendedLifetime(self) {
+            rechord_transport_is_spectrum_enabled(handle)
+        }
     }
 
     public func setOutputLatencyUs(_ latencyUs: Int64) {
-        guard let handle else { return }
-        rechord_transport_set_output_latency_us(handle, latencyUs)
+        withExtendedLifetime(self) {
+            rechord_transport_set_output_latency_us(handle, latencyUs)
+        }
     }
 
     public var outputLatencyUs: Int64 {
-        guard let handle else { return 0 }
-        return rechord_transport_output_latency_us(handle)
+        withExtendedLifetime(self) {
+            rechord_transport_output_latency_us(handle)
+        }
     }
 
     public func markEOF(generation: UInt64) {
-        guard let handle else { return }
-        rechord_transport_mark_eof(handle, generation)
+        withExtendedLifetime(self) {
+            rechord_transport_mark_eof(handle, generation)
+        }
     }
 
     public var currentGeneration: UInt64 {
-        guard let handle else { return 0 }
-        return rechord_transport_generation(handle)
+        withExtendedLifetime(self) {
+            rechord_transport_generation(handle)
+        }
     }
 
-    public func advanceRendered(frames: Int64) {
-        guard let handle else { return }
-        rechord_transport_advance_rendered(handle, frames)
+    @inline(__always)
+    public func advanceRendered(frames: Int64, generation: UInt64) {
+        guard frames > 0 else { return }
+        withExtendedLifetime(self) {
+            rechord_transport_advance_rendered(handle, frames, generation)
+        }
     }
 
-    public func checkEOFEnd() {
-        guard let handle else { return }
-        rechord_transport_check_eof_end(handle)
+    @inline(__always)
+    public func checkEOFEnd(generation: UInt64) {
+        withExtendedLifetime(self) {
+            rechord_transport_check_eof_end(handle, generation)
+        }
     }
 
     public func snapshot() -> (seconds: Double, reachedEnd: Bool, isPlaying: Bool) {
-        guard let handle else { return (0, false, false) }
         var sec: Double = 0
         var reachedEnd = false
         var playing = false
-        rechord_transport_snapshot(handle, &sec, &reachedEnd, &playing)
+        withExtendedLifetime(self) {
+            rechord_transport_snapshot(handle, &sec, &reachedEnd, &playing)
+        }
         return (sec, reachedEnd, playing)
     }
 }

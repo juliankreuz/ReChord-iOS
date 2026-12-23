@@ -37,7 +37,7 @@ let package = Package(
             ]
         ),
 
-        // MARK: - C++17 Offline Audio Analyzer (IEEE-exact: NO -ffast-math)
+        // MARK: - C++17 Offline Audio Analyzer (IEEE-exact: NO -ffast-math, NO FP contraction)
         .target(
             name: "ReChordAnalyzerC",
             publicHeadersPath: "include",
@@ -45,18 +45,20 @@ let package = Package(
                 .unsafeFlags([
                     "-O3",
                     "-fno-fast-math",
+                    "-ffp-contract=off",
                     "-I\(nativeDir)",
                 ]),
             ]
         ),
 
-        // MARK: - C++17 Real-Time DSP & LoopMix (lock-free SPSC ring, 15-slot SVF EQ, Signalsmith Stretch)
+        // MARK: - C++17 Real-Time DSP & LoopMix (lock-free SPSC ring, 15-slot SVF EQ, Signalsmith Stretch, DSD)
         .target(
             name: "ReChordLoopMixC",
             publicHeadersPath: "include",
             cxxSettings: [
                 .unsafeFlags([
                     "-O3",
+                    "-fno-fast-math",
                     "-Wno-unused-parameter",
                     "-I\(nativeDir)",
                     "-I\(thirdPartyDir)",
@@ -133,7 +135,7 @@ let package = Package(
             ]
         ),
 
-        // MARK: - iOS 26 Native Liquid Glass SwiftUI Interface & 4 Now Playing Skins
+        // MARK: - Liquid Glass SwiftUI Interface & 5 Now Playing Skins
         .target(
             name: "ReChordUI",
             dependencies: [

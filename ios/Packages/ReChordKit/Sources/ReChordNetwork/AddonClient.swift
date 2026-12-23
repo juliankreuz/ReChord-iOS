@@ -414,32 +414,47 @@ private enum AddonDecoding {
             if let i = try? c.decode(Int.self, forKey: key) {
                 return i
             } else if let d = try? c.decode(Double.self, forKey: key), d.isFinite {
-                return Int(d.rounded())
+                return ReChordSafeMath.safeRoundedInt(d)
             } else if let s = try? c.decode(String.self, forKey: key),
                       let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), d.isFinite {
-                return Int(d.rounded())
+                return ReChordSafeMath.safeRoundedInt(d)
             }
         }
         return nil
     }
 
     static func decodeDuration<K: CodingKey>(_ c: KeyedDecodingContainer<K>, key: K) -> Double? {
+        let maxDurationSeconds: Double = 86_400 * 7
         if let d = try? c.decode(Double.self, forKey: key), d.isFinite, d > 0 {
-            return d > 10_000 ? d / 1000.0 : d
+            let normalized = d > 10_000 ? d / 1000.0 : d
+            return (normalized.isFinite && normalized > 0 && normalized <= maxDurationSeconds) ? normalized : nil
         }
         if let i = try? c.decode(Int.self, forKey: key), i > 0 {
-            return i > 10_000 ? Double(i) / 1000.0 : Double(i)
+            let normalized = i > 10_000 ? Double(i) / 1000.0 : Double(i)
+            return (normalized.isFinite && normalized > 0 && normalized <= maxDurationSeconds) ? normalized : nil
         }
         if let s = try? c.decode(String.self, forKey: key) {
             let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
             if let d = Double(trimmed), d.isFinite, d > 0 {
-                return d > 10_000 ? d / 1000.0 : d
+                let normalized = d > 10_000 ? d / 1000.0 : d
+                return (normalized.isFinite && normalized > 0 && normalized <= maxDurationSeconds) ? normalized : nil
             }
-            let parts = trimmed.split(separator: ":").compactMap { Double($0) }
+            let rawParts = trimmed.split(separator: ":")
+            let parts = rawParts.compactMap { part -> Double? in
+                guard let v = Double(part), v.isFinite, v >= 0 else { return nil }
+                return v
+            }
+            guard parts.count == rawParts.count else { return nil }
+            let total: Double?
             if parts.count == 2 {
-                return parts[0] * 60 + parts[1]
+                total = parts[0] * 60 + parts[1]
             } else if parts.count == 3 {
-                return parts[0] * 3600 + parts[1] * 60 + parts[2]
+                total = parts[0] * 3600 + parts[1] * 60 + parts[2]
+            } else {
+                total = nil
+            }
+            if let total, total.isFinite, total > 0, total <= maxDurationSeconds {
+                return total
             }
         }
         return nil
@@ -466,29 +481,123 @@ public enum AddonError: Error, LocalizedError, Sendable {
     }
 }
 
+private final class AddonRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let allowPrivateLAN: Bool
+    private let resolveDNS: Bool
+
+    init(allowPrivateLAN: Bool, resolveDNS: Bool = true) {
+        self.allowPrivateLAN = allowPrivateLAN
+        self.resolveDNS = resolveDNS
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              ModuleSandboxPolicy.isAllowedURL(nextURL, allowPrivateLAN: allowPrivateLAN),
+              (!resolveDNS || ModuleSandboxPolicy.areResolvedAddressesAllowed(for: nextURL, allowPrivateLAN: allowPrivateLAN)) else {
+            completionHandler(nil)
+            return
+        }
+        let originURL = response.url ?? task.originalRequest?.url
+        if let prevScheme = originURL?.scheme?.lowercased(),
+           prevScheme == "https",
+           nextURL.scheme?.lowercased() != "https" {
+            completionHandler(nil)
+            return
+        }
+        var sanitized = request
+        if let originURL, !WebDAVClient.sameOrigin(originURL, nextURL) {
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+        completionHandler(sanitized)
+    }
+}
+
 /// Actor-isolated client for one Open HTTP Add-on server.
 public actor AddonClient {
     private static let logger = Logger(subsystem: "com.rechord.app", category: "AddonClient")
     public let baseURL: String
+    private let allowPrivateLAN: Bool
     private let preferredQuality: String?
     private let session: URLSession
+    private let redirectDelegate: AddonRedirectDelegate?
     private var cachedManifest: AddonManifest?
     private var quietUntil: Date = .distantPast
     private var searchCache: [String: (expiresAt: Date, tracks: [AddonTrack])] = [:]
     private var searchCacheOrder: [String] = []
     private static let maxSearchCacheEntries = 128
+    private static let maxJSONResponseBytes = 4 * 1024 * 1024
+    private static let maxProbeBytes = 65_536
+
+    private static let allowedStreamHeaderNames: Set<String> = [
+        "user-agent", "referer", "origin", "accept", "accept-language", "x-playback-session-id",
+    ]
+
+    private static let trackIdAllowedCharacters: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/?#%")
+        return set
+    }()
 
     public init(baseURL: String, preferredQuality: String? = nil, session: URLSession? = nil) {
-        self.baseURL = Self.normalizeBaseURL(baseURL)
+        let normalized = Self.normalizeBaseURL(baseURL)
+        self.baseURL = normalized
+        self.allowPrivateLAN = URL(string: normalized)?.host.map {
+            ModuleSandboxPolicy.isPrivateOrLocalHost($0)
+        } ?? false
         self.preferredQuality = preferredQuality
         if let session {
             self.session = session
+            self.redirectDelegate = nil
         } else {
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieStorage = nil
+            config.httpCookieAcceptPolicy = .never
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.timeoutIntervalForRequest = 12
             config.timeoutIntervalForResource = 18
-            self.session = URLSession(configuration: config)
+            let delegate = AddonRedirectDelegate(allowPrivateLAN: self.allowPrivateLAN)
+            self.redirectDelegate = delegate
+            self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         }
+    }
+
+    deinit {
+        if redirectDelegate != nil {
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    private func isURLAllowedWithDNS(_ url: URL) async -> Bool {
+        guard ModuleSandboxPolicy.isAllowedURL(url, allowPrivateLAN: allowPrivateLAN) else {
+            return false
+        }
+        guard redirectDelegate != nil else {
+            return true
+        }
+        let allowPrivate = self.allowPrivateLAN
+        return await Task.detached(priority: .utility) {
+            ModuleSandboxPolicy.areResolvedAddressesAllowed(for: url, allowPrivateLAN: allowPrivate)
+        }.value
+    }
+
+    internal static func sanitizeStreamHeaders(_ raw: [String: String]) -> [String: String] {
+        var out: [String: String] = [:]
+        for (key, value) in raw {
+            let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard allowedStreamHeaderNames.contains(cleanKey.lowercased()) else { continue }
+            guard !value.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" || $0.value < 0x20 || $0.value == 0x7F }) else { continue }
+            out[cleanKey] = value
+        }
+        return out
     }
 
     /// Strips `/manifest.json` and trailing slashes from a user-pasted add-on URL.
@@ -628,11 +737,20 @@ public actor AddonClient {
         tier: String = "LOSSLESS",
         addonName: String? = nil
     ) async throws -> ResolvedStream {
-        let manifest = try? await fetchManifest(forceRefresh: false)
-        guard let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+        let trimmedTrackId = trackId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasForbiddenTrackIdChars = trimmedTrackId.contains("/")
+            || trimmedTrackId.contains("\\")
+            || trimmedTrackId.contains("..")
+            || trimmedTrackId.contains("%")
+            || trimmedTrackId.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+        guard !trimmedTrackId.isEmpty,
+              trimmedTrackId != ".",
+              !hasForbiddenTrackIdChars,
+              let encodedId = trimmedTrackId.addingPercentEncoding(withAllowedCharacters: Self.trackIdAllowedCharacters),
               var components = URLComponents(string: "\(baseURL)/stream/\(encodedId)") else {
             throw AddonError.invalidBaseURL
         }
+        let manifest = try? await fetchManifest(forceRefresh: false)
         let negotiatedParams = Self.settingsFor(
             tier: tier,
             manifest: manifest,
@@ -649,12 +767,13 @@ public actor AddonClient {
         if response.encrypted {
             throw AddonError.encryptedStream
         }
-        guard let urlStr = response.url, let streamURL = URL(string: urlStr),
-              let scheme = streamURL.scheme?.lowercased(), (scheme == "http" || scheme == "https") else {
+        guard let urlStr = response.url,
+              let streamURL = URL(string: urlStr),
+              ModuleSandboxPolicy.isAllowedURL(streamURL, allowPrivateLAN: allowPrivateLAN) else {
             throw AddonError.invalidBaseURL
         }
 
-        let headers = response.headers ?? [:]
+        let headers = Self.sanitizeStreamHeaders(response.headers ?? [:])
         return try await buildVerifiedResolvedStream(
             streamURL: streamURL,
             headers: headers,
@@ -715,8 +834,7 @@ public actor AddonClient {
             // Fast path: inline streamURL on the search track
             if let inlineStr = track.streamURL,
                let inlineURL = URL(string: inlineStr),
-               let scheme = inlineURL.scheme?.lowercased(),
-               (scheme == "http" || scheme == "https") {
+               ModuleSandboxPolicy.isAllowedURL(inlineURL, allowPrivateLAN: allowPrivateLAN) {
                 if let verified = try? await buildVerifiedResolvedStream(
                     streamURL: inlineURL,
                     headers: [:],
@@ -753,7 +871,11 @@ public actor AddonClient {
         declaredBitrateKbps: Int?,
         addonName: String?
     ) async throws -> ResolvedStream {
-        let probed = await probeStreamBytes(url: streamURL, headers: headers)
+        guard await isURLAllowedWithDNS(streamURL) else {
+            throw AddonError.invalidBaseURL
+        }
+        let cleanHeaders = Self.sanitizeStreamHeaders(headers)
+        let probed = await probeStreamBytes(url: streamURL, headers: cleanHeaders)
         if probed.rejectedAsNonAudio {
             throw AddonError.serverError("Add-on returned a non-audio stream response.")
         }
@@ -773,7 +895,7 @@ public actor AddonClient {
         let bitDepth: Int? = isLossless ? (probeFormat?.bitDepth ?? declaredBitDepth) : nil
         let bitrate = declaredBitrateKbps ?? 0
 
-        var effectiveHeaders = headers
+        var effectiveHeaders = cleanHeaders
         if !effectiveHeaders.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) {
             effectiveHeaders["User-Agent"] = Self.userAgent
         }
@@ -798,16 +920,20 @@ public actor AddonClient {
     }
 
     private func probeStreamBytes(url: URL, headers: [String: String]) async -> StreamProbeResult {
+        guard await isURLAllowedWithDNS(url) else {
+            return StreamProbeResult(format: nil, contentType: nil, rejectedAsNonAudio: true)
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 6
-        request.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        for (k, v) in headers {
+        for (k, v) in Self.sanitizeStreamHeaders(headers) {
             request.setValue(v, forHTTPHeaderField: k)
         }
+        // Always apply Range LAST so server-provided headers can never widen the byte probe.
+        request.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await readBoundedBytes(for: request, maxBytes: Self.maxProbeBytes, truncateAtLimit: true)
             let http = response as? HTTPURLResponse
             let ct = http?.value(forHTTPHeaderField: "Content-Type")
             if let status = http?.statusCode, !(200...299).contains(status) {
@@ -823,6 +949,33 @@ public actor AddonClient {
             // Network timeout/probe error: don't blindly mark as rejected (let playback transport try or fail cleanly)
             return StreamProbeResult(format: nil, contentType: nil, rejectedAsNonAudio: false)
         }
+    }
+
+    private func readBoundedBytes(
+        for request: URLRequest,
+        maxBytes: Int,
+        truncateAtLimit: Bool
+    ) async throws -> (Data, URLResponse) {
+        let (stream, response) = try await session.bytes(for: request)
+        var data = Data()
+        let expected = response.expectedContentLength
+        if !truncateAtLimit && expected > Int64(maxBytes) {
+            throw AddonError.serverError("Add-on response exceeded maximum size.")
+        }
+        if expected > 0 && expected <= Int64(maxBytes) {
+            data.reserveCapacity(Int(expected))
+        }
+        for try await byte in stream {
+            if data.count >= maxBytes {
+                if truncateAtLimit {
+                    break
+                } else {
+                    throw AddonError.serverError("Add-on response exceeded maximum size.")
+                }
+            }
+            data.append(byte)
+        }
+        return (data, response)
     }
 
     /// Negotiates addon query parameters matching Android `AddonClient.settingsFor(...)`.
@@ -944,7 +1097,9 @@ public actor AddonClient {
             title: track.title,
             artist: track.artist ?? "",
             albumName: track.album,
-            durationSeconds: track.duration.map { Int($0.rounded()) },
+            durationSeconds: track.duration.flatMap {
+                ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeRoundedInt($0, min: 0, max: 86_400 * 7) : nil
+            },
             isLossless: track.isLossless,
             isHiRes: track.isHiRes
         )
@@ -997,11 +1152,14 @@ public actor AddonClient {
         if Date() < quietUntil {
             throw AddonError.rateLimited
         }
+        guard await isURLAllowedWithDNS(url) else {
+            throw AddonError.invalidBaseURL
+        }
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await readBoundedBytes(for: request, maxBytes: Self.maxJSONResponseBytes, truncateAtLimit: false)
         if let http = response as? HTTPURLResponse {
             if http.statusCode == 429 {
                 let retryAfter = (http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)) ?? 15.0

@@ -24,7 +24,9 @@ public struct AudioPipelinePopupOverlay: View {
     public let reduceDynamicBlur: Bool
     public let onDismiss: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @State private var appeared = false
+    @State private var isDismissing = false
 
     public init(
         player: ReChordPlayerEngine,
@@ -38,6 +40,10 @@ public struct AudioPipelinePopupOverlay: View {
         self.onDismiss = onDismiss
     }
 
+    private var effectiveReduceMotion: Bool {
+        reduceMotion || systemReduceMotion
+    }
+
     public var body: some View {
         GeometryReader { geo in
             let compactHeight = geo.size.height < 480
@@ -48,10 +54,11 @@ public struct AudioPipelinePopupOverlay: View {
                 Color.black.opacity(0.45)
                     .ignoresSafeArea()
                     .onTapGesture { dismissAnimated() }
+                    .accessibilityHidden(true)
 
                 AudioPipelineCardContent(
                     player: player,
-                    reduceMotion: reduceMotion,
+                    reduceMotion: effectiveReduceMotion,
                     reduceDynamicBlur: reduceDynamicBlur,
                     compactHeight: compactHeight,
                     bodyMaxHeight: bodyMaxHeight,
@@ -64,9 +71,11 @@ public struct AudioPipelinePopupOverlay: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { dismissAnimated() }
         .onAppear {
-            if reduceMotion {
+            if effectiveReduceMotion {
                 appeared = true
             } else {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -77,7 +86,9 @@ public struct AudioPipelinePopupOverlay: View {
     }
 
     private func dismissAnimated() {
-        if reduceMotion {
+        guard !isDismissing else { return }
+        isDismissing = true
+        if effectiveReduceMotion {
             onDismiss()
             return
         }
@@ -97,13 +108,14 @@ public struct AudioPipelineSheet: View {
     public let player: ReChordPlayerEngine
     @Environment(\.dismiss) private var dismiss
     @Environment(\.rechordReduceDynamicBlur) private var envReduceDynamicBlur
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     public init(player: ReChordPlayerEngine) {
         self.player = player
     }
 
     private var reduceMotion: Bool {
-        player.settings.reduceAnimation || player.settings.highPerformanceMode
+        systemReduceMotion || player.settings.reduceAnimation || player.settings.highPerformanceMode
     }
 
     private var reduceBlur: Bool {
@@ -169,7 +181,7 @@ private struct AudioPipelineCardContent: View {
 
     private var badgeColor: Color {
         if assessment.isBitPerfectCandidate {
-            return Color(red: 116 / 255, green: 199 / 255, blue: 255 / 255)
+            return ReChordPalette.verifiedGreen
         }
         return scoreAccent
     }
@@ -234,9 +246,9 @@ private struct AudioPipelineCardContent: View {
     private var buffersText: String {
         let dur = route.ioBufferDurationSeconds
         let rate = Double(format.outputSampleRateHz ?? route.hardwareSampleRateHz)
-        guard dur > 0, rate > 0 else { return "—" }
-        let frames = Int((dur * rate).rounded())
-        let ms = Int((dur * 1000.0).rounded())
+        guard dur.isFinite, rate.isFinite, dur > 0, rate > 0 else { return "—" }
+        let frames = ReChordSafeMath.safeRoundedInt(dur * rate, min: 0, max: 1_000_000)
+        let ms = ReChordSafeMath.safeRoundedInt(dur * 1000.0, min: 0, max: 100_000)
         return "\(ms) ms (\(frames) frames)"
     }
 
@@ -280,47 +292,46 @@ private struct AudioPipelineCardContent: View {
 
             // Scrollable body with animated 5-stage signal bus
             ScrollView(.vertical, showsIndicators: false) {
-                TimelineView(.animation(paused: !isSignalActive)) { timeline in
-                    let elapsed = isSignalActive
-                        ? timeline.date.timeIntervalSince(pulseStartDate)
-                        : 0
-                    let progress = isSignalActive
-                        ? (elapsed.truncatingRemainder(dividingBy: 2.4)) / 2.4
-                        : 0
-
-                    ZStack(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    TimelineView(.animation(paused: !isSignalActive)) { timeline in
+                        let elapsed = isSignalActive
+                            ? timeline.date.timeIntervalSince(pulseStartDate)
+                            : 0
+                        let progress = isSignalActive
+                            ? (elapsed.truncatingRemainder(dividingBy: 2.4)) / 2.4
+                            : 0
                         signalFlowCanvas(progress: progress, active: isSignalActive)
                             .allowsHitTesting(false)
+                    }
 
-                        VStack(spacing: 0) {
-                            fidelitySummaryCard
+                    VStack(spacing: 0) {
+                        fidelitySummaryCard
 
+                        pipelineRule
+                        trackInfoStage
+
+                        pipelineRule
+                        decoderStage
+
+                        pipelineRule
+                        resamplerStage
+
+                        pipelineRule
+                        dspStage
+
+                        pipelineRule
+                        outputDeviceStage
+
+                        if showHardwareToggles {
                             pipelineRule
-                            trackInfoStage(pulseProgress: progress)
-
-                            pipelineRule
-                            decoderStage(pulseProgress: progress)
-
-                            pipelineRule
-                            resamplerStage(pulseProgress: progress)
-
-                            pipelineRule
-                            dspStage(pulseProgress: progress)
-
-                            pipelineRule
-                            outputDeviceStage(pulseProgress: progress)
-
-                            if showHardwareToggles {
-                                pipelineRule
-                                hardwareTogglesSection
-                            }
+                            hardwareTogglesSection
                         }
                     }
-                    .coordinateSpace(name: coordinateSpaceName)
-                    .onPreferenceChange(PipelineStageCentersKey.self) { centers in
-                        if centers != stageCenters {
-                            stageCenters = centers
-                        }
+                }
+                .coordinateSpace(name: coordinateSpaceName)
+                .onPreferenceChange(PipelineStageCentersKey.self) { centers in
+                    if centers != stageCenters {
+                        stageCenters = centers
                     }
                 }
             }
@@ -483,7 +494,7 @@ private struct AudioPipelineCardContent: View {
 
     // MARK: - 5 Pipeline Stages
 
-    private func trackInfoStage(pulseProgress: Double) -> some View {
+    private var trackInfoStage: some View {
         let formatLabel = format.codecName?.uppercased() ?? "—"
         let bitDepthLabel: String = {
             guard format.isLossless, let bits = format.sourceBitDepth, bits > 0 else { return "—" }
@@ -495,8 +506,7 @@ private struct AudioPipelineCardContent: View {
         return pipelineStage(
             index: 0,
             systemImage: "doc.fill",
-            title: ReChordL10n.string("pipeline_track_info", fallback: "Track Info"),
-            pulseProgress: pulseProgress
+            title: ReChordL10n.string("pipeline_track_info", fallback: "Track Info")
         ) {
             pipelineRow(ReChordL10n.string("pipeline_source", fallback: "Source"), activeSourceName)
             pipelineRow(ReChordL10n.string("pipeline_format", fallback: "Format"), formatLabel)
@@ -508,7 +518,7 @@ private struct AudioPipelineCardContent: View {
         }
     }
 
-    private func decoderStage(pulseProgress: Double) -> some View {
+    private var decoderStage: some View {
         let decodedRate = format.sourceSampleRateHz.map(AudioFidelity.formatRate)
         let decodedFormat: String = {
             if format.isDSD {
@@ -523,15 +533,14 @@ private struct AudioPipelineCardContent: View {
         return pipelineStage(
             index: 1,
             systemImage: "cpu",
-            title: ReChordL10n.string("pipeline_decoder", fallback: "Decoder"),
-            pulseProgress: pulseProgress
+            title: ReChordL10n.string("pipeline_decoder", fallback: "Decoder")
         ) {
             pipelineRow(ReChordL10n.string("pipeline_decoder_name", fallback: "Decoder Name"), player.activeDecoderName)
             pipelineRow(ReChordL10n.string("pipeline_format", fallback: "Format"), decodedFormat)
         }
     }
 
-    private func resamplerStage(pulseProgress: Double) -> some View {
+    private var resamplerStage: some View {
         let inRate = format.sourceSampleRateHz
         let outRate = format.outputSampleRateHz ?? route.hardwareSampleRateHz
         let isPassthrough = inRate != nil && inRate == outRate
@@ -561,8 +570,7 @@ private struct AudioPipelineCardContent: View {
             systemImage: "slider.horizontal.3",
             title: (format.isDSD && !format.isDoPActive)
                 ? "DSD to PCM"
-                : ReChordL10n.string("pipeline_resampler", fallback: "Resampler"),
-            pulseProgress: pulseProgress
+                : ReChordL10n.string("pipeline_resampler", fallback: "Resampler")
         ) {
             pipelineRow(ReChordL10n.string("pipeline_io_rate", fallback: "I/O Rate"), ioRateText)
             pipelineRow(ReChordL10n.string("pipeline_type", fallback: "Type"), typeText)
@@ -571,7 +579,7 @@ private struct AudioPipelineCardContent: View {
         }
     }
 
-    private func dspStage(pulseProgress: Double) -> some View {
+    private var dspStage: some View {
         let bypassed = player.settings.purePathBitPerfect || player.isUsingRemoteTransport
         let dspRateText = AudioFidelity.formatRate(format.outputSampleRateHz ?? route.hardwareSampleRateHz)
         let eqText = (!bypassed && player.settings.eqEnabled)
@@ -582,8 +590,7 @@ private struct AudioPipelineCardContent: View {
         return pipelineStage(
             index: 3,
             systemImage: "waveform",
-            title: ReChordL10n.string("pipeline_dsp", fallback: "DSP"),
-            pulseProgress: pulseProgress
+            title: ReChordL10n.string("pipeline_dsp", fallback: "DSP")
         ) {
             pipelineRow(
                 ReChordL10n.string("pipeline_pcm_format", fallback: "PCM Format"),
@@ -602,15 +609,14 @@ private struct AudioPipelineCardContent: View {
         }
     }
 
-    private func outputDeviceStage(pulseProgress: Double) -> some View {
+    private var outputDeviceStage: some View {
         let outRate = AudioFidelity.formatRate(format.outputSampleRateHz ?? route.hardwareSampleRateHz)
-        let volPct = Int((format.systemOutputVolume * 100).rounded())
+        let volPct = ReChordSafeMath.safeRoundedInt(Double(format.systemOutputVolume) * 100.0, min: 0, max: 100)
 
         return pipelineStage(
             index: 4,
             systemImage: "speaker.wave.2.fill",
-            title: ReChordL10n.string("pipeline_output_device", fallback: "Output Device"),
-            pulseProgress: pulseProgress
+            title: ReChordL10n.string("pipeline_output_device", fallback: "Output Device")
         ) {
             pipelineRow(ReChordL10n.string("pipeline_device_name", fallback: "Device Name"), deviceDisplayName)
             pipelineRow("Route", routeTypeLabel)
@@ -642,7 +648,7 @@ private struct AudioPipelineCardContent: View {
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(.white)
             }
-            .tint(.white)
+            .tint(Color(white: 0.45))
 
             Toggle(isOn: Binding(
                 get: { player.settings.nativeSampleRateMatching },
@@ -652,7 +658,7 @@ private struct AudioPipelineCardContent: View {
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(.white)
             }
-            .tint(.white)
+            .tint(Color(white: 0.45))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -660,37 +666,20 @@ private struct AudioPipelineCardContent: View {
 
     // MARK: - Stage Primitives & Animated Signal Flow Canvas
 
-    private func stageActivation(index: Int, progress: Double) -> Double {
-        guard isSignalActive,
-              let p0 = stageCenters[0],
-              let p4 = stageCenters[4],
-              let pi = stageCenters[index] else { return 0 }
-        let totalHeight = p4.y - p0.y
-        guard totalHeight > 0, progress <= 0.95 else { return 0 }
-        let s = min(1, max(0, progress / 0.85))
-        let yPulse = p0.y + s * totalHeight
-        let dist = abs(yPulse - pi.y)
-        let radius: CGFloat = 24
-        guard dist < radius else { return 0 }
-        return Double(1 - dist / radius)
-    }
-
     private func pipelineStage<Content: View>(
         index: Int,
         systemImage: String,
         title: String,
-        pulseProgress: Double,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        let act = stageActivation(index: index, progress: pulseProgress)
-        return HStack(alignment: .top, spacing: 14) {
+        HStack(alignment: .top, spacing: 14) {
             ZStack {
                 Circle()
-                    .stroke(Color.white.opacity(0.18 + 0.35 * act), lineWidth: 1.2)
+                    .stroke(Color.white.opacity(0.22), lineWidth: 1.2)
                     .frame(width: 23, height: 23)
                 Image(systemName: systemImage)
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.80 + 0.20 * act))
+                    .foregroundStyle(.white.opacity(0.86))
             }
             .frame(width: 24, height: 24)
             .background(
@@ -707,7 +696,7 @@ private struct AudioPipelineCardContent: View {
                 Text(title.uppercased())
                     .font(.system(size: 11.5, weight: .semibold))
                     .tracking(0.5)
-                    .foregroundStyle(.white.opacity(0.66 + 0.34 * act))
+                    .foregroundStyle(.white.opacity(0.72))
                     .padding(.top, 4)
 
                 VStack(alignment: .leading, spacing: 2.5) {
@@ -771,7 +760,7 @@ private struct AudioPipelineCardContent: View {
                 }
             }
 
-            // 2. Travelling signal energy pulse while playing
+            // 2. Travelling signal energy pulse + per-node activation halo while playing
             guard active, progress <= 0.95 else { return }
             let visibility = progress <= 0.85 ? 1.0 : max(0, 1.0 - (progress - 0.85) / 0.10)
             guard visibility > 0.01 else { return }
@@ -779,6 +768,15 @@ private struct AudioPipelineCardContent: View {
             let yPulse = p0.y + s * totalHeight
             let tailLength: CGFloat = 38
             let leadLength: CGFloat = 8
+
+            for pt in points {
+                let dist = abs(yPulse - pt.y)
+                if dist < 24 {
+                    let act = Double(1 - dist / 24) * visibility
+                    let haloRect = CGRect(x: pt.x - nodeRadius, y: pt.y - nodeRadius, width: nodeRadius * 2, height: nodeRadius * 2)
+                    context.stroke(Path(ellipseIn: haloRect), with: .color(.white.opacity(0.45 * act)), lineWidth: 2.0)
+                }
+            }
 
             for i in 0..<(points.count - 1) {
                 let yStart = points[i].y + nodeRadius

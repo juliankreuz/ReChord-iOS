@@ -33,7 +33,12 @@ public actor JioSaavnClient {
         if let session {
             self.session = session
         } else {
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieStorage = nil
+            config.httpCookieAcceptPolicy = .never
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.timeoutIntervalForRequest = 6
             config.timeoutIntervalForResource = 10
             self.session = URLSession(configuration: config)
@@ -43,7 +48,7 @@ public actor JioSaavnClient {
     // MARK: - Search & Stream
 
     public func searchSongs(query: String, limit: Int = 10) async -> [Song] {
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        guard limit > 0, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
         let items: [URLQueryItem] = [
             URLQueryItem(name: "__call", value: "search.getResults"),
             URLQueryItem(name: "_format", value: "json"),
@@ -103,10 +108,12 @@ public actor JioSaavnClient {
         }
 
         let songDict: [String: Any]?
-        if let songsArr = root["songs"] as? [[String: Any]], let first = songsArr.first {
+        if let exact = root[cleanId] as? [String: Any] {
+            songDict = exact
+        } else if let songsArr = root["songs"] as? [[String: Any]], let first = songsArr.first {
             songDict = first
         } else {
-            songDict = root.values.first { $0 is [String: Any] } as? [String: Any]
+            songDict = root.keys.sorted().compactMap { root[$0] as? [String: Any] }.first
         }
         guard let songDict,
               let songData = try? JSONSerialization.data(withJSONObject: songDict),
@@ -166,7 +173,12 @@ public actor JioSaavnClient {
     /// Selects the highest JioSaavn rendition without losing query parameters or falsely promoting non-320 tracks.
     public static func selectBestStream(decryptedURL: String, supports320: Bool) -> SaavnStream? {
         let trimmed = decryptedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let originalURL = URL(string: trimmed) else { return nil }
+        guard !trimmed.isEmpty,
+              let originalURL = URL(string: trimmed),
+              let scheme = originalURL.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = originalURL.host,
+              !host.isEmpty else { return nil }
         guard let regex = renditionRegex else { return SaavnStream(url: originalURL, kbps: nil) }
 
         let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)

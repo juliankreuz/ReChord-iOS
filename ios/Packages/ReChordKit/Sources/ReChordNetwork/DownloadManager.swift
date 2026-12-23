@@ -94,31 +94,96 @@ public final class DownloadStore {
         var activeSecurityScopedFolders: [String: URL] = [:]
     }
 
-    private static let logger = Logger(subsystem: "com.rechord.app", category: "DownloadStore")
+    private struct HydratedIndexPayload: Sendable {
+        let records: [DownloadedTrackRecord]
+        let isCorrupt: Bool
+    }
+
+    private struct StagedDownloadFile: Sendable {
+        let stagedURL: URL
+        let rootDir: URL
+        let targetFolder: URL
+        let finalRelativePath: String
+        let destination: URL
+    }
+
+    private nonisolated static let logger = Logger(subsystem: "com.rechord.app", category: "DownloadStore")
 
     private let baseDirectory: URL
     private let documentsDirectory: URL
     private let indexURL: URL
+    private let session: URLSession
     private let managedResources = Mutex(ManagedResources())
     private var taskTokens: [String: UUID] = [:]
     private static let maxTrackedInactiveStates = 128
+    private var hasHydratedFromDisk = false
+    private var hydrationTask: Task<Void, Never>?
+    private var pendingDeletedVideoIds: Set<String> = []
+    private var hasPendingMutationsBeforeHydration = false
+    private var writesLocked = false
+
+    /// Whether the on-disk `downloads-index.json` was found corrupted and write-locked to prevent overwriting user data.
+    public var isIndexWriteLocked: Bool {
+        writesLocked
+    }
 
     /// Number of currently running download tasks (used by tests to verify zero task leaks).
     public var activeTaskCount: Int {
         managedResources.withLock { $0.tasks.count }
     }
 
-    public init(directory: URL? = nil, documentsDirectory: URL? = nil) {
+    private nonisolated static func makeDefaultSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }
+
+    public init(
+        directory: URL? = nil,
+        documentsDirectory: URL? = nil,
+        deferDiskLoad: Bool = false,
+        session: URLSession? = nil
+    ) {
         let dir = directory ?? Self.defaultDownloadsDirectory()
         self.baseDirectory = dir
         self.documentsDirectory = documentsDirectory ?? (directory ?? Self.defaultDocumentsDownloadsDirectory())
         self.indexURL = dir.appendingPathComponent("downloads-index.json")
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        } catch {
-            Self.logger.error("Failed to create downloads directory: \(error.localizedDescription, privacy: .public)")
+        self.session = session ?? Self.makeDefaultSession()
+        if !deferDiskLoad {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            } catch {
+                Self.logger.error("Failed to create downloads directory: \(error.localizedDescription, privacy: .private)")
+            }
+            loadIndex()
+            hasHydratedFromDisk = true
         }
-        loadIndex()
+    }
+
+    /// Loads and validates `downloads-index.json` off `@MainActor` when initialized with `deferDiskLoad: true`,
+    /// eliminating synchronous disk reads and per-track `fileExists` calls during cold launch.
+    public func hydrateFromDiskIfNeeded() async {
+        if hasHydratedFromDisk { return }
+        if let existingTask = hydrationTask {
+            await existingTask.value
+            return
+        }
+        let baseDir = baseDirectory
+        let docsDir = documentsDirectory
+        let idxURL = indexURL
+        let task = Task { @MainActor [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                Self.readAndValidateIndex(indexURL: idxURL, baseDirectory: baseDir, documentsDirectory: docsDir)
+            }.value
+            guard let self else { return }
+            self.applyHydratedIndex(loaded)
+            self.hydrationTask = nil
+        }
+        hydrationTask = task
+        await task.value
     }
 
     deinit {
@@ -133,6 +198,33 @@ public final class DownloadStore {
         for folderURL in resources.activeSecurityScopedFolders.values {
             folderURL.stopAccessingSecurityScopedResource()
         }
+    }
+
+    /// Resolves `relativePath` strictly inside `base`, blocking `..`, absolute paths, backslashes,
+    /// null bytes, and symlink escapes outside `base`.
+    public nonisolated static func safeChildURL(base: URL, relativePath: String) -> URL? {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.hasPrefix("~"),
+              !trimmed.contains("\0"),
+              !trimmed.contains("\\") else {
+            return nil
+        }
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+        for part in parts {
+            if part.isEmpty || part == "." || part == ".." {
+                return nil
+            }
+        }
+        let canonicalBase = base.resolvingSymlinksInPath().standardizedFileURL
+        let candidate = canonicalBase.appendingPathComponent(trimmed).resolvingSymlinksInPath().standardizedFileURL
+        let basePrefix = canonicalBase.path.hasSuffix("/") ? canonicalBase.path : canonicalBase.path + "/"
+        guard candidate.path.hasPrefix(basePrefix), candidate.path != canonicalBase.path else {
+            return nil
+        }
+        return candidate
     }
 
     public func localSong(for videoId: String) -> Song? {
@@ -205,6 +297,7 @@ public final class DownloadStore {
             extension: ext,
             isPlaylist: options.isPlaylist
         )
+        let downloadSession = self.session
 
         let downloadTask = Task { [weak self] in
             defer {
@@ -216,14 +309,25 @@ public final class DownloadStore {
             }
             guard let self else { return }
             do {
+                await self.hydrateFromDiskIfNeeded()
+                try Task.checkCancellation()
+                guard self.taskTokens[videoId] == token else { return }
+
                 var request = URLRequest(url: stream.url)
                 for (k, v) in stream.headers {
                     request.setValue(v, forHTTPHeaderField: k)
                 }
-                let (tempURL, response) = try await URLSession.shared.download(for: request)
+                let (tempURL, response) = try await downloadSession.download(for: request)
+                defer {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
                 try Task.checkCancellation()
+                guard self.taskTokens[videoId] == token else { return }
+
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    self.activeStates[videoId] = .failed("HTTP \(http.statusCode)")
+                    if self.taskTokens[videoId] == token {
+                        self.activeStates[videoId] = .failed("HTTP \(http.statusCode)")
+                    }
                     return
                 }
 
@@ -237,45 +341,112 @@ public final class DownloadStore {
                     }
                 }
 
-                var targetFolder = rootDir
-                for folder in rendered.folders {
-                    targetFolder = targetFolder.appendingPathComponent(folder, isDirectory: true)
-                }
-                try FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
-
-                // If another track already owns the exact filename, allocate `stem (n).ext`.
                 let existingRelativeForSameSong = self.records.first(where: { $0.song.videoId == videoId })?.relativeFileName
-                let desiredRelative = rendered.relativePath
-                let finalFileName: String
-                if existingRelativeForSameSong == desiredRelative {
-                    finalFileName = rendered.fileName
-                } else {
-                    let initialDest = targetFolder.appendingPathComponent(rendered.fileName)
-                    if FileManager.default.fileExists(atPath: initialDest.path) {
-                        finalFileName = DownloadPathTemplate.nextAvailableName(rendered.fileName) { candidate in
-                            FileManager.default.fileExists(atPath: targetFolder.appendingPathComponent(candidate).path)
-                        }
+                let staged = try await Task.detached(priority: .utility) { () throws -> StagedDownloadFile in
+                    let fm = FileManager.default
+                    try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+
+                    let targetFolder: URL
+                    if rendered.folders.isEmpty {
+                        targetFolder = rootDir
                     } else {
+                        guard let validatedFolder = Self.safeChildURL(base: rootDir, relativePath: rendered.relativeFolder) else {
+                            throw URLError(.cannotCreateFile)
+                        }
+                        targetFolder = validatedFolder
+                    }
+                    try fm.createDirectory(at: targetFolder, withIntermediateDirectories: true)
+
+                    let desiredRelative = rendered.relativePath
+                    let finalFileName: String
+                    if existingRelativeForSameSong == desiredRelative {
                         finalFileName = rendered.fileName
+                    } else {
+                        let initialDest = targetFolder.appendingPathComponent(rendered.fileName)
+                        if fm.fileExists(atPath: initialDest.path) {
+                            finalFileName = DownloadPathTemplate.nextAvailableName(rendered.fileName) { candidate in
+                                fm.fileExists(atPath: targetFolder.appendingPathComponent(candidate).path)
+                            }
+                        } else {
+                            finalFileName = rendered.fileName
+                        }
+                    }
+
+                    let finalRelativePath = rendered.folders.isEmpty
+                        ? finalFileName
+                        : "\(rendered.relativeFolder)/\(finalFileName)"
+                    guard let destination = Self.safeChildURL(base: rootDir, relativePath: finalRelativePath) else {
+                        throw URLError(.cannotCreateFile)
+                    }
+
+                    let stagedURL = targetFolder.appendingPathComponent(".\(UUID().uuidString).part")
+                    var stagedReady = false
+                    defer {
+                        if !stagedReady {
+                            try? fm.removeItem(at: stagedURL)
+                        }
+                    }
+                    do {
+                        try fm.moveItem(at: tempURL, to: stagedURL)
+                    } catch {
+                        try fm.copyItem(at: tempURL, to: stagedURL)
+                    }
+                    stagedReady = true
+                    return StagedDownloadFile(
+                        stagedURL: stagedURL,
+                        rootDir: rootDir,
+                        targetFolder: targetFolder,
+                        finalRelativePath: finalRelativePath,
+                        destination: destination
+                    )
+                }.value
+
+                var committed = false
+                defer {
+                    if !committed {
+                        try? FileManager.default.removeItem(at: staged.stagedURL)
                     }
                 }
-
-                let destination = targetFolder.appendingPathComponent(finalFileName)
-                if FileManager.default.fileExists(atPath: destination.path) {
-                    try? FileManager.default.removeItem(at: destination)
+                guard !Task.isCancelled, self.taskTokens[videoId] == token else {
+                    return
                 }
-                try FileManager.default.moveItem(at: tempURL, to: destination)
 
-                let finalRelativePath = rendered.folders.isEmpty
-                    ? finalFileName
-                    : "\(rendered.relativeFolder)/\(finalFileName)"
-                let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path)
-                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                let fm = FileManager.default
+                var destination = staged.destination
+                var finalRelativePath = staged.finalRelativePath
+                let latestExistingRelative = self.records.first(where: { $0.song.videoId == videoId })?.relativeFileName
+                if latestExistingRelative != finalRelativePath, fm.fileExists(atPath: destination.path) {
+                    let nextName = DownloadPathTemplate.nextAvailableName(rendered.fileName) { candidate in
+                        fm.fileExists(atPath: staged.targetFolder.appendingPathComponent(candidate).path)
+                    }
+                    let nextRelative = rendered.folders.isEmpty ? nextName : "\(rendered.relativeFolder)/\(nextName)"
+                    guard let safeNext = Self.safeChildURL(base: staged.rootDir, relativePath: nextRelative) else {
+                        throw URLError(.cannotCreateFile)
+                    }
+                    finalRelativePath = nextRelative
+                    destination = safeNext
+                }
+
+                if fm.fileExists(atPath: destination.path) {
+                    _ = try fm.replaceItemAt(destination, withItemAt: staged.stagedURL, backupItemName: nil, options: [])
+                } else {
+                    try fm.moveItem(at: staged.stagedURL, to: destination)
+                }
+                committed = true
+
+                if effectiveMode != .customFolder {
+                    Self.excludeFromBackup(staged.rootDir)
+                    Self.excludeFromBackup(staged.targetFolder)
+                    Self.excludeFromBackup(destination)
+                }
+
+                let attrs = try? fm.attributesOfItem(atPath: destination.path)
+                let fileSizeBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
 
                 let record = DownloadedTrackRecord(
                     song: song,
                     relativeFileName: finalRelativePath,
-                    fileSizeBytes: size,
+                    fileSizeBytes: fileSizeBytes,
                     downloadedAt: Date(),
                     saveMode: effectiveMode,
                     customFolderBookmarkData: effectiveBookmark,
@@ -289,8 +460,14 @@ public final class DownloadStore {
                 if self.taskTokens[videoId] == token {
                     self.activeStates.removeValue(forKey: videoId)
                 }
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                if self.taskTokens[videoId] == token {
+                    self.activeStates.removeValue(forKey: videoId)
+                }
             } catch {
-                self.activeStates[videoId] = .failed(error.localizedDescription)
+                if self.taskTokens[videoId] == token {
+                    self.activeStates[videoId] = .failed(error.localizedDescription)
+                }
             }
         }
         managedResources.withLock { $0.tasks[videoId] = downloadTask }
@@ -306,18 +483,23 @@ public final class DownloadStore {
                 bookmarkData: record.customFolderBookmarkData
             )
             defer { if needsStop { root.stopAccessingSecurityScopedResource() } }
-            let fileURL = root.appendingPathComponent(record.relativeFileName)
-            if FileManager.default.fileExists(atPath: fileURL.path) {
+            if let fileURL = Self.safeChildURL(base: root, relativePath: record.relativeFileName),
+               FileManager.default.fileExists(atPath: fileURL.path) {
                 do {
                     try FileManager.default.removeItem(at: fileURL)
                 } catch {
-                    Self.logger.warning("Failed to remove downloaded audio file: \(error.localizedDescription, privacy: .public)")
+                    Self.logger.warning("Failed to remove downloaded audio file: \(error.localizedDescription, privacy: .private)")
                 }
             }
         }
         records.removeAll { $0.song.videoId == videoId }
         activeStates.removeValue(forKey: videoId)
-        saveIndex()
+        if hasHydratedFromDisk {
+            saveIndex()
+        } else {
+            pendingDeletedVideoIds.insert(videoId)
+            hasPendingMutationsBeforeHydration = true
+        }
     }
 
     /// Resolves and retains security-scoped access for a custom folder bookmark until `deinit`.
@@ -337,16 +519,18 @@ public final class DownloadStore {
                 bookmarkDataIsStale: &isStale
             )
         } catch {
-            Self.logger.warning("Failed to resolve custom download folder bookmark: \(error.localizedDescription, privacy: .public)")
+            Self.logger.warning("Failed to resolve custom download folder bookmark: \(error.localizedDescription, privacy: .private)")
             return nil
         }
         let key = folderURL.path
         if let existing = managedResources.withLock({ $0.activeSecurityScopedFolders[key] }) {
             return existing
         }
-        if folderURL.startAccessingSecurityScopedResource() {
-            managedResources.withLock { $0.activeSecurityScopedFolders[key] = folderURL }
+        guard folderURL.startAccessingSecurityScopedResource() else {
+            Self.logger.warning("Failed to start security-scoped access for custom download folder.")
+            return nil
         }
+        managedResources.withLock { $0.activeSecurityScopedFolders[key] = folderURL }
         return folderURL
     }
 
@@ -354,17 +538,17 @@ public final class DownloadStore {
     private func resolvedURL(for record: DownloadedTrackRecord) -> URL? {
         switch record.saveMode {
         case .none, .appPrivate:
-            return baseDirectory.appendingPathComponent(record.relativeFileName)
+            return Self.safeChildURL(base: baseDirectory, relativePath: record.relativeFileName)
         case .documentsFiles:
-            return documentsDirectory.appendingPathComponent(record.relativeFileName)
+            return Self.safeChildURL(base: documentsDirectory, relativePath: record.relativeFileName)
         case .customFolder:
             guard let bookmark = record.customFolderBookmarkData else {
-                return documentsDirectory.appendingPathComponent(record.relativeFileName)
+                return Self.safeChildURL(base: documentsDirectory, relativePath: record.relativeFileName)
             }
             guard let folderURL = accessCustomFolder(bookmarkData: bookmark) else {
                 return nil
             }
-            return folderURL.appendingPathComponent(record.relativeFileName)
+            return Self.safeChildURL(base: folderURL, relativePath: record.relativeFileName)
         }
     }
 
@@ -379,7 +563,7 @@ public final class DownloadStore {
             do {
                 try FileManager.default.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
             } catch {
-                Self.logger.error("Failed to create Documents downloads directory: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to create Documents downloads directory: \(error.localizedDescription, privacy: .private)")
             }
             return (documentsDirectory, .documentsFiles, nil, false)
         case .customFolder:
@@ -389,7 +573,7 @@ public final class DownloadStore {
             do {
                 try FileManager.default.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
             } catch {
-                Self.logger.error("Failed to create fallback downloads directory: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to create fallback downloads directory: \(error.localizedDescription, privacy: .private)")
             }
             return (documentsDirectory, .documentsFiles, nil, false)
         }
@@ -408,40 +592,143 @@ public final class DownloadStore {
     }
 
     private func loadIndex() {
-        guard FileManager.default.fileExists(atPath: indexURL.path) else {
+        applyHydratedIndex(
+            Self.readAndValidateIndex(
+                indexURL: indexURL,
+                baseDirectory: baseDirectory,
+                documentsDirectory: documentsDirectory
+            )
+        )
+    }
+
+    private func applyHydratedIndex(_ loaded: HydratedIndexPayload) {
+        hasHydratedFromDisk = true
+        if loaded.isCorrupt {
+            writesLocked = true
+        }
+        if records.isEmpty && pendingDeletedVideoIds.isEmpty {
+            records = loaded.records
+        } else {
+            let existingIds = Set(records.map(\.song.videoId))
+            var merged = records
+            for record in loaded.records {
+                let vid = record.song.videoId
+                if pendingDeletedVideoIds.contains(vid) {
+                    removeDownloadedFile(for: record)
+                    continue
+                }
+                if existingIds.contains(vid) {
+                    continue
+                }
+                merged.append(record)
+            }
+            records = merged
+        }
+        let shouldPersist = hasPendingMutationsBeforeHydration
+        pendingDeletedVideoIds.removeAll()
+        hasPendingMutationsBeforeHydration = false
+        if shouldPersist {
+            saveIndex()
+        }
+    }
+
+    private func removeDownloadedFile(for record: DownloadedTrackRecord) {
+        let (root, _, _, needsStop) = resolveRootDirectory(
+            saveMode: record.saveMode ?? .appPrivate,
+            bookmarkData: record.customFolderBookmarkData
+        )
+        defer { if needsStop { root.stopAccessingSecurityScopedResource() } }
+        guard let fileURL = Self.safeChildURL(base: root, relativePath: record.relativeFileName) else {
             return
+        }
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch {
+                Self.logger.warning("Failed to remove downloaded audio file: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+    }
+
+    nonisolated private static func readAndValidateIndex(
+        indexURL: URL,
+        baseDirectory: URL,
+        documentsDirectory: URL
+    ) -> HydratedIndexPayload {
+        do {
+            try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        } catch {
+            Self.logger.error("Failed to create downloads directory: \(error.localizedDescription, privacy: .private)")
+        }
+        guard FileManager.default.fileExists(atPath: indexURL.path) else {
+            return HydratedIndexPayload(records: [], isCorrupt: false)
         }
         let data: Data
         do {
             data = try Data(contentsOf: indexURL)
         } catch {
-            Self.logger.error("Failed to read downloads index: \(error.localizedDescription, privacy: .public)")
-            return
+            Self.logger.error("Failed to read downloads index: \(error.localizedDescription, privacy: .private)")
+            ReChordPersistenceCodable.quarantineCorruptFile(at: indexURL)
+            return HydratedIndexPayload(records: [], isCorrupt: true)
         }
         let decoded: [DownloadedTrackRecord]
-        do {
-            decoded = try JSONDecoder().decode([DownloadedTrackRecord].self, from: data)
-        } catch {
-            Self.logger.error("Failed to decode downloads index: \(error.localizedDescription, privacy: .public)")
-            return
-        }
-        records = decoded.filter { record in
-            if record.saveMode == .customFolder {
-                // Avoid eagerly probing security-scoped external volumes at cold launch; keep record intact.
-                return true
+        switch ReChordPersistenceCodable.decodeLossyArray(DownloadedTrackRecord.self, from: data) {
+        case .empty:
+            return HydratedIndexPayload(records: [], isCorrupt: false)
+        case .corrupt:
+            Self.logger.error("Downloads index is corrupted; quarantining and write-locking index")
+            ReChordPersistenceCodable.quarantineCorruptFile(at: indexURL)
+            return HydratedIndexPayload(records: [], isCorrupt: true)
+        case .loaded(let items, let dropped):
+            if dropped > 0 {
+                Self.logger.warning("Recovered downloads index with \(dropped) malformed entry(ies); quarantining backup copy")
+                ReChordPersistenceCodable.quarantineCorruptFile(at: indexURL)
             }
-            guard let url = resolvedURL(for: record) else { return false }
-            return FileManager.default.fileExists(atPath: url.path)
+            decoded = items
         }
+        let valid = decoded.filter { record in
+            switch record.saveMode {
+            case .customFolder:
+                // Avoid eagerly probing security-scoped external volumes at cold launch;
+                // still validate relative path safety lexically.
+                return Self.safeChildURL(base: baseDirectory, relativePath: record.relativeFileName) != nil
+            case .none, .appPrivate:
+                guard let url = Self.safeChildURL(base: baseDirectory, relativePath: record.relativeFileName) else {
+                    return false
+                }
+                return FileManager.default.fileExists(atPath: url.path)
+            case .documentsFiles:
+                guard let url = Self.safeChildURL(base: documentsDirectory, relativePath: record.relativeFileName) else {
+                    return false
+                }
+                return FileManager.default.fileExists(atPath: url.path)
+            }
+        }
+        return HydratedIndexPayload(records: valid, isCorrupt: false)
     }
 
     private func saveIndex() {
+        guard !writesLocked else {
+            Self.logger.warning("Skipping downloads index write because existing index file was corrupted and write-locked")
+            return
+        }
         do {
+            try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+            Self.excludeFromBackup(baseDirectory)
             let data = try JSONEncoder().encode(records)
             try data.write(to: indexURL, options: .atomic)
+            Self.excludeFromBackup(indexURL)
         } catch {
-            Self.logger.error("Failed to persist downloads index: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Failed to persist downloads index: \(error.localizedDescription, privacy: .private)")
         }
+    }
+
+    /// Marks an app-managed download directory or file as excluded from iCloud/iTunes backup (App Store Guideline 2.23).
+    public nonisolated static func excludeFromBackup(_ url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
     }
 
     private static func defaultDownloadsDirectory() -> URL {

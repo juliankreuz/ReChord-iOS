@@ -225,7 +225,7 @@ public struct VinylAppearanceEditorView: View {
                         .foregroundStyle(colors.onSurfaceVariant)
                 }
             }
-            .tint(colors.primary)
+            .tint(colors.isDark ? Color(white: 0.45) : .black)
             .padding(14)
             .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
@@ -463,7 +463,7 @@ public struct SpeakerAppearanceEditorView: View {
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
                 }
-                .tint(colors.primary)
+                .tint(colors.isDark ? Color(white: 0.45) : .black)
 
                 Divider()
 
@@ -480,7 +480,7 @@ public struct SpeakerAppearanceEditorView: View {
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
                 }
-                .tint(colors.primary)
+                .tint(colors.isDark ? Color(white: 0.45) : .black)
             }
             .padding(14)
             .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -685,7 +685,7 @@ public struct TapeDeckAppearanceEditorView: View {
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
                 }
-                .tint(colors.primary)
+                .tint(colors.isDark ? Color(white: 0.45) : .black)
 
                 Divider()
 
@@ -702,7 +702,7 @@ public struct TapeDeckAppearanceEditorView: View {
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
                 }
-                .tint(colors.primary)
+                .tint(colors.isDark ? Color(white: 0.45) : .black)
                 .disabled(!settings.tapeDeckWholeReels)
                 .opacity(settings.tapeDeckWholeReels ? 1.0 : 0.55)
             }

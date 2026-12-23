@@ -60,7 +60,7 @@ public struct DiscordOAuthTokens: Codable, Sendable, Equatable {
     }
 
     public func isExpired(nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970), leewaySeconds: Int64 = 60) -> Bool {
-        expiresAtEpochSeconds <= nowEpochSeconds + leewaySeconds
+        expiresAtEpochSeconds <= ReChordSafeMath.saturatingAdd(nowEpochSeconds, leewaySeconds)
     }
 }
 
@@ -119,14 +119,22 @@ public actor DiscordOAuthClient {
     public static let shared = DiscordOAuthClient()
 
     private static let oauthTokensKeychainAccount = "rechord.discord.oauth.tokens"
-    private let keychain = KeychainStore()
+    private static let minExpiresInSeconds: Int64 = 60
+    private static let maxExpiresInSeconds: Int64 = 86_400 * 30
+    private let keychain: KeychainStore
     private let session: URLSession
+    private var inFlightRefresh: (refreshToken: String, task: Task<DiscordTokenRefreshOutcome, Never>)?
+    private var tokenGeneration: UInt64 = 0
 
-    public init(session: URLSession? = nil) {
+    public init(session: URLSession? = nil, keychainService: String = "com.rechord.app.keychain") {
+        self.keychain = KeychainStore(service: keychainService)
         if let session {
             self.session = session
         } else {
-            let cfg = URLSessionConfiguration.default
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
             cfg.timeoutIntervalForRequest = 12
             cfg.timeoutIntervalForResource = 20
             self.session = URLSession(configuration: cfg)
@@ -177,9 +185,14 @@ public actor DiscordOAuthClient {
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return .error("Malformed callback URL")
         }
+        guard comps.scheme?.lowercased() == DiscordApplication.redirectScheme,
+              comps.host?.lowercased() == "discord",
+              comps.path == "/callback" else {
+            return .error("Unexpected OAuth callback URI")
+        }
         let items = comps.queryItems ?? []
         let state = items.first(where: { $0.name == "state" })?.value
-        guard state == expectedState else {
+        guard !expectedState.isEmpty, state == expectedState else {
             return .invalidState
         }
         if let err = items.first(where: { $0.name == "error" })?.value, !err.isEmpty {
@@ -192,6 +205,17 @@ public actor DiscordOAuthClient {
         return .code(code)
     }
 
+    /// Strict RFC 3986 `application/x-www-form-urlencoded` body encoder (percent-encodes `+`, `&`, `=`, `%`, etc.).
+    public nonisolated static func formURLEncode(_ params: [(String, String)]) -> String {
+        var allowed = CharacterSet()
+        allowed.insert(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return params.map { key, value in
+            let ek = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+            let ev = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(ek)=\(ev)"
+        }.joined(separator: "&")
+    }
+
     // MARK: - Keychain Token Storage
 
     public func loadTokens() -> DiscordOAuthTokens? {
@@ -202,12 +226,16 @@ public actor DiscordOAuthClient {
     }
 
     public func saveTokens(_ tokens: DiscordOAuthTokens) {
+        tokenGeneration &+= 1
         if let data = try? JSONEncoder().encode(tokens) {
             try? keychain.setData(data, forAccount: Self.oauthTokensKeychainAccount)
         }
     }
 
     public func clearTokens() {
+        tokenGeneration &+= 1
+        inFlightRefresh?.task.cancel()
+        inFlightRefresh = nil
         try? keychain.remove(account: Self.oauthTokensKeychainAccount)
     }
 
@@ -226,6 +254,8 @@ public actor DiscordOAuthClient {
             ("redirect_uri", redirectURI),
             ("code_verifier", codeVerifier),
         ])
+        inFlightRefresh?.task.cancel()
+        inFlightRefresh = nil
         saveTokens(tokens)
         return tokens
     }
@@ -234,12 +264,39 @@ public actor DiscordOAuthClient {
         refreshToken: String,
         clientId: String = DiscordApplication.clientId
     ) async -> DiscordTokenRefreshOutcome {
+        if let current = inFlightRefresh, current.refreshToken == refreshToken {
+            return await current.task.value
+        }
+        let startGeneration = tokenGeneration
+        let task = Task<DiscordTokenRefreshOutcome, Never> {
+            await self.performTokenRefresh(
+                refreshToken: refreshToken,
+                clientId: clientId,
+                startGeneration: startGeneration
+            )
+        }
+        inFlightRefresh = (refreshToken, task)
+        let outcome = await task.value
+        if inFlightRefresh?.refreshToken == refreshToken {
+            inFlightRefresh = nil
+        }
+        return outcome
+    }
+
+    private func performTokenRefresh(
+        refreshToken: String,
+        clientId: String,
+        startGeneration: UInt64
+    ) async -> DiscordTokenRefreshOutcome {
         do {
             let refreshed = try await postTokenRequest(params: [
                 ("client_id", clientId),
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refreshToken),
             ])
+            guard !Task.isCancelled, tokenGeneration == startGeneration else {
+                return .transientFailure("OAuth session changed while refreshing.")
+            }
             let merged = DiscordOAuthTokens(
                 accessToken: refreshed.accessToken,
                 refreshToken: refreshed.refreshToken ?? refreshToken,
@@ -250,10 +307,12 @@ public actor DiscordOAuthClient {
             saveTokens(merged)
             return .refreshed(merged)
         } catch DiscordOAuthError.unauthorized {
-            clearTokens()
-            return .revoked
-        } catch DiscordOAuthError.httpError(let status, _) where status == 400 || status == 401 || status == 403 {
-            clearTokens()
+            // Only clear Keychain if the session generation and stored refresh token are unchanged.
+            if tokenGeneration == startGeneration,
+               let stored = loadTokens(),
+               stored.refreshToken == refreshToken {
+                clearTokens()
+            }
             return .revoked
         } catch {
             return .transientFailure(error.localizedDescription)
@@ -319,17 +378,20 @@ public actor DiscordOAuthClient {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(ReChordVersion.userAgent, forHTTPHeaderField: "User-Agent")
-        var bodyComps = URLComponents()
-        bodyComps.queryItems = params.map { URLQueryItem(name: $0.0, value: $0.1) }
-        req.httpBody = bodyComps.percentEncodedQuery?.data(using: .utf8)
+        req.httpBody = Self.formURLEncode(params).data(using: .utf8)
 
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-        if status == 401 {
-            throw DiscordOAuthError.unauthorized(Self.extractErrorSummary(from: data) ?? "invalid_grant")
+        if status == 400 || status == 401 {
+            let errCode = Self.extractOAuthErrorCode(from: data)
+            let summary = Self.extractErrorSummary(from: data) ?? errCode ?? "token error"
+            if errCode == "invalid_grant" {
+                throw DiscordOAuthError.unauthorized(summary)
+            }
+            throw DiscordOAuthError.httpError(status, summary)
         }
         guard (200...299).contains(status) else {
             throw DiscordOAuthError.httpError(status, Self.extractErrorSummary(from: data) ?? "token error")
@@ -340,10 +402,19 @@ public actor DiscordOAuthClient {
             throw DiscordOAuthError.invalidResponse
         }
         let refreshToken = json["refresh_token"] as? String
-        let expiresIn = (json["expires_in"] as? Int64)
-            ?? (json["expires_in"] as? Int).map(Int64.init)
-            ?? 3600
-        let expiresAt = Int64(Date().timeIntervalSince1970) + max(60, expiresIn)
+        let rawExpiresIn: Int64
+        if let i64 = json["expires_in"] as? Int64 {
+            rawExpiresIn = i64
+        } else if let i = json["expires_in"] as? Int {
+            rawExpiresIn = Int64(i)
+        } else if let d = json["expires_in"] as? Double, d.isFinite {
+            rawExpiresIn = ReChordSafeMath.safeRoundedInt64(d, min: Self.minExpiresInSeconds, max: Self.maxExpiresInSeconds, default: 3600)
+        } else {
+            rawExpiresIn = 3600
+        }
+        let clampedExpiresIn = max(Self.minExpiresInSeconds, min(Self.maxExpiresInSeconds, rawExpiresIn))
+        let nowEpoch = ReChordSafeMath.safeInt64(Date().timeIntervalSince1970, min: 0, max: Int64.max - Self.maxExpiresInSeconds, default: 0)
+        let expiresAt = ReChordSafeMath.saturatingAdd(nowEpoch, clampedExpiresIn)
         let tokenType = (json["token_type"] as? String) ?? "Bearer"
         let scope = json["scope"] as? String
         return DiscordOAuthTokens(
@@ -353,6 +424,15 @@ public actor DiscordOAuthClient {
             tokenType: tokenType,
             scope: scope
         )
+    }
+
+    private nonisolated static func extractOAuthErrorCode(from data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let err = json["error"] as? String else {
+            return nil
+        }
+        let trimmed = err.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private nonisolated static func extractErrorSummary(from data: Data) -> String? {
@@ -366,8 +446,15 @@ public actor DiscordOAuthClient {
     }
 
     private nonisolated static func randomURLSafeString(byteCount: Int) -> String {
-        var bytes = [UInt8](repeating: 0, count: byteCount)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let count = max(16, byteCount)
+        var bytes = [UInt8](repeating: 0, count: count)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            for idx in bytes.indices {
+                bytes[idx] = UInt8.random(in: 0...UInt8.max, using: &rng)
+            }
+        }
         return base64URLEncode(Data(bytes))
     }
 

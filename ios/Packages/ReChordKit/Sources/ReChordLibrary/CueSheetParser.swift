@@ -55,46 +55,50 @@ public enum CueSheetParser {
         var tracks: [RawTrack] = []
         var activeTrackIndex: Int?
 
-        let lines = content.components(separatedBy: .newlines)
+        // Strip leading UTF-8 BOM (`\u{FEFF}`) so line 1 commands (`REM`, `FILE`, `PERFORMER`) parse cleanly.
+        let cleaned = content.hasPrefix("\u{FEFF}") ? String(content.dropFirst()) : content
+        let lines = cleaned.components(separatedBy: .newlines)
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
 
-            let upper = line.uppercased()
-            if upper.hasPrefix("REM DATE ") {
-                let rawYear = line.dropFirst("REM DATE ".count).trimmingCharacters(in: .whitespaces)
-                if let parsed = Int(rawYear.prefix(4)) {
+            let tokens = splitCommandTokens(line)
+            guard let cmd = tokens.first?.uppercased() else { continue }
+
+            if cmd == "REM", tokens.count >= 3, tokens[1].uppercased() == "DATE" {
+                let rawYear = extractQuotedOrRemainder(from: remainderAfterTwoKeywords(line))
+                let digits = rawYear.prefix(4)
+                if digits.count == 4, let parsed = Int(digits), (1000...2999).contains(parsed) {
                     year = parsed
                 }
-            } else if upper.hasPrefix("FILE ") {
-                if let name = extractQuotedOrFirstToken(from: String(line.dropFirst(5))) {
+            } else if cmd == "FILE" {
+                let rest = remainderAfterFirstKeyword(line)
+                if let name = extractQuotedOrFirstToken(from: rest), !name.isEmpty {
                     currentFile = name
                 }
-            } else if upper.hasPrefix("TRACK ") {
-                let parts = line.split(separator: " ", omittingEmptySubsequences: true)
-                if parts.count >= 3, parts[2].uppercased() == "AUDIO", let num = Int(parts[1]), let file = currentFile {
+            } else if cmd == "TRACK" {
+                if tokens.count >= 3, tokens[2].uppercased() == "AUDIO", let num = Int(tokens[1]), let file = currentFile {
                     tracks.append(RawTrack(number: num, title: nil, performer: nil, file: file, index01: nil))
                     activeTrackIndex = tracks.count - 1
                 } else {
                     activeTrackIndex = nil
                 }
-            } else if upper.hasPrefix("TITLE ") {
-                let value = extractQuotedOrRemainder(from: String(line.dropFirst(6)))
+            } else if cmd == "TITLE" {
+                let value = extractQuotedOrRemainder(from: remainderAfterFirstKeyword(line))
                 if let idx = activeTrackIndex {
                     tracks[idx].title = value
                 } else {
                     albumTitle = value
                 }
-            } else if upper.hasPrefix("PERFORMER ") {
-                let value = extractQuotedOrRemainder(from: String(line.dropFirst(10)))
+            } else if cmd == "PERFORMER" {
+                let value = extractQuotedOrRemainder(from: remainderAfterFirstKeyword(line))
                 if let idx = activeTrackIndex {
                     tracks[idx].performer = value
                 } else {
                     albumPerformer = value
                 }
-            } else if upper.hasPrefix("INDEX 01 "), let idx = activeTrackIndex {
-                let ts = String(line.dropFirst("INDEX 01 ".count)).trimmingCharacters(in: .whitespaces)
-                if let seconds = parseCueTimestamp(ts) {
+            } else if cmd == "INDEX", tokens.count >= 3, tokens[1] == "01", let idx = activeTrackIndex {
+                if let seconds = parseCueTimestamp(tokens[2]) {
                     tracks[idx].index01 = seconds
                 }
             }
@@ -105,8 +109,10 @@ public enum CueSheetParser {
         for i in tracks.indices {
             guard let start = tracks[i].index01 else { continue }
             var end: Double? = nil
-            if i + 1 < tracks.count && tracks[i + 1].file == tracks[i].file {
-                end = tracks[i + 1].index01
+            if i + 1 < tracks.count && tracks[i + 1].file == tracks[i].file,
+               let nextStart = tracks[i + 1].index01,
+               nextStart >= start {
+                end = nextStart
             }
             entries.append(CueTrackEntry(
                 trackNumber: tracks[i].number,
@@ -128,15 +134,31 @@ public enum CueSheetParser {
 
     /// Parses `MM:SS:FF` where `FF` is CD frames (1/75th of a second).
     public static func parseCueTimestamp(_ timestamp: String) -> Double? {
-        let parts = timestamp.split(separator: ":")
+        let parts = timestamp.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
         guard parts.count == 3,
               let minutes = Double(parts[0]),
               let seconds = Double(parts[1]),
               let frames = Double(parts[2]),
-              minutes >= 0, seconds >= 0, frames >= 0, frames < 75 else {
+              minutes.isFinite, seconds.isFinite, frames.isFinite,
+              minutes >= 0, seconds >= 0, seconds < 60, frames >= 0, frames < 75 else {
             return nil
         }
-        return minutes * 60.0 + seconds + (frames / 75.0)
+        let total = minutes * 60.0 + seconds + (frames / 75.0)
+        return (total.isFinite && total <= 86_400.0 * 7) ? total : nil
+    }
+
+    private static func splitCommandTokens(_ line: String) -> [String] {
+        line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+    }
+
+    private static func remainderAfterFirstKeyword(_ line: String) -> String {
+        guard let ws = line.firstIndex(where: { $0 == " " || $0 == "\t" }) else { return "" }
+        return String(line[ws...]).trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func remainderAfterTwoKeywords(_ line: String) -> String {
+        let afterFirst = remainderAfterFirstKeyword(line)
+        return remainderAfterFirstKeyword(afterFirst)
     }
 
     private static func extractQuotedOrFirstToken(from input: String) -> String? {
@@ -147,7 +169,7 @@ public enum CueSheetParser {
                 return String(dropped[..<endQuote])
             }
         }
-        return trimmed.split(separator: " ").first.map(String.init)
+        return trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init)
     }
 
     private static func extractQuotedOrRemainder(from input: String) -> String {

@@ -10,6 +10,11 @@ import Observation
 @Observable
 public final class AppSettings {
     private let defaults: UserDefaults
+    @ObservationIgnored
+    private var lockedCorruptKeys: Set<String> = []
+
+    /// Keys whose persisted JSON failed to decode at launch and are write-locked to prevent clobbering.
+    public var corruptedKeys: Set<String> { lockedCorruptKeys }
 
     // MARK: - App Mode (Online & Local vs Local Only)
     public var appMode: AppMode {
@@ -488,11 +493,18 @@ public final class AppSettings {
         self.purePathBitPerfect = defaults.object(forKey: Keys.purePathBitPerfect) as? Bool ?? false
         self.nativeSampleRateMatching = defaults.object(forKey: Keys.nativeSampleRateMatching) as? Bool ?? true
         self.enableDoP = defaults.object(forKey: Keys.enableDoP) as? Bool ?? false
-        let loadedRGEnabled = defaults.object(forKey: Keys.replayGainEnabled) as? Bool ?? false
-        let loadedRGMode = defaults.string(forKey: Keys.replayGainMode).flatMap(ReplayGainMode.init)
-            ?? (loadedRGEnabled ? .track : .off)
-        self.replayGainEnabled = loadedRGEnabled || loadedRGMode != .off
-        self.replayGainMode = loadedRGMode
+        let savedRGEnabled = defaults.object(forKey: Keys.replayGainEnabled) as? Bool
+        let savedRGMode = defaults.string(forKey: Keys.replayGainMode).flatMap(ReplayGainMode.init)
+        let resolvedRGMode: ReplayGainMode
+        if let savedRGMode {
+            resolvedRGMode = savedRGMode
+        } else if savedRGEnabled == true {
+            resolvedRGMode = .track
+        } else {
+            resolvedRGMode = .off
+        }
+        self.replayGainEnabled = resolvedRGMode != .off
+        self.replayGainMode = resolvedRGMode
         self.replayGainPreampDb = defaults.object(forKey: Keys.replayGainPreampDb) as? Float ?? 0.0
         self.replayGainPreventClipping = defaults.object(forKey: Keys.replayGainPreventClipping) as? Bool ?? true
         self.crossfadeSeconds = defaults.object(forKey: Keys.crossfadeSeconds) as? Double ?? 0.0
@@ -506,7 +518,8 @@ public final class AppSettings {
 
         self.eqEnabled = defaults.object(forKey: Keys.eqEnabled) as? Bool ?? false
         self.eqUseTonePad = defaults.object(forKey: Keys.eqUseTonePad) as? Bool ?? false
-        let loadedBands: [Float] = Self.loadCodable(defaults, forKey: Keys.eqBandsDb) ?? EqualizerPreset.flat.bandsDb
+        var corruptKeys: Set<String> = []
+        let loadedBands: [Float] = Self.loadLossyArray(defaults, forKey: Keys.eqBandsDb, corruptKeys: &corruptKeys) ?? EqualizerPreset.flat.bandsDb
         self.eqBandsDb = EqCurve.migrateBands(loadedBands)
         self.eqPreampDb = defaults.object(forKey: Keys.eqPreampDb) as? Float ?? 0.0
         self.eqAutoPreamp = defaults.object(forKey: Keys.eqAutoPreamp) as? Bool ?? true
@@ -515,14 +528,14 @@ public final class AppSettings {
         self.eqToneFocused = defaults.object(forKey: Keys.eqToneFocused) as? Bool ?? false
         self.eqLimiterEnabled = defaults.object(forKey: Keys.eqLimiterEnabled) as? Bool ?? true
         self.eqBalance = defaults.object(forKey: Keys.eqBalance) as? Float ?? 0.0
-        self.customEqPresets = Self.loadCodable(defaults, forKey: Keys.customEqPresets) ?? []
+        self.customEqPresets = Self.loadLossyArray(defaults, forKey: Keys.customEqPresets, corruptKeys: &corruptKeys) ?? []
 
         self.contentLanguage = defaults.string(forKey: Keys.contentLanguage) ?? "System"
         self.contentRegion = defaults.string(forKey: Keys.contentRegion) ?? "Auto"
         self.hideExplicitContent = defaults.object(forKey: Keys.hideExplicitContent) as? Bool ?? false
         self.preferAudioOnly = defaults.object(forKey: Keys.preferAudioOnly) as? Bool ?? false
         self.hideHomeVideos = defaults.object(forKey: Keys.hideHomeVideos) as? Bool ?? false
-        var loadedHomeOverrides: [String: Bool] = Self.loadCodable(defaults, forKey: Keys.homeSectionOverrides) ?? [:]
+        var loadedHomeOverrides: [String: Bool] = Self.loadCodableGuarded(defaults, forKey: Keys.homeSectionOverrides, corruptKeys: &corruptKeys) ?? [:]
         let legacyShowRadio = defaults.object(forKey: Keys.showHomeRadio) as? Bool
         if let legacyShowRadio, loadedHomeOverrides[HomeSections.radio] == nil {
             loadedHomeOverrides[HomeSections.radio] = legacyShowRadio
@@ -569,7 +582,7 @@ public final class AppSettings {
         self.localIgnoreArticles = defaults.string(forKey: Keys.localIgnoreArticles).flatMap(LocalIgnoreArticlesMode.init) ?? .the
         self.localMinDurationSeconds = defaults.object(forKey: Keys.localMinDurationSeconds) as? Int ?? 15
         self.autoScanLocalOnLaunch = defaults.object(forKey: Keys.autoScanLocalOnLaunch) as? Bool ?? true
-        let loadedHiddenLocal: [String] = Self.loadCodable(defaults, forKey: Keys.localHubHiddenCategories) ?? []
+        let loadedHiddenLocal: [String] = Self.loadLossyArray(defaults, forKey: Keys.localHubHiddenCategories, corruptKeys: &corruptKeys) ?? []
         let validRawIds = Set(LocalMusicCategory.allCases.map(\.rawValue))
         var sanitizedHidden = Set(loadedHiddenLocal.filter { validRawIds.contains($0) })
         if sanitizedHidden.count >= LocalMusicCategory.allCases.count {
@@ -606,10 +619,11 @@ public final class AppSettings {
         self.localFoldersSort = Self.loadCodable(defaults, forKey: Keys.localFoldersSort)
             ?? LibrarySortOption(field: .title, direction: .ascending)
 
-        self.likedSongs = Self.loadCodable(defaults, forKey: Keys.likedSongs) ?? []
-        let loadedDisliked: [String] = Self.loadCodable(defaults, forKey: Keys.dislikedSongIds) ?? []
+        self.likedSongs = Self.loadLossyArray(defaults, forKey: Keys.likedSongs, corruptKeys: &corruptKeys) ?? []
+        let loadedDisliked: [String] = Self.loadLossyArray(defaults, forKey: Keys.dislikedSongIds, corruptKeys: &corruptKeys) ?? []
         self.dislikedSongIds = Set(loadedDisliked)
-        self.pinnedPlaylistIds = Self.loadCodable(defaults, forKey: Keys.pinnedPlaylistIds) ?? []
+        self.pinnedPlaylistIds = Self.loadLossyArray(defaults, forKey: Keys.pinnedPlaylistIds, corruptKeys: &corruptKeys) ?? []
+        self.lockedCorruptKeys = corruptKeys
     }
 
     /// Returns whether a Home section key is currently enabled.
@@ -749,6 +763,7 @@ public final class AppSettings {
     }
 
     private func saveCodable<T: Encodable>(_ value: T, forKey key: String) {
+        guard !lockedCorruptKeys.contains(key) else { return }
         if let data = try? JSONEncoder().encode(value) {
             defaults.set(data, forKey: key)
         }
@@ -757,6 +772,41 @@ public final class AppSettings {
     private static func loadCodable<T: Decodable>(_ defaults: UserDefaults, forKey key: String) -> T? {
         guard let data = defaults.data(forKey: key) else { return nil }
         return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    private static func loadCodableGuarded<T: Decodable>(
+        _ defaults: UserDefaults,
+        forKey key: String,
+        corruptKeys: inout Set<String>
+    ) -> T? {
+        guard let data = defaults.data(forKey: key), !data.isEmpty else { return nil }
+        if let decoded = try? JSONDecoder().decode(T.self, from: data) {
+            return decoded
+        }
+        ReChordPersistenceCodable.quarantineCorruptDefaultsBlob(data, forKey: key, in: defaults)
+        corruptKeys.insert(key)
+        return nil
+    }
+
+    private static func loadLossyArray<Element: Decodable & Sendable>(
+        _ defaults: UserDefaults,
+        forKey key: String,
+        corruptKeys: inout Set<String>
+    ) -> [Element]? {
+        guard let data = defaults.data(forKey: key), !data.isEmpty else { return nil }
+        switch ReChordPersistenceCodable.decodeLossyArray(Element.self, from: data) {
+        case .empty:
+            return nil
+        case .loaded(let items, let dropped):
+            if dropped > 0 {
+                ReChordPersistenceCodable.quarantineCorruptDefaultsBlob(data, forKey: key, in: defaults)
+            }
+            return items
+        case .corrupt:
+            ReChordPersistenceCodable.quarantineCorruptDefaultsBlob(data, forKey: key, in: defaults)
+            corruptKeys.insert(key)
+            return nil
+        }
     }
 
     private enum Keys {

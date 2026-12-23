@@ -36,7 +36,8 @@ public struct AutoMixPlan: Sendable, Equatable {
 
     /// Equal-power crossfade gains `(outgoingGain, incomingGain)` for normalized transition progress `t` in [0, 1].
     public static func equalPowerGains(progress t: Double) -> (outgoing: Float, incoming: Float) {
-        let clamped = min(1.0, max(0.0, t))
+        let safeT = t.isFinite ? t : 0.0
+        let clamped = min(1.0, max(0.0, safeT))
         let angle = clamped * (.pi / 2.0)
         return (Float(cos(angle)), Float(sin(angle)))
     }
@@ -53,14 +54,22 @@ public enum AutoMixPlanner {
         outgoingDurationSeconds: Double,
         defaultCrossfadeSeconds: Double = 6.0
     ) -> AutoMixPlan {
-        let fallbackCrossfade = max(2.0, min(12.0, defaultCrossfadeSeconds))
+        let safeDuration = (outgoingDurationSeconds.isFinite && outgoingDurationSeconds > 0) ? outgoingDurationSeconds : 0.0
+        let safeDefaultCrossfade = defaultCrossfadeSeconds.isFinite ? defaultCrossfadeSeconds : 6.0
+        let fallbackCrossfade = max(2.0, min(12.0, safeDefaultCrossfade))
+
         guard let out = outgoing, let inc = incoming,
-              out.bpm > 40, inc.bpm > 40,
+              out.bpm.isFinite, inc.bpm.isFinite,
+              out.beatConfidence.isFinite, inc.beatConfidence.isFinite,
+              out.bpm > 40, out.bpm < 300,
+              inc.bpm > 40, inc.bpm < 300,
               out.beatConfidence > 0.2, inc.beatConfidence > 0.2 else {
+            let safeOutBpm = (outgoing?.bpm.isFinite == true && (outgoing?.bpm ?? 0) > 0) ? (outgoing?.bpm ?? 0) : 0
+            let safeIncBpm = (incoming?.bpm.isFinite == true && (incoming?.bpm ?? 0) > 0) ? (incoming?.bpm ?? 0) : 0
             return AutoMixPlan(
-                outgoingBpm: outgoing?.bpm ?? 0,
-                incomingBpm: incoming?.bpm ?? 0,
-                outgoingMixOutSeconds: max(0, outgoingDurationSeconds - fallbackCrossfade),
+                outgoingBpm: safeOutBpm,
+                incomingBpm: safeIncBpm,
+                outgoingMixOutSeconds: max(0, safeDuration - fallbackCrossfade),
                 incomingMixInSeconds: 0,
                 crossfadeDurationSeconds: fallbackCrossfade,
                 tempoMatchRatio: 1.0,
@@ -77,17 +86,17 @@ public enum AutoMixPlanner {
         }
 
         let rawRatio = out.bpm / effectiveIncomingBpm
-        let canBeatMatch = abs(rawRatio - 1.0) <= maxTempoStretchDelta
+        let canBeatMatch = rawRatio.isFinite && abs(rawRatio - 1.0) <= maxTempoStretchDelta
         let ratio = canBeatMatch ? rawRatio : 1.0
 
         // 16-beat (4-bar) musical transition window clamped to [4s, 12s]
         let beatSeconds = 60.0 / out.bpm
         let musicalCrossfade = min(12.0, max(4.0, beatSeconds * 16.0))
 
-        let mixOut = out.mixOutTime > 0
-            ? min(outgoingDurationSeconds - 1.5, out.mixOutTime)
-            : max(0, outgoingDurationSeconds - musicalCrossfade)
-        let mixIn = max(0, inc.mixInTime)
+        let mixOut = (out.mixOutTime.isFinite && out.mixOutTime > 0)
+            ? min(max(0, safeDuration - 1.5), out.mixOutTime)
+            : max(0, safeDuration - musicalCrossfade)
+        let mixIn = (inc.mixInTime.isFinite && inc.mixInTime > 0) ? inc.mixInTime : 0.0
 
         return AutoMixPlan(
             outgoingBpm: out.bpm,
@@ -102,12 +111,15 @@ public enum AutoMixPlanner {
 }
 
 /// Swift 6 RAII wrapper around `ReChordLoopMixHandle` (`SignalsmithStretch` C++17 renderer).
+/// Single-threaded renderer ownership (call from one render/decode context at a time).
 public final class LoopMixRendererBridge: @unchecked Sendable {
     public let sampleRate: Int
     private var handle: OpaquePointer?
 
     public init?(sampleRate: Int) {
-        guard sampleRate >= 8_000, let created = rechord_loopmix_create(Int32(sampleRate)) else {
+        guard (8_000...384_000).contains(sampleRate),
+              let rate32 = Int32(exactly: sampleRate),
+              let created = rechord_loopmix_create(rate32) else {
             return nil
         }
         self.sampleRate = sampleRate
@@ -122,19 +134,28 @@ public final class LoopMixRendererBridge: @unchecked Sendable {
 
     public func prepare() {
         guard let handle else { return }
-        rechord_loopmix_prepare(handle)
+        withExtendedLifetime(self) {
+            rechord_loopmix_prepare(handle)
+        }
     }
 
     public var firstFrame: Int64 {
         guard let handle else { return 0 }
-        return rechord_loopmix_first_frame(handle)
+        return withExtendedLifetime(self) {
+            rechord_loopmix_first_frame(handle)
+        }
     }
 
     public func render(frame: Int64, into interleavedStereo: inout [Float], frameCount: Int) {
-        guard let handle, frameCount > 0, interleavedStereo.count >= frameCount * 2 else { return }
-        interleavedStereo.withUnsafeMutableBufferPointer { ptr in
-            guard let base = ptr.baseAddress else { return }
-            rechord_loopmix_render(handle, frame, base, Int32(frameCount))
+        guard let handle,
+              frameCount > 0,
+              let count32 = Int32(exactly: frameCount),
+              interleavedStereo.count / 2 >= frameCount else { return }
+        withExtendedLifetime(self) {
+            interleavedStereo.withUnsafeMutableBufferPointer { ptr in
+                guard let base = ptr.baseAddress else { return }
+                rechord_loopmix_render(handle, frame, base, count32)
+            }
         }
     }
 }

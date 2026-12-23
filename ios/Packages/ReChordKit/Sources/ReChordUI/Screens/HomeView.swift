@@ -1591,7 +1591,7 @@ struct BrowseCollectionDetailView: View {
             } else {
                 if !displayedSongs.isEmpty {
                     Section {
-                        ForEach(Array(displayedSongs.enumerated()), id: \.element.id) { index, song in
+                        ForEach(Array(displayedSongs.enumerated()), id: \.offset) { index, song in
                             HStack(spacing: 10) {
                                 Button {
                                     player.playCollection(displayedSongs, startIndex: index)

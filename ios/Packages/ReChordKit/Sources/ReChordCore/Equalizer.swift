@@ -90,7 +90,17 @@ public struct EqCurve: Sendable, Equatable {
     )
 
     public static func of(gainsDb: [Float], qs: [Float]) -> EqCurve {
-        EqCurve(gainsDb: gainsDb, qs: qs, preampDb: computePreamp(gainsDb: gainsDb, qs: qs))
+        var normGains = Array(repeating: Float(0), count: EqLayout.slotCount)
+        var normQs = Array(repeating: Float(0.707), count: EqLayout.slotCount)
+        for slot in 0..<EqLayout.slotCount {
+            if slot < gainsDb.count {
+                normGains[slot] = sanitizeDb(gainsDb[slot], range: EqLayout.manualRangeDb * 2)
+            }
+            if slot < qs.count, qs[slot].isFinite, qs[slot] > 0 {
+                normQs[slot] = max(0.1, min(20.0, qs[slot]))
+            }
+        }
+        return EqCurve(gainsDb: normGains, qs: normQs, preampDb: computePreamp(gainsDb: normGains, qs: normQs))
     }
 
     public static func manual(
@@ -181,25 +191,36 @@ public struct EqCurve: Sendable, Equatable {
     }
 
     public static func sectionGainDb(slot: FilterSlot, gainDb: Float, q: Float, hz: Float) -> Float {
+        guard gainDb.isFinite, q.isFinite, q > 0, hz.isFinite, hz > 0, slot.frequencyHz > 0 else { return 0 }
         guard abs(gainDb) >= 0.01 else { return 0 }
-        let a = pow(10.0, Double(gainDb) / 40.0)
+        let safeQ = max(0.1, min(20.0, Double(q)))
+        let safeGain = max(-24.0, min(24.0, Double(gainDb)))
+        let a = pow(10.0, safeGain / 40.0)
         let a2 = a * a
         let x = Double(hz) / Double(slot.frequencyHz)
         let x2 = x * x
-        let qq = Double(q) * Double(q)
+        let qq = safeQ * safeQ
         let magnitude: Double
         switch slot.kind {
         case .bell:
             let flat = (1.0 - x2) * (1.0 - x2)
-            magnitude = sqrt((flat + x2 * a2 / qq) / (flat + x2 / (a2 * qq)))
+            let denom = flat + x2 / (a2 * qq)
+            guard denom > 0 else { return 0 }
+            magnitude = sqrt((flat + x2 * a2 / qq) / denom)
         case .lowShelf:
             let common = x2 * a / qq
-            magnitude = a * sqrt(((a - x2) * (a - x2) + common) / ((1.0 - a * x2) * (1.0 - a * x2) + common))
+            let denom = (1.0 - a * x2) * (1.0 - a * x2) + common
+            guard denom > 0 else { return 0 }
+            magnitude = a * sqrt(((a - x2) * (a - x2) + common) / denom)
         case .highShelf:
             let common = x2 * a / qq
-            magnitude = a * sqrt(((1.0 - a * x2) * (1.0 - a * x2) + common) / ((a - x2) * (a - x2) + common))
+            let denom = (a - x2) * (a - x2) + common
+            guard denom > 0 else { return 0 }
+            magnitude = a * sqrt(((1.0 - a * x2) * (1.0 - a * x2) + common) / denom)
         }
-        return Float(20.0 * log10(magnitude))
+        guard magnitude.isFinite, magnitude > 0 else { return 0 }
+        let db = 20.0 * log10(magnitude)
+        return db.isFinite ? Float(db) : 0
     }
 
     private static func computePreamp(gainsDb: [Float], qs: [Float]) -> Float {
@@ -209,9 +230,11 @@ public struct EqCurve: Sendable, Equatable {
             let hz = Float(20.0 * pow(1_000.0, fraction))
             var sum: Float = 0
             for slot in 0..<EqLayout.slotCount {
-                sum += sectionGainDb(slot: EqLayout.slots[slot], gainDb: gainsDb[slot], q: qs[slot], hz: hz)
+                let g = slot < gainsDb.count ? gainsDb[slot] : 0
+                let q = slot < qs.count ? qs[slot] : 0.707
+                sum += sectionGainDb(slot: EqLayout.slots[slot], gainDb: g, q: q, hz: hz)
             }
-            if sum > peak { peak = sum }
+            if sum.isFinite, sum > peak { peak = sum }
         }
         return -peak * makeupFraction
     }

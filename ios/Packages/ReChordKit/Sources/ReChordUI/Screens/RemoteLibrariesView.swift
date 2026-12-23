@@ -46,8 +46,11 @@ public struct RemoteLibrariesView: View {
                     }
                 }
                 .onDelete { offsets in
-                    for idx in offsets {
-                        store.removeServer(id: store.servers[idx].id)
+                    let idsToRemove = offsets.compactMap { idx in
+                        store.servers.indices.contains(idx) ? store.servers[idx].id : nil
+                    }
+                    for id in idsToRemove {
+                        store.removeServer(id: id)
                     }
                 }
 
@@ -248,29 +251,12 @@ public struct WebDAVBrowserView: View {
     }
 
     private func playAudioEntry(_ entry: WebDAVEntry) {
-        let song = WebDAVClient.song(from: entry, server: server)
-        let headers = store.streamHeaders(for: server)
-        let previousResolver = player.remoteStreamResolver
-        player.remoteStreamResolver = { requested in
-            if requested.sourceKind == .webdav,
-               requested.videoId.hasPrefix("webdav:"),
-               let rawURL = URL(string: String(requested.videoId.dropFirst("webdav:".count))) {
-                let ext = rawURL.pathExtension.uppercased()
-                let codec = ext.isEmpty ? "AAC" : ext
-                return RemoteAudioSource(
-                    url: rawURL,
-                    headers: headers,
-                    codecName: codec,
-                    bitrateKbps: 0,
-                    sourceKind: .webdav,
-                    sourceName: server.name
-                )
-            }
-            if let previousResolver {
-                return try await previousResolver(requested)
-            }
-            throw WebDAVError.invalidURL
+        guard let serverBaseURL = URL(string: server.baseURL),
+              WebDAVClient.sameOrigin(entry.url, serverBaseURL) else {
+            errorMessage = "Blocked cross-origin WebDAV track URL."
+            return
         }
+        let song = WebDAVClient.song(from: entry, server: server)
         player.playCollection([song], startIndex: 0, shuffle: false)
     }
 }
@@ -279,6 +265,7 @@ public struct WebDAVBrowserView: View {
 
 public struct TagEditorSheet: View {
     public let song: Song
+    public let library: LocalLibraryStore?
     public let onSaved: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -286,10 +273,12 @@ public struct TagEditorSheet: View {
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var tags = AudioTagPayload()
     @State private var isLoading = true
+    @State private var isSaving = false
     @State private var errorMessage: String?
 
-    public init(song: Song, onSaved: @escaping () -> Void = {}) {
+    public init(song: Song, library: LocalLibraryStore? = nil, onSaved: @escaping () -> Void = {}) {
         self.song = song
+        self.library = library
         self.onSaved = onSaved
     }
 
@@ -341,17 +330,28 @@ public struct TagEditorSheet: View {
                     Button("Save") {
                         save()
                     }
-                    .disabled(isLoading || song.localURL == nil)
+                    .disabled(isLoading || isSaving || !AudioTagEditor.canEditTags(for: song))
                 }
             }
             .task {
-                guard let url = song.localURL else {
+                guard !song.isCueSplitTrack, let url = song.localURL else {
+                    if song.isCueSplitTrack {
+                        errorMessage = AudioTagEditorError.cueSplitTrackUnsupported.localizedDescription
+                    }
                     isLoading = false
                     return
                 }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let loaded = try? await AudioTagEditor.readTags(from: url) {
+                let loaded: AudioTagPayload?
+                if let library {
+                    loaded = await library.withFolderAccess(for: url) {
+                        try? await AudioTagEditor.readTags(from: url)
+                    }
+                } else {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    loaded = try? await AudioTagEditor.readTags(from: url)
+                }
+                if let loaded {
                     tags = loaded
                     if tags.title.isEmpty { tags.title = song.title }
                     if tags.artist.isEmpty { tags.artist = song.artist }
@@ -363,15 +363,37 @@ public struct TagEditorSheet: View {
     }
 
     private func save() {
-        guard let url = song.localURL else { return }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        do {
-            try AudioTagEditor.writeTags(tags, to: url)
-            onSaved()
-            dismiss()
-        } catch {
-            errorMessage = "Could not save tags: \(error.localizedDescription)"
+        guard !isSaving else { return }
+        guard AudioTagEditor.canEditTags(for: song), let url = song.localURL else {
+            errorMessage = song.isCueSplitTrack
+                ? AudioTagEditorError.cueSplitTrackUnsupported.localizedDescription
+                : "Tag editing is not supported for this track."
+            return
+        }
+        isSaving = true
+        errorMessage = nil
+        let payload = tags
+        let songSnapshot = song
+        let lib = library
+        Task { @MainActor in
+            do {
+                if let lib {
+                    try await lib.withFolderAccess(for: url) {
+                        try await AudioTagEditor.writeTags(payload, to: url, for: songSnapshot)
+                    }
+                } else {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    try await AudioTagEditor.writeTags(payload, to: url, for: songSnapshot)
+                }
+                await ArtworkCache.shared.invalidate(forAudioURL: url)
+                isSaving = false
+                onSaved()
+                dismiss()
+            } catch {
+                isSaving = false
+                errorMessage = "Could not save tags: \(error.localizedDescription)"
+            }
         }
     }
 }

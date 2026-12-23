@@ -83,8 +83,20 @@ public enum PlaylistLinkImporter: Sendable {
 
     private static let embedTrackLimit = 100
     private static let pageSize = 100
+    private static let maxSpotifyPages = 50
+    private static let maxSpotifyTracks = 5_000
     private static let pathfinderURL = "https://api-partner.spotify.com/pathfinder/v1/query"
     private static let fetchPlaylistHash = "19ff1327c29e99c208c86d7a9d8f1929cfdf3d3202a0ff4253c821f1901aa94d"
+
+    private static let defaultSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        return URLSession(configuration: cfg)
+    }()
 
     // MARK: - Link Parsing (Pure / Testable)
 
@@ -134,10 +146,13 @@ public enum PlaylistLinkImporter: Sendable {
         return list
     }
 
-    /// Validates an Apple Music playlist URL (`https://music.apple.com/<storefront>/playlist/.../pl.<id>`).
+    /// Validates an Apple Music playlist URL (`https://music.apple.com/<storefront>/playlist/.../pl.<id>`), rejecting embedded credentials.
     public static func isAppleMusicPlaylistURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == "music.apple.com" else {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              components.host?.lowercased() == "music.apple.com" else {
             return false
         }
         let segments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
@@ -303,9 +318,10 @@ public enum PlaylistLinkImporter: Sendable {
         link: String,
         language: String?,
         innerTube: InnerTubeClient = .shared,
-        session: URLSession = .shared,
+        session: URLSession? = nil,
         onProgress: @escaping @Sendable (Int, Int) -> Void
     ) async throws -> PlaylistLinkPreview {
+        let session = session ?? Self.defaultSession
         let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 1. Spotify playlist URL or URI
@@ -369,20 +385,32 @@ public enum PlaylistLinkImporter: Sendable {
         let html = String(data: data, encoding: .utf8) ?? ""
         var (title, tracks, token) = try parseSpotifyEmbedHTML(html)
 
-        var reachedMore = false
-        if tracks.count >= embedTrackLimit, let token, !token.isEmpty {
-            if let extra = try? await fetchRemainingSpotifyTracks(
-                playlistId: playlistId,
-                token: token,
-                startOffset: tracks.count,
-                session: session
-            ), !extra.isEmpty {
-                tracks.append(contentsOf: extra)
-                reachedMore = true
+        var partial = false
+        if tracks.count >= embedTrackLimit {
+            if let token, !token.isEmpty {
+                do {
+                    let (extra, paginationPartial) = try await fetchRemainingSpotifyTracks(
+                        playlistId: playlistId,
+                        token: token,
+                        startOffset: tracks.count,
+                        session: session
+                    )
+                    if !extra.isEmpty {
+                        tracks.append(contentsOf: extra)
+                    }
+                    partial = paginationPartial
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let urlError as URLError where urlError.code == .cancelled {
+                    throw CancellationError()
+                } catch {
+                    partial = true
+                }
+            } else {
+                partial = true
             }
         }
 
-        let partial = tracks.count >= embedTrackLimit && !reachedMore
         return (title, tracks, partial)
     }
 
@@ -391,11 +419,15 @@ public enum PlaylistLinkImporter: Sendable {
         token: String,
         startOffset: Int,
         session: URLSession
-    ) async throws -> [PlaylistImportTrack] {
+    ) async throws -> (tracks: [PlaylistImportTrack], partial: Bool) {
         var out: [PlaylistImportTrack] = []
-        var offset = startOffset
-        while true {
+        var offset = max(0, startOffset)
+        var pagesFetched = 0
+        var partial = false
+
+        while pagesFetched < maxSpotifyPages && out.count < maxSpotifyTracks {
             try Task.checkCancellation()
+            pagesFetched += 1
             let variables = #"{"uri":"spotify:playlist:\#(playlistId)","offset":\#(offset),"limit":\#(pageSize),"enableWatchFeedEntrypoint":false}"#
             let extensions = #"{"persistedQuery":{"version":1,"sha256Hash":"\#(fetchPlaylistHash)"}}"#
             var comps = URLComponents(string: pathfinderURL)
@@ -404,7 +436,10 @@ public enum PlaylistLinkImporter: Sendable {
                 URLQueryItem(name: "variables", value: variables),
                 URLQueryItem(name: "extensions", value: extensions),
             ]
-            guard let url = comps?.url else { break }
+            guard let url = comps?.url else {
+                partial = true
+                break
+            }
             var request = URLRequest(url: url)
             request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -412,17 +447,30 @@ public enum PlaylistLinkImporter: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Accept")
 
             let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                partial = true
                 break
             }
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let content = (((root["data"] as? [String: Any])?["playlistV2"] as? [String: Any])?["content"] as? [String: Any]),
-                  let items = content["items"] as? [[String: Any]],
-                  !items.isEmpty else {
+                  let items = content["items"] as? [[String: Any]] else {
+                partial = true
+                break
+            }
+            guard !items.isEmpty else {
+                let totalCount = content["totalCount"] as? Int ?? 0
+                if totalCount > offset {
+                    partial = true
+                }
                 break
             }
 
             for item in items {
+                if out.count >= maxSpotifyTracks {
+                    partial = true
+                    break
+                }
                 guard let trackData = (item["itemV2"] as? [String: Any])?["data"] as? [String: Any],
                       let rawName = trackData["name"] as? String else {
                     continue
@@ -438,12 +486,16 @@ public enum PlaylistLinkImporter: Sendable {
             }
 
             let totalCount = content["totalCount"] as? Int ?? 0
-            offset += items.count
-            if totalCount == 0 || offset >= totalCount {
+            offset = ReChordSafeMath.saturatingAdd(offset, items.count)
+            if totalCount <= 0 || offset >= totalCount {
+                break
+            }
+            if pagesFetched >= maxSpotifyPages || out.count >= maxSpotifyTracks {
+                partial = true
                 break
             }
         }
-        return out
+        return (out, partial)
     }
 
     private static func fetchYouTubePlaylist(
@@ -597,7 +649,7 @@ public enum PlaylistLinkImporter: Sendable {
                     title: song.title,
                     artist: song.artist,
                     albumName: song.albumName,
-                    durationSeconds: song.durationSeconds.map { Int($0.rounded()) }
+                    durationSeconds: song.durationSeconds.flatMap { ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeRoundedInt($0, min: 1, max: 86_400) : nil }
                 )
             }
             guard let chosen = TrackMatcher.best(candidates: candidates, target: target) else { return nil }

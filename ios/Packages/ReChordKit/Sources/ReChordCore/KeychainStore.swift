@@ -44,10 +44,17 @@ public struct KeychainStore: Sendable {
             addQuery[kSecValueData as String] = data
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            guard addStatus == errSecSuccess else {
-                throw KeychainError.unexpectedStatus(addStatus)
+            if addStatus == errSecSuccess {
+                return
             }
-            return
+            if addStatus == errSecDuplicateItem {
+                let retryStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+                guard retryStatus == errSecSuccess else {
+                    throw KeychainError.unexpectedStatus(retryStatus)
+                }
+                return
+            }
+            throw KeychainError.unexpectedStatus(addStatus)
         }
         throw KeychainError.unexpectedStatus(updateStatus)
     }

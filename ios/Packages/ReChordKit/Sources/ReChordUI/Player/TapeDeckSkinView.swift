@@ -114,14 +114,11 @@ public final class TapeDeckTextureCache: NSObject {
 
         func lerpRGB(_ r0: CGFloat, _ g0: CGFloat, _ b0: CGFloat, _ r1: CGFloat, _ g1: CGFloat, _ b1: CGFloat, t: CGFloat, a: CGFloat = 1.0) -> CGColor {
             CGColor(
-                colorSpace: colorSpace,
-                components: [
-                    r0 + (r1 - r0) * t,
-                    g0 + (g1 - g0) * t,
-                    b0 + (b1 - b0) * t,
-                    a,
-                ]
-            )!
+                srgbRed: r0 + (r1 - r0) * t,
+                green: g0 + (g1 - g0) * t,
+                blue: b0 + (b1 - b0) * t,
+                alpha: a
+            )
         }
 
         // Deterministic PRNG seeded with 11 (Android TapeDeck.kt parity)
@@ -301,6 +298,8 @@ public struct TapeDeckSkinView: View {
     public let onSkipPrevious: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @GestureState private var isReelDragActive = false
     @State private var spinDriver = TapeSpinDriver()
     @State private var isCoasting = false
     @State private var scrubSession: TapeReelScrubSession? = nil
@@ -308,6 +307,10 @@ public struct TapeDeckSkinView: View {
     @State private var swipeState = TrackSwipeState()
     @State private var reloadScale: CGFloat = 1.0
     @State private var lastObservedSongId: String? = nil
+
+    private var effectiveReduceAnimation: Bool {
+        reduceAnimation || systemReduceMotion
+    }
 
     public init(
         song: Song?,
@@ -380,7 +383,7 @@ public struct TapeDeckSkinView: View {
                 maxBottom: maxBottom.map { Double($0) }
             )
             let woundTexture = TapeDeckTextureCache.shared.woundTapeImage(pixelSide: 512)
-            let pauseTimeline = previewOnly || scenePhase != .active || reduceAnimation || (!deckActivelyPlaying && !isCoasting && !isScrubbing)
+            let pauseTimeline = previewOnly || scenePhase != .active || effectiveReduceAnimation || (!deckActivelyPlaying && !isCoasting && !isScrubbing)
 
             ZStack(alignment: .topLeading) {
                 TimelineView(.animation(paused: pauseTimeline)) { timeline in
@@ -390,7 +393,7 @@ public struct TapeDeckSkinView: View {
                         isScrubbing: isScrubbing,
                         progress: effectiveProgress,
                         geometry: geometry,
-                        reduceAnimation: reduceAnimation
+                        reduceAnimation: effectiveReduceAnimation
                     )
                     let _ = notifyCoastSettledIfNeeded()
 
@@ -515,11 +518,22 @@ public struct TapeDeckSkinView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.92)))
                         .allowsHitTesting(false)
                 }
+
+                if !previewOnly, let onSeek {
+                    TapeAccessibilityScrubOverlay(
+                        clock: clock,
+                        fallbackDuration: song?.durationSeconds ?? 0,
+                        onSeek: onSeek
+                    )
+                }
             }
             .contentShape(Rectangle())
             // Rotational multi-revolution ReelScrubState with SWIPE_SLOPE = 1.3 arbitration!
             .gesture(
                 DragGesture(minimumDistance: 6, coordinateSpace: .local)
+                    .updating($isReelDragActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         guard !previewOnly, onSeek != nil else { return }
                         let startPt = SkinPoint(x: Double(value.startLocation.x), y: Double(value.startLocation.y))
@@ -574,10 +588,16 @@ public struct TapeDeckSkinView: View {
                         }
                     }
             )
+            .onChange(of: isReelDragActive) { _, active in
+                if !active && (scrubSession != nil || gestureClaimedForScrub != nil) {
+                    gestureClaimedForScrub = nil
+                    scrubSession = nil
+                }
+            }
             // Horizontal AlternateTrackSwipe works smoothly across the deck when not turning a reel!
             .alternateTrackSwipe(
                 enabled: !previewOnly && !isScrubbing && (onSkipNext != nil || onSkipPrevious != nil),
-                reduceMotion: reduceAnimation,
+                reduceMotion: effectiveReduceAnimation,
                 hapticEnabled: hapticEnabled,
                 state: $swipeState,
                 onSkipNext: { onSkipNext?() },
@@ -588,16 +608,16 @@ public struct TapeDeckSkinView: View {
             if lastObservedSongId == nil {
                 lastObservedSongId = song?.id
             }
-            if deckActivelyPlaying && !reduceAnimation {
+            if deckActivelyPlaying && !effectiveReduceAnimation {
                 spinDriver.markMotionStarted()
                 isCoasting = true
             }
         }
         .onChange(of: deckActivelyPlaying) { _, playing in
-            if playing && !reduceAnimation {
+            if playing && !effectiveReduceAnimation {
                 spinDriver.markMotionStarted()
                 isCoasting = true
-            } else if !playing && spinDriver.isMoving && !reduceAnimation {
+            } else if !playing && spinDriver.isMoving && !effectiveReduceAnimation {
                 isCoasting = true
             }
         }
@@ -615,7 +635,7 @@ public struct TapeDeckSkinView: View {
             scrubSession = nil
             gestureClaimedForScrub = nil
             guard !previewOnly,
-                  !reduceAnimation,
+                  !effectiveReduceAnimation,
                   let previousId,
                   let currentId,
                   previousId != currentId else {
@@ -629,6 +649,45 @@ public struct TapeDeckSkinView: View {
                 return
             }
             withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) { reloadScale = 1.0 }
+        }
+    }
+
+    private struct TapeAccessibilityScrubOverlay: View {
+        let clock: PlaybackClock?
+        let fallbackDuration: Double
+        let onSeek: (Double) -> Void
+
+        private var duration: Double {
+            clock?.duration ?? fallbackDuration
+        }
+
+        private var elapsed: Double {
+            guard duration > 0 else { return 0 }
+            let progress = max(0, min(1, clock?.progress ?? 0))
+            return progress * duration
+        }
+
+        private func formatAccessibleTime(_ seconds: Double) -> String {
+            let total = ReChordSafeMath.safeRoundedInt(seconds, min: 0, max: 359_999)
+            return String(format: "%d:%02d", total / 60, total % 60)
+        }
+
+        var body: some View {
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(ReChordL10n.string("playback_position", fallback: "Playback position"))
+                .accessibilityValue(
+                    duration > 0
+                        ? "\(formatAccessibleTime(elapsed)) of \(formatAccessibleTime(duration))"
+                        : formatAccessibleTime(elapsed)
+                )
+                .accessibilityAdjustableAction { direction in
+                    guard duration > 0 else { return }
+                    let step = max(5.0, min(15.0, duration * 0.05))
+                    let delta = direction == .increment ? step : -step
+                    onSeek(max(0, min(duration, elapsed + delta)))
+                }
         }
     }
 
@@ -1009,11 +1068,11 @@ public struct TapeDeckSkinView: View {
         let glint = CGFloat(geometry.radius * 0.22)
         let gap = CGFloat(geometry.radius * 0.33)
         let period = glint + gap
-        if period > 0.5 && glint >= 1.0 && gap >= 1.0 {
+        if period.isFinite && period > 0.5 && glint >= 1.0 && gap >= 1.0 && travelRadii.isFinite {
             let rawPhase = (-CGFloat(travelRadii) * CGFloat(geometry.radius))
                 .truncatingRemainder(dividingBy: period)
             let wrappedPhase = rawPhase < 0 ? rawPhase + period : rawPhase
-            let quantizedSlot = Int((wrappedPhase / period) * 64.0) & 63
+            let quantizedSlot = ReChordSafeMath.safeInt(Double((wrappedPhase / period) * 64.0), min: 0, max: 63, default: 0) & 63
             let quantizedPhase = (CGFloat(quantizedSlot) / 64.0) * period
             let glintStyle = StrokeStyle(
                 lineWidth: max(1.0, tapeWidth * 0.42),
@@ -1388,7 +1447,7 @@ public struct TapeDeckSkinView: View {
     }
 
     private func formatTime(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.rounded()))
+        let total = ReChordSafeMath.safeRoundedInt(seconds, min: 0, max: 359_999)
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

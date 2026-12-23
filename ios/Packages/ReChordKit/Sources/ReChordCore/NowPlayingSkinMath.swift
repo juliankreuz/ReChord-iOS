@@ -1193,18 +1193,24 @@ public struct TapeReelScrubSession: Sendable, Equatable {
 
     /// Updates scrub session with a new pointer location and returns `(newProgress, deltaRadians)`.
     public mutating func update(touchPoint: SkinPoint) -> (progress: Double, deltaRadians: Double) {
-        let angle = atan2(touchPoint.y - reelCenter.y, touchPoint.x - reelCenter.x)
-        var delta = angle - lastAngleRad
-        // Unwrap across the ±π seam cleanly for multi-revolution scrubbing
-        while delta > .pi { delta -= 2.0 * .pi }
-        while delta < -.pi { delta += 2.0 * .pi }
+        let dy = touchPoint.y - reelCenter.y
+        let dx = touchPoint.x - reelCenter.x
+        guard dy.isFinite, dx.isFinite else { return (currentProgress, 0.0) }
+        let angle = atan2(dy, dx)
+        guard angle.isFinite else { return (currentProgress, 0.0) }
+        let rawDelta = angle - lastAngleRad
+        guard rawDelta.isFinite else { return (currentProgress, 0.0) }
+        let twoPi = 2.0 * .pi
+        var delta = rawDelta.truncatingRemainder(dividingBy: twoPi)
+        if delta > .pi { delta -= twoPi }
+        if delta < -.pi { delta += twoPi }
         lastAngleRad = angle
         accumulatedRadians += delta
 
         // Counter-clockwise (-delta) advances playback forward (matches tape travel direction);
         // clockwise (+delta) rewinds.
-        let totalSpanRad = 2.0 * .pi * Self.revolutionsPerFullTrack
-        let next = max(0.0, min(1.0, startProgress - accumulatedRadians / totalSpanRad))
+        let totalSpanRad = twoPi * Self.revolutionsPerFullTrack
+        let next = ReChordSafeMath.clampedFinite(startProgress - accumulatedRadians / totalSpanRad, min: 0.0, max: 1.0, default: currentProgress)
         currentProgress = next
         return (next, delta)
     }
@@ -1227,7 +1233,7 @@ public struct PosterTimedWord: Sendable, Equatable {
     public init(text: String, startMs: Int64, endMs: Int64) {
         self.text = text
         self.startMs = startMs
-        self.endMs = max(startMs + 1, endMs)
+        self.endMs = max(ReChordSafeMath.saturatingAdd(startMs, 1), endMs)
         self.sungLength = PosterExpressiveMath.sungLength(text)
     }
 }
@@ -1594,21 +1600,23 @@ public enum PosterExpressiveMath {
             var result: [PosterTimedWord] = []
             for w in synced {
                 let start = w.startMs
-                let end = max(start + 1, w.endMs)
+                let end = max(ReChordSafeMath.saturatingAdd(start, 1), w.endMs)
                 let parts = splitPosterTokens(w.text)
                 if parts.isEmpty { continue }
                 if parts.count == 1 {
                     result.append(PosterTimedWord(text: parts[0], startMs: start, endMs: end))
                 } else {
-                    let totalSpan = Double(end - start)
+                    let totalSpan = Double(ReChordSafeMath.saturatingSubtract(end, start))
                     let weights = parts.map { Double($0.count) + 1.5 }
                     let totalWeight = max(1.0, weights.reduce(0, +))
                     var cursor = Double(start)
+                    let endMinusOne = max(start, ReChordSafeMath.saturatingSubtract(end, 1))
                     for (idx, part) in parts.enumerated() {
-                        let partStart = idx == 0 ? start : min(end - 1, max(start, Int64(cursor)))
+                        let partStart = idx == 0 ? start : min(endMinusOne, max(start, ReChordSafeMath.safeInt64(cursor, min: start, max: endMinusOne, default: start)))
                         let len = max(1.0, totalSpan * weights[idx] / totalWeight)
                         cursor += len
-                        let partEnd = idx == parts.count - 1 ? end : min(end, max(partStart + 1, Int64(cursor)))
+                        let minPartEnd = min(end, ReChordSafeMath.saturatingAdd(partStart, 1))
+                        let partEnd = idx == parts.count - 1 ? end : min(end, max(minPartEnd, ReChordSafeMath.safeInt64(cursor, min: minPartEnd, max: end, default: end)))
                         result.append(PosterTimedWord(text: part, startMs: partStart, endMs: partEnd))
                     }
                 }
@@ -1618,15 +1626,15 @@ public enum PosterExpressiveMath {
 
         let words = splitPosterTokens(line.text)
         guard !words.isEmpty else { return [] }
-        let lineEnd = max(line.timeMs + 600, line.sungUntilMs ?? nextStartMs ?? (line.timeMs + 4_000))
-        let singing = min(Double(words.count) * 900.0, Double(lineEnd - line.timeMs) * 0.86)
+        let lineEnd = max(ReChordSafeMath.saturatingAdd(line.timeMs, 600), line.sungUntilMs ?? nextStartMs ?? ReChordSafeMath.saturatingAdd(line.timeMs, 4_000))
+        let singing = min(Double(words.count) * 900.0, Double(ReChordSafeMath.saturatingSubtract(lineEnd, line.timeMs)) * 0.86)
         let weights = words.map { Double($0.count) + 1.5 }
         let total = max(1.0, weights.reduce(0, +))
         var cursor = Double(line.timeMs)
         return words.enumerated().map { idx, word in
             let len = max(1.0, singing * weights[idx] / total)
-            let start = Int64(cursor)
-            let end = max(start + 1, Int64(cursor + len))
+            let start = ReChordSafeMath.safeInt64(cursor, min: 0)
+            let end = max(ReChordSafeMath.saturatingAdd(start, 1), ReChordSafeMath.safeInt64(cursor + len, min: start))
             cursor += len
             return PosterTimedWord(text: word, startMs: start, endMs: end)
         }
@@ -1638,7 +1646,7 @@ public enum PosterExpressiveMath {
             if i == 0 {
                 return start < minInterludeGapMs ? 0 : start - enterLeadMs
             } else {
-                return max(entries[i - 1].line.timeMs, start - enterLeadMs)
+                return max(entries[i - 1].line.timeMs, ReChordSafeMath.saturatingSubtract(start, enterLeadMs))
             }
         }
     }
@@ -1650,17 +1658,18 @@ public enum PosterExpressiveMath {
         duet: Bool,
         rtl: Bool
     ) -> [PosterInterlude] {
-        guard !entries.isEmpty else { return [] }
+        let count = min(entries.count, min(ends.count, enterAts.count))
+        guard count > 0 else { return [] }
         var gaps: [PosterInterlude] = []
         if entries[0].line.timeMs >= minInterludeGapMs {
             gaps.append(PosterInterlude(startMs: 300, endMs: enterAts[0], afterIndex: -1, side: sideOf(entries[0], duet: duet, rtl: rtl)))
         }
-        if entries.count > 1 {
-            for i in 0..<(entries.count - 1) {
+        if count > 1 {
+            for i in 0..<(count - 1) {
                 let next = i + 1
-                if entries[next].line.timeMs - ends[i] >= minInterludeGapMs {
-                    let start = ends[i] + gapExitDelayMs + 250
-                    if enterAts[next] - start > 1_500 {
+                if ReChordSafeMath.saturatingSubtract(entries[next].line.timeMs, ends[i]) >= minInterludeGapMs {
+                    let start = ReChordSafeMath.saturatingAdd(ends[i], gapExitDelayMs + 250)
+                    if ReChordSafeMath.saturatingSubtract(enterAts[next], start) > 1_500 {
                         gaps.append(PosterInterlude(startMs: start, endMs: enterAts[next], afterIndex: i, side: sideOf(entries[next], duet: duet, rtl: rtl)))
                     }
                 }
@@ -1670,13 +1679,14 @@ public enum PosterExpressiveMath {
     }
 
     public static func overlaps(entries: [PosterLineEntry], ends: [Int64]) -> [Bool] {
-        entries.indices.map { i in
-            guard i < entries.count - 1 else { return false }
+        let count = entries.count
+        return entries.indices.map { i in
+            guard i < count - 1, i < ends.count else { return false }
             let cur = entries[i]
             let next = entries[i + 1]
             let crossVoice = next.isBackground || cur.isBackground || next.line.alignment != cur.line.alignment
             let toleranceMs: Int64 = crossVoice ? 100 : 250
-            return ends[i] - toleranceMs > next.line.timeMs
+            return ReChordSafeMath.saturatingSubtract(ends[i], toleranceMs) > next.line.timeMs
         }
     }
 
@@ -1690,16 +1700,19 @@ public enum PosterExpressiveMath {
         let interludeAfterSet = Set(interludes.map(\.afterIndex))
         return entries.indices.map { index in
             let next = index + 1
-            guard next < entries.count else { return nil }
+            guard next < entries.count,
+                  index < ends.count,
+                  next < enterAts.count,
+                  index < overlaps.count else { return nil }
             if interludeAfterSet.contains(index) {
-                return min(enterAts[next], ends[index] + gapExitDelayMs)
+                return min(enterAts[next], ReChordSafeMath.saturatingAdd(ends[index], gapExitDelayMs))
             }
             if overlaps[index] {
-                return ends[index] + 150
+                return ReChordSafeMath.saturatingAdd(ends[index], 150)
             }
             let lo = enterAts[next]
             let hi = max(lo, entries[next].line.timeMs)
-            return min(hi, max(lo, ends[index] - 100))
+            return min(hi, max(lo, ReChordSafeMath.saturatingSubtract(ends[index], 100)))
         }
     }
 
@@ -1759,12 +1772,13 @@ public struct SpeakerArc: Sendable, Equatable {
 
     /// Maps an angle clockwise from 12 o'clock to `[0, 1]`; touches in the bottom/side gap clamp to the nearer end.
     public func progress(forAngle angle: Double) -> Double {
+        guard angle.isFinite, start.isFinite, end.isFinite, abs(sweep) > 1e-6 else { return 0.0 }
         let gapMiddle = (end + start + 360.0) * 0.5
-        var a = angle
-        while a >= gapMiddle { a -= 360.0 }
-        while a < gapMiddle - 360.0 { a += 360.0 }
-        guard abs(sweep) > 1e-6 else { return 0.0 }
-        return min(1.0, max(0.0, (a - start) / sweep))
+        let lo = gapMiddle - 360.0
+        var offset = (angle - lo).truncatingRemainder(dividingBy: 360.0)
+        if offset < 0 { offset += 360.0 }
+        let a = lo + offset
+        return ReChordSafeMath.clampedFinite((a - start) / sweep, min: 0.0, max: 1.0, default: 0.0)
     }
 }
 
@@ -1952,20 +1966,25 @@ public struct SpeakerSpringPhysics: Sendable, Equatable {
     public init() {}
 
     public mutating func kick(strength: Double) {
-        push = min(2.0, push + strength * Self.kickPush)
-        velocity += strength * Self.kickVelocity
+        guard strength.isFinite else { return }
+        let s = max(0.0, min(5.0, strength))
+        push = min(2.0, push + s * Self.kickPush)
+        velocity = ReChordSafeMath.clampedFinite(velocity + s * Self.kickVelocity, min: -100.0, max: 100.0, default: 0.0)
     }
 
     public mutating func step(dt: Double, rest: Double) {
+        guard dt.isFinite, rest.isFinite else { return }
+        let safeRest = max(-2.0, min(2.0, rest))
         let w = 2.0 * .pi * Self.hz
         var left = min(0.05, max(0.0, dt))
         while left > 0 {
             let h = min(left, 0.004)
             push *= exp(-h / 0.15)
             draw += (push - draw) * h / 0.2
-            let target = rest + push - 0.8 * draw
+            let target = safeRest + push - 0.8 * draw
             velocity += (-w * w * (position - target) - 2.0 * Self.damping * w * velocity) * h
-            position = min(Self.maxExcursion, max(Self.minExcursion, position + velocity * h))
+            if !velocity.isFinite { velocity = 0 }
+            position = ReChordSafeMath.clampedFinite(position + velocity * h, min: Self.minExcursion, max: Self.maxExcursion, default: 0.0)
             left -= h
         }
     }
@@ -1990,12 +2009,15 @@ public struct SpeakerFollowerPhysics: Sendable, Equatable {
     public init() {}
 
     public mutating func step(dt: Double, target: Double) {
+        guard dt.isFinite, target.isFinite else { return }
+        let safeTarget = max(-2.0, min(2.0, target))
         let w = 2.0 * .pi * 5.0
         var left = min(0.05, max(0.0, dt))
         while left > 0 {
             let h = min(left, 0.004)
-            velocity += (w * w * (target - position) - w * velocity) * h
-            position = min(1.6, max(-1.0, position + velocity * h))
+            velocity += (w * w * (safeTarget - position) - w * velocity) * h
+            if !velocity.isFinite { velocity = 0 }
+            position = ReChordSafeMath.clampedFinite(position + velocity * h, min: -1.0, max: 1.6, default: 0.0)
             left -= h
         }
     }
@@ -2017,13 +2039,13 @@ public struct SpeakerRGB: Sendable, Equatable, Hashable {
     public let b: Double
 
     public init(r: Double, g: Double, b: Double) {
-        self.r = min(1.0, max(0.0, r))
-        self.g = min(1.0, max(0.0, g))
-        self.b = min(1.0, max(0.0, b))
+        self.r = ReChordSafeMath.clampedFinite(r, min: 0.0, max: 1.0, default: 0.0)
+        self.g = ReChordSafeMath.clampedFinite(g, min: 0.0, max: 1.0, default: 0.0)
+        self.b = ReChordSafeMath.clampedFinite(b, min: 0.0, max: 1.0, default: 0.0)
     }
 
     public func blended(with other: SpeakerRGB, fraction: Double) -> SpeakerRGB {
-        let t = min(1.0, max(0.0, fraction))
+        let t = ReChordSafeMath.clampedFinite(fraction, min: 0.0, max: 1.0, default: 0.0)
         return SpeakerRGB(
             r: r + (other.r - r) * t,
             g: g + (other.g - g) * t,
@@ -2033,9 +2055,9 @@ public struct SpeakerRGB: Sendable, Equatable, Hashable {
 
     /// Quantized 24-bit sRGB key for deterministic texture cache hashing without floating-point drift.
     public var quantizedRGB24: UInt32 {
-        let ri = UInt32((r * 255.0).rounded()) & 0xFF
-        let gi = UInt32((g * 255.0).rounded()) & 0xFF
-        let bi = UInt32((b * 255.0).rounded()) & 0xFF
+        let ri = UInt32(ReChordSafeMath.safeRoundedInt(r * 255.0, min: 0, max: 255)) & 0xFF
+        let gi = UInt32(ReChordSafeMath.safeRoundedInt(g * 255.0, min: 0, max: 255)) & 0xFF
+        let bi = UInt32(ReChordSafeMath.safeRoundedInt(b * 255.0, min: 0, max: 255)) & 0xFF
         return (ri << 16) | (gi << 8) | bi
     }
 
@@ -2128,32 +2150,39 @@ public struct SpeakerBeatDetector: Sendable, Equatable {
     }
 
     public mutating func feed(heard: Double, dt: Double) -> Double {
-        sinceKick += dt
-        peak = max(heard, peak * exp(-dt / 8.0))
-        let bass = heard / max(peak, Self.quietest)
+        guard heard.isFinite, dt.isFinite, dt >= 0 else { return 0.0 }
+        let safeHeard = max(0.0, min(10.0, heard))
+        let safeDt = min(1.0, dt)
+        sinceKick = min(60.0, sinceKick + safeDt)
+        peak = max(safeHeard, peak * exp(-safeDt / 8.0))
+        let bass = safeHeard / max(peak, Self.quietest)
         let rise = bass - slow
         let onset = rise > 0.10 && bass > last && sinceKick >= 0.11
-        slow += rise * (1.0 - exp(-dt / 0.25))
-        average += (bass - average) * (1.0 - exp(-dt / 1.2))
-        level += (bass - level) * (1.0 - exp(-dt / (bass > level ? 0.07 : 0.25)))
+        slow += rise * (1.0 - exp(-safeDt / 0.25))
+        average += (bass - average) * (1.0 - exp(-safeDt / 1.2))
+        level += (bass - level) * (1.0 - exp(-safeDt / (bass > level ? 0.07 : 0.25)))
         last = bass
         guard onset else { return 0.0 }
         sinceKick = 0.0
-        return min(1.05, (0.35 + 1.4 * rise) * (0.5 + 0.5 * bass * bass))
+        return ReChordSafeMath.clampedFinite((0.35 + 1.4 * rise) * (0.5 + 0.5 * bass * bass), min: 0.0, max: 1.05, default: 0.0)
     }
 
     public static func fallbackBreath(seconds: Double) -> Double {
+        guard seconds.isFinite else { return 0.0 }
         let turn = 2.0 * .pi * seconds
         return 0.13 * sin(turn * 0.7) + 0.06 * sin(turn * 1.9)
     }
 
     public static func fallbackBeat(from: Double, to: Double) -> Bool {
+        guard from.isFinite, to.isFinite else { return false }
         let period = 60.0 / SpeakerDriverGeometry.fallbackBpm
         return floor(to / period) > floor(from / period)
     }
 
     public static func fallbackKick(seconds: Double) -> Double {
-        Int(floor(seconds * SpeakerDriverGeometry.fallbackBpm / 60.0)) % 2 == 0 ? 1.0 : 0.6
+        guard seconds.isFinite else { return 0.6 }
+        let beatIndex = ReChordSafeMath.safeInt64(floor(seconds * SpeakerDriverGeometry.fallbackBpm / 60.0))
+        return beatIndex % 2 == 0 ? 1.0 : 0.6
     }
 }
 

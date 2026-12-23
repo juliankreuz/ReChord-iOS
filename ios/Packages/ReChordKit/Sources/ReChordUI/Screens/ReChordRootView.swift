@@ -23,6 +23,9 @@ public struct ReChordRootView: View {
     public let player: ReChordPlayerEngine
     public let library: LocalLibraryStore
     public let online: OnlineMusicStore
+    public let statsStore: ListeningStatsStore
+    public let remoteLibraries: RemoteLibraryStore
+    public let listenTogether: ListenTogetherStore
 
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var selectedTab: ReChordTab = .home
@@ -30,14 +33,21 @@ public struct ReChordRootView: View {
     @State private var showSettings = false
     @State private var showAccountSelector = false
     @State private var showAddAccountSheet = false
-    @State private var statsStore = ListeningStatsStore()
-    @State private var remoteLibraries = RemoteLibraryStore()
-    @State private var listenTogether = ListenTogetherStore()
 
-    public init(player: ReChordPlayerEngine, library: LocalLibraryStore, online: OnlineMusicStore) {
+    public init(
+        player: ReChordPlayerEngine,
+        library: LocalLibraryStore,
+        online: OnlineMusicStore,
+        statsStore: ListeningStatsStore,
+        remoteLibraries: RemoteLibraryStore,
+        listenTogether: ListenTogetherStore
+    ) {
         self.player = player
         self.library = library
         self.online = online
+        self.statsStore = statsStore
+        self.remoteLibraries = remoteLibraries
+        self.listenTogether = listenTogether
     }
 
     private func handleTopBarAccountTap() {
@@ -148,13 +158,13 @@ public struct ReChordRootView: View {
             }
             #if os(iOS)
             .fullScreenCover(isPresented: $showNowPlaying) {
-                NowPlayingView(player: player, online: online, listenTogether: listenTogether)
+                NowPlayingView(player: player, online: online, listenTogether: listenTogether, library: library)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
             }
             #else
             .sheet(isPresented: $showNowPlaying) {
-                NowPlayingView(player: player, online: online, listenTogether: listenTogether)
+                NowPlayingView(player: player, online: online, listenTogether: listenTogether, library: library)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
             }

@@ -101,20 +101,33 @@ public struct SearchHistoryEntry: Identifiable, Codable, Sendable, Equatable, Ha
 @MainActor
 @Observable
 public final class SearchHistoryStore {
+    public static let shared = SearchHistoryStore()
     public static let maxEntries = 30
     private static let defaultKey = "rechord.search.history.v1"
 
     private let defaults: UserDefaults
     private let storageKey: String
+    private var writesLocked = false
 
     public private(set) var entries: [SearchHistoryEntry] = []
+    public var isWriteLocked: Bool { writesLocked }
 
     public init(defaults: UserDefaults = .standard, storageKey: String = "rechord.search.history.v1") {
         self.defaults = defaults
         self.storageKey = storageKey
-        if let data = defaults.data(forKey: storageKey),
-           let decoded = try? JSONDecoder().decode([SearchHistoryEntry].self, from: data) {
-            self.entries = Array(decoded.prefix(Self.maxEntries))
+        if let data = defaults.data(forKey: storageKey), !data.isEmpty {
+            switch ReChordPersistenceCodable.decodeLossyArray(SearchHistoryEntry.self, from: data) {
+            case .empty:
+                break
+            case .loaded(let decoded, let dropped):
+                if dropped > 0 {
+                    ReChordPersistenceCodable.quarantineCorruptDefaultsBlob(data, forKey: storageKey, in: defaults)
+                }
+                self.entries = Array(decoded.prefix(Self.maxEntries))
+            case .corrupt:
+                ReChordPersistenceCodable.quarantineCorruptDefaultsBlob(data, forKey: storageKey, in: defaults)
+                self.writesLocked = true
+            }
         }
     }
 
@@ -180,12 +193,14 @@ public final class SearchHistoryStore {
     }
 
     public func clearAll() {
-        guard !entries.isEmpty else { return }
+        guard !entries.isEmpty || writesLocked else { return }
+        writesLocked = false
         entries = []
         defaults.removeObject(forKey: storageKey)
     }
 
     private func persist() {
+        guard !writesLocked else { return }
         if let data = try? JSONEncoder().encode(entries) {
             defaults.set(data, forKey: storageKey)
         }

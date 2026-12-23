@@ -69,16 +69,26 @@ struct ReChordApp: App {
     @State private var player: ReChordPlayerEngine
     @State private var library: LocalLibraryStore
     @State private var online: OnlineMusicStore
+    @State private var statsStore: ListeningStatsStore
+    @State private var remoteLibraries: RemoteLibraryStore
+    @State private var listenTogether: ListenTogetherStore
+    @State private var hasActivatedScene = false
+    @State private var didRunPostLaunchBootstrap = false
     private let metricsSubscriber = ReChordMetricsSubscriber()
 
     init() {
         let appSettings = AppSettings()
-        SecureDnsManager.shared.apply(
-            mode: appSettings.secureDnsMode,
-            customUrl: appSettings.secureDnsCustomUrl
+        let audioEngine = ReChordPlayerEngine(settings: appSettings, deferAudioSetup: true)
+        let downloadStore = DownloadStore(deferDiskLoad: true)
+        let importedPlaylists = ImportedPlaylistStore(deferDiskLoad: true)
+        let onlineStore = OnlineMusicStore(
+            downloads: downloadStore,
+            importedPlaylists: importedPlaylists,
+            deferStartupIO: true
         )
-        let audioEngine = ReChordPlayerEngine(settings: appSettings)
-        let onlineStore = OnlineMusicStore()
+        let listeningStats = ListeningStatsStore(deferDiskLoad: true)
+        let remoteLibraryStore = RemoteLibraryStore()
+        let listenTogetherStore = ListenTogetherStore()
         onlineStore.isLocalOnlyMode = (appSettings.appMode == .localOnly)
         appSettings.onSongLiked = { [weak appSettings, weak onlineStore] song in
             guard let settings = appSettings,
@@ -98,7 +108,21 @@ struct ReChordApp: App {
 
         // Bridge ReChordNetwork stream resolution (including Add-on lossless priority, YouTube Opus, and fallbacks)
         // into ReChordAudio without creating circular module dependencies.
-        audioEngine.remoteStreamResolver = { [weak audioEngine] song in
+        audioEngine.remoteStreamResolver = { [weak audioEngine, weak remoteLibraryStore] song in
+            if song.sourceKind == .webdav {
+                guard let resolved = remoteLibraryStore?.resolveWebDAVPlayback(for: song) else {
+                    throw WebDAVError.invalidURL
+                }
+                let ext = resolved.url.pathExtension.uppercased()
+                return RemoteAudioSource(
+                    url: resolved.url,
+                    headers: resolved.headers,
+                    codecName: ext.isEmpty ? "AAC" : ext,
+                    bitrateKbps: 0,
+                    sourceKind: .webdav,
+                    sourceName: resolved.serverName
+                )
+            }
             guard appSettings.appMode != .localOnly else {
                 throw InnerTubeError.unplayable("Online streaming is disabled in Local Only mode.")
             }
@@ -177,11 +201,115 @@ struct ReChordApp: App {
                 inParty: inParty
             )
         }
+        audioEngine.artworkDataProvider = { song in
+            #if canImport(UIKit)
+            guard let cgImage = await ArtworkCache.shared.thumbnail(
+                forAudioURL: song.localURL,
+                remoteURL: song.thumbnailURL,
+                maxPixelSize: 512
+            ) else {
+                return nil
+            }
+            return await Task.detached(priority: .utility) {
+                UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.85)
+            }.value
+            #else
+            return nil
+            #endif
+        }
 
         _settings = State(initialValue: appSettings)
         _player = State(initialValue: audioEngine)
         _library = State(initialValue: LocalLibraryStore())
         _online = State(initialValue: onlineStore)
+        _statsStore = State(initialValue: listeningStats)
+        _remoteLibraries = State(initialValue: remoteLibraryStore)
+        _listenTogether = State(initialValue: listenTogetherStore)
+    }
+
+    @MainActor
+    private func handleIncomingURL(_ url: URL) {
+        guard url.isFileURL else { return }
+        let ext = url.pathExtension.lowercased()
+        let librarySnapshot = library.snapshot.songs
+        let playerRef = player
+
+        if ext == "m3u" || ext == "m3u8" || ext == "pls" {
+            Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                }
+                guard let data = try? Data(contentsOf: url),
+                      data.count <= 4 * 1024 * 1024,
+                      let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                    return
+                }
+                let entries = ext == "pls"
+                    ? PlaylistParser.parsePLS(content)
+                    : PlaylistParser.parseM3U(content)
+                guard !entries.isEmpty else { return }
+
+                let byPath: [String: Song] = Dictionary(
+                    librarySnapshot.compactMap { song in
+                        song.localURL.map { (LocalLibraryScanner.canonicalPath(for: $0), song) }
+                    },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let baseDir = url.deletingLastPathComponent()
+                let scanner = LocalLibraryScanner()
+                var resolvedSongs: [Song] = []
+                resolvedSongs.reserveCapacity(entries.count)
+
+                for entry in entries {
+                    let loc = entry.location.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if loc.isEmpty { continue }
+                    let lower = loc.lowercased()
+                    if lower.hasPrefix("http://") || lower.hasPrefix("https://") { continue }
+
+                    let candidateURL: URL
+                    if lower.hasPrefix("file://"), let parsed = URL(string: loc) {
+                        candidateURL = parsed
+                    } else {
+                        let decoded = loc.removingPercentEncoding ?? loc
+                        if decoded.hasPrefix("/") {
+                            candidateURL = URL(fileURLWithPath: decoded)
+                        } else {
+                            candidateURL = baseDir.appendingPathComponent(decoded)
+                        }
+                    }
+
+                    let canonical = LocalLibraryScanner.canonicalPath(for: candidateURL)
+                    if let existing = byPath[canonical] {
+                        resolvedSongs.append(existing)
+                    } else if SupportedAudioFiles.isPlayableAudio(candidateURL),
+                              FileManager.default.isReadableFile(atPath: candidateURL.path) {
+                        let scanned = await scanner.scanSingleFile(at: candidateURL)
+                        resolvedSongs.append(scanned)
+                    }
+                }
+
+                guard !resolvedSongs.isEmpty else { return }
+                let songsToPlay = resolvedSongs
+                await MainActor.run {
+                    playerRef.playCollection(songsToPlay, startIndex: 0)
+                }
+            }
+            return
+        }
+
+        guard SupportedAudioFiles.isPlayableAudio(url) else { return }
+        Task.detached(priority: .userInitiated) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            let scanner = LocalLibraryScanner()
+            let song = await scanner.scanSingleFile(at: url)
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+            await MainActor.run {
+                playerRef.playCollection([song], startIndex: 0)
+            }
+        }
     }
 
     private static func makeRemoteSource(from resolved: ResolvedStream) -> RemoteAudioSource {
@@ -202,9 +330,47 @@ struct ReChordApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ReChordRootView(player: player, library: library, online: online)
+            ReChordRootView(
+                player: player,
+                library: library,
+                online: online,
+                statsStore: statsStore,
+                remoteLibraries: remoteLibraries,
+                listenTogether: listenTogether
+            )
+                .onOpenURL { url in
+                    handleIncomingURL(url)
+                }
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    player.setAppForeground(phase == .active)
+                    switch phase {
+                    case .active:
+                        hasActivatedScene = true
+                        player.setAppForeground(true)
+                    case .background:
+                        hasActivatedScene = true
+                        player.setAppForeground(false)
+                    case .inactive:
+                        // Avoid scheduling AVAudioSession deactivation on the initial cold-launch `.inactive`
+                        // phase before the window scene has activated.
+                        if hasActivatedScene {
+                            player.setAppForeground(false)
+                        }
+                    @unknown default:
+                        break
+                    }
+                }
+                .task {
+                    guard !didRunPostLaunchBootstrap else { return }
+                    didRunPostLaunchBootstrap = true
+                    await ArtworkCache.shared.updateDiskCacheLimit(megabytes: settings.maxArtworkCacheMb)
+                    _ = await SecureDnsManager.shared.applyAsync(
+                        mode: settings.secureDnsMode,
+                        customUrl: settings.secureDnsCustomUrl
+                    )
+                    async let audioBoot: Void = player.bootstrapAudioSystemAsync()
+                    async let statsBoot: Void = statsStore.hydrateFromDiskIfNeeded()
+                    async let onlineBoot: Void = online.hydrateStartupStateIfNeeded()
+                    _ = await (audioBoot, statsBoot, onlineBoot)
                 }
                 #if canImport(UIKit)
                 .task {

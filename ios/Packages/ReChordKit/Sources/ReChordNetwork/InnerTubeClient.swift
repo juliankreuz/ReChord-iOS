@@ -102,8 +102,29 @@ public actor InnerTubeClient {
     private static let visitorDataRegex = try? NSRegularExpression(pattern: #""VISITOR_DATA"\s*:\s*"([^"]+)""#)
     private static let clientVersionRegex = try? NSRegularExpression(pattern: #""INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)""#)
 
-    private let session: URLSession
+    private let injectedSession: URLSession?
+    private var lazySession: URLSession?
+    private var session: URLSession {
+        if let injectedSession {
+            return injectedSession
+        }
+        if let lazySession {
+            return lazySession
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 25
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let created = URLSession(configuration: config)
+        lazySession = created
+        return created
+    }
     private let keychain: KeychainStore
+    private var hasLoadedKeychainSession: Bool = false
     private var cookie: String?
     private var visitorData: String?
     private var visitorDataIsSessionBound: Bool = false
@@ -116,16 +137,20 @@ public actor InnerTubeClient {
     private var scopeTask: Task<Void, Never>?
 
     public init(session: URLSession? = nil, keychain: KeychainStore = KeychainStore()) {
+        self.injectedSession = session
         self.keychain = keychain
-        if let session {
-            self.session = session
-        } else {
-            let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 12
-            config.timeoutIntervalForResource = 25
-            config.httpShouldSetCookies = false
-            self.session = URLSession(configuration: config)
-        }
+        // Always refresh session scope against live music.youtube.com on cold relaunch (matching Android `Innertube.kt`).
+        // Keychain loading is performed lazily inside actor-isolated methods so `InnerTubeClient.shared`
+        // initialization never executes synchronous `SecItemCopyMatching` IPC on `@MainActor`.
+        self.sessionScopeResolved = false
+    }
+
+    /// Loads persisted session cookie and normalized metadata from Keychain once on the actor's
+    /// background executor (never on `@MainActor`).
+    private func ensureKeychainSessionLoaded() {
+        guard !hasLoadedKeychainSession else { return }
+        hasLoadedKeychainSession = true
+
         self.cookie = try? keychain.string(forAccount: Self.cookieKeychainAccount)
         if let rawMeta = try? keychain.string(forAccount: Self.metadataKeychainAccount),
            let data = rawMeta.data(using: .utf8),
@@ -155,8 +180,6 @@ public actor InnerTubeClient {
                 }
             }
         }
-        // Always refresh session scope against live music.youtube.com on cold relaunch (matching Android `Innertube.kt`).
-        self.sessionScopeResolved = false
     }
 
     // MARK: - DataSyncId & Cookie Hygiene (Android DataSyncId.kt / YtMusicLoginScreen.kt Parity)
@@ -196,8 +219,11 @@ public actor InnerTubeClient {
                 // Exclude google.com, accounts.google.com, studio.youtube.com, etc.
                 continue
             }
-            let existing = chosen[cookie.name]
-            if existing == nil || specificity >= existing!.specificity {
+            if let existing = chosen[cookie.name] {
+                if specificity >= existing.specificity {
+                    chosen[cookie.name] = (specificity, cookie.value)
+                }
+            } else {
                 chosen[cookie.name] = (specificity, cookie.value)
             }
         }
@@ -255,11 +281,13 @@ public actor InnerTubeClient {
     // MARK: - Account Session & SAPISIDHASH
 
     public var isSignedIn: Bool {
+        ensureKeychainSessionLoaded()
         guard let cookie, !cookie.isEmpty else { return false }
         return Self.extractSAPISID(fromCookie: cookie) != nil
     }
 
     public func setSession(_ credentials: YouTubeSessionCredentials?) {
+        hasLoadedKeychainSession = true
         scopeGeneration += 1
         scopeTask?.cancel()
         scopeTask = nil
@@ -324,10 +352,12 @@ public actor InnerTubeClient {
     }
 
     public func currentCookie() -> String? {
-        cookie
+        ensureKeychainSessionLoaded()
+        return cookie
     }
 
     public func currentSessionCredentials() -> YouTubeSessionCredentials? {
+        ensureKeychainSessionLoaded()
         guard let cookie, !cookie.isEmpty else { return nil }
         return YouTubeSessionCredentials(
             cookie: cookie,
@@ -383,6 +413,7 @@ public actor InnerTubeClient {
         force: Bool = false,
         preserveSelectedBrandChannel: Bool = true
     ) async {
+        ensureKeychainSessionLoaded()
         guard let activeCookie = cookie, !activeCookie.isEmpty else { return }
         if !force && sessionScopeResolved { return }
 
@@ -401,6 +432,7 @@ public actor InnerTubeClient {
             guard let self else { return }
             await self.performSessionScopeFetch(
                 expectedCookie: activeCookie,
+                expectedGeneration: gen,
                 preserveSelectedBrandChannel: preserveSelectedBrandChannel
             )
         }
@@ -413,6 +445,7 @@ public actor InnerTubeClient {
 
     private func performSessionScopeFetch(
         expectedCookie: String,
+        expectedGeneration: Int,
         preserveSelectedBrandChannel: Bool
     ) async {
         guard let url = URL(string: "\(PlayerClientProfile.musicOrigin)/") else {
@@ -440,12 +473,14 @@ public actor InnerTubeClient {
               (200...299).contains(http.statusCode),
               let html = String(data: data, encoding: .utf8) else {
             // Network/offline failure: keep normalized cached scope rather than clobbering credentials.
-            sessionScopeResolved = true
+            if !Task.isCancelled && scopeGeneration == expectedGeneration && cookie == expectedCookie {
+                sessionScopeResolved = true
+            }
             return
         }
 
-        // Guard against account switching while fetch was in flight.
-        guard cookie == expectedCookie else { return }
+        // Guard against account or Brand-channel profile switching while fetch was in flight.
+        guard scopeGeneration == expectedGeneration && cookie == expectedCookie else { return }
 
         let shell = Self.parseSessionShell(html: html)
         if let version = shell.clientVersion {
@@ -479,6 +514,7 @@ public actor InnerTubeClient {
     }
 
     public func ensureVisitorData(forceRefresh: Bool = false) async -> String? {
+        ensureKeychainSessionLoaded()
         if !forceRefresh, let visitorData, !visitorData.isEmpty {
             return visitorData
         }
@@ -1249,6 +1285,7 @@ public actor InnerTubeClient {
         profile: PlayerClientProfile,
         poToken: String? = nil
     ) async throws -> Data {
+        ensureKeychainSessionLoaded()
         if cookie != nil, profile.clientName == "WEB_REMIX" || profile.clientName == "WEB" {
             await ensureSessionScope()
         }
@@ -1320,10 +1357,15 @@ public actor InnerTubeClient {
         bodyExtras: [String: Any],
         includeAuth: Bool = true
     ) async throws -> [String: Any] {
+        if includeAuth {
+            ensureKeychainSessionLoaded()
+        }
         if includeAuth && cookie != nil {
             await ensureSessionScope()
         }
 
+        let initialGen = scopeGeneration
+        let initialCookie = cookie
         do {
             return try await performPostMusic(
                 endpoint: endpoint,
@@ -1333,9 +1375,18 @@ public actor InnerTubeClient {
                 includeDelegatedScope: true
             )
         } catch InnerTubeError.httpStatus(401) where includeAuth && cookie != nil {
+            // If an account/profile switch happened while the first request was in flight,
+            // do not mutate the new session's delegated scope.
+            guard scopeGeneration == initialGen && cookie == initialCookie else {
+                throw InnerTubeError.httpStatus(401)
+            }
             // Self-heal HTTP 401: refresh live session scope once from music.youtube.com,
-            // allowing stale Brand channel scope to re-sync from the live shell.
-            await ensureSessionScope(force: true, preserveSelectedBrandChannel: false)
+            // preserving the user's selected Brand channel first.
+            await ensureSessionScope(force: true, preserveSelectedBrandChannel: true)
+            let refreshedGen = scopeGeneration
+            guard cookie == initialCookie else {
+                throw InnerTubeError.httpStatus(401)
+            }
             do {
                 return try await performPostMusic(
                     endpoint: endpoint,
@@ -1345,19 +1396,26 @@ public actor InnerTubeClient {
                     includeDelegatedScope: true
                 )
             } catch InnerTubeError.httpStatus(401) {
-                // Second fallback: retry once without `onBehalfOfUser` / `X-Goog-PageId` in case of channel mismatch.
+                guard scopeGeneration == refreshedGen && cookie == initialCookie else {
+                    throw InnerTubeError.httpStatus(401)
+                }
+                // Second fallback: probe once WITHOUT `onBehalfOfUser` / `X-Goog-PageId`.
+                // Only clear persisted Brand channel scope if the un-delegated call actually succeeds!
                 if dataSyncId != nil || pageId != nil {
-                    dataSyncId = nil
-                    pageId = nil
-                    persistCurrentSession()
                     do {
-                        return try await performPostMusic(
+                        let response = try await performPostMusic(
                             endpoint: endpoint,
                             queryItems: queryItems,
                             bodyExtras: bodyExtras,
                             includeAuth: true,
                             includeDelegatedScope: false
                         )
+                        if scopeGeneration == refreshedGen && cookie == initialCookie {
+                            dataSyncId = nil
+                            pageId = nil
+                            persistCurrentSession()
+                        }
+                        return response
                     } catch InnerTubeError.httpStatus(401) {
                         throw InnerTubeError.sessionExpired
                     }

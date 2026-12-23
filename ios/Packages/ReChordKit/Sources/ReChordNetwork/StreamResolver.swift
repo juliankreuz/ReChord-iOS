@@ -22,7 +22,11 @@ public actor StreamResolver {
     private var cache: [String: ResolvedStream] = [:]
     private var cacheOrder: [String] = []
     private var inFlight: [String: Task<ResolvedStream, Error>] = [:]
+    private var invalidationGen: Int = 0
     private static let maxCacheEntries = 128
+    private static let maxProbesPerClient = 4
+    private static let maxProbeResponseBytes = 32_768
+    private static let maxHLSManifestBytes = 512 * 1024
 
     /// Client order aligned with Android InnerTubeX: Opus-capable adaptive clients first, Apple HLS/MP4 clients as fallback.
     private let clientOrder: [PlayerClientProfile] = [
@@ -44,23 +48,67 @@ public actor StreamResolver {
         .webRemix,
     ]
 
-    public init(innerTube: InnerTubeClient = .shared) {
+    public init(innerTube: InnerTubeClient = .shared, probeSession: URLSession? = nil) {
         self.innerTube = innerTube
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6
-        config.timeoutIntervalForResource = 8
-        self.probeSession = URLSession(configuration: config)
+        if let probeSession {
+            self.probeSession = probeSession
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieStorage = nil
+            config.httpCookieAcceptPolicy = .never
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.timeoutIntervalForRequest = 6
+            config.timeoutIntervalForResource = 8
+            self.probeSession = URLSession(configuration: config)
+        }
+    }
+
+    /// Computes a deterministic cache/in-flight key incorporating every resolution parameter and auth generation.
+    internal static func makeCacheKey(
+        videoId: String,
+        preferOpus: Bool,
+        includeVideo: Bool,
+        maxKbps: Int,
+        poToken: String?,
+        authGeneration: Int
+    ) -> String {
+        let poHash: UInt64 = {
+            guard let poToken, !poToken.isEmpty else { return 0 }
+            // Deterministic FNV-1a 64-bit hash (stable across runs, avoids leaking raw poToken in keys).
+            var h: UInt64 = 14_695_981_039_346_656_037
+            for b in poToken.utf8 {
+                h ^= UInt64(b)
+                h = h &* 1_099_511_628_211
+            }
+            return h
+        }()
+        return "\(videoId)|\(preferOpus ? "opus" : "mp4")|\(includeVideo ? "vid" : "aud")|\(maxKbps)|\(poHash)|\(authGeneration)"
     }
 
     public func invalidate(videoId: String) {
-        cache.removeValue(forKey: videoId)
-        cache.removeValue(forKey: "\(videoId):mp4")
-        cacheOrder.removeAll { $0 == videoId || $0 == "\(videoId):mp4" }
+        let prefix = "\(videoId)|"
+        let matching = cache.keys.filter { $0.hasPrefix(prefix) }
+        for key in matching {
+            cache.removeValue(forKey: key)
+        }
+        cacheOrder.removeAll { $0.hasPrefix(prefix) }
+    }
+
+    /// Invalidates all cached and in-flight streams (e.g. on account/profile switch or sign-out).
+    public func invalidateAll() {
+        invalidationGen &+= 1
+        for (_, task) in inFlight {
+            task.cancel()
+        }
+        inFlight.removeAll()
+        cache.removeAll()
+        cacheOrder.removeAll()
     }
 
     public func clearCache() {
-        cache.removeAll()
-        cacheOrder.removeAll()
+        invalidateAll()
     }
 
     /// Current cached stream count (for bounded-cache diagnostics & unit tests).
@@ -94,11 +142,19 @@ public actor StreamResolver {
         includeVideo: Bool = false,
         preferOpus: Bool = true
     ) async throws -> ResolvedStream {
-        let cacheKey = preferOpus ? videoId : "\(videoId):mp4"
+        let gen = invalidationGen
+        let cacheKey = Self.makeCacheKey(
+            videoId: videoId,
+            preferOpus: preferOpus,
+            includeVideo: includeVideo,
+            maxKbps: maxKbps,
+            poToken: poToken,
+            authGeneration: gen
+        )
         if let cached = cache[cacheKey], !cached.isExpired, (!includeVideo || cached.videoURL != nil) {
             return cached
         }
-        if !includeVideo, let existing = inFlight[cacheKey] {
+        if let existing = inFlight[cacheKey] {
             return try await existing.value
         }
 
@@ -111,17 +167,18 @@ public actor StreamResolver {
                 preferOpus: preferOpus
             )
         }
-        if !includeVideo {
-            inFlight[cacheKey] = task
-        }
+        inFlight[cacheKey] = task
         defer {
-            if !includeVideo {
+            if invalidationGen == gen {
                 inFlight[cacheKey] = nil
             }
         }
 
         let resolved = try await task.value
-        storeInCache(resolved, forKey: cacheKey)
+        // Only cache if no auth switch / invalidation happened while the resolution was in flight.
+        if invalidationGen == gen {
+            storeInCache(resolved, forKey: cacheKey)
+        }
         return resolved
     }
 
@@ -131,7 +188,9 @@ public actor StreamResolver {
         videoId: String,
         poToken: String? = nil
     ) async -> (url: URL, headers: [String: String])? {
-        if let cached = cache[videoId], !cached.isExpired, let videoURL = cached.videoURL {
+        let prefix = "\(videoId)|"
+        if let cached = cache.first(where: { $0.key.hasPrefix(prefix) && !$0.value.isExpired && $0.value.videoURL != nil })?.value,
+           let videoURL = cached.videoURL {
             return (videoURL, cached.videoHeaders ?? cached.headers)
         }
         // Prefer Apple-native HLS/MP4 video clients first for smooth AVPlayerLayer video playback.
@@ -169,6 +228,7 @@ public actor StreamResolver {
         var deferredFallback: ResolvedStream? = nil
 
         for profile in profiles {
+            try Task.checkCancellation()
             do {
                 let rawData = try await innerTube.playerData(videoId: videoId, profile: profile, poToken: poToken)
                 guard let json = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any] else {
@@ -196,7 +256,8 @@ public actor StreamResolver {
                 let hlsURL = (streamingData["hlsManifestUrl"] as? String).flatMap(URL.init(string:))
                 let profileHeaders = profile.mediaHeaders()
 
-                for candidate in candidates {
+                for candidate in candidates.prefix(Self.maxProbesPerClient) {
+                    try Task.checkCancellation()
                     // When preferring Opus, if a client only offers AAC, save the first verified AAC as a fallback
                     // while giving the remaining Opus-capable clients a chance to deliver real Opus first.
                     if preferOpus && !candidate.isOpus && deferredFallback != nil {
@@ -267,11 +328,14 @@ public actor StreamResolver {
                         deferredFallback = hlsStream
                     }
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 lastError = error
             }
         }
 
+        try Task.checkCancellation()
         if let fallback = deferredFallback {
             return fallback
         }
@@ -460,7 +524,7 @@ public actor StreamResolver {
             req.setValue(v, forHTTPHeaderField: k)
         }
         do {
-            let (data, response) = try await probeSession.data(for: req)
+            let (data, response) = try await readBoundedProbe(for: req, maxBytes: Self.maxProbeResponseBytes)
             guard let http = response as? HTTPURLResponse else { return false }
             guard (http.statusCode == 200 || http.statusCode == 206), !data.isEmpty else { return false }
             if let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
@@ -481,7 +545,7 @@ public actor StreamResolver {
             req.setValue(v, forHTTPHeaderField: k)
         }
         do {
-            let (data, response) = try await probeSession.data(for: req)
+            let (data, response) = try await readBoundedProbe(for: req, maxBytes: Self.maxProbeResponseBytes)
             guard let http = response as? HTTPURLResponse else { return false }
             guard (http.statusCode == 200 || http.statusCode == 206), !data.isEmpty else { return false }
             if let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
@@ -501,7 +565,7 @@ public actor StreamResolver {
             req.setValue(v, forHTTPHeaderField: k)
         }
         do {
-            let (data, response) = try await probeSession.data(for: req)
+            let (data, response) = try await readBoundedProbe(for: req, maxBytes: Self.maxHLSManifestBytes)
             guard let http = response as? HTTPURLResponse else { return (false, false) }
             guard (200...299).contains(http.statusCode), !data.isEmpty else { return (false, false) }
             let text = String(data: data, encoding: .utf8) ?? ""
@@ -512,13 +576,29 @@ public actor StreamResolver {
         }
     }
 
+    private func readBoundedProbe(for request: URLRequest, maxBytes: Int) async throws -> (Data, URLResponse) {
+        let (stream, response) = try await probeSession.bytes(for: request)
+        var data = Data()
+        data.reserveCapacity(min(maxBytes, 16_384))
+        for try await byte in stream {
+            data.append(byte)
+            if data.count >= maxBytes { break }
+        }
+        return (data, response)
+    }
+
     private func extractExpiry(from url: URL) -> Date {
+        let now = Date().timeIntervalSince1970
+        let maxExpiry = now + 24 * 3_600
         if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let rawExpire = components.queryItems?.first(where: { $0.name == "expire" })?.value,
-           let epoch = TimeInterval(rawExpire) {
-            // Keep a 5-minute safety margin before actual googlevideo expiry
-            return Date(timeIntervalSince1970: max(Date().timeIntervalSince1970 + 60, epoch - 300))
+           let epoch = TimeInterval(rawExpire),
+           epoch.isFinite,
+           epoch > now {
+            // Keep a 5-minute safety margin before actual googlevideo expiry, clamped to [now + 60s, now + 24h].
+            let safeEpoch = min(maxExpiry, max(now + 60, epoch - 300))
+            return Date(timeIntervalSince1970: safeEpoch)
         }
-        return Date().addingTimeInterval(3_600)
+        return Date(timeIntervalSince1970: now + 3_600)
     }
 }

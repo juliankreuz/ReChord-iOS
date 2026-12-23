@@ -114,7 +114,11 @@ public final class OnlineMusicStore {
     private var exploreLoadGeneration: Int = 0
     private var libraryLoadGeneration: Int = 0
     private var accountLoadGeneration: Int = 0
+    private var profileSwitchTask: Task<Void, Never>?
     private var moodCategoryCache: [String: [BrowseShelf]] = [:]
+    private var hasHydratedSavedSessions: Bool = false
+    private var savedSessionsHydrationTask: Task<Void, Never>?
+    private var hasModifiedSavedSessionsBeforeHydration: Bool = false
     private static let addonsKey = "rechord.network.addons"
     private static let savedSessionsKeychainAccount = "rechord.ytm.savedSessions.v1"
 
@@ -125,7 +129,8 @@ public final class OnlineMusicStore {
         downloads: DownloadStore = DownloadStore(),
         importedPlaylists: ImportedPlaylistStore = ImportedPlaylistStore(),
         defaults: UserDefaults = .standard,
-        keychain: KeychainStore = KeychainStore()
+        keychain: KeychainStore = KeychainStore(),
+        deferStartupIO: Bool = false
     ) {
         self.innerTube = innerTube
         self.streamResolver = streamResolver
@@ -142,14 +147,28 @@ public final class OnlineMusicStore {
             self.addons = []
         }
 
-        loadSavedSessionsFromKeychain()
+        if !deferStartupIO {
+            loadSavedSessionsFromKeychain()
+            hasHydratedSavedSessions = true
 
-        Task {
-            await refreshAuthState()
+            Task {
+                await refreshAuthState()
+            }
         }
     }
 
+    /// Hydrates saved Keychain sessions, downloads index, and imported playlists off `@MainActor`,
+    /// then refreshes YouTube Music authentication state once saved sessions are loaded.
+    public func hydrateStartupStateIfNeeded() async {
+        async let sessionsBoot: Void = hydrateSavedSessionsIfNeeded()
+        async let downloadsBoot: Void = downloads.hydrateFromDiskIfNeeded()
+        async let playlistsBoot: Void = importedPlaylists.hydrateFromDiskIfNeeded()
+        _ = await (sessionsBoot, downloadsBoot, playlistsBoot)
+        await refreshAuthState()
+    }
+
     public func refreshAuthState() async {
+        await hydrateSavedSessionsIfNeeded()
         let signedIn = await innerTube.isSignedIn
         isSignedInToYouTube = signedIn
         guard signedIn else {
@@ -253,9 +272,13 @@ public final class OnlineMusicStore {
         }
         guard gen == accountLoadGeneration, !channels.isEmpty else { return }
 
-        if let idx = activeAccountIndex() {
-            var account = googleAccounts[idx]
+        if let targetAccountId = activeAccountId ?? googleAccounts.first?.accountId {
             let creds = await innerTube.currentSessionCredentials()
+            guard gen == accountLoadGeneration,
+                  let idx = googleAccounts.firstIndex(where: { $0.accountId == targetAccountId }) else {
+                return
+            }
+            var account = googleAccounts[idx]
             let authUser = creds?.authUser ?? account.resolvedActiveProfile?.authUser ?? "0"
 
             let discoveredProfiles: [YouTubeProfile] = channels.map { channel in
@@ -321,6 +344,7 @@ public final class OnlineMusicStore {
 
     /// Switches to a specific saved Google account + YouTube channel (Personal or Brand) and reloads all feeds.
     public func selectProfile(accountId: String, profileId: String) async {
+        await hydrateSavedSessionsIfNeeded()
         guard let accountIndex = googleAccounts.firstIndex(where: { $0.accountId == accountId }),
               let profile = googleAccounts[accountIndex].profiles.first(where: { $0.profileId == profileId }) else {
             return
@@ -330,6 +354,7 @@ public final class OnlineMusicStore {
         }
 
         accountLoadGeneration += 1
+        let gen = accountLoadGeneration
         var account = googleAccounts[accountIndex]
         account.activeProfileId = profile.profileId
         googleAccounts[accountIndex] = account
@@ -346,8 +371,11 @@ public final class OnlineMusicStore {
             clientVersion: account.clientVersion ?? PlayerClientProfile.webRemix.clientVersion,
             loggedIn: true
         )
+        await streamResolver.invalidateAll()
         await innerTube.setSession(credentials)
-        isSignedInToYouTube = await innerTube.isSignedIn
+        let signedIn = await innerTube.isSignedIn
+        guard gen == accountLoadGeneration else { return }
+        isSignedInToYouTube = signedIn
         currentAccount = YouTubeAccountInfo(
             name: profile.name,
             email: profile.handle.isEmpty ? account.email : profile.handle,
@@ -369,7 +397,8 @@ public final class OnlineMusicStore {
         ) else {
             return false
         }
-        Task { [weak self] in
+        profileSwitchTask?.cancel()
+        profileSwitchTask = Task { [weak self] in
             await self?.selectProfile(accountId: next.accountId, profileId: next.profileId)
         }
         return true
@@ -378,6 +407,7 @@ public final class OnlineMusicStore {
     /// Signs out and removes one saved Google account. If it was active, switches to the first remaining account
     /// (or signs out completely if no saved accounts remain).
     public func removeAccount(accountId: String) async {
+        await hydrateSavedSessionsIfNeeded()
         let wasActive = (accountId == activeAccountId)
         googleAccounts.removeAll { $0.accountId == accountId }
 
@@ -387,6 +417,8 @@ public final class OnlineMusicStore {
         }
 
         accountLoadGeneration += 1
+        let gen = accountLoadGeneration
+        await streamResolver.invalidateAll()
         if let fallback = googleAccounts.first {
             let fallbackProfile = fallback.resolvedActiveProfile
             activeAccountId = fallback.accountId
@@ -402,7 +434,9 @@ public final class OnlineMusicStore {
                 loggedIn: true
             )
             await innerTube.setSession(credentials)
-            isSignedInToYouTube = await innerTube.isSignedIn
+            let signedIn = await innerTube.isSignedIn
+            guard gen == accountLoadGeneration else { return }
+            isSignedInToYouTube = signedIn
             if let fallbackProfile {
                 currentAccount = YouTubeAccountInfo(
                     name: fallbackProfile.name,
@@ -420,6 +454,7 @@ public final class OnlineMusicStore {
             currentAccount = nil
             persistSavedSessions()
             await innerTube.setSession(nil)
+            guard gen == accountLoadGeneration else { return }
             isSignedInToYouTube = false
             resetFeedCachesForAuthChange()
             await refreshAllFeedsAfterAuthChange()
@@ -432,11 +467,16 @@ public final class OnlineMusicStore {
         _ credentials: YouTubeSessionCredentials?,
         mode: YouTubeSignInMode = .replaceActive
     ) async {
+        await hydrateSavedSessionsIfNeeded()
         accountLoadGeneration += 1
+        let gen = accountLoadGeneration
+        await streamResolver.invalidateAll()
         if let credentials {
             upsertSavedAccount(from: credentials, mode: mode)
             await innerTube.setSession(credentials)
-            isSignedInToYouTube = await innerTube.isSignedIn
+            let signedIn = await innerTube.isSignedIn
+            guard gen == accountLoadGeneration else { return }
+            isSignedInToYouTube = signedIn
             currentAccount = nil
         } else {
             if let activeAccountId {
@@ -459,7 +499,9 @@ public final class OnlineMusicStore {
                     loggedIn: true
                 )
                 await innerTube.setSession(fallbackCreds)
-                isSignedInToYouTube = await innerTube.isSignedIn
+                let signedIn = await innerTube.isSignedIn
+                guard gen == accountLoadGeneration else { return }
+                isSignedInToYouTube = signedIn
                 currentAccount = nil
             } else {
                 activeAccountId = nil
@@ -467,6 +509,7 @@ public final class OnlineMusicStore {
                 currentAccount = nil
                 persistSavedSessions()
                 await innerTube.setSession(nil)
+                guard gen == accountLoadGeneration else { return }
                 isSignedInToYouTube = false
             }
         }
@@ -495,6 +538,7 @@ public final class OnlineMusicStore {
         libraryError = nil
         sessionExpiredNotice = nil
         moodCategoryCache.removeAll()
+        playlistMembership = PlaylistMembershipIndex()
         isLoadingHome = false
         isLoadingMoreHome = false
         isLoadingLibrary = false
@@ -609,6 +653,60 @@ public final class OnlineMusicStore {
         persistSavedSessions()
     }
 
+    private func hydrateSavedSessionsIfNeeded() async {
+        if hasHydratedSavedSessions { return }
+        if let existingTask = savedSessionsHydrationTask {
+            await existingTask.value
+            return
+        }
+        let keychainStore = keychain
+        let accountKey = Self.savedSessionsKeychainAccount
+        let task = Task { @MainActor [weak self] in
+            let snapshot = await Task.detached(priority: .userInitiated) { () -> SavedAccountSessionsSnapshot? in
+                guard let raw = try? keychainStore.string(forAccount: accountKey),
+                      let data = raw.data(using: .utf8),
+                      let decoded = try? JSONDecoder().decode(SavedAccountSessionsSnapshot.self, from: data) else {
+                    return nil
+                }
+                return decoded
+            }.value
+            guard let self else { return }
+            self.applyHydratedSavedSessions(snapshot)
+            self.savedSessionsHydrationTask = nil
+        }
+        savedSessionsHydrationTask = task
+        await task.value
+    }
+
+    private func applyHydratedSavedSessions(_ snapshot: SavedAccountSessionsSnapshot?) {
+        hasHydratedSavedSessions = true
+        let hadPreHydrationMutation = hasModifiedSavedSessionsBeforeHydration
+        hasModifiedSavedSessionsBeforeHydration = false
+
+        if let snapshot {
+            if !hadPreHydrationMutation {
+                googleAccounts = snapshot.accounts
+                activeAccountId = snapshot.activeAccountId ?? snapshot.accounts.first?.accountId
+                activeProfileId = snapshot.activeProfileId ?? snapshot.accounts.first?.resolvedActiveProfile?.profileId
+            } else {
+                let existingIds = Set(googleAccounts.map(\.accountId))
+                for account in snapshot.accounts where !existingIds.contains(account.accountId) {
+                    googleAccounts.append(account)
+                }
+                if activeAccountId == nil {
+                    activeAccountId = snapshot.activeAccountId ?? googleAccounts.first?.accountId
+                }
+                if activeProfileId == nil {
+                    activeProfileId = snapshot.activeProfileId ?? googleAccounts.first?.resolvedActiveProfile?.profileId
+                }
+            }
+        }
+
+        if hadPreHydrationMutation {
+            persistSavedSessions()
+        }
+    }
+
     private func loadSavedSessionsFromKeychain() {
         guard let raw = try? keychain.string(forAccount: Self.savedSessionsKeychainAccount),
               let data = raw.data(using: .utf8),
@@ -621,6 +719,10 @@ public final class OnlineMusicStore {
     }
 
     private func persistSavedSessions() {
+        guard hasHydratedSavedSessions else {
+            hasModifiedSavedSessionsBeforeHydration = true
+            return
+        }
         if googleAccounts.isEmpty {
             try? keychain.remove(account: Self.savedSessionsKeychainAccount)
             return
@@ -1706,17 +1808,32 @@ public final class OnlineMusicStore {
             .filter { !$0.isEmpty && !$0.hasPrefix("#") }
     }
 
-    /// Validates that a normalized URL has an http/https scheme and non-empty host.
+    private static let sensitiveAddonQueryNames: Set<String> = [
+        "token", "access_token", "apikey", "api_key", "key", "auth", "secret", "password", "pass",
+    ]
+
+    /// Validates that a normalized URL has an allowed http/https origin, rejects embedded userinfo
+    /// and blocked metadata/link-local hosts, and strips sensitive auth query tokens before persistence.
     public static func validateAddonURL(_ rawURL: String) throws -> String {
         let normalized = AddonClient.normalizeBaseURL(rawURL)
-        guard let url = URL(string: normalized),
-              let scheme = url.scheme?.lowercased(),
+        guard var components = URLComponents(string: normalized),
+              let scheme = components.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
-              let host = url.host,
-              !host.isEmpty else {
+              let host = components.host,
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              ModuleSandboxPolicy.classifyHost(host) != .alwaysBlocked else {
             throw AddonError.invalidBaseURL
         }
-        return normalized
+        if let items = components.queryItems {
+            let filtered = items.filter { !sensitiveAddonQueryNames.contains($0.name.lowercased()) }
+            components.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        guard let cleaned = components.string else {
+            throw AddonError.invalidBaseURL
+        }
+        return AddonClient.normalizeBaseURL(cleaned)
     }
 
     /// Returns an existing installed add-on sharing the same normalized base URL (case-insensitive).
@@ -1725,13 +1842,19 @@ public final class OnlineMusicStore {
     }
 
     /// Probes an add-on URL without modifying the installed list.
+    /// Always assigns a local colon-free UUID as `AddonConfig.id` so untrusted manifests
+    /// can never spoof or collide with another installed add-on's ID.
     public func testAddon(rawURL: String) async throws -> AddonConfig {
         let normalized = try Self.validateAddonURL(rawURL)
         let client = AddonClient(baseURL: normalized)
         let manifest = try await client.fetchManifest(forceRefresh: true)
+        let localId = UUID().uuidString.replacingOccurrences(of: ":", with: "").lowercased()
+        let displayName = (manifest.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? manifest.name!
+            : (manifest.id.isEmpty ? (URL(string: normalized)?.host ?? "Add-on") : manifest.id)
         return AddonConfig(
-            id: manifest.id,
-            name: manifest.name ?? manifest.id,
+            id: localId,
+            name: displayName,
             baseURL: normalized,
             enabled: true
         )

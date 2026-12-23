@@ -119,7 +119,7 @@ public final class LyricLine: Identifiable, Sendable, Hashable, Codable {
         if let lastWord = words.last {
             return max(timeMs, lastWord.endMs)
         }
-        return sungUntilMs ?? (timeMs + 4_000)
+        return sungUntilMs ?? ReChordSafeMath.saturatingAdd(timeMs, 4_000)
     }
 
     public func withIndex(_ newId: Int, alignment: LyricAlignment? = nil) -> LyricLine {
@@ -296,7 +296,7 @@ public enum LyricsParser {
             if line.lowercased().hasPrefix("[offset:"), line.hasSuffix("]") {
                 let inner = line.dropFirst(8).dropLast()
                 if let ms = Int64(inner.trimmingCharacters(in: .whitespaces)) {
-                    globalOffsetMs = ms
+                    globalOffsetMs = max(-3_600_000, min(3_600_000, ms))
                 }
                 continue
             }
@@ -310,7 +310,7 @@ public enum LyricsParser {
 
             for m in matches {
                 guard let ts = parseTimestampMatch(nsLine: nsLine, match: m) else { continue }
-                let adjusted = max(0, ts + globalOffsetMs)
+                let adjusted = max(0, ReChordSafeMath.saturatingAdd(ts, globalOffsetMs))
                 results.append(LyricLine(timeMs: adjusted, text: lyricText))
             }
         }
@@ -529,7 +529,7 @@ public enum LyricsParser {
               let json = try? JSONSerialization.jsonObject(with: data) else {
             return value
         }
-        return extractFromJSON(json)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return extractFromJSON(json, depth: 0)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static let contentKeys = [
@@ -538,18 +538,21 @@ public enum LyricsParser {
         "data", "result", "response",
     ]
 
-    private static func extractFromJSON(_ obj: Any) -> String? {
+    private static let maxJSONExtractionDepth = 16
+
+    private static func extractFromJSON(_ obj: Any, depth: Int) -> String? {
+        guard depth < maxJSONExtractionDepth else { return nil }
         if let str = obj as? String {
             let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
             if let data = trimmed.data(using: .utf8),
                let nested = try? JSONSerialization.jsonObject(with: data),
                !(nested is String) {
-                return extractFromJSON(nested)
+                return extractFromJSON(nested, depth: depth + 1)
             }
             return trimmed.isEmpty ? nil : trimmed
         }
         if let arr = obj as? [Any] {
-            let parts = arr.compactMap(extractFromJSON)
+            let parts = arr.compactMap { extractFromJSON($0, depth: depth + 1) }
             return parts.isEmpty ? nil : parts.joined(separator: "\n")
         }
         if let dict = obj as? [String: Any] {
@@ -562,11 +565,11 @@ public enum LyricsParser {
                 if err is [String: Any] { return nil }
             }
             for key in contentKeys {
-                if let val = dict[key], let extracted = extractFromJSON(val), !extracted.isEmpty {
+                if let val = dict[key], let extracted = extractFromJSON(val, depth: depth + 1), !extracted.isEmpty {
                     return extracted
                 }
             }
-            if let meta = dict["metadata"] as? [String: Any], let extracted = extractFromJSON(meta) {
+            if let meta = dict["metadata"] as? [String: Any], let extracted = extractFromJSON(meta, depth: depth + 1) {
                 return extracted
             }
         }
@@ -598,21 +601,35 @@ public enum LyricsParser {
         guard let raw else { return nil }
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
-        if s.hasSuffix("ms"), let val = Double(s.dropLast(2)) {
-            return Int64((val).rounded())
+        let maxTimeMs: Int64 = 86_400_000 * 7
+        if s.hasSuffix("ms"), let val = Double(s.dropLast(2)), val.isFinite, val >= 0 {
+            return ReChordSafeMath.safeRoundedInt64(val, min: 0, max: maxTimeMs)
         }
-        if s.hasSuffix("s"), let val = Double(s.dropLast()) {
-            return Int64((val * 1_000).rounded())
+        if s.hasSuffix("s"), let val = Double(s.dropLast()), val.isFinite, val >= 0 {
+            let ms = val * 1_000
+            guard ms.isFinite else { return maxTimeMs }
+            return ReChordSafeMath.safeRoundedInt64(ms, min: 0, max: maxTimeMs)
         }
         let parts = s.split(separator: ":")
-        if parts.count == 1, let secs = Double(parts[0]) {
-            return Int64((secs * 1_000).rounded())
+        if parts.count == 1, let secs = Double(parts[0]), secs.isFinite, secs >= 0 {
+            let ms = secs * 1_000
+            guard ms.isFinite else { return maxTimeMs }
+            return ReChordSafeMath.safeRoundedInt64(ms, min: 0, max: maxTimeMs)
         }
-        if parts.count == 2, let mins = Double(parts[0]), let secs = Double(parts[1]) {
-            return Int64(((mins * 60 + secs) * 1_000).rounded())
+        if parts.count == 2,
+           let mins = Double(parts[0]), mins.isFinite, mins >= 0,
+           let secs = Double(parts[1]), secs.isFinite, secs >= 0 {
+            let ms = (mins * 60 + secs) * 1_000
+            guard ms.isFinite else { return maxTimeMs }
+            return ReChordSafeMath.safeRoundedInt64(ms, min: 0, max: maxTimeMs)
         }
-        if parts.count == 3, let hrs = Double(parts[0]), let mins = Double(parts[1]), let secs = Double(parts[2]) {
-            return Int64(((hrs * 3600 + mins * 60 + secs) * 1_000).rounded())
+        if parts.count == 3,
+           let hrs = Double(parts[0]), hrs.isFinite, hrs >= 0,
+           let mins = Double(parts[1]), mins.isFinite, mins >= 0,
+           let secs = Double(parts[2]), secs.isFinite, secs >= 0 {
+            let ms = (hrs * 3600 + mins * 60 + secs) * 1_000
+            guard ms.isFinite else { return maxTimeMs }
+            return ReChordSafeMath.safeRoundedInt64(ms, min: 0, max: maxTimeMs)
         }
         return nil
     }
@@ -634,7 +651,7 @@ public enum LyricsParser {
                 let next = lines[i + 1]
                 if !next.isGap {
                     let gapStart = current.endMs
-                    if next.timeMs - gapStart >= instrumentalGapThresholdMs {
+                    if ReChordSafeMath.saturatingSubtract(next.timeMs, gapStart) >= instrumentalGapThresholdMs {
                         output.append(LyricLine(timeMs: gapStart, text: "", sungUntilMs: next.timeMs))
                     }
                 }
@@ -676,9 +693,13 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
     private var paragraphBegin: Int64?
     private var paragraphEnd: Int64?
     private var paragraphAgent: String?
+    private var paragraphIsBackground = false
     private var paragraphPlainText = ""
+    private var bgPlainText = ""
     private var leadPieces: [Piece] = []
     private var bgPieces: [Piece] = []
+    private var hasTimedLeadSpan = false
+    private var hasTimedBgSpan = false
     private var spanStack: [ActiveSpan] = []
 
     private static let skippedRoles: Set<String> = ["x-translation", "x-roman"]
@@ -697,9 +718,13 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
             paragraphBegin = LyricsParser.parseTTMLTime(attributeDict["begin"])
             paragraphEnd = LyricsParser.parseTTMLTime(attributeDict["end"])
             paragraphAgent = qualifiedAttr(attributeDict, name: "ttm:agent")
+            paragraphIsBackground = qualifiedAttr(attributeDict, name: "ttm:role")?.lowercased() == "x-bg"
             paragraphPlainText = ""
+            bgPlainText = ""
             leadPieces = []
             bgPieces = []
+            hasTimedLeadSpan = false
+            hasTimedBgSpan = false
             spanStack = []
             return
         }
@@ -708,7 +733,7 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
 
         let role = qualifiedAttr(attributeDict, name: "ttm:role")?.lowercased() ?? ""
         let parentSkipped = spanStack.last?.isSkipped ?? false
-        let parentBg = spanStack.last?.isBackground ?? false
+        let parentBg = spanStack.last?.isBackground ?? paragraphIsBackground
         let isSkipped = parentSkipped || Self.skippedRoles.contains(role)
         let isBg = parentBg || role == "x-bg"
 
@@ -731,9 +756,16 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
                 }
             }
         } else {
-            paragraphPlainText += string
-            if string.contains(where: \.isWhitespace) {
-                leadPieces.append(.space)
+            if paragraphIsBackground {
+                bgPlainText += string
+                if string.contains(where: \.isWhitespace) {
+                    bgPieces.append(.space)
+                }
+            } else {
+                paragraphPlainText += string
+                if string.contains(where: \.isWhitespace) {
+                    leadPieces.append(.space)
+                }
             }
         }
     }
@@ -747,22 +779,48 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
         let local = elementName.split(separator: ":").last.map(String.init)?.lowercased() ?? elementName.lowercased()
 
         if local == "span", inParagraph, let finished = spanStack.popLast() {
-            if !finished.isSkipped && !finished.hasTimedChild,
-               let start = finished.startMs {
+            if !finished.isSkipped && !finished.hasTimedChild {
                 let rawText = finished.text
                 let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    let end = finished.endMs ?? (start + 350)
+                if let start = finished.startMs {
+                    if !trimmed.isEmpty {
+                        let end = finished.endMs ?? (start + 350)
+                        let hadLeadingSpace = rawText.first?.isWhitespace == true
+                        let hadTrailingSpace = rawText.last?.isWhitespace == true
+                        if finished.isBackground {
+                            hasTimedBgSpan = true
+                            if hadLeadingSpace { bgPieces.append(.space) }
+                            bgPieces.append(.span(startMs: start, endMs: max(start, end), text: trimmed))
+                            if hadTrailingSpace { bgPieces.append(.space) }
+                        } else {
+                            hasTimedLeadSpan = true
+                            if hadLeadingSpace { leadPieces.append(.space) }
+                            leadPieces.append(.span(startMs: start, endMs: max(start, end), text: trimmed))
+                            if hadTrailingSpace { leadPieces.append(.space) }
+                        }
+                    }
+                } else if !rawText.isEmpty {
+                    // Preserve untimed <span> text in both plain and mixed timed paragraphs.
                     let hadLeadingSpace = rawText.first?.isWhitespace == true
                     let hadTrailingSpace = rawText.last?.isWhitespace == true
                     if finished.isBackground {
-                        if hadLeadingSpace { bgPieces.append(.space) }
-                        bgPieces.append(.span(startMs: start, endMs: max(start, end), text: trimmed))
-                        if hadTrailingSpace { bgPieces.append(.space) }
+                        bgPlainText += rawText
+                        if !trimmed.isEmpty {
+                            let anchor = lastEndMs(in: bgPieces) ?? paragraphBegin ?? 0
+                            if hadLeadingSpace { bgPieces.append(.space) }
+                            bgPieces.append(.span(startMs: anchor, endMs: anchor, text: trimmed))
+                            if hadTrailingSpace { bgPieces.append(.space) }
+                        }
+                    } else if !spanStack.isEmpty {
+                        spanStack[spanStack.count - 1].text += rawText
                     } else {
-                        if hadLeadingSpace { leadPieces.append(.space) }
-                        leadPieces.append(.span(startMs: start, endMs: max(start, end), text: trimmed))
-                        if hadTrailingSpace { leadPieces.append(.space) }
+                        paragraphPlainText += rawText
+                        if !trimmed.isEmpty {
+                            let anchor = lastEndMs(in: leadPieces) ?? paragraphBegin ?? 0
+                            if hadLeadingSpace { leadPieces.append(.space) }
+                            leadPieces.append(.span(startMs: anchor, endMs: anchor, text: trimmed))
+                            if hadTrailingSpace { leadPieces.append(.space) }
+                        }
                     }
                 }
             }
@@ -771,20 +829,41 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
 
         if local == "p", inParagraph {
             inParagraph = false
-            let leadWords = mergePieces(leadPieces)
-            let bgWords = mergePieces(bgPieces)
-            let bgLine: LyricLine? = bgWords.isEmpty ? nil : LyricLine(
-                timeMs: bgWords[0].startMs,
-                text: bgWords.map(\.text).joined(separator: " "),
-                words: bgWords
-            )
+            let leadWords = hasTimedLeadSpan ? mergePieces(leadPieces) : []
+            let bgWords = hasTimedBgSpan ? mergePieces(bgPieces) : []
+            let bgTrimmed = bgPlainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bgLine: LyricLine? = {
+                if !bgWords.isEmpty {
+                    return LyricLine(
+                        timeMs: bgWords[0].startMs,
+                        text: bgWords.map(\.text).joined(separator: " "),
+                        words: bgWords
+                    )
+                }
+                if !bgTrimmed.isEmpty, let begin = paragraphBegin {
+                    let end = paragraphEnd.flatMap { $0 > begin ? $0 : nil }
+                    return LyricLine(timeMs: begin, text: bgTrimmed, sungUntilMs: end)
+                }
+                return nil
+            }()
 
             if leadWords.isEmpty {
                 let trimmed = paragraphPlainText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, let begin = paragraphBegin else { return }
-                let end = paragraphEnd.flatMap { $0 > begin ? $0 : nil }
-                let line = LyricLine(timeMs: begin, text: trimmed, sungUntilMs: end)
-                paragraphs.append(ParsedParagraph(line: line, agent: paragraphAgent))
+                if !trimmed.isEmpty, let begin = paragraphBegin {
+                    let end = paragraphEnd.flatMap { $0 > begin ? $0 : nil }
+                    let line = LyricLine(timeMs: begin, text: trimmed, sungUntilMs: end, background: bgLine)
+                    paragraphs.append(ParsedParagraph(line: line, agent: paragraphAgent))
+                } else if let bgLine {
+                    let begin = paragraphBegin ?? bgLine.timeMs
+                    let end = paragraphEnd.flatMap { $0 > begin ? $0 : nil } ?? bgLine.sungUntilMs
+                    let line = LyricLine(
+                        timeMs: begin,
+                        text: bgLine.text,
+                        words: bgLine.words,
+                        sungUntilMs: end
+                    )
+                    paragraphs.append(ParsedParagraph(line: line, agent: paragraphAgent))
+                }
             } else {
                 let begin = min(paragraphBegin ?? leadWords[0].startMs, leadWords[0].startMs)
                 let line = LyricLine(
@@ -797,6 +876,15 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
                 paragraphs.append(ParsedParagraph(line: line, agent: paragraphAgent))
             }
         }
+    }
+
+    private func lastEndMs(in pieces: [Piece]) -> Int64? {
+        for piece in pieces.reversed() {
+            if case .span(_, let endMs, _) = piece {
+                return endMs
+            }
+        }
+        return nil
     }
 
     private func qualifiedAttr(_ attrs: [String: String], name: String) -> String? {

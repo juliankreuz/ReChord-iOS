@@ -15,6 +15,24 @@ public protocol LyricsRomanizing: Sendable {
         lines: [LyricLine],
         targetLanguageTag: String
     ) async -> LyricsRomanizationResult
+
+    func romanize(
+        trackId: String,
+        lines: [LyricLine],
+        targetLanguageTag: String,
+        allowNetwork: Bool
+    ) async -> LyricsRomanizationResult
+}
+
+public extension LyricsRomanizing {
+    func romanize(
+        trackId: String,
+        lines: [LyricLine],
+        targetLanguageTag: String,
+        allowNetwork: Bool
+    ) async -> LyricsRomanizationResult {
+        await romanize(trackId: trackId, lines: lines, targetLanguageTag: targetLanguageTag)
+    }
 }
 
 public actor LyricsRomanizer: LyricsRomanizing {
@@ -62,7 +80,10 @@ public actor LyricsRomanizer: LyricsRomanizing {
         if let session {
             self.session = session
         } else {
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieStorage = nil
+            config.urlCache = nil
             config.timeoutIntervalForRequest = 12
             config.timeoutIntervalForResource = 12
             config.httpAdditionalHeaders = [
@@ -85,6 +106,15 @@ public actor LyricsRomanizer: LyricsRomanizing {
         lines: [LyricLine],
         targetLanguageTag: String
     ) async -> LyricsRomanizationResult {
+        await romanize(trackId: trackId, lines: lines, targetLanguageTag: targetLanguageTag, allowNetwork: true)
+    }
+
+    public func romanize(
+        trackId: String,
+        lines: [LyricLine],
+        targetLanguageTag: String,
+        allowNetwork: Bool
+    ) async -> LyricsRomanizationResult {
         guard !lines.isEmpty else { return .unavailable }
         let slots = Self.flatten(lines)
         guard !slots.isEmpty else { return .unavailable }
@@ -102,6 +132,10 @@ public actor LyricsRomanizer: LyricsRomanizing {
                     fromCache: true
                 )
             }
+        }
+
+        guard allowNetwork else {
+            return Self.romanizeOnDeviceFallback(original: lines, slots: slots)
         }
 
         let target = targetLanguageTag.trimmingCharacters(in: .whitespacesAndNewlines)

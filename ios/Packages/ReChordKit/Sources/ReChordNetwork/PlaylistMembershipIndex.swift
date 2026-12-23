@@ -36,6 +36,11 @@ public struct PlaylistMembershipIndex: Sendable, Equatable {
         self.serverMembership = serverMembership
     }
 
+    /// True if a server snapshot has been hydrated for `playlistId`.
+    public func hasServerSnapshot(for playlistId: String) -> Bool {
+        serverMembership[playlistId] != nil
+    }
+
     /// Replaces the known server membership for `playlistId` and clears settled pending mutations.
     public mutating func updateServerSnapshot(
         playlistId: String,

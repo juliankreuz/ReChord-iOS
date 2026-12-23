@@ -15,6 +15,7 @@ public struct QueueSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var infoSong: Song?
+    @State private var showClearQueueConfirm = false
 
     public init(player: ReChordPlayerEngine, online: OnlineMusicStore? = nil) {
         self.player = player
@@ -35,7 +36,7 @@ public struct QueueSheet: View {
                 List {
                     if player.queue.items.isEmpty {
                         ContentUnavailableView(
-                            "Queue is Empty",
+                            ReChordL10n.string("queue_empty", fallback: "Queue is Empty"),
                             systemImage: "list.bullet",
                             description: Text("Select a song from your library to start playing.")
                         )
@@ -44,7 +45,7 @@ public struct QueueSheet: View {
                         let items = player.queue.items
                         let currentIdx = player.queue.currentIndex ?? -1
 
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, song in
+                        ForEach(Array(items.enumerated()), id: \.element.queueEntryId) { index, song in
                             let isCurrent = index == currentIdx
                             let headerTitle = tierSectionHeader(at: index, items: items, currentIdx: currentIdx)
 
@@ -117,7 +118,7 @@ public struct QueueSheet: View {
                 .scrollContentBackground(.hidden)
             }
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle("Up Next")
+            .navigationTitle(ReChordL10n.string("up_next", fallback: "Up Next"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -128,11 +129,23 @@ public struct QueueSheet: View {
                 }
                 #endif
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(ReChordL10n.string("done", fallback: "Done")) { dismiss() }
                 }
             }
             .sheet(item: $infoSong) { song in
                 SongInfoSheet(song: song)
+            }
+            .confirmationDialog(
+                ReChordL10n.string("clear_queue", fallback: "Clear Queue"),
+                isPresented: $showClearQueueConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(ReChordL10n.string("clear_queue", fallback: "Clear Queue"), role: .destructive) {
+                    player.clearQueue()
+                }
+                Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+            } message: {
+                Text("Remove all upcoming tracks from the current queue?")
             }
         }
         .tint(colors.primary)
@@ -143,7 +156,7 @@ public struct QueueSheet: View {
     private var queueHeaderControls: some View {
         HStack(spacing: 10) {
             queuePill(
-                title: "Shuffle",
+                title: ReChordL10n.string("shuffle", fallback: "Shuffle"),
                 systemImage: "shuffle",
                 isActive: player.queue.isShuffled
             ) {
@@ -160,11 +173,11 @@ public struct QueueSheet: View {
 
             if player.queue.items.count > 1 {
                 queuePill(
-                    title: "Clear",
+                    title: ReChordL10n.string("clear", fallback: "Clear"),
                     systemImage: "trash",
                     isActive: false
                 ) {
-                    player.clearQueue()
+                    showClearQueueConfirm = true
                 }
             }
         }
@@ -177,8 +190,8 @@ public struct QueueSheet: View {
             Label(title, systemImage: systemImage)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(isActive ? colors.onPrimary : colors.onBackground)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(isActive ? colors.primary : colors.surfaceVariant)
@@ -195,15 +208,15 @@ public struct QueueSheet: View {
 
     private func repeatTitle(_ mode: RepeatMode) -> String {
         switch mode {
-        case .off: return "Repeat"
-        case .all: return "Repeat All"
-        case .one: return "Repeat One"
+        case .off: return ReChordL10n.string("repeat", fallback: "Repeat")
+        case .all: return ReChordL10n.string("repeat_all", fallback: "Repeat All")
+        case .one: return ReChordL10n.string("repeat_one", fallback: "Repeat One")
         }
     }
 
     private func tierSectionHeader(at index: Int, items: [Song], currentIdx: Int) -> String? {
         if index == currentIdx {
-            return "Now Playing"
+            return ReChordL10n.string("now_playing", fallback: "Now Playing")
         }
         if index < currentIdx {
             return index == 0 ? "Previously Played" : nil
@@ -216,9 +229,9 @@ public struct QueueSheet: View {
         guard prevIsCurrentOrDifferentTier else { return nil }
         switch tier {
         case .userQueue: return "Playing Next"
-        case .context: return "Up Next"
+        case .context: return ReChordL10n.string("up_next", fallback: "Up Next")
         case .appendQueue: return "Queued"
-        case .autoplay: return "Autoplay"
+        case .autoplay: return ReChordL10n.string("autoplay", fallback: "Autoplay")
         }
     }
 }

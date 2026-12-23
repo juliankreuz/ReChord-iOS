@@ -228,6 +228,11 @@ public actor LocalLibraryScanner {
 
     public init() {}
 
+    /// Reads metadata for a single local audio file URL (e.g., opened via `.onOpenURL`).
+    public func scanSingleFile(at url: URL) async -> Song {
+        await readAudioMetadata(url: url)
+    }
+
     /// Canonicalizes a file URL by resolving symlinks (`/var` ↔ `/private/var`),
     /// standardizing path components, and stripping trailing slashes.
     public nonisolated static func canonicalPath(for url: URL) -> String {
@@ -264,7 +269,7 @@ public actor LocalLibraryScanner {
         var cueClaimedAudioPaths: Set<String> = []
         var seenAudioPaths: Set<String> = []
         var seenCuePaths: Set<String> = []
-        var playlistFiles: [URL] = []
+        var seenVideoIds: Set<String> = []
         var rootEntries: [(folder: URL, files: [URL], cueFiles: [URL], audioFiles: [URL])] = []
 
         for target in targets {
@@ -284,8 +289,6 @@ public actor LocalLibraryScanner {
             }
             let cueFiles = fileURLs.filter { $0.pathExtension.lowercased() == "cue" }
             let audioFiles = fileURLs.filter { SupportedAudioFiles.isPlayableAudio($0) }
-            let foundPlaylists = fileURLs.filter { Self.playlistExtensions.contains($0.pathExtension.lowercased()) }
-            playlistFiles.append(contentsOf: foundPlaylists)
             rootEntries.append((folder, fileURLs, cueFiles, audioFiles))
         }
 
@@ -293,28 +296,71 @@ public actor LocalLibraryScanner {
         var processed = 0
         onProgress?(0, totalWork)
 
+        // Pass 1: Parse ALL .cue sheets across ALL scan roots BEFORE scanning standalone audio files,
+        // preventing a monolithic disc image in root A from duplicating a .cue in root B.
+        var cueImageMetaCache: [String: Song] = [:]
+        var dirListingCache: [String: [String: URL]] = [:]
         for entry in rootEntries {
             let scoped = entry.folder.startAccessingSecurityScopedResource()
             defer {
                 if scoped { entry.folder.stopAccessingSecurityScopedResource() }
             }
 
-            // 1. Parse .cue sheets first so split tracks replace monolithic disc images cleanly.
             for cueURL in entry.cueFiles {
                 if Task.isCancelled { return .empty }
                 let stdCuePath = Self.canonicalPath(for: cueURL)
                 if seenCuePaths.insert(stdCuePath).inserted,
-                   let text = (try? String(contentsOf: cueURL, encoding: .utf8))
-                    ?? (try? String(contentsOf: cueURL, encoding: .isoLatin1)) {
+                   let rawData = try? Data(contentsOf: cueURL),
+                   rawData.count <= 4 * 1024 * 1024,
+                   let text = String(data: rawData, encoding: .utf8) ?? String(data: rawData, encoding: .isoLatin1) {
                     let sheet = CueSheetParser.parse(text)
                     let dir = cueURL.deletingLastPathComponent()
+                    let canonicalDir = Self.canonicalPath(for: dir)
+                    let dirPrefix = canonicalDir.hasSuffix("/") ? canonicalDir : canonicalDir + "/"
                     for trackEntry in sheet.tracks {
-                        let targetAudio = dir.appendingPathComponent(trackEntry.fileName)
-                        guard FileManager.default.fileExists(atPath: targetAudio.path),
-                              SupportedAudioFiles.isPlayableAudio(targetAudio) else { continue }
-                        let canonicalAudio = Self.canonicalPath(for: targetAudio)
+                        // Reject absolute paths or `../` traversal outside the CUE sheet's directory.
+                        let rawName = trackEntry.fileName.replacingOccurrences(of: "\\", with: "/")
+                        guard !rawName.isEmpty, !rawName.hasPrefix("/") else { continue }
+                        var candidate = dir.appendingPathComponent(rawName)
+                        if !FileManager.default.fileExists(atPath: candidate.path) {
+                            // Case-insensitive filename fallback for case-sensitive APFS volumes.
+                            let listing: [String: URL]
+                            if let cached = dirListingCache[canonicalDir] {
+                                listing = cached
+                            } else {
+                                let contents = (try? FileManager.default.contentsOfDirectory(
+                                    at: dir,
+                                    includingPropertiesForKeys: nil,
+                                    options: [.skipsHiddenFiles]
+                                )) ?? []
+                                var map: [String: URL] = [:]
+                                for item in contents {
+                                    map[item.lastPathComponent.lowercased()] = item
+                                }
+                                dirListingCache[canonicalDir] = map
+                                listing = map
+                            }
+                            let leafLower = URL(fileURLWithPath: rawName).lastPathComponent.lowercased()
+                            if let matched = listing[leafLower] {
+                                candidate = matched
+                            }
+                        }
+                        guard FileManager.default.fileExists(atPath: candidate.path),
+                              SupportedAudioFiles.isPlayableAudio(candidate) else { continue }
+                        let canonicalAudio = Self.canonicalPath(for: candidate)
+                        guard canonicalAudio.hasPrefix(dirPrefix) else { continue }
+                        if excludedTargets.contains(where: { $0.excludes(fileURL: candidate) }) {
+                            continue
+                        }
                         cueClaimedAudioPaths.insert(canonicalAudio)
-                        let baseMeta = await readAudioMetadata(url: targetAudio)
+                        let baseMeta: Song
+                        if let cached = cueImageMetaCache[canonicalAudio] {
+                            baseMeta = cached
+                        } else {
+                            let loaded = await readAudioMetadata(url: candidate)
+                            cueImageMetaCache[canonicalAudio] = loaded
+                            baseMeta = loaded
+                        }
                         let duration: Double? = {
                             if let end = trackEntry.endSeconds {
                                 return max(0, end - trackEntry.startSeconds)
@@ -327,8 +373,10 @@ public actor LocalLibraryScanner {
                         if minDurationSeconds > 0, let d = duration, d < Double(minDurationSeconds) {
                             continue
                         }
+                        let cueVideoId = "cue::\(canonicalAudio)#\(trackEntry.trackNumber)"
+                        guard seenVideoIds.insert(cueVideoId).inserted else { continue }
                         discoveredSongs.append(Song(
-                            videoId: "cue::\(canonicalAudio)#\(trackEntry.trackNumber)",
+                            videoId: cueVideoId,
                             title: trackEntry.title,
                             artist: trackEntry.performer ?? sheet.albumPerformer ?? baseMeta.artist,
                             durationSeconds: duration,
@@ -338,7 +386,7 @@ public actor LocalLibraryScanner {
                             trackNumber: trackEntry.trackNumber,
                             discNumber: baseMeta.discNumber,
                             year: sheet.year ?? baseMeta.year,
-                            localURL: targetAudio,
+                            localURL: candidate,
                             sourceKind: .local,
                             codecName: baseMeta.codecName,
                             sampleRateHz: baseMeta.sampleRateHz,
@@ -355,8 +403,15 @@ public actor LocalLibraryScanner {
                     onProgress?(processed, totalWork)
                 }
             }
+        }
 
-            // 2. Scan standalone audio files (skipping images already expanded by a .cue sheet or already seen).
+        // Pass 2: Scan standalone audio files (skipping images already expanded by any .cue sheet or already seen).
+        for entry in rootEntries {
+            let scoped = entry.folder.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { entry.folder.stopAccessingSecurityScopedResource() }
+            }
+
             for audioURL in entry.audioFiles {
                 if Task.isCancelled { return .empty }
                 let stdPath = Self.canonicalPath(for: audioURL)
@@ -365,7 +420,7 @@ public actor LocalLibraryScanner {
                     let meetsDuration = minDurationSeconds <= 0
                         || song.durationSeconds == nil
                         || (song.durationSeconds ?? 0) >= Double(minDurationSeconds)
-                    if meetsDuration {
+                    if meetsDuration, seenVideoIds.insert(song.videoId).inserted {
                         discoveredSongs.append(song)
                     }
                 }
@@ -401,20 +456,27 @@ public actor LocalLibraryScanner {
             lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
         }
 
-        // Build lookup maps for resolving .m3u / .m3u8 / .pls playlist entries
+        // Build lookup maps for resolving .m3u / .m3u8 / .pls playlist entries.
+        // Exclude CUE-split tracks from single-file maps and only allow filename fallback when unique.
         var songByPath: [String: Song] = [:]
-        var songByFilename: [String: Song] = [:]
-        for song in sortedSongs {
+        var filenameCounts: [String: Int] = [:]
+        var filenameCandidate: [String: Song] = [:]
+        for song in sortedSongs where !song.isCueSplitTrack {
             if let localURL = song.localURL {
                 let stdPath = Self.canonicalPath(for: localURL)
                 if songByPath[stdPath] == nil {
                     songByPath[stdPath] = song
                 }
                 let filenameKey = localURL.lastPathComponent.lowercased()
-                if songByFilename[filenameKey] == nil {
-                    songByFilename[filenameKey] = song
+                filenameCounts[filenameKey, default: 0] += 1
+                if filenameCandidate[filenameKey] == nil {
+                    filenameCandidate[filenameKey] = song
                 }
             }
+        }
+        var uniqueSongByFilename: [String: Song] = [:]
+        for (key, count) in filenameCounts where count == 1 {
+            uniqueSongByFilename[key] = filenameCandidate[key]
         }
 
         // 3. Parse local .m3u / .m3u8 / .pls playlists
@@ -429,8 +491,10 @@ public actor LocalLibraryScanner {
             for plURL in localPlaylists {
                 let stdPath = Self.canonicalPath(for: plURL)
                 guard seenPlaylistPaths.insert(stdPath).inserted else { continue }
-                guard let content = (try? String(contentsOf: plURL, encoding: .utf8))
-                    ?? (try? String(contentsOf: plURL, encoding: .isoLatin1)) else {
+                guard let plData = try? Data(contentsOf: plURL),
+                      plData.count <= 4 * 1024 * 1024,
+                      let content = String(data: plData, encoding: .utf8)
+                        ?? String(data: plData, encoding: .isoLatin1) else {
                     continue
                 }
                 let ext = plURL.pathExtension.lowercased()
@@ -442,16 +506,35 @@ public actor LocalLibraryScanner {
                 var seenTrackIds = Set<String>()
                 for plEntry in parsedEntries {
                     let normalizedLoc = plEntry.location.replacingOccurrences(of: "\\", with: "/")
+                    // Skip non-file URI schemes (http://, https://, rtsp://, etc.)
+                    if let schemeRange = normalizedLoc.range(of: "://") {
+                        let scheme = normalizedLoc[..<schemeRange.lowerBound].lowercased()
+                        guard scheme == "file" else { continue }
+                    }
                     let resolvedURL: URL
-                    if normalizedLoc.hasPrefix("file://"), let fileURL = URL(string: normalizedLoc) {
+                    if normalizedLoc.lowercased().hasPrefix("file://"), let fileURL = URL(string: normalizedLoc) {
                         resolvedURL = fileURL
                     } else if normalizedLoc.hasPrefix("/") {
-                        resolvedURL = URL(fileURLWithPath: normalizedLoc)
+                        let rawURL = URL(fileURLWithPath: normalizedLoc)
+                        if FileManager.default.fileExists(atPath: rawURL.path) {
+                            resolvedURL = rawURL
+                        } else if let decoded = normalizedLoc.removingPercentEncoding {
+                            resolvedURL = URL(fileURLWithPath: decoded)
+                        } else {
+                            resolvedURL = rawURL
+                        }
                     } else {
-                        resolvedURL = baseDir.appendingPathComponent(normalizedLoc)
+                        let rawURL = baseDir.appendingPathComponent(normalizedLoc)
+                        if FileManager.default.fileExists(atPath: rawURL.path) {
+                            resolvedURL = rawURL
+                        } else if let decoded = normalizedLoc.removingPercentEncoding {
+                            resolvedURL = baseDir.appendingPathComponent(decoded)
+                        } else {
+                            resolvedURL = rawURL
+                        }
                     }
                     let matched = songByPath[Self.canonicalPath(for: resolvedURL)]
-                        ?? songByFilename[resolvedURL.lastPathComponent.lowercased()]
+                        ?? uniqueSongByFilename[resolvedURL.lastPathComponent.lowercased()]
                     if let matched, seenTrackIds.insert(matched.videoId).inserted {
                         resolvedSongs.append(matched)
                     }
@@ -789,12 +872,19 @@ public final class LocalLibraryStore {
         }
     }
 
-    public nonisolated static func resolveBookmarkOffMain(
+    public struct ResolvedBookmarkResult: Sendable {
+        public let url: URL
+        public let refreshedBookmarkData: Data?
+    }
+
+    /// Resolves a security-scoped bookmark off `@MainActor` and regenerates fresh bookmark data when `isStale == true`.
+    public nonisolated static func resolveBookmarkRefreshingOffMain(
         _ folder: BookmarkedFolder,
         builtInDocumentsURL: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-    ) -> URL? {
+    ) -> ResolvedBookmarkResult? {
         if folder.isBuiltInDocuments || folder.id == BookmarkedFolder.builtInDocumentsID {
-            return builtInDocumentsURL
+            guard let builtInDocumentsURL else { return nil }
+            return ResolvedBookmarkResult(url: builtInDocumentsURL, refreshedBookmarkData: nil)
         }
         guard !folder.bookmarkData.isEmpty else { return nil }
         var isStale = false
@@ -818,21 +908,64 @@ public final class LocalLibraryStore {
         guard FileManager.default.fileExists(atPath: resolved.path) else {
             return nil
         }
-        return resolved
+        var refreshed: Data?
+        if isStale {
+            #if os(iOS)
+            refreshed = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            #else
+            refreshed = try? resolved.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+            #endif
+        }
+        return ResolvedBookmarkResult(url: resolved, refreshedBookmarkData: refreshed)
+    }
+
+    public nonisolated static func resolveBookmarkOffMain(
+        _ folder: BookmarkedFolder,
+        builtInDocumentsURL: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+    ) -> URL? {
+        resolveBookmarkRefreshingOffMain(folder, builtInDocumentsURL: builtInDocumentsURL)?.url
     }
 
     public func resolveFolderURL(_ folder: BookmarkedFolder) -> URL? {
         Self.resolveBookmarkOffMain(folder, builtInDocumentsURL: Self.builtInDocumentsURL)
     }
 
+    /// Non-blocking check backed by the latest background bookmark resolution pass (never does synchronous bookmark XPC on MainActor).
     public func isFolderExpired(_ folder: BookmarkedFolder) -> Bool {
         if folder.isBuiltInDocuments || folder.id == BookmarkedFolder.builtInDocumentsID {
             return false
         }
-        if expiredFolderIds.contains(folder.id) {
-            return true
+        return expiredFolderIds.contains(folder.id) || folder.bookmarkData.isEmpty
+    }
+
+    /// Grants temporary security-scoped access to the bookmarked parent folder containing `fileURL`
+    /// (falling back to `fileURL` itself for Files "Open In" tracks) while `work` executes off-main.
+    public func withFolderAccess<T: Sendable>(
+        for fileURL: URL,
+        _ work: @Sendable () async throws -> T
+    ) async rethrows -> T {
+        let foldersSnapshot = self.bookmarkedFolders
+        let docsURL = Self.builtInDocumentsURL
+        let targetCanonical = LocalLibraryScanner.canonicalPath(for: fileURL)
+
+        let parentFolderURL: URL? = await Task.detached(priority: .userInitiated) {
+            for folder in foldersSnapshot {
+                guard let resolved = Self.resolveBookmarkOffMain(folder, builtInDocumentsURL: docsURL) else { continue }
+                let folderCanonical = LocalLibraryScanner.canonicalPath(for: resolved)
+                let prefix = folderCanonical.hasSuffix("/") ? folderCanonical : folderCanonical + "/"
+                if targetCanonical == folderCanonical || targetCanonical.hasPrefix(prefix) {
+                    return resolved
+                }
+            }
+            return nil
+        }.value
+
+        let scopeTarget = parentFolderURL ?? fileURL
+        let scoped = scopeTarget.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { scopeTarget.stopAccessingSecurityScopedResource() }
         }
-        return resolveFolderURL(folder) == nil
+        return try await work()
     }
 
     public func startScanAll(minDurationSeconds: Int? = nil) {
@@ -861,24 +994,31 @@ public final class LocalLibraryStore {
     }
 
     public func addFolder(url: URL, includeSubfolders: Bool = true) {
-        guard let folder = BookmarkedFolder.from(url: url, includeSubfolders: includeSubfolders) else {
-            return
-        }
-        let newPath = LocalLibraryScanner.canonicalPath(for: url)
-        let alreadyExists = bookmarkedFolders.contains { existing in
-            if let existingURL = resolveFolderURL(existing) {
-                return LocalLibraryScanner.canonicalPath(for: existingURL) == newPath
+        let existingSnapshot = bookmarkedFolders
+        let docsURL = Self.builtInDocumentsURL
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let folder = BookmarkedFolder.from(url: url, includeSubfolders: includeSubfolders) else {
+                return
             }
-            return existing.displayName == folder.displayName
+            let newPath = LocalLibraryScanner.canonicalPath(for: url)
+            let alreadyExists = existingSnapshot.contains { existing in
+                if let existingURL = LocalLibraryStore.resolveBookmarkOffMain(existing, builtInDocumentsURL: docsURL) {
+                    return LocalLibraryScanner.canonicalPath(for: existingURL) == newPath
+                }
+                return existing.displayName == folder.displayName
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if !alreadyExists && !self.bookmarkedFolders.contains(where: { $0.id == folder.id }) {
+                    self.bookmarkedFolders.append(folder)
+                }
+                if self.scanMode == .notConfigured {
+                    self.scanMode = .specificFolders
+                }
+                self.persistState()
+                self.refresh()
+            }
         }
-        if !alreadyExists {
-            bookmarkedFolders.append(folder)
-        }
-        if scanMode == .notConfigured {
-            scanMode = .specificFolders
-        }
-        persistState()
-        refresh()
     }
 
     public func removeFolder(_ folder: BookmarkedFolder) {
@@ -961,12 +1101,16 @@ public final class LocalLibraryStore {
             var targets: [LocalScanTarget] = []
             var excluded: [LocalExcludedTarget] = []
             var newlyExpired = Set<String>()
+            var refreshedBookmarks: [String: Data] = [:]
 
             if activeMode == .specificFolders {
                 for folder in foldersSnapshot {
                     if Task.isCancelled { return }
-                    if let resolved = LocalLibraryStore.resolveBookmarkOffMain(folder, builtInDocumentsURL: docsURL) {
-                        targets.append(LocalScanTarget(url: resolved, includeSubfolders: folder.includeSubfolders))
+                    if let res = LocalLibraryStore.resolveBookmarkRefreshingOffMain(folder, builtInDocumentsURL: docsURL) {
+                        targets.append(LocalScanTarget(url: res.url, includeSubfolders: folder.includeSubfolders))
+                        if let fresh = res.refreshedBookmarkData {
+                            refreshedBookmarks[folder.id] = fresh
+                        }
                     } else {
                         newlyExpired.insert(folder.id)
                     }
@@ -980,16 +1124,22 @@ public final class LocalLibraryStore {
                     if folder.isBuiltInDocuments || folder.id == BookmarkedFolder.builtInDocumentsID {
                         continue
                     }
-                    if let resolved = LocalLibraryStore.resolveBookmarkOffMain(folder, builtInDocumentsURL: docsURL) {
-                        targets.append(LocalScanTarget(url: resolved, includeSubfolders: folder.includeSubfolders))
+                    if let res = LocalLibraryStore.resolveBookmarkRefreshingOffMain(folder, builtInDocumentsURL: docsURL) {
+                        targets.append(LocalScanTarget(url: res.url, includeSubfolders: folder.includeSubfolders))
+                        if let fresh = res.refreshedBookmarkData {
+                            refreshedBookmarks[folder.id] = fresh
+                        }
                     } else {
                         newlyExpired.insert(folder.id)
                     }
                 }
                 for folder in excludedSnapshot {
                     if Task.isCancelled { return }
-                    if let resolved = LocalLibraryStore.resolveBookmarkOffMain(folder, builtInDocumentsURL: docsURL) {
-                        excluded.append(LocalExcludedTarget(url: resolved, includeSubfolders: folder.includeSubfolders))
+                    if let res = LocalLibraryStore.resolveBookmarkRefreshingOffMain(folder, builtInDocumentsURL: docsURL) {
+                        excluded.append(LocalExcludedTarget(url: res.url, includeSubfolders: folder.includeSubfolders))
+                        if let fresh = res.refreshedBookmarkData {
+                            refreshedBookmarks[folder.id] = fresh
+                        }
                     } else {
                         newlyExpired.insert(folder.id)
                     }
@@ -997,9 +1147,42 @@ public final class LocalLibraryStore {
             }
 
             let expiredToReport = newlyExpired
+            let freshMap = refreshedBookmarks
             await MainActor.run { [weak self] in
                 guard let self, self.scanGeneration == activeGeneration else { return }
                 self.expiredFolderIds = expiredToReport
+                if !freshMap.isEmpty {
+                    var didUpdate = false
+                    for i in self.bookmarkedFolders.indices {
+                        if let newData = freshMap[self.bookmarkedFolders[i].id] {
+                            let old = self.bookmarkedFolders[i]
+                            self.bookmarkedFolders[i] = BookmarkedFolder(
+                                id: old.id,
+                                displayName: old.displayName,
+                                bookmarkData: newData,
+                                includeSubfolders: old.includeSubfolders,
+                                isBuiltInDocuments: old.isBuiltInDocuments
+                            )
+                            didUpdate = true
+                        }
+                    }
+                    for i in self.excludedFolders.indices {
+                        if let newData = freshMap[self.excludedFolders[i].id] {
+                            let old = self.excludedFolders[i]
+                            self.excludedFolders[i] = BookmarkedFolder(
+                                id: old.id,
+                                displayName: old.displayName,
+                                bookmarkData: newData,
+                                includeSubfolders: old.includeSubfolders,
+                                isBuiltInDocuments: old.isBuiltInDocuments
+                            )
+                            didUpdate = true
+                        }
+                    }
+                    if didUpdate {
+                        self.persistState()
+                    }
+                }
             }
 
             let result = await scannerRef.scan(
@@ -1058,10 +1241,146 @@ public enum TolerantFlacMetadataParser: Sendable {
     public static func parse(fileURL: URL) -> FlacParsedMetadata? {
         guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
         defer { try? handle.close() }
-        guard let header = try? handle.read(upToCount: maxHeaderScanBytes), !header.isEmpty else {
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        guard fileSize >= 8 else { return nil }
+        try? handle.seek(toOffset: 0)
+
+        // Seek past arbitrarily large prepended ID3v2 headers (>256 KB) before scanning for `fLaC`.
+        var scanStart: UInt64 = 0
+        if let probe = try? handle.read(upToCount: 10), probe.count == 10 {
+            let p = [UInt8](probe)
+            if p[0] == 0x49 && p[1] == 0x44 && p[2] == 0x33 {
+                let ver = p[3]
+                let flags = p[5]
+                let id3Size = UInt64((Int(p[6] & 0x7F) << 21) | (Int(p[7] & 0x7F) << 14) | (Int(p[8] & 0x7F) << 7) | Int(p[9] & 0x7F))
+                let footerLen: UInt64 = (ver == 4 && (flags & 0x10) != 0) ? 10 : 0
+                let afterId3 = 10 + id3Size + footerLen
+                if afterId3 + 4 <= fileSize {
+                    scanStart = afterId3
+                }
+            }
+        }
+
+        try? handle.seek(toOffset: scanStart)
+        let probeWindowLen = Int(min(UInt64(131_076), fileSize - scanStart))
+        guard probeWindowLen >= 4,
+              let windowData = try? handle.read(upToCount: probeWindowLen) else {
             return nil
         }
-        return parse(data: header)
+        let windowBytes = [UInt8](windowData)
+        guard windowBytes.count >= 4 else { return nil }
+        var relativeMagic: Int?
+        for idx in 0...(windowBytes.count - 4) {
+            if windowBytes[idx] == flacMagic[0]
+                && windowBytes[idx + 1] == flacMagic[1]
+                && windowBytes[idx + 2] == flacMagic[2]
+                && windowBytes[idx + 3] == flacMagic[3] {
+                relativeMagic = idx
+                break
+            }
+        }
+        guard let rel = relativeMagic else { return nil }
+
+        var offset = scanStart + UInt64(rel) + 4
+        var sampleRateHz: Int?
+        var bitDepth: Int?
+        var channelCount: Int?
+        var durationSeconds: Double?
+        var title: String?
+        var artist: String?
+        var albumName: String?
+        var albumArtist: String?
+        var genre: String?
+        var year: Int?
+        var trackNumber: Int?
+        var discNumber: Int?
+        var metadataBlocksVisited = 0
+
+        // Structurally seek past arbitrarily large PICTURE/PADDING blocks without capping at 256 KB.
+        while offset + 4 <= fileSize && metadataBlocksVisited < 64 {
+            metadataBlocksVisited += 1
+            try? handle.seek(toOffset: offset)
+            guard let hdr = try? handle.read(upToCount: 4), hdr.count == 4 else { break }
+            let h = [UInt8](hdr)
+            let isLast = (h[0] & 0x80) != 0
+            let blockType = h[0] & 0x7F
+            let blockLength = (Int(h[1]) << 16) | (Int(h[2]) << 8) | Int(h[3])
+            offset += 4
+            guard blockLength >= 0, offset + UInt64(blockLength) <= fileSize else { break }
+
+            if blockType == 0 && blockLength >= 34 {
+                if let si = try? handle.read(upToCount: 34), si.count >= 18 {
+                    let b = [UInt8](si)
+                    let sr = (Int(b[10]) << 12) | (Int(b[11]) << 4) | (Int(b[12]) >> 4)
+                    let ch = ((Int(b[12]) >> 1) & 0x07) + 1
+                    let bps = (((Int(b[12]) & 0x01) << 4) | (Int(b[13]) >> 4)) + 1
+                    let totalSamples: UInt64 = (UInt64(b[13] & 0x0F) << 32)
+                        | (UInt64(b[14]) << 24)
+                        | (UInt64(b[15]) << 16)
+                        | (UInt64(b[16]) << 8)
+                        | UInt64(b[17])
+                    if sr > 0 { sampleRateHz = sr }
+                    if ch > 0 { channelCount = ch }
+                    if bps > 0 { bitDepth = bps }
+                    if sr > 0 && totalSamples > 0 {
+                        durationSeconds = Double(totalSamples) / Double(sr)
+                    }
+                }
+            } else if blockType == 4 && blockLength <= maxVorbisBlockBytes {
+                if let vcData = try? handle.read(upToCount: blockLength), vcData.count == blockLength {
+                    let vcBytes = [UInt8](vcData)
+                    let comments = parseVorbisComments(bytes: vcBytes, start: 0, length: blockLength)
+                    if title == nil { title = comments["title"] }
+                    if artist == nil { artist = comments["artist"] }
+                    if albumName == nil { albumName = comments["album"] }
+                    if albumArtist == nil { albumArtist = comments["albumartist"] ?? comments["album_artist"] }
+                    if genre == nil { genre = comments["genre"] }
+                    if year == nil, let rawDate = comments["date"] ?? comments["year"] {
+                        let prefix = String(rawDate.prefix(4))
+                        if let y = Int(prefix), (1000...2999).contains(y) { year = y }
+                    }
+                    if trackNumber == nil, let rawTrack = comments["tracknumber"] {
+                        let head = rawTrack.split(separator: "/").first.map(String.init) ?? rawTrack
+                        if let n = Int(head.trimmingCharacters(in: .whitespaces)), n > 0 { trackNumber = n }
+                    }
+                    if discNumber == nil, let rawDisc = comments["discnumber"] {
+                        let head = rawDisc.split(separator: "/").first.map(String.init) ?? rawDisc
+                        if let n = Int(head.trimmingCharacters(in: .whitespaces)), n > 0 { discNumber = n }
+                    }
+                }
+            }
+
+            offset += UInt64(blockLength)
+            if isLast { break }
+        }
+
+        var audioFrameOffset: Int?
+        if offset < fileSize {
+            try? handle.seek(toOffset: offset)
+            let frameScanLen = Int(min(UInt64(131_072), fileSize - offset))
+            if frameScanLen >= 6, let frameData = try? handle.read(upToCount: frameScanLen) {
+                if let relFrame = findValidFlacFrameOffset(in: [UInt8](frameData), startingAt: 0),
+                   let absFrame = Int(exactly: offset + UInt64(relFrame)) {
+                    audioFrameOffset = absFrame
+                }
+            }
+        }
+
+        return FlacParsedMetadata(
+            sampleRateHz: sampleRateHz,
+            bitDepth: bitDepth,
+            channelCount: channelCount,
+            durationSeconds: durationSeconds,
+            title: title,
+            artist: artist,
+            albumName: albumName,
+            albumArtist: albumArtist,
+            genre: genre,
+            year: year,
+            trackNumber: trackNumber,
+            discNumber: discNumber,
+            firstAudioFrameOffset: audioFrameOffset
+        )
     }
 
     public static func parse(data: Data) -> FlacParsedMetadata? {

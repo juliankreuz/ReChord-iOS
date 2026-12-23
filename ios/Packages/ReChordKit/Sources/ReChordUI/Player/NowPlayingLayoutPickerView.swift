@@ -314,7 +314,7 @@ public struct NowPlayingLayoutPickerView: View {
                     Text(ReChordL10n.string("poster_visualizer", fallback: "Curved rim visualizer"))
                         .font(.system(size: 13, weight: .medium))
                 }
-                .tint(colors.primary)
+                .tint(colors.isDark ? Color(white: 0.45) : .black)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
@@ -328,7 +328,7 @@ public struct NowPlayingLayoutPickerView: View {
                     Text(ReChordL10n.string("full_screen_cover_art", fallback: "Full-screen cover art"))
                         .font(.system(size: 13, weight: .medium))
                 }
-                .tint(colors.primary)
+                .tint(colors.isDark ? Color(white: 0.45) : .black)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
@@ -411,7 +411,7 @@ public struct NowPlayingLayoutPickerView: View {
                     .padding(.top, 10)
             }
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
     }
 
     @ViewBuilder
