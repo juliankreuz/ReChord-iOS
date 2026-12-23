@@ -9,14 +9,114 @@ import Observation
 import ReChordCore
 
 public struct BookmarkedFolder: Codable, Sendable, Hashable, Identifiable {
+    public static let builtInDocumentsID = "builtin::documents"
+
     public let id: String
     public let displayName: String
     public let bookmarkData: Data
+    public var includeSubfolders: Bool
+    public let isBuiltInDocuments: Bool
 
-    public init(id: String = UUID().uuidString, displayName: String, bookmarkData: Data) {
+    public init(
+        id: String = UUID().uuidString,
+        displayName: String,
+        bookmarkData: Data,
+        includeSubfolders: Bool = true,
+        isBuiltInDocuments: Bool = false
+    ) {
         self.id = id
         self.displayName = displayName
         self.bookmarkData = bookmarkData
+        self.includeSubfolders = includeSubfolders
+        self.isBuiltInDocuments = isBuiltInDocuments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, displayName, bookmarkData, includeSubfolders, isBuiltInDocuments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        bookmarkData = try container.decode(Data.self, forKey: .bookmarkData)
+        includeSubfolders = try container.decodeIfPresent(Bool.self, forKey: .includeSubfolders) ?? true
+        isBuiltInDocuments = try container.decodeIfPresent(Bool.self, forKey: .isBuiltInDocuments)
+            ?? (id == Self.builtInDocumentsID)
+    }
+
+    /// Creates a bookmark entry representing the built-in ReChord Documents folder (`On My iPhone › ReChord`).
+    public static func builtInDocuments(
+        displayName: String = "ReChord",
+        includeSubfolders: Bool = true
+    ) -> BookmarkedFolder {
+        BookmarkedFolder(
+            id: builtInDocumentsID,
+            displayName: displayName,
+            bookmarkData: Data(),
+            includeSubfolders: includeSubfolders,
+            isBuiltInDocuments: true
+        )
+    }
+
+    /// Creates a persisted security-scoped bookmark entry from a user-selected directory URL.
+    public static func from(url: URL, includeSubfolders: Bool = true) -> BookmarkedFolder? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+        #if os(iOS)
+        let options: URL.BookmarkCreationOptions = []
+        #else
+        let options: URL.BookmarkCreationOptions = [.withSecurityScope]
+        #endif
+        guard let data = try? url.bookmarkData(
+            options: options,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) else {
+            return nil
+        }
+        let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+        return BookmarkedFolder(
+            displayName: name,
+            bookmarkData: data,
+            includeSubfolders: includeSubfolders,
+            isBuiltInDocuments: false
+        )
+    }
+}
+
+public struct LocalScanTarget: Sendable, Hashable {
+    public let url: URL
+    public let includeSubfolders: Bool
+
+    public init(url: URL, includeSubfolders: Bool = true) {
+        self.url = url
+        self.includeSubfolders = includeSubfolders
+    }
+}
+
+public struct LocalExcludedTarget: Sendable, Hashable {
+    public let standardizedPath: String
+    public let includeSubfolders: Bool
+
+    public init(url: URL, includeSubfolders: Bool = true) {
+        self.standardizedPath = LocalLibraryScanner.canonicalPath(for: url)
+        self.includeSubfolders = includeSubfolders
+    }
+
+    public init(standardizedPath: String, includeSubfolders: Bool = true) {
+        self.standardizedPath = LocalLibraryScanner.normalizePathString(standardizedPath)
+        self.includeSubfolders = includeSubfolders
+    }
+
+    public func excludes(fileURL: URL) -> Bool {
+        let parent = LocalLibraryScanner.canonicalPath(for: fileURL.deletingLastPathComponent())
+        if includeSubfolders {
+            return parent == standardizedPath || parent.hasPrefix(standardizedPath + "/")
+        }
+        return parent == standardizedPath
     }
 }
 
@@ -128,21 +228,60 @@ public actor LocalLibraryScanner {
 
     public init() {}
 
+    /// Canonicalizes a file URL by resolving symlinks (`/var` ↔ `/private/var`),
+    /// standardizing path components, and stripping trailing slashes.
+    public nonisolated static func canonicalPath(for url: URL) -> String {
+        normalizePathString(url.resolvingSymlinksInPath().standardizedFileURL.path)
+    }
+
+    public nonisolated static func normalizePathString(_ raw: String) -> String {
+        var path = raw
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
     public func scan(
         folderURLs: [URL],
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async -> LocalLibrarySnapshot {
+        await scan(
+            targets: folderURLs.map { LocalScanTarget(url: $0, includeSubfolders: true) },
+            excludedTargets: [],
+            minDurationSeconds: 0,
+            onProgress: onProgress
+        )
+    }
+
+    public func scan(
+        targets: [LocalScanTarget],
+        excludedTargets: [LocalExcludedTarget] = [],
+        minDurationSeconds: Int = 0,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async -> LocalLibrarySnapshot {
         var discoveredSongs: [Song] = []
         var cueClaimedAudioPaths: Set<String> = []
+        var seenAudioPaths: Set<String> = []
+        var seenCuePaths: Set<String> = []
         var playlistFiles: [URL] = []
         var rootEntries: [(folder: URL, files: [URL], cueFiles: [URL], audioFiles: [URL])] = []
 
-        for folder in folderURLs {
+        for target in targets {
+            let folder = target.url
             let scoped = folder.startAccessingSecurityScopedResource()
             defer {
                 if scoped { folder.stopAccessingSecurityScopedResource() }
             }
-            let fileURLs = enumerateFiles(in: folder)
+            let rawFiles = enumerateFiles(in: folder, includeSubfolders: target.includeSubfolders)
+            let fileURLs: [URL]
+            if excludedTargets.isEmpty {
+                fileURLs = rawFiles
+            } else {
+                fileURLs = rawFiles.filter { url in
+                    !excludedTargets.contains { $0.excludes(fileURL: url) }
+                }
+            }
             let cueFiles = fileURLs.filter { $0.pathExtension.lowercased() == "cue" }
             let audioFiles = fileURLs.filter { SupportedAudioFiles.isPlayableAudio($0) }
             let foundPlaylists = fileURLs.filter { Self.playlistExtensions.contains($0.pathExtension.lowercased()) }
@@ -163,7 +302,9 @@ public actor LocalLibraryScanner {
             // 1. Parse .cue sheets first so split tracks replace monolithic disc images cleanly.
             for cueURL in entry.cueFiles {
                 if Task.isCancelled { return .empty }
-                if let text = (try? String(contentsOf: cueURL, encoding: .utf8))
+                let stdCuePath = Self.canonicalPath(for: cueURL)
+                if seenCuePaths.insert(stdCuePath).inserted,
+                   let text = (try? String(contentsOf: cueURL, encoding: .utf8))
                     ?? (try? String(contentsOf: cueURL, encoding: .isoLatin1)) {
                     let sheet = CueSheetParser.parse(text)
                     let dir = cueURL.deletingLastPathComponent()
@@ -171,7 +312,8 @@ public actor LocalLibraryScanner {
                         let targetAudio = dir.appendingPathComponent(trackEntry.fileName)
                         guard FileManager.default.fileExists(atPath: targetAudio.path),
                               SupportedAudioFiles.isPlayableAudio(targetAudio) else { continue }
-                        cueClaimedAudioPaths.insert(targetAudio.standardizedFileURL.path)
+                        let canonicalAudio = Self.canonicalPath(for: targetAudio)
+                        cueClaimedAudioPaths.insert(canonicalAudio)
                         let baseMeta = await readAudioMetadata(url: targetAudio)
                         let duration: Double? = {
                             if let end = trackEntry.endSeconds {
@@ -182,8 +324,11 @@ public actor LocalLibraryScanner {
                             }
                             return nil
                         }()
+                        if minDurationSeconds > 0, let d = duration, d < Double(minDurationSeconds) {
+                            continue
+                        }
                         discoveredSongs.append(Song(
-                            videoId: "cue::\(targetAudio.standardizedFileURL.path)#\(trackEntry.trackNumber)",
+                            videoId: "cue::\(canonicalAudio)#\(trackEntry.trackNumber)",
                             title: trackEntry.title,
                             artist: trackEntry.performer ?? sheet.albumPerformer ?? baseMeta.artist,
                             durationSeconds: duration,
@@ -211,12 +356,18 @@ public actor LocalLibraryScanner {
                 }
             }
 
-            // 2. Scan standalone audio files (skipping images already expanded by a .cue sheet).
+            // 2. Scan standalone audio files (skipping images already expanded by a .cue sheet or already seen).
             for audioURL in entry.audioFiles {
                 if Task.isCancelled { return .empty }
-                if !cueClaimedAudioPaths.contains(audioURL.standardizedFileURL.path) {
+                let stdPath = Self.canonicalPath(for: audioURL)
+                if !cueClaimedAudioPaths.contains(stdPath), seenAudioPaths.insert(stdPath).inserted {
                     let song = await readAudioMetadata(url: audioURL)
-                    discoveredSongs.append(song)
+                    let meetsDuration = minDurationSeconds <= 0
+                        || song.durationSeconds == nil
+                        || (song.durationSeconds ?? 0) >= Double(minDurationSeconds)
+                    if meetsDuration {
+                        discoveredSongs.append(song)
+                    }
                 }
                 processed += 1
                 if processed % 10 == 0 || processed == totalWork {
@@ -255,7 +406,7 @@ public actor LocalLibraryScanner {
         var songByFilename: [String: Song] = [:]
         for song in sortedSongs {
             if let localURL = song.localURL {
-                let stdPath = localURL.standardizedFileURL.path
+                let stdPath = Self.canonicalPath(for: localURL)
                 if songByPath[stdPath] == nil {
                     songByPath[stdPath] = song
                 }
@@ -276,7 +427,7 @@ public actor LocalLibraryScanner {
             }
             let localPlaylists = entry.files.filter { Self.playlistExtensions.contains($0.pathExtension.lowercased()) }
             for plURL in localPlaylists {
-                let stdPath = plURL.standardizedFileURL.path
+                let stdPath = Self.canonicalPath(for: plURL)
                 guard seenPlaylistPaths.insert(stdPath).inserted else { continue }
                 guard let content = (try? String(contentsOf: plURL, encoding: .utf8))
                     ?? (try? String(contentsOf: plURL, encoding: .isoLatin1)) else {
@@ -293,13 +444,13 @@ public actor LocalLibraryScanner {
                     let normalizedLoc = plEntry.location.replacingOccurrences(of: "\\", with: "/")
                     let resolvedURL: URL
                     if normalizedLoc.hasPrefix("file://"), let fileURL = URL(string: normalizedLoc) {
-                        resolvedURL = fileURL.standardizedFileURL
+                        resolvedURL = fileURL
                     } else if normalizedLoc.hasPrefix("/") {
-                        resolvedURL = URL(fileURLWithPath: normalizedLoc).standardizedFileURL
+                        resolvedURL = URL(fileURLWithPath: normalizedLoc)
                     } else {
-                        resolvedURL = baseDir.appendingPathComponent(normalizedLoc).standardizedFileURL
+                        resolvedURL = baseDir.appendingPathComponent(normalizedLoc)
                     }
-                    let matched = songByPath[resolvedURL.path]
+                    let matched = songByPath[Self.canonicalPath(for: resolvedURL)]
                         ?? songByFilename[resolvedURL.lastPathComponent.lowercased()]
                     if let matched, seenTrackIds.insert(matched.videoId).inserted {
                         resolvedSongs.append(matched)
@@ -319,7 +470,8 @@ public actor LocalLibraryScanner {
 
         // 4. Group songs by parent directory for folder browsing
         let dirGrouped = Dictionary(grouping: sortedSongs) { song -> String in
-            song.localURL?.deletingLastPathComponent().standardizedFileURL.path ?? ""
+            guard let localURL = song.localURL else { return "" }
+            return Self.canonicalPath(for: localURL.deletingLastPathComponent())
         }
         let directories: [LocalDirectoryGroup] = dirGrouped.compactMap { path, tracks in
             guard !path.isEmpty, !tracks.isEmpty else { return nil }
@@ -348,15 +500,19 @@ public actor LocalLibraryScanner {
             directories: directories,
             hiResCount: hiResCount,
             losslessCount: losslessCount,
-            scannedFolderCount: folderURLs.count
+            scannedFolderCount: targets.count
         )
     }
 
-    private func enumerateFiles(in root: URL) -> [URL] {
+    private func enumerateFiles(in root: URL, includeSubfolders: Bool) -> [URL] {
+        var options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants]
+        if !includeSubfolders {
+            options.insert(.skipsSubdirectoryDescendants)
+        }
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey, .creationDateKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            options: options
         ) else {
             return []
         }
@@ -588,13 +744,28 @@ public final class LocalLibraryStore {
     public private(set) var isScanning: Bool = false
     public private(set) var scanProcessedCount: Int = 0
     public private(set) var scanTotalCount: Int = 0
+    public private(set) var scanMode: LocalMusicScanMode = .notConfigured
     public private(set) var bookmarkedFolders: [BookmarkedFolder] = []
+    public private(set) var excludedFolders: [BookmarkedFolder] = []
+    public private(set) var expiredFolderIds: Set<String> = []
+    public var minDurationSeconds: Int = 0
 
     private let scanner = LocalLibraryScanner()
     private let defaults: UserDefaults
     private var scanTask: Task<Void, Never>?
+    private var scanGeneration: Int = 0
 
     private static let bookmarksKey = "rechord.library.folderBookmarks"
+    private static let excludedKey = "rechord.library.excludedFolders"
+    private static let scanModeKey = "rechord.library.scanMode"
+
+    public var isConfigured: Bool {
+        scanMode != .notConfigured
+    }
+
+    public static var builtInDocumentsURL: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+    }
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -602,99 +773,259 @@ public final class LocalLibraryStore {
            let decoded = try? JSONDecoder().decode([BookmarkedFolder].self, from: data) {
             self.bookmarkedFolders = decoded
         }
+        if let data = defaults.data(forKey: Self.excludedKey),
+           let decoded = try? JSONDecoder().decode([BookmarkedFolder].self, from: data) {
+            self.excludedFolders = decoded
+        }
+        if let rawMode = defaults.string(forKey: Self.scanModeKey),
+           let mode = LocalMusicScanMode(rawValue: rawMode) {
+            self.scanMode = mode
+        } else if !self.bookmarkedFolders.isEmpty {
+            // Preserve access for existing installations that linked folders before scanMode existed.
+            self.scanMode = .allFolders
+            defaults.set(LocalMusicScanMode.allFolders.rawValue, forKey: Self.scanModeKey)
+        } else {
+            self.scanMode = .notConfigured
+        }
     }
 
-    public func addFolder(url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            if scoped { url.stopAccessingSecurityScopedResource() }
+    public nonisolated static func resolveBookmarkOffMain(
+        _ folder: BookmarkedFolder,
+        builtInDocumentsURL: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+    ) -> URL? {
+        if folder.isBuiltInDocuments || folder.id == BookmarkedFolder.builtInDocumentsID {
+            return builtInDocumentsURL
         }
+        guard !folder.bookmarkData.isEmpty else { return nil }
+        var isStale = false
         #if os(iOS)
-        let options: URL.BookmarkCreationOptions = []
+        let resolveOptions: URL.BookmarkResolutionOptions = []
         #else
-        let options: URL.BookmarkCreationOptions = [.withSecurityScope]
+        let resolveOptions: URL.BookmarkResolutionOptions = [.withSecurityScope]
         #endif
-        guard let data = try? url.bookmarkData(
-            options: options,
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
+        guard let resolved = try? URL(
+            resolvingBookmarkData: folder.bookmarkData,
+            options: resolveOptions,
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
         ) else {
+            return nil
+        }
+        let scoped = resolved.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { resolved.stopAccessingSecurityScopedResource() }
+        }
+        guard FileManager.default.fileExists(atPath: resolved.path) else {
+            return nil
+        }
+        return resolved
+    }
+
+    public func resolveFolderURL(_ folder: BookmarkedFolder) -> URL? {
+        Self.resolveBookmarkOffMain(folder, builtInDocumentsURL: Self.builtInDocumentsURL)
+    }
+
+    public func isFolderExpired(_ folder: BookmarkedFolder) -> Bool {
+        if folder.isBuiltInDocuments || folder.id == BookmarkedFolder.builtInDocumentsID {
+            return false
+        }
+        if expiredFolderIds.contains(folder.id) {
+            return true
+        }
+        return resolveFolderURL(folder) == nil
+    }
+
+    public func startScanAll(minDurationSeconds: Int? = nil) {
+        scanMode = .allFolders
+        persistState()
+        refresh(minDurationSeconds: minDurationSeconds)
+    }
+
+    public func applyFolderSelection(
+        mode: LocalMusicScanMode,
+        folders: [BookmarkedFolder],
+        excluded: [BookmarkedFolder],
+        minDurationSeconds: Int? = nil
+    ) {
+        scanMode = mode
+        bookmarkedFolders = folders
+        excludedFolders = excluded
+        expiredFolderIds = []
+        persistState()
+        if mode == .notConfigured {
+            cancelScan()
+            snapshot = .empty
+        } else {
+            refresh(minDurationSeconds: minDurationSeconds)
+        }
+    }
+
+    public func addFolder(url: URL, includeSubfolders: Bool = true) {
+        guard let folder = BookmarkedFolder.from(url: url, includeSubfolders: includeSubfolders) else {
             return
         }
-        let folder = BookmarkedFolder(displayName: url.lastPathComponent, bookmarkData: data)
-        if !bookmarkedFolders.contains(where: { $0.displayName == folder.displayName }) {
-            bookmarkedFolders.append(folder)
-            persistBookmarks()
+        let newPath = LocalLibraryScanner.canonicalPath(for: url)
+        let alreadyExists = bookmarkedFolders.contains { existing in
+            if let existingURL = resolveFolderURL(existing) {
+                return LocalLibraryScanner.canonicalPath(for: existingURL) == newPath
+            }
+            return existing.displayName == folder.displayName
         }
+        if !alreadyExists {
+            bookmarkedFolders.append(folder)
+        }
+        if scanMode == .notConfigured {
+            scanMode = .specificFolders
+        }
+        persistState()
         refresh()
     }
 
     public func removeFolder(_ folder: BookmarkedFolder) {
-        bookmarkedFolders.removeAll { $0.id == folder.id }
-        persistBookmarks()
-        refresh()
+        removeFolders(ids: [folder.id])
     }
 
-    /// Safely clears the in-app local library index and saved folder bookmarks without touching user audio files.
-    public func clearIndex() {
+    public func removeFolders(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        bookmarkedFolders.removeAll { ids.contains($0.id) }
+        expiredFolderIds.subtract(ids)
+        if scanMode == .specificFolders && bookmarkedFolders.isEmpty {
+            cancelScan()
+            snapshot = .empty
+            scanMode = .notConfigured
+            persistState()
+            return
+        }
+        persistState()
+        if isConfigured {
+            refresh()
+        }
+    }
+
+    public func cancelScan() {
+        scanGeneration &+= 1
         scanTask?.cancel()
         scanTask = nil
         isScanning = false
         scanProcessedCount = 0
         scanTotalCount = 0
-        snapshot = .empty
-        bookmarkedFolders = []
-        persistBookmarks()
     }
 
-    public func refresh() {
+    public func forceFullRescan(minDurationSeconds: Int? = nil) {
+        refresh(minDurationSeconds: minDurationSeconds)
+    }
+
+    /// Safely clears the in-app local library index and resets scan configuration without touching user audio files.
+    public func clearIndex() {
+        cancelScan()
+        snapshot = .empty
+        scanMode = .notConfigured
+        bookmarkedFolders = []
+        excludedFolders = []
+        expiredFolderIds = []
+        persistState()
+    }
+
+    public func refresh(minDurationSeconds overrideMinDuration: Int? = nil) {
+        if let overrideMinDuration {
+            self.minDurationSeconds = max(0, overrideMinDuration)
+        }
+        guard scanMode != .notConfigured else {
+            cancelScan()
+            snapshot = .empty
+            return
+        }
+        let effectiveMinDuration = max(0, self.minDurationSeconds)
+        let activeMode = self.scanMode
+        let foldersSnapshot = self.bookmarkedFolders
+        let excludedSnapshot = self.excludedFolders
+        let docsURL = Self.builtInDocumentsURL
+
+        scanGeneration &+= 1
+        let activeGeneration = scanGeneration
         scanTask?.cancel()
         isScanning = true
         scanProcessedCount = 0
         scanTotalCount = 0
 
-        var roots: [URL] = []
-        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            roots.append(docs)
-        }
-        for folder in bookmarkedFolders {
-            var isStale = false
-            #if os(iOS)
-            let resolveOptions: URL.BookmarkResolutionOptions = []
-            #else
-            let resolveOptions: URL.BookmarkResolutionOptions = [.withSecurityScope]
-            #endif
-            if let resolved = try? URL(
-                resolvingBookmarkData: folder.bookmarkData,
-                options: resolveOptions,
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            ) {
-                roots.append(resolved)
-            }
-        }
-
         let scannerRef = scanner
         let progressHandler: @Sendable (Int, Int) -> Void = { [weak self] processed, total in
             let store = self
             Task { @MainActor in
-                store?.scanProcessedCount = processed
-                store?.scanTotalCount = total
+                guard let store, store.scanGeneration == activeGeneration, store.isScanning else { return }
+                store.scanProcessedCount = processed
+                store.scanTotalCount = total
             }
         }
-        scanTask = Task { [weak self] in
-            let result = await scannerRef.scan(folderURLs: roots, onProgress: progressHandler)
+        scanTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var targets: [LocalScanTarget] = []
+            var excluded: [LocalExcludedTarget] = []
+            var newlyExpired = Set<String>()
+
+            if activeMode == .specificFolders {
+                for folder in foldersSnapshot {
+                    if Task.isCancelled { return }
+                    if let resolved = LocalLibraryStore.resolveBookmarkOffMain(folder, builtInDocumentsURL: docsURL) {
+                        targets.append(LocalScanTarget(url: resolved, includeSubfolders: folder.includeSubfolders))
+                    } else {
+                        newlyExpired.insert(folder.id)
+                    }
+                }
+            } else {
+                if let docsURL {
+                    targets.append(LocalScanTarget(url: docsURL, includeSubfolders: true))
+                }
+                for folder in foldersSnapshot {
+                    if Task.isCancelled { return }
+                    if folder.isBuiltInDocuments || folder.id == BookmarkedFolder.builtInDocumentsID {
+                        continue
+                    }
+                    if let resolved = LocalLibraryStore.resolveBookmarkOffMain(folder, builtInDocumentsURL: docsURL) {
+                        targets.append(LocalScanTarget(url: resolved, includeSubfolders: folder.includeSubfolders))
+                    } else {
+                        newlyExpired.insert(folder.id)
+                    }
+                }
+                for folder in excludedSnapshot {
+                    if Task.isCancelled { return }
+                    if let resolved = LocalLibraryStore.resolveBookmarkOffMain(folder, builtInDocumentsURL: docsURL) {
+                        excluded.append(LocalExcludedTarget(url: resolved, includeSubfolders: folder.includeSubfolders))
+                    } else {
+                        newlyExpired.insert(folder.id)
+                    }
+                }
+            }
+
+            let expiredToReport = newlyExpired
+            await MainActor.run { [weak self] in
+                guard let self, self.scanGeneration == activeGeneration else { return }
+                self.expiredFolderIds = expiredToReport
+            }
+
+            let result = await scannerRef.scan(
+                targets: targets,
+                excludedTargets: excluded,
+                minDurationSeconds: effectiveMinDuration,
+                onProgress: progressHandler
+            )
             guard !Task.isCancelled else { return }
-            self?.snapshot = result
-            self?.isScanning = false
-            self?.scanProcessedCount = 0
-            self?.scanTotalCount = 0
+            await MainActor.run { [weak self] in
+                guard let self, self.scanGeneration == activeGeneration else { return }
+                self.snapshot = result
+                self.isScanning = false
+                self.scanProcessedCount = 0
+                self.scanTotalCount = 0
+            }
         }
     }
 
-    private func persistBookmarks() {
+    private func persistState() {
+        defaults.set(scanMode.rawValue, forKey: Self.scanModeKey)
         if let data = try? JSONEncoder().encode(bookmarkedFolders) {
             defaults.set(data, forKey: Self.bookmarksKey)
+        }
+        if let data = try? JSONEncoder().encode(excludedFolders) {
+            defaults.set(data, forKey: Self.excludedKey)
         }
     }
 }

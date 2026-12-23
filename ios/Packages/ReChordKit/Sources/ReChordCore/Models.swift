@@ -835,6 +835,15 @@ public enum KeepScreenOnMode: String, Codable, Sendable, CaseIterable, Identifia
     }
 }
 
+/// Whether Local Music has been configured and how it scans storage (Android `LocalMusicScanMode` parity).
+public enum LocalMusicScanMode: String, Codable, Sendable, CaseIterable, Identifiable, Hashable {
+    case notConfigured
+    case allFolders
+    case specificFolders
+
+    public var id: String { rawValue }
+}
+
 /// Local Music browser layout style matching Android `LocalMusicLayout`.
 public enum LocalMusicLayout: String, Codable, Sendable, CaseIterable, Identifiable {
     case hub
@@ -842,9 +851,16 @@ public enum LocalMusicLayout: String, Codable, Sendable, CaseIterable, Identifia
 
     public var id: String { rawValue }
 
+    public var localizationKey: String {
+        switch self {
+        case .hub: return "local_music_layout_hub"
+        case .tabs: return "local_music_layout_tabs"
+        }
+    }
+
     public var displayName: String {
         switch self {
-        case .hub: return "Hub"
+        case .hub: return "Menu"
         case .tabs: return "Tabs"
         }
     }
@@ -866,6 +882,23 @@ public enum LocalMusicCategory: String, Codable, Sendable, CaseIterable, Identif
     case mostPlayed
 
     public var id: String { rawValue }
+
+    public var localizationKey: String {
+        switch self {
+        case .songs: return "songs"
+        case .hiRes: return "local_tab_hi_res"
+        case .albums: return "albums"
+        case .artists: return "artists"
+        case .albumArtists: return "local_album_artists"
+        case .genres: return "local_tab_genres"
+        case .years: return "local_tab_years"
+        case .folders: return "folders"
+        case .playlists: return "playlists"
+        case .recentlyAdded: return "local_recently_added"
+        case .recentlyPlayed: return "local_recently_played"
+        case .mostPlayed: return "local_most_played"
+        }
+    }
 
     public var displayName: String {
         switch self {
@@ -932,11 +965,19 @@ public enum LocalIgnoreArticlesMode: String, Codable, Sendable, CaseIterable, Id
 
     public var id: String { rawValue }
 
+    public var localizationKey: String {
+        switch self {
+        case .none: return "local_ignore_articles_off"
+        case .the: return "local_ignore_articles_the"
+        case .common: return "local_ignore_articles_all"
+        }
+    }
+
     public var displayName: String {
         switch self {
         case .none: return "Off"
-        case .the: return "Ignore \"The\""
-        case .common: return "Ignore \"The\", \"A\", \"An\""
+        case .the: return "The"
+        case .common: return "The, A, An"
         }
     }
 }

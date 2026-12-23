@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import Testing
+import ReChordCore
 @testable import ReChordLibrary
 
 @Suite("ReChordLibrary Parsers")
@@ -203,6 +204,149 @@ struct ReChordLibraryTests {
         let cache = ArtworkCache(maxBytes: 4 * 1024 * 1024, maxCount: 16)
         let fakeURL = URL(string: "https://example.com/art=w120-h120")
         #expect(cache.cachedThumbnailSync(forAudioURL: nil, remoteURL: fakeURL, maxPixelSize: 512) == nil)
+    }
+
+    @Test("BookmarkedFolder decodes legacy JSON without includeSubfolders or isBuiltInDocuments")
+    func bookmarkedFolderLegacyDecoding() throws {
+        let legacyJSON = """
+        {
+            "id": "legacy-1",
+            "displayName": "Hi-Res FLAC",
+            "bookmarkData": ""
+        }
+        """
+        let decoded = try JSONDecoder().decode(BookmarkedFolder.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.id == "legacy-1")
+        #expect(decoded.displayName == "Hi-Res FLAC")
+        #expect(decoded.includeSubfolders == true)
+        #expect(decoded.isBuiltInDocuments == false)
+
+        let builtIn = BookmarkedFolder.builtInDocuments(displayName: "On My iPhone › ReChord", includeSubfolders: false)
+        let roundTripped = try JSONDecoder().decode(BookmarkedFolder.self, from: JSONEncoder().encode(builtIn))
+        #expect(roundTripped.isBuiltInDocuments == true)
+        #expect(roundTripped.id == BookmarkedFolder.builtInDocumentsID)
+        #expect(roundTripped.includeSubfolders == false)
+    }
+
+    @Test("LocalExcludedTarget respects includeSubfolders and avoids false prefix matches")
+    func excludedTargetPathMatching() {
+        let recursive = LocalExcludedTarget(standardizedPath: "/Audio/VoiceMemos/", includeSubfolders: true)
+        #expect(recursive.excludes(fileURL: URL(fileURLWithPath: "/Audio/VoiceMemos/note.wav")))
+        #expect(recursive.excludes(fileURL: URL(fileURLWithPath: "/Audio/VoiceMemos/2026/note.wav")))
+        #expect(!recursive.excludes(fileURL: URL(fileURLWithPath: "/Audio/VoiceMemosBackup/track.wav")))
+        #expect(!recursive.excludes(fileURL: URL(fileURLWithPath: "/Audio/track.wav")))
+
+        let shallow = LocalExcludedTarget(standardizedPath: "/Audio/VoiceMemos", includeSubfolders: false)
+        #expect(shallow.excludes(fileURL: URL(fileURLWithPath: "/Audio/VoiceMemos/note.wav")))
+        #expect(!shallow.excludes(fileURL: URL(fileURLWithPath: "/Audio/VoiceMemos/2026/note.wav")))
+    }
+
+    @Test("LocalLibraryScanner honors includeSubfolders, excludedTargets, minDurationSeconds, and deduplicates overlapping targets")
+    func localLibraryScannerTargetsExclusionsAndMinDuration() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord_scanner_modes_\(UUID().uuidString)", isDirectory: true)
+        let keptSub = root.appendingPathComponent("Albums", isDirectory: true)
+        let excludedSub = root.appendingPathComponent("VoiceMemos", isDirectory: true)
+        try FileManager.default.createDirectory(at: keptSub, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: excludedSub, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let longWav = Self.makeSilentPCM16Wav(sampleRate: 44_100, channels: 1, frameCount: 44_100 * 3) // 3.0s
+        let shortWav = Self.makeSilentPCM16Wav(sampleRate: 44_100, channels: 1, frameCount: 44_100 * 1) // 1.0s
+
+        try longWav.write(to: root.appendingPathComponent("RootTrack.wav"))
+        try shortWav.write(to: root.appendingPathComponent("ShortBeep.wav"))
+        try longWav.write(to: keptSub.appendingPathComponent("AlbumTrack.wav"))
+        try longWav.write(to: excludedSub.appendingPathComponent("MemoTrack.wav"))
+
+        let scanner = LocalLibraryScanner()
+
+        // 1. includeSubfolders == false: only root files scanned
+        let shallowResult = await scanner.scan(
+            targets: [LocalScanTarget(url: root, includeSubfolders: false)],
+            excludedTargets: [],
+            minDurationSeconds: 0
+        )
+        #expect(Set(shallowResult.songs.map(\.title)) == Set(["RootTrack", "ShortBeep"]))
+
+        // 2. Recursive + excluded VoiceMemos + minDurationSeconds == 2 + overlapping target deduplication
+        let filteredResult = await scanner.scan(
+            targets: [
+                LocalScanTarget(url: root, includeSubfolders: true),
+                LocalScanTarget(url: keptSub, includeSubfolders: true),
+            ],
+            excludedTargets: [LocalExcludedTarget(url: excludedSub, includeSubfolders: true)],
+            minDurationSeconds: 2
+        )
+        #expect(filteredResult.songs.count == 2)
+        #expect(Set(filteredResult.songs.map(\.title)) == Set(["RootTrack", "AlbumTrack"]))
+    }
+
+    @Test("LocalLibraryStore persists scan modes, migrates legacy bookmarks, and resets cleanly on clearIndex")
+    @MainActor
+    func localLibraryStoreScanModeLifecycle() throws {
+        let suiteName = "rechord.localstore.modes.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Fresh install starts unconfigured
+        let fresh = LocalLibraryStore(defaults: defaults)
+        #expect(fresh.scanMode == .notConfigured)
+        #expect(!fresh.isConfigured)
+
+        // Calling refresh while notConfigured stays unconfigured and does not start scanning
+        fresh.refresh()
+        #expect(!fresh.isScanning)
+        #expect(fresh.scanMode == .notConfigured)
+
+        // Applying specific folders selection persists across reloads
+        let folder = BookmarkedFolder.builtInDocuments(displayName: "On My iPhone › ReChord", includeSubfolders: false)
+        let excluded = BookmarkedFolder(id: "excl-1", displayName: "VoiceMemos", bookmarkData: Data(), includeSubfolders: true)
+        fresh.applyFolderSelection(mode: .specificFolders, folders: [folder], excluded: [excluded])
+        fresh.cancelScan()
+
+        let reloaded = LocalLibraryStore(defaults: defaults)
+        #expect(reloaded.scanMode == .specificFolders)
+        #expect(reloaded.isConfigured)
+        #expect(reloaded.bookmarkedFolders.count == 1)
+        #expect(reloaded.bookmarkedFolders.first?.includeSubfolders == false)
+        #expect(reloaded.excludedFolders.count == 1)
+
+        // startScanAll switches mode to .allFolders and persists
+        reloaded.startScanAll()
+        reloaded.cancelScan()
+        let reloadedAll = LocalLibraryStore(defaults: defaults)
+        #expect(reloadedAll.scanMode == .allFolders)
+
+        // Removing the last folder in specificFolders resets cleanly back to .notConfigured
+        reloadedAll.applyFolderSelection(mode: .specificFolders, folders: [folder], excluded: [])
+        reloadedAll.cancelScan()
+        reloadedAll.removeFolders(ids: [folder.id])
+        #expect(reloadedAll.scanMode == .notConfigured)
+        #expect(!reloadedAll.isConfigured)
+        #expect(reloadedAll.bookmarkedFolders.isEmpty)
+
+        // Re-configure and verify clearIndex resets back to .notConfigured
+        reloadedAll.applyFolderSelection(mode: .allFolders, folders: [folder], excluded: [excluded])
+        reloadedAll.clearIndex()
+        #expect(reloadedAll.scanMode == .notConfigured)
+        #expect(!reloadedAll.isConfigured)
+        #expect(reloadedAll.bookmarkedFolders.isEmpty)
+        #expect(reloadedAll.excludedFolders.isEmpty)
+
+        let afterClear = LocalLibraryStore(defaults: defaults)
+        #expect(afterClear.scanMode == .notConfigured)
+
+        // Legacy migration: existing bookmarkedFolders without saved scanMode auto-migrates to .allFolders
+        let legacySuite = "rechord.localstore.legacy.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite) ?? .standard
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        let legacyBookmarks = [BookmarkedFolder(id: "old-1", displayName: "Music", bookmarkData: Data())]
+        legacyDefaults.set(try JSONEncoder().encode(legacyBookmarks), forKey: "rechord.library.folderBookmarks")
+
+        let migrated = LocalLibraryStore(defaults: legacyDefaults)
+        #expect(migrated.scanMode == .allFolders)
+        #expect(migrated.isConfigured)
     }
 
     private static func makeSilentPCM16Wav(sampleRate: UInt32, channels: UInt16, frameCount: UInt32) -> Data {

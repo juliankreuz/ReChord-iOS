@@ -9,7 +9,6 @@ import ReChordCore
 import ReChordLibrary
 import ReChordNetwork
 import SwiftUI
-import UniformTypeIdentifiers
 
 // MARK: - Grouped Local Collection Model
 
@@ -41,12 +40,21 @@ public struct LocalMusicView: View {
     @State private var selectedTab: LocalMusicCategory = .songs
     @State private var activeHubCategory: LocalMusicCategory?
     @State private var selectedGroup: LocalNamedGroup?
-    @State private var showFolderPicker = false
+    @State private var folderPickerRequest: LocalFolderPickerRequest?
     @State private var showCustomizeSheet = false
+    @State private var showClearLibraryConfirm = false
     @State private var searchText = ""
     @State private var editingTagSong: Song?
     @State private var infoSong: Song?
     @State private var containerWidth: CGFloat = 390
+
+    private func openFolderPicker(initialMode: LocalMusicScanMode? = nil) {
+        folderPickerRequest = LocalFolderPickerRequest(initialMode: initialMode)
+    }
+
+    private func localizedName(for category: LocalMusicCategory) -> String {
+        ReChordL10n.string(category.localizationKey, fallback: category.displayName)
+    }
 
     public init(
         library: LocalLibraryStore,
@@ -369,10 +377,12 @@ public struct LocalMusicView: View {
     public var body: some View {
         NavigationStack {
             Group {
-                if allSongs.isEmpty && !library.isScanning {
+                if !library.isConfigured && !library.isScanning && allSongs.isEmpty {
                     setupEmptyView
                 } else if allSongs.isEmpty && library.isScanning {
                     scanningEmptyView
+                } else if allSongs.isEmpty {
+                    configuredEmptyView
                 } else if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     groupedSearchView
                 } else if player.settings.localMusicLayout == .hub {
@@ -389,50 +399,14 @@ public struct LocalMusicView: View {
                 }
             }
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle("Local Music")
-            .searchable(text: $searchText, prompt: "Search local music")
+            .navigationTitle(ReChordL10n.string("local_music", fallback: "Local Music"))
+            .searchable(
+                text: $searchText,
+                prompt: ReChordL10n.string("search_this_folder", fallback: "Search this folder")
+            )
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button {
-                        showFolderPicker = true
-                    } label: {
-                        Image(systemName: "folder.badge.plus")
-                            .foregroundStyle(colors.onBackground)
-                    }
-                    .accessibilityLabel("Add Music Folder")
-
-                    Menu {
-                        Button {
-                            showCustomizeSheet = true
-                        } label: {
-                            Label("Customize Categories", systemImage: "slider.horizontal.3")
-                        }
-
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                player.settings.localMusicLayout =
-                                    player.settings.localMusicLayout == .hub ? .tabs : .hub
-                            }
-                        } label: {
-                            Label(
-                                player.settings.localMusicLayout == .hub ? "Switch to Tabs" : "Switch to Hub",
-                                systemImage: player.settings.localMusicLayout == .hub ? "rectangle.split.3x1" : "square.grid.2x2"
-                            )
-                        }
-
-                        Divider()
-
-                        Button {
-                            library.refresh()
-                        } label: {
-                            Label("Rescan Local Folders", systemImage: "arrow.clockwise")
-                        }
-                        .disabled(library.isScanning)
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .foregroundStyle(colors.onBackground)
-                    }
-                    .accessibilityLabel("Local Music Options")
+                    localMusicContextMenu
 
                     if let action = onOpenAccountMenu ?? onOpenSettings {
                         TopBarSettingsButton(
@@ -456,27 +430,26 @@ public struct LocalMusicView: View {
                     onEditTags: { editingTagSong = $0 }
                 )
             }
-            .fileImporter(
-                isPresented: $showFolderPicker,
-                allowedContentTypes: [.folder],
-                allowsMultipleSelection: false
-            ) { result in
-                if case .success(let urls) = result, let folder = urls.first {
-                    library.addFolder(url: folder)
-                }
-            }
             .task {
                 if !visibleCategories.contains(selectedTab), let first = visibleCategories.first {
                     selectedTab = first
                 }
-                if allSongs.isEmpty && player.settings.autoScanLocalOnLaunch {
-                    library.refresh()
+                if library.isConfigured && !library.isScanning && allSongs.isEmpty && player.settings.autoScanLocalOnLaunch {
+                    library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
                 }
             }
             .onChange(of: player.settings.localHubHiddenCategories) { _, _ in
                 if !visibleCategories.contains(selectedTab), let first = visibleCategories.first {
                     selectedTab = first
                 }
+            }
+            .sheet(item: $folderPickerRequest) { request in
+                LocalFolderPickerSheet(
+                    library: library,
+                    minDurationSeconds: player.settings.localMinDurationSeconds,
+                    initialModeOverride: request.initialMode
+                )
+                .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $showCustomizeSheet) {
                 LocalHubCustomizeSheet(
@@ -487,124 +460,232 @@ public struct LocalMusicView: View {
             }
             .sheet(item: $editingTagSong) { song in
                 TagEditorSheet(song: song) {
-                    library.refresh()
+                    library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
                 }
             }
             .sheet(item: $infoSong) { song in
                 SongInfoSheet(song: song)
             }
+            .alert(
+                ReChordL10n.string("local_clear_library_confirm_title", fallback: "Clear local music library?"),
+                isPresented: $showClearLibraryConfirm
+            ) {
+                Button(
+                    ReChordL10n.string("local_clear_library", fallback: "Clear library"),
+                    role: .destructive
+                ) {
+                    library.clearIndex()
+                }
+                Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+            } message: {
+                Text(ReChordL10n.string(
+                    "local_clear_library_confirm_message",
+                    fallback: "This only clears ReChord's local index and cached thumbnails. Your audio files will not be deleted."
+                ))
+            }
         }
         .tint(colors.primary)
+    }
+
+    // MARK: - Top-Bar Context Menu (Android FrostedFolderMenu Parity)
+
+    private var localMusicContextMenu: some View {
+        let isHub = player.settings.localMusicLayout == .hub
+        let isGrid = player.settings.localViewMode == .grid
+        let canToggleHiRes = !isHub && selectedTab != .hiRes && selectedTab != .playlists
+
+        return Menu {
+            // View section (Android FrostedFolderMenu order)
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    player.settings.localMusicLayout = isHub ? .tabs : .hub
+                }
+            } label: {
+                Label(
+                    isHub
+                        ? ReChordL10n.string("local_switch_to_tabs", fallback: "Switch to Tabs")
+                        : ReChordL10n.string("local_switch_to_hub", fallback: "Switch to Menu"),
+                    systemImage: isHub ? "list.bullet" : "square.grid.2x2"
+                )
+            }
+
+            if !isHub && selectedTab.supportsGridView {
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        player.settings.localViewMode = player.settings.localViewMode.toggled
+                    }
+                } label: {
+                    Label(
+                        isGrid
+                            ? ReChordL10n.string("switch_to_list_view", fallback: "Switch to list view")
+                            : ReChordL10n.string("switch_to_grid_view", fallback: "Switch to grid view"),
+                        systemImage: isGrid ? "list.bullet" : "square.grid.2x2"
+                    )
+                }
+            }
+
+            if canToggleHiRes {
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        player.settings.localHiResOnly.toggle()
+                    }
+                } label: {
+                    if player.settings.localHiResOnly {
+                        Label(
+                            ReChordL10n.string("local_filter_hi_res_only", fallback: "Hi-Res only"),
+                            systemImage: "checkmark"
+                        )
+                    } else {
+                        Text(ReChordL10n.string("local_filter_hi_res_only", fallback: "Hi-Res only"))
+                    }
+                }
+            }
+
+            Divider()
+
+            // Actions section (Android FrostedFolderMenu exact order)
+            Button {
+                showCustomizeSheet = true
+            } label: {
+                Label(
+                    ReChordL10n.string("local_customize_categories", fallback: "Customize categories"),
+                    systemImage: "slider.horizontal.3"
+                )
+            }
+
+            if library.isConfigured {
+                Button {
+                    library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                } label: {
+                    Label(
+                        ReChordL10n.string("local_refresh_index", fallback: "Refresh music library"),
+                        systemImage: "arrow.clockwise"
+                    )
+                }
+                .disabled(library.isScanning)
+
+                Button {
+                    library.forceFullRescan(minDurationSeconds: player.settings.localMinDurationSeconds)
+                } label: {
+                    Label(
+                        ReChordL10n.string("local_full_rescan", fallback: "Full rescan"),
+                        systemImage: "arrow.triangle.2.circlepath"
+                    )
+                }
+                .disabled(library.isScanning)
+            }
+
+            Button {
+                openFolderPicker()
+            } label: {
+                Label(
+                    ReChordL10n.string("local_manage_folders", fallback: "Manage folders"),
+                    systemImage: "folder"
+                )
+            }
+
+            if library.isConfigured {
+                Button(role: .destructive) {
+                    showClearLibraryConfirm = true
+                } label: {
+                    Label(
+                        ReChordL10n.string("local_clear_library", fallback: "Clear library"),
+                        systemImage: "trash"
+                    )
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .foregroundStyle(colors.onBackground)
+        }
+        .accessibilityLabel(ReChordL10n.string("local_more_actions", fallback: "More actions"))
     }
 
     // MARK: - 1. Setup / Empty State (Android LocalMusicSetupView Parity)
 
     private var setupEmptyView: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                Spacer(minLength: 48)
+        let compactLandscape = containerWidth >= 520
+        return ScrollView {
+            VStack(spacing: 0) {
+                Spacer(minLength: compactLandscape ? 24 : 56)
 
-                ZStack {
-                    Circle()
-                        .fill(colors.surfaceVariant)
-                        .frame(width: 78, height: 78)
-                        .rechordGlassCircle()
-                        .overlay(Circle().stroke(colors.outline, lineWidth: 0.75))
+                VStack(spacing: 0) {
+                    ZStack {
+                        Circle()
+                            .fill(colors.onBackground.opacity(0.09))
+                            .frame(width: compactLandscape ? 64 : 80, height: compactLandscape ? 64 : 80)
+                            .rechordGlassCircle()
+                            .overlay(Circle().stroke(colors.onBackground.opacity(0.14), lineWidth: 1))
 
-                    Image(systemName: "hifispeaker.2")
-                        .font(.system(size: 30, weight: .light))
-                        .foregroundStyle(colors.onBackground)
-                }
-
-                VStack(spacing: 8) {
-                    Text("Local Music")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(colors.onBackground)
-
-                    Text("Add folders from Files, iCloud Drive, or an external USB-C drive — or place FLAC, ALAC, WAV, AIFF, MP3, and .cue files in On My iPhone › ReChord.")
-                        .font(.system(size: 14.5))
-                        .foregroundStyle(colors.onSurfaceVariant)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 320)
-                }
-
-                VStack(spacing: 10) {
-                    Button {
-                        showFolderPicker = true
-                    } label: {
-                        Label("Add Music Folder", systemImage: "folder.badge.plus")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(colors.onPrimary)
-                            .frame(maxWidth: 240)
-                            .padding(.vertical, 13)
-                            .background(colors.primary, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        library.refresh()
-                    } label: {
-                        Label("Scan App Folder", systemImage: "arrow.clockwise")
-                            .font(.system(size: 14.5, weight: .semibold))
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: compactLandscape ? 28 : 34, weight: .regular))
                             .foregroundStyle(colors.onBackground)
-                            .frame(maxWidth: 240)
-                            .padding(.vertical, 12)
-                            .background(colors.surfaceVariant, in: Capsule())
-                            .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
                     }
-                    .buttonStyle(.plain)
-                }
-                .padding(.top, 6)
 
-                if !library.bookmarkedFolders.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Linked Folders")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(colors.onSurfaceVariant)
-                            .padding(.horizontal, 4)
+                    Text(ReChordL10n.string("local_setup_title", fallback: "Scan your local music"))
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(colors.onBackground)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, compactLandscape ? 12 : 18)
 
-                        VStack(spacing: 0) {
-                            ForEach(Array(library.bookmarkedFolders.enumerated()), id: \.element.id) { idx, folder in
-                                if idx > 0 {
-                                    ReChordRowDivider(colors: colors)
-                                }
-                                HStack(spacing: 10) {
-                                    Image(systemName: "folder")
-                                        .foregroundStyle(colors.onBackground)
-                                    Text(folder.displayName)
-                                        .font(.system(size: 14.5, weight: .medium))
-                                        .foregroundStyle(colors.onBackground)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Button {
-                                        library.removeFolder(folder)
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .foregroundStyle(colors.onSurfaceVariant)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 11)
+                    Text(ReChordL10n.string(
+                        "local_setup_subtitle",
+                        fallback: "Choose whether to scan all audio folders on this device or pick specific folders."
+                    ))
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 6)
+
+                    VStack(spacing: 10) {
+                        Button {
+                            library.startScanAll(minDurationSeconds: player.settings.localMinDurationSeconds)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 16, weight: .semibold))
+                                Text(ReChordL10n.string("local_search_all_folders", fallback: "Search all folders"))
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .lineLimit(1)
                             }
+                            .foregroundStyle(colors.onPrimary)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 50)
+                            .background(colors.primary, in: Capsule())
+                            .contentShape(Capsule())
                         }
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(colors.surfaceVariant)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(colors.outline, lineWidth: 0.75)
-                        )
+                        .buttonStyle(.plain)
+
+                        Button {
+                            openFolderPicker(initialMode: .specificFolders)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 16, weight: .medium))
+                                Text(ReChordL10n.string(
+                                    "local_search_specific_folders",
+                                    fallback: "Search specific folders"
+                                ))
+                                .font(.system(size: 15, weight: .medium))
+                                .lineLimit(1)
+                            }
+                            .foregroundStyle(colors.onBackground)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 50)
+                            .background(colors.onBackground.opacity(0.10), in: Capsule())
+                            .overlay(Capsule().stroke(colors.onBackground.opacity(0.16), lineWidth: 1))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: 320)
-                    .padding(.top, 12)
+                    .padding(.top, compactLandscape ? 16 : 24)
                 }
+                .frame(maxWidth: compactLandscape ? 520 : 360)
 
                 Spacer(minLength: 48)
             }
             .frame(maxWidth: .infinity)
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 20)
         }
     }
 
@@ -613,36 +694,191 @@ public struct LocalMusicView: View {
             ProgressView()
                 .controlSize(.large)
                 .tint(colors.primary)
-            Text("Scanning local audio…")
+            Text(scanStatusText)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(colors.onBackground)
-            if library.scanTotalCount > 0 {
-                Text("\(library.scanProcessedCount) / \(library.scanTotalCount) files")
-                    .font(.system(size: 13).monospacedDigit())
+                .multilineTextAlignment(.center)
+            Button {
+                library.cancelScan()
+            } label: {
+                Text(ReChordL10n.string("local_scan_cancel", fallback: "Cancel"))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(colors.onSurfaceVariant)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
             }
+            .buttonStyle(.plain)
         }
+        .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Live Scan Progress Strip
+    private var configuredEmptyView: some View {
+        let compactLandscape = containerWidth >= 520
+        return ScrollView {
+            VStack(spacing: 0) {
+                scanProgressBanner
+
+                Spacer(minLength: compactLandscape ? 24 : 56)
+
+                VStack(spacing: 0) {
+                    ZStack {
+                        Circle()
+                            .fill(colors.onBackground.opacity(0.09))
+                            .frame(width: compactLandscape ? 64 : 80, height: compactLandscape ? 64 : 80)
+                            .rechordGlassCircle()
+                            .overlay(Circle().stroke(colors.onBackground.opacity(0.14), lineWidth: 1))
+
+                        Image(systemName: "folder")
+                            .font(.system(size: compactLandscape ? 26 : 32, weight: .semibold))
+                            .foregroundStyle(colors.onBackground)
+                    }
+
+                    Spacer().frame(height: compactLandscape ? 16 : 24)
+
+                    Text(ReChordL10n.string("no_local_audio_found", fallback: "No audio files found on this device"))
+                        .font(.system(size: compactLandscape ? 19 : 21, weight: .semibold))
+                        .foregroundStyle(colors.onBackground)
+                        .multilineTextAlignment(.center)
+
+                    Spacer().frame(height: 8)
+
+                    Text(LocalFolderSummary.describe(library: library))
+                        .font(.system(size: 14.5))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(2)
+
+                    Spacer().frame(height: compactLandscape ? 20 : 28)
+
+                    Button {
+                        openFolderPicker()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 15, weight: .semibold))
+                            Text(ReChordL10n.string("local_manage_folders", fallback: "Manage folders"))
+                                .font(.system(size: 15, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(colors.onPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 48)
+                        .background(Capsule().fill(colors.primary))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer().frame(height: 10)
+
+                    Button {
+                        library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 15, weight: .medium))
+                            Text(ReChordL10n.string("local_refresh_index", fallback: "Refresh music library"))
+                                .font(.system(size: 15, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(colors.onBackground)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 48)
+                        .background(Capsule().fill(colors.onBackground.opacity(0.06)))
+                        .overlay(Capsule().stroke(colors.outline, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: 360)
+                .padding(.horizontal, 28)
+
+                Spacer(minLength: compactLandscape ? 24 : 56)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .refreshable {
+            library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+        }
+    }
+
+    private var scanStatusText: String {
+        if library.scanTotalCount > 0 {
+            let processed = max(1, min(library.scanProcessedCount, library.scanTotalCount))
+            return ReChordL10n.format(
+                "local_scan_adding_progress",
+                fallback: "Adding music %1$lld out of %2$lld",
+                Int64(processed),
+                Int64(library.scanTotalCount)
+            )
+        }
+        return ReChordL10n.string("local_scan_running", fallback: "Updating music library…")
+    }
+
+    // MARK: - Live Scan Progress Strip (Android LocalScanProgressBanner Parity)
 
     @ViewBuilder
     private var scanProgressBanner: some View {
         if library.isScanning {
-            HStack(spacing: 10) {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(colors.primary)
-                Text("Scanning local audio…")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(colors.onBackground)
-                Spacer()
-                if library.scanTotalCount > 0 {
-                    Text("\(library.scanProcessedCount)/\(library.scanTotalCount)")
-                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(colors.onSurfaceVariant)
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(colors.primary)
+                    Text(scanStatusText)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(colors.onBackground)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        library.cancelScan()
+                    } label: {
+                        Text(ReChordL10n.string("local_scan_cancel", fallback: "Cancel"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                    .buttonStyle(.plain)
                 }
+
+                if library.scanTotalCount > 0 {
+                    ProgressView(
+                        value: Double(min(library.scanProcessedCount, library.scanTotalCount)),
+                        total: Double(max(1, library.scanTotalCount))
+                    )
+                    .tint(colors.primary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(colors.surfaceVariant)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(colors.outline, lineWidth: 0.75)
+            )
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+        } else if !library.expiredFolderIds.isEmpty {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(ReChordPalette.accentRed)
+                Text(ReChordL10n.string(
+                    "local_folder_permission_expired",
+                    fallback: "Folder access expired — re-select folder"
+                ))
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(colors.onBackground)
+                .lineLimit(2)
+                Spacer()
+                Button {
+                    openFolderPicker()
+                } label: {
+                    Text(ReChordL10n.string("local_manage_folders", fallback: "Manage folders"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(colors.onBackground)
+                }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -681,14 +917,14 @@ public struct LocalMusicView: View {
                 if !recentlyAddedSongs.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(alignment: .firstTextBaseline) {
-                            Text("Recently Added")
+                            Text(ReChordL10n.string("local_recently_added", fallback: "Recently Added"))
                                 .font(.system(size: 20, weight: .bold))
                                 .foregroundStyle(colors.onBackground)
                             Spacer()
                             Button {
                                 activeHubCategory = .recentlyAdded
                             } label: {
-                                Text("Show all")
+                                Text(ReChordL10n.string("show_all", fallback: "Show all"))
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(colors.onSurfaceVariant)
                             }
@@ -736,7 +972,7 @@ public struct LocalMusicView: View {
             .padding(.bottom, 32)
         }
         .refreshable {
-            library.refresh()
+            library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
         }
     }
 
@@ -762,7 +998,7 @@ public struct LocalMusicView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(category.displayName)
+                    Text(localizedName(for: category))
                         .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(colors.onBackground)
                         .lineLimit(1)
@@ -813,35 +1049,35 @@ public struct LocalMusicView: View {
             } else {
                 List {
                     if !matchedArtists.isEmpty {
-                        Section("Artists") {
+                        Section(ReChordL10n.string("artists", fallback: "Artists")) {
                             ForEach(matchedArtists.prefix(8)) { group in
                                 searchGroupRow(group)
                             }
                         }
                     }
                     if !matchedAlbums.isEmpty {
-                        Section("Albums") {
+                        Section(ReChordL10n.string("albums", fallback: "Albums")) {
                             ForEach(matchedAlbums.prefix(8)) { group in
                                 searchGroupRow(group)
                             }
                         }
                     }
                     if !matchedPlaylists.isEmpty {
-                        Section("Playlists") {
+                        Section(ReChordL10n.string("playlists", fallback: "Playlists")) {
                             ForEach(matchedPlaylists.prefix(8)) { group in
                                 searchGroupRow(group)
                             }
                         }
                     }
                     if !matchedFolders.isEmpty {
-                        Section("Folders") {
+                        Section(ReChordL10n.string("folders", fallback: "Folders")) {
                             ForEach(matchedFolders.prefix(8)) { group in
                                 searchGroupRow(group)
                             }
                         }
                     }
                     if !matchedSongs.isEmpty {
-                        Section("Songs") {
+                        Section(ReChordL10n.string("songs", fallback: "Songs")) {
                             ForEach(Array(matchedSongs.enumerated()), id: \.element.id) { index, song in
                                 LocalTrackRow(
                                     song: song,
@@ -920,7 +1156,7 @@ public struct LocalMusicView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: category.systemImage)
                                     .font(.system(size: 12, weight: .semibold))
-                                Text(category.displayName)
+                                Text(localizedName(for: category))
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .lineLimit(1)
                             }
@@ -962,7 +1198,7 @@ public struct LocalMusicView: View {
 
             Spacer()
 
-            if selectedTab != .hiRes {
+            if selectedTab != .hiRes && selectedTab != .playlists {
                 Button {
                     withAnimation(.snappy(duration: 0.18)) {
                         player.settings.localHiResOnly.toggle()
@@ -971,7 +1207,7 @@ public struct LocalMusicView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "hifispeaker")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("Hi-Res")
+                        Text(ReChordL10n.string("local_tab_hi_res", fallback: "Hi-Res"))
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .foregroundStyle(hiResActive ? Color.black : colors.onBackground)
@@ -1003,7 +1239,11 @@ public struct LocalMusicView: View {
                         .overlay(Circle().stroke(colors.outline, lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(player.settings.localViewMode == .grid ? "Switch to List View" : "Switch to Grid View")
+                .accessibilityLabel(
+                    player.settings.localViewMode == .grid
+                        ? ReChordL10n.string("switch_to_list_view", fallback: "Switch to list view")
+                        : ReChordL10n.string("switch_to_grid_view", fallback: "Switch to grid view")
+                )
             }
 
             tabsSortButton
@@ -1119,12 +1359,12 @@ public struct LocalMusicView: View {
                     gridColumnCount: gridColumnCount,
                     colors: colors,
                     onSelectGroup: { selectedGroup = $0 },
-                    onAddFolder: { showFolderPicker = true }
+                    onManageFolders: { openFolderPicker() }
                 )
             } else {
                 LocalCollectionBrowseContent(
                     groups: groups,
-                    emptyTitle: "No \(selectedTab.displayName) Found",
+                    emptyTitle: "No \(localizedName(for: selectedTab)) Found",
                     emptySymbol: selectedTab.systemImage,
                     viewMode: player.settings.localViewMode,
                     gridColumnCount: gridColumnCount,
@@ -1146,7 +1386,7 @@ public struct LocalMusicView: View {
             }()
             if sorted.isEmpty {
                 ContentUnavailableView(
-                    "No \(selectedTab.displayName)",
+                    "No \(localizedName(for: selectedTab))",
                     systemImage: selectedTab.systemImage,
                     description: Text(emptyDescription(for: selectedTab))
                 )
@@ -1193,11 +1433,11 @@ public struct LocalMusicView: View {
                 online: online,
                 gridColumnCount: gridColumnCount,
                 onEditTags: { editingTagSong = $0 },
-                onAddFolder: { showFolderPicker = true }
+                onManageFolders: { openFolderPicker() }
             )
         } else {
             LocalSongListDetailView(
-                title: category.displayName,
+                title: localizedName(for: category),
                 songs: songsForCategory(category, hiResFilter: false),
                 allowSorting: category == .songs || category == .hiRes,
                 emptyDescription: emptyDescription(for: category),
@@ -1216,11 +1456,11 @@ public struct LocalMusicView: View {
         case .playlists:
             return "Local .m3u, .m3u8, and .pls playlists inside your music folders appear here."
         case .recentlyPlayed:
-            return "Local tracks you play appear here in chronological order."
+            return ReChordL10n.string("local_recently_played_empty", fallback: "No recently played songs yet")
         case .mostPlayed:
-            return "Your most frequently played local tracks appear here."
+            return ReChordL10n.string("local_most_played_empty", fallback: "No play history yet")
         default:
-            return "Add music folders to browse \(category.displayName.lowercased())."
+            return ReChordL10n.string("no_local_audio_found", fallback: "No audio files found on this device")
         }
     }
 
@@ -1422,12 +1662,12 @@ private struct LocalFoldersContentView: View {
     let gridColumnCount: Int
     let colors: ReChordColors
     let onSelectGroup: (LocalNamedGroup) -> Void
-    let onAddFolder: () -> Void
+    let onManageFolders: () -> Void
 
     var body: some View {
         List {
             if !groups.isEmpty {
-                Section("Audio Folders") {
+                Section(ReChordL10n.string("folders", fallback: "Folders")) {
                     ForEach(groups) { group in
                         Button {
                             onSelectGroup(group)
@@ -1466,27 +1706,48 @@ private struct LocalFoldersContentView: View {
                         .listRowBackground(colors.background)
                     }
                 }
+            } else {
+                Section {
+                    Text(ReChordL10n.string("no_local_folders", fallback: "No folders with music in them"))
+                        .font(.system(size: 14))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 20)
+                        .listRowBackground(colors.background)
+                }
             }
 
-            Section("Linked Music Folders") {
-                Label("On My Device › ReChord (Built-in)", systemImage: "iphone")
-                    .foregroundStyle(colors.onSurfaceVariant)
-                    .listRowBackground(colors.background)
+            Section(ReChordL10n.string("local_music_folder", fallback: "Local music folder")) {
+                let displayedBookmarks: [BookmarkedFolder] = library.scanMode == .specificFolders
+                    ? library.bookmarkedFolders
+                    : library.bookmarkedFolders.filter {
+                        !$0.isBuiltInDocuments && $0.id != BookmarkedFolder.builtInDocumentsID
+                    }
 
-                ForEach(library.bookmarkedFolders) { folder in
+                if library.scanMode != .specificFolders {
+                    Label(LocalFolderSummary.builtInFolderDisplayName, systemImage: "iphone")
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .listRowBackground(colors.background)
+                }
+
+                ForEach(displayedBookmarks) { folder in
                     Label(folder.displayName, systemImage: "folder")
                         .foregroundStyle(colors.onBackground)
                         .listRowBackground(colors.background)
                 }
                 .onDelete { offsets in
-                    for idx in offsets {
-                        library.removeFolder(library.bookmarkedFolders[idx])
-                    }
+                    let ids = Set(offsets.compactMap { idx in
+                        displayedBookmarks.indices.contains(idx) ? displayedBookmarks[idx].id : nil
+                    })
+                    library.removeFolders(ids: ids)
                 }
 
-                Button(action: onAddFolder) {
-                    Label("Add Music Folder", systemImage: "plus.circle")
-                        .foregroundStyle(colors.onBackground)
+                Button(action: onManageFolders) {
+                    Label(
+                        ReChordL10n.string("local_manage_folders", fallback: "Manage folders"),
+                        systemImage: "folder.badge.gearshape"
+                    )
+                    .foregroundStyle(colors.onBackground)
                 }
                 .listRowBackground(colors.background)
             }
@@ -1507,7 +1768,7 @@ private struct LocalCategoryGroupsScreen: View {
     let online: OnlineMusicStore?
     let gridColumnCount: Int
     let onEditTags: (Song) -> Void
-    let onAddFolder: () -> Void
+    let onManageFolders: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -1522,6 +1783,10 @@ private struct LocalCategoryGroupsScreen: View {
         hiResOnly ? groups.filter { $0.isHiRes || $0.isLossless } : groups
     }
 
+    private var localizedCategoryTitle: String {
+        ReChordL10n.string(category.localizationKey, fallback: category.displayName)
+    }
+
     var body: some View {
         Group {
             if category == .folders {
@@ -1532,12 +1797,12 @@ private struct LocalCategoryGroupsScreen: View {
                     gridColumnCount: gridColumnCount,
                     colors: colors,
                     onSelectGroup: { selectedGroup = $0 },
-                    onAddFolder: onAddFolder
+                    onManageFolders: onManageFolders
                 )
             } else {
                 LocalCollectionBrowseContent(
                     groups: displayedGroups,
-                    emptyTitle: "No \(category.displayName) Found",
+                    emptyTitle: "No \(localizedCategoryTitle) Found",
                     emptySymbol: category.systemImage,
                     viewMode: player.settings.localViewMode,
                     gridColumnCount: gridColumnCount,
@@ -1547,31 +1812,58 @@ private struct LocalCategoryGroupsScreen: View {
             }
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle(category.displayName)
+        .navigationTitle(localizedCategoryTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        hiResOnly.toggle()
+                Menu {
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            player.settings.localViewMode = player.settings.localViewMode.toggled
+                        }
+                    } label: {
+                        let isGrid = player.settings.localViewMode == .grid
+                        Label(
+                            isGrid
+                                ? ReChordL10n.string("switch_to_list_view", fallback: "Switch to list view")
+                                : ReChordL10n.string("switch_to_grid_view", fallback: "Switch to grid view"),
+                            systemImage: isGrid ? "list.bullet" : "square.grid.2x2"
+                        )
                     }
-                } label: {
-                    Image(systemName: hiResOnly ? "hifispeaker.fill" : "hifispeaker")
-                        .foregroundStyle(hiResOnly ? ReChordPalette.hiResGold : colors.onBackground)
-                }
-                .accessibilityLabel("Filter Hi-Res")
 
-                Button {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        player.settings.localViewMode = player.settings.localViewMode.toggled
+                    if category != .playlists {
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                hiResOnly.toggle()
+                            }
+                        } label: {
+                            if hiResOnly {
+                                Label(
+                                    ReChordL10n.string("local_filter_hi_res_only", fallback: "Hi-Res only"),
+                                    systemImage: "checkmark"
+                                )
+                            } else {
+                                Text(ReChordL10n.string("local_filter_hi_res_only", fallback: "Hi-Res only"))
+                            }
+                        }
+                    }
+
+                    if category == .folders {
+                        Divider()
+                        Button(action: onManageFolders) {
+                            Label(
+                                ReChordL10n.string("local_manage_folders", fallback: "Manage folders"),
+                                systemImage: "folder"
+                            )
+                        }
                     }
                 } label: {
-                    Image(systemName: player.settings.localViewMode == .grid ? "list.bullet" : "square.grid.2x2")
+                    Image(systemName: "ellipsis.circle")
                         .foregroundStyle(colors.onBackground)
                 }
-                .accessibilityLabel("Toggle List or Grid View")
+                .accessibilityLabel(ReChordL10n.string("local_more_actions", fallback: "More actions"))
             }
         }
         .navigationDestination(item: $selectedGroup) { group in
@@ -1855,7 +2147,7 @@ private struct LocalHubCustomizeSheet: View {
                                     .foregroundStyle(category == .hiRes ? ReChordPalette.hiResGold : colors.onBackground)
                             }
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(category.displayName)
+                                Text(ReChordL10n.string(category.localizationKey, fallback: category.displayName))
                                     .font(.system(size: 15.5, weight: .medium))
                                     .foregroundStyle(colors.onBackground)
                                 Text(countProvider(category))
@@ -1874,7 +2166,10 @@ private struct LocalHubCustomizeSheet: View {
                         .listRowBackground(colors.background)
                     }
                 } header: {
-                    Text("Choose which categories appear in your Local Music Hub and Tabs bar.")
+                    Text(ReChordL10n.string(
+                        "local_customize_categories_subtitle",
+                        fallback: "Choose which categories appear in Local Music"
+                    ))
                         .textCase(nil)
                         .font(.system(size: 13))
                         .foregroundStyle(colors.onSurfaceVariant)
@@ -1883,19 +2178,19 @@ private struct LocalHubCustomizeSheet: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle("Customize Categories")
+            .navigationTitle(ReChordL10n.string("local_customize_categories", fallback: "Customize categories"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Reset") {
+                    Button(ReChordL10n.string("reset_order", fallback: "Reset")) {
                         settings.resetLocalHubCategories()
                     }
                     .disabled(settings.localHubHiddenCategories.isEmpty)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(ReChordL10n.string("done", fallback: "Done")) { dismiss() }
                         .fontWeight(.semibold)
                 }
             }

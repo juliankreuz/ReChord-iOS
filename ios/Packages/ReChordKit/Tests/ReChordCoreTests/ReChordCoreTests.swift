@@ -1551,4 +1551,42 @@ struct ReChordCoreTests {
         #expect(empty.technicalBadgeText == nil)
         #expect(empty.nerdStatsSummary() == nil)
     }
+
+    @Test("Local Music models match Android labels, scan modes, and localization keys")
+    func localMusicAndroidParityModels() throws {
+        // Scan mode Codable round-trip
+        for mode in LocalMusicScanMode.allCases {
+            let encoded = try JSONEncoder().encode(mode)
+            let decoded = try JSONDecoder().decode(LocalMusicScanMode.self, from: encoded)
+            #expect(decoded == mode)
+        }
+        #expect(LocalMusicScanMode.notConfigured.rawValue == "notConfigured")
+        #expect(LocalMusicScanMode.allFolders.rawValue == "allFolders")
+        #expect(LocalMusicScanMode.specificFolders.rawValue == "specificFolders")
+
+        // Layout names & keys match Android ("Menu" / "Tabs")
+        #expect(LocalMusicLayout.hub.displayName == "Menu")
+        #expect(LocalMusicLayout.hub.localizationKey == "local_music_layout_hub")
+        #expect(LocalMusicLayout.tabs.displayName == "Tabs")
+        #expect(LocalMusicLayout.tabs.localizationKey == "local_music_layout_tabs")
+
+        // Ignore leading articles names & keys match Android ("Off" / "The" / "The, A, An")
+        #expect(LocalIgnoreArticlesMode.none.displayName == "Off")
+        #expect(LocalIgnoreArticlesMode.none.localizationKey == "local_ignore_articles_off")
+        #expect(LocalIgnoreArticlesMode.the.displayName == "The")
+        #expect(LocalIgnoreArticlesMode.the.localizationKey == "local_ignore_articles_the")
+        #expect(LocalIgnoreArticlesMode.common.displayName == "The, A, An")
+        #expect(LocalIgnoreArticlesMode.common.localizationKey == "local_ignore_articles_all")
+
+        // All 12 Local Music categories have unique non-empty localization keys
+        let categoryKeys = LocalMusicCategory.allCases.map(\.localizationKey)
+        #expect(categoryKeys.count == 12)
+        #expect(categoryKeys.allSatisfy { !$0.isEmpty })
+        #expect(Set(categoryKeys).count == 12)
+        #expect(LocalMusicCategory.hiRes.localizationKey == "local_tab_hi_res")
+        #expect(LocalMusicCategory.albumArtists.localizationKey == "local_album_artists")
+        #expect(LocalMusicCategory.recentlyAdded.localizationKey == "local_recently_added")
+        #expect(LocalMusicCategory.recentlyPlayed.localizationKey == "local_recently_played")
+        #expect(LocalMusicCategory.mostPlayed.localizationKey == "local_most_played")
+    }
 }
