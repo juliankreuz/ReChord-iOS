@@ -37,60 +37,82 @@ public struct RemoteCommandHandlers: Sendable {
 @MainActor
 public final class NowPlayingBridge {
     private var isConfigured = false
+    private nonisolated(unsafe) var commandTokens: [(MPRemoteCommand, Any)] = []
 
     public init() {}
+
+    deinit {
+        for (command, token) in commandTokens {
+            command.removeTarget(token)
+        }
+        commandTokens.removeAll()
+    }
 
     public func configureRemoteCommands(_ handlers: RemoteCommandHandlers) {
         guard !isConfigured else { return }
         isConfigured = true
-        Self.registerRemoteCommands(on: MPRemoteCommandCenter.shared(), handlers: handlers)
+        commandTokens = Self.registerRemoteCommands(on: MPRemoteCommandCenter.shared(), handlers: handlers)
+    }
+
+    public func unregisterRemoteCommands() {
+        guard isConfigured else { return }
+        isConfigured = false
+        for (command, token) in commandTokens {
+            command.removeTarget(token)
+        }
+        commandTokens.removeAll()
     }
 
     /// Registers `MPRemoteCommandCenter` target blocks strictly outside `@MainActor` isolation so
     /// MediaRemote XPC callbacks delivered off the main thread never trigger Swift 6 queue assertions.
+    @discardableResult
     nonisolated internal static func registerRemoteCommands(
         on center: MPRemoteCommandCenter,
         handlers: RemoteCommandHandlers
-    ) {
+    ) -> [(MPRemoteCommand, Any)] {
+        var tokens: [(MPRemoteCommand, Any)] = []
+
         center.playCommand.isEnabled = true
-        center.playCommand.addTarget { _ in
+        tokens.append((center.playCommand, center.playCommand.addTarget { _ in
             Task { @MainActor in handlers.play() }
             return .success
-        }
+        }))
 
         center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { _ in
+        tokens.append((center.pauseCommand, center.pauseCommand.addTarget { _ in
             Task { @MainActor in handlers.pause() }
             return .success
-        }
+        }))
 
         center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { _ in
+        tokens.append((center.togglePlayPauseCommand, center.togglePlayPauseCommand.addTarget { _ in
             Task { @MainActor in handlers.togglePlayPause() }
             return .success
-        }
+        }))
 
         center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { _ in
+        tokens.append((center.nextTrackCommand, center.nextTrackCommand.addTarget { _ in
             Task { @MainActor in handlers.next() }
             return .success
-        }
+        }))
 
         center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { _ in
+        tokens.append((center.previousTrackCommand, center.previousTrackCommand.addTarget { _ in
             Task { @MainActor in handlers.previous() }
             return .success
-        }
+        }))
 
         center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { event in
+        tokens.append((center.changePlaybackPositionCommand, center.changePlaybackPositionCommand.addTarget { event in
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
             let target = posEvent.positionTime
             Task { @MainActor in handlers.seek(target) }
             return .success
-        }
+        }))
+
+        return tokens
     }
 
     public func updateNowPlaying(

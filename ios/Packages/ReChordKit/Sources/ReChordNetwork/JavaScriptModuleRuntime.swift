@@ -84,6 +84,10 @@ public actor JavaScriptModuleRuntime {
         modules.removeValue(forKey: moduleId)
     }
 
+    public func purgeAll() {
+        modules.removeAll()
+    }
+
     /// Loads and evaluates a JS module into its own isolated `JSVirtualMachine` + `JSContext`.
     public func loadModule(moduleId: String, sourceCode: String, allowPrivateLAN: Bool = false) throws {
         evictIfNeeded()
@@ -96,6 +100,7 @@ public actor JavaScriptModuleRuntime {
         ctx.exceptionHandler = { _, exception in
             lastException = exception?.toString() ?? "Unknown JS exception"
         }
+        defer { ctx.exceptionHandler = nil }
 
         // Inject bounded synchronous bridge `rechordFetchSync(url)` guarded by SSRF policy
         let fetchBlock: @convention(block) (String) -> String = { rawURL in
@@ -158,6 +163,7 @@ public enum JSArgument: Sendable, ExpressibleByStringLiteral, ExpressibleByInteg
         ctx.exceptionHandler = { _, exception in
             lastException = exception?.toString() ?? "Unknown JS exception"
         }
+        defer { ctx.exceptionHandler = nil }
 
         var fn = ctx.objectForKeyedSubscript(functionName)
         if fn == nil || fn?.isUndefined == true {

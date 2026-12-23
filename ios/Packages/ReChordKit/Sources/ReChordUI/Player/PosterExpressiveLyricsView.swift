@@ -244,14 +244,14 @@ public struct PosterExpressiveTitleView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }
-        .onAppear { appeared = true }
-        .onChange(of: text) { _, _ in
-            if !reduceMotion {
+        .task(id: text) {
+            if reduceMotion {
+                appeared = true
+            } else {
                 appeared = false
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(16))
-                    appeared = true
-                }
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { return }
+                appeared = true
             }
         }
     }
@@ -271,18 +271,34 @@ private struct PosterTimedStage: View {
     let reduceMotion: Bool
     let reduceBlur: Bool
 
-    private var timing: PosterTimelineModel {
-        PosterTimelineModel(entries: entries)
+    @State private var cachedEntries: [PosterLineEntry] = []
+    @State private var cachedModel: PosterTimelineModel? = nil
+
+    private var activeModel: PosterTimelineModel {
+        if let cachedModel, cachedEntries == entries {
+            return cachedModel
+        }
+        return PosterTimelineModel(entries: entries)
     }
 
     var body: some View {
-        let model = timing
-        let paused = !sceneActive || (!isPlaying && reduceMotion)
+        let model = activeModel
+        let paused = !sceneActive || !isPlaying
 
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: paused)) { frame in
             let nowMs = Int64((clock.currentTime * 1000.0).rounded()) + offsetMs
             let wallMs = frame.date.timeIntervalSinceReferenceDate * 1000.0
             stageContent(model: model, nowMs: nowMs, wallMs: wallMs)
+        }
+        .onAppear {
+            if cachedEntries != entries || cachedModel == nil {
+                cachedEntries = entries
+                cachedModel = PosterTimelineModel(entries: entries)
+            }
+        }
+        .onChange(of: entries) { _, updated in
+            cachedEntries = updated
+            cachedModel = PosterTimelineModel(entries: updated)
         }
     }
 

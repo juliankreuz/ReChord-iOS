@@ -6,16 +6,286 @@
 // Vinyl skin concept inspired by Mochy Music (@realidkroo, GPL-3.0).
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
+import CoreGraphics
+import Foundation
 import ReChordAudio
 import ReChordCore
 import ReChordLibrary
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+// MARK: - Bounded Pre-Rasterized Vinyl Disc Texture Cache (Zero Per-Frame Groove Redraws & Zero Leaks)
+
+@MainActor
+public final class VinylTextureCache: NSObject {
+    public static let shared = VinylTextureCache(maxEntries: 4)
+
+    struct CachedDisc {
+        let image: CGImage
+        let scale: CGFloat
+    }
+
+    private struct DiscKey: Hashable {
+        let finish: VinylFinish
+        let radiusHalfPt: Int
+        let scaleQuarter: Int
+        let baseRGBA: UInt32
+        let innerRGBA: UInt32
+        let edgeRGBA: UInt32
+        let grooveRGBA: UInt32
+        let accentRGBA: UInt32
+        let pictureGroovesOnly: Bool
+    }
+
+    private let maxEntries: Int
+    private var entries: [DiscKey: CachedDisc] = [:]
+    private var order: [DiscKey] = []
+
+    init(maxEntries: Int = 4) {
+        self.maxEntries = max(1, maxEntries)
+        super.init()
+        #if canImport(UIKit)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMemoryWarning),
+            name: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil
+        )
+        #endif
+    }
+
+    deinit {
+        #if canImport(UIKit)
+        NotificationCenter.default.removeObserver(self)
+        #endif
+    }
+
+    #if canImport(UIKit)
+    @objc private func handleMemoryWarning() {
+        purgeAll()
+    }
+    #endif
+
+    public func purgeAll() {
+        entries.removeAll(keepingCapacity: false)
+        order.removeAll(keepingCapacity: false)
+    }
+
+    func discTexture(
+        finish: VinylFinish,
+        radius: CGFloat,
+        scale: CGFloat,
+        palette: VinylFinishPalette,
+        pictureGroovesOnly: Bool = false
+    ) -> CachedDisc? {
+        guard radius > 4 else { return nil }
+        let clampedScale = max(1.0, min(3.0, scale))
+        let env = EnvironmentValues()
+        let baseR = palette.base.resolve(in: env)
+        let innerR = palette.innerBase.resolve(in: env)
+        let edgeR = palette.edgeBase.resolve(in: env)
+        let grooveR = palette.groove.resolve(in: env)
+        let accentR = palette.accent.resolve(in: env)
+
+        let key = DiscKey(
+            finish: finish,
+            radiusHalfPt: Int((radius * 2.0).rounded()),
+            scaleQuarter: Int((clampedScale * 4.0).rounded()),
+            baseRGBA: Self.pack(baseR),
+            innerRGBA: Self.pack(innerR),
+            edgeRGBA: Self.pack(edgeR),
+            grooveRGBA: Self.pack(grooveR),
+            accentRGBA: Self.pack(accentR),
+            pictureGroovesOnly: pictureGroovesOnly
+        )
+        if let cached = entries[key] {
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+            }
+            order.append(key)
+            return cached
+        }
+        guard let image = Self.renderDisc(
+            finish: finish,
+            radius: radius,
+            scale: clampedScale,
+            base: baseR,
+            inner: innerR,
+            edge: edgeR,
+            groove: grooveR,
+            accent: accentR,
+            pictureGroovesOnly: pictureGroovesOnly
+        ) else {
+            return nil
+        }
+        let cached = CachedDisc(image: image, scale: clampedScale)
+        entries[key] = cached
+        order.append(key)
+        while order.count > maxEntries {
+            let evicted = order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+        return cached
+    }
+
+    private static func pack(_ c: Color.Resolved) -> UInt32 {
+        let r = UInt32(max(0, min(255, Int((Double(c.red) * 255.0).rounded()))))
+        let g = UInt32(max(0, min(255, Int((Double(c.green) * 255.0).rounded()))))
+        let b = UInt32(max(0, min(255, Int((Double(c.blue) * 255.0).rounded()))))
+        let a = UInt32(max(0, min(255, Int((Double(c.opacity) * 255.0).rounded()))))
+        return (r << 24) | (g << 16) | (b << 8) | a
+    }
+
+    private static func cgColor(_ c: Color.Resolved, alphaMultiplier: CGFloat = 1.0) -> CGColor {
+        CGColor(
+            srgbRed: CGFloat(c.red),
+            green: CGFloat(c.green),
+            blue: CGFloat(c.blue),
+            alpha: CGFloat(c.opacity) * alphaMultiplier
+        )
+    }
+
+    private static func renderDisc(
+        finish: VinylFinish,
+        radius: CGFloat,
+        scale: CGFloat,
+        base: Color.Resolved,
+        inner: Color.Resolved,
+        edge: Color.Resolved,
+        groove: Color.Resolved,
+        accent: Color.Resolved,
+        pictureGroovesOnly: Bool
+    ) -> CGImage? {
+        let sidePt = radius * 2.0
+        let pixelSide = max(32, min(1536, Int((sidePt * scale).rounded(.up))))
+        let actualScale = CGFloat(pixelSide) / sidePt
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let cg = CGContext(
+            data: nil,
+            width: pixelSide,
+            height: pixelSide,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        cg.scaleBy(x: actualScale, y: actualScale)
+        let center = CGPoint(x: radius, y: radius)
+        let rect = CGRect(x: 0, y: 0, width: sidePt, height: sidePt)
+
+        if pictureGroovesOnly {
+            let grooveCount = 34
+            let innerR = radius * 0.55
+            let outerR = radius * 0.955
+            for i in 0..<grooveCount {
+                let t = CGFloat(i) / CGFloat(grooveCount - 1)
+                let r = innerR + (outerR - innerR) * t
+                cg.setStrokeColor(red: 1, green: 1, blue: 1, alpha: i % 2 == 0 ? 0.10 : 0.05)
+                cg.setLineWidth(0.55)
+                cg.strokeEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+            }
+            return cg.makeImage()
+        }
+
+        // Clip to circular disc
+        cg.addEllipse(in: rect)
+        cg.clip()
+
+        // Base radial material gradient
+        let colors = [
+            cgColor(inner),
+            cgColor(base),
+            cgColor(edge),
+        ] as CFArray
+        let locations: [CGFloat] = [0.0, 0.5, 1.0]
+        if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) {
+            cg.drawRadialGradient(
+                gradient,
+                startCenter: center,
+                startRadius: radius * 0.28,
+                endCenter: center,
+                endRadius: radius,
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+
+        // Translucent frosted / smoked glass rings
+        if finish == .smokedClear || finish == .frostedIce {
+            let alpha: CGFloat = finish == .frostedIce ? 0.14 : 0.06
+            cg.setStrokeColor(red: 1, green: 1, blue: 1, alpha: alpha)
+            cg.setLineWidth(1.8)
+            for i in 0..<14 {
+                let frac = 0.55 + CGFloat(i) * 0.029
+                let r = radius * frac
+                cg.strokeEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+            }
+        }
+
+        // Authentic Midnight Splatter paint flecks
+        if finish == .midnightSplatter {
+            let splatterColors: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                (0.92, 0.94, 0.98, 0.62),
+                (0.34, 0.72, 0.94, 0.55),
+                (0.96, 0.76, 0.30, 0.48),
+                (0.94, 0.34, 0.44, 0.45),
+            ]
+            for i in 0..<46 {
+                let seed = Double(i)
+                let angle = seed * 2.399963229728653
+                let radialFrac = 0.55 + fmod(seed * 0.6180339887, 1.0) * 0.40
+                let r = radius * CGFloat(radialFrac)
+                let px = center.x + cos(angle) * r
+                let py = center.y + sin(angle) * r
+                let streakLen = CGFloat(4.0 + fmod(seed * 7.3, 14.0))
+                let streakW = CGFloat(1.4 + fmod(seed * 3.1, 3.6))
+                let col = splatterColors[i % splatterColors.count]
+                cg.saveGState()
+                cg.translateBy(x: px, y: py)
+                cg.rotate(by: angle)
+                cg.setFillColor(red: col.0, green: col.1, blue: col.2, alpha: col.3)
+                cg.fillEllipse(in: CGRect(x: -streakLen * 0.5, y: -streakW * 0.5, width: streakLen, height: streakW))
+                cg.restoreGState()
+            }
+        }
+
+        // Concentric micro-grooves + track band breaks (55%..95.5% band)
+        let grooveCount = 38
+        let innerR = radius * 0.55
+        let outerR = radius * 0.955
+        for i in 0..<grooveCount {
+            let t = CGFloat(i) / CGFloat(grooveCount - 1)
+            let r = innerR + (outerR - innerR) * t
+            let isBandGap = (i == 9 || i == 19 || i == 29)
+            let alpha: CGFloat = isBandGap ? 0.34 : (i % 2 == 0 ? 0.20 : 0.10)
+            let lineW: CGFloat = isBandGap ? 1.15 : 0.55
+            cg.setStrokeColor(cgColor(groove, alphaMultiplier: alpha))
+            cg.setLineWidth(lineW)
+            cg.strokeEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+        }
+
+        // Subtle phase reference mark near run-out groove so rotation reads cleanly on black vinyl
+        let markR = radius * 0.538
+        let markAngle = 0.45
+        let mx = center.x + cos(markAngle) * markR
+        let my = center.y + sin(markAngle) * markR
+        cg.setFillColor(cgColor(accent, alphaMultiplier: 0.32))
+        cg.fillEllipse(in: CGRect(x: mx - 1.4, y: my - 1.4, width: 2.8, height: 2.8))
+
+        return cg.makeImage()
+    }
+}
 
 /// Reference-type frame-rate accumulator so 60Hz platter inertia never triggers full SwiftUI body rebuilds.
 @MainActor
 private final class VinylSpinDriver {
     var physics = VinylPlatterPhysics()
     var lastTimestamp: TimeInterval?
+    private var settleNotified = true
 
     func advance(now: TimeInterval, isPlaying: Bool, isScrubbing: Bool, reduceAnimation: Bool) -> Double {
         defer { lastTimestamp = now }
@@ -24,7 +294,26 @@ private final class VinylSpinDriver {
             return physics.angleDegrees
         }
         let dt = lastTimestamp.map { max(0, min(0.05, now - $0)) } ?? (1.0 / 60.0)
-        return physics.step(dt: dt, isPlaying: isPlaying, isScrubbing: isScrubbing)
+        let angle = physics.step(dt: dt, isPlaying: isPlaying, isScrubbing: isScrubbing)
+        if isPlaying || isScrubbing || isMoving {
+            settleNotified = false
+        }
+        return angle
+    }
+
+    func markMotionStarted() {
+        settleNotified = false
+        lastTimestamp = nil
+    }
+
+    /// Fires once when coast-down finishes so `VinylSkinView` drops `TimelineView` to 0 Hz.
+    func consumeSettleNotificationIfNeeded(isPlaying: Bool, isScrubbing: Bool) -> Bool {
+        guard !isPlaying, !isScrubbing, !isMoving, !settleNotified else {
+            return false
+        }
+        settleNotified = true
+        lastTimestamp = nil
+        return true
     }
 
     var isMoving: Bool {
@@ -52,7 +341,9 @@ public struct VinylSkinView: View {
     public let onSkipPrevious: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
     @State private var spinDriver = VinylSpinDriver()
+    @State private var isCoasting = false
     @State private var isScrubbing = false
     @State private var scrubProgress: Double = 0
     @State private var activeScrubClaimed: Bool? = nil
@@ -149,15 +440,44 @@ public struct VinylSkinView: View {
             let platterCenter = CGPoint(x: geometry.platterCenter.x, y: geometry.platterCenter.y)
             let platterRadius = CGFloat(geometry.platterRadius)
             let labelDiameter = CGFloat(geometry.labelRadius * 2.0)
-            let pauseTimeline = scenePhase != .active || reduceAnimation || (!deckActivelyPlaying && !spinDriver.isMoving)
+            let pauseTimeline = previewOnly || scenePhase != .active || reduceAnimation || (!deckActivelyPlaying && !isCoasting && !isScrubbing)
+            let resolvedPalette = palette
+            let cachedDisc = VinylTextureCache.shared.discTexture(
+                finish: finish,
+                radius: platterRadius,
+                scale: displayScale,
+                palette: resolvedPalette,
+                pictureGroovesOnly: finish == .pictureDisc
+            )
 
             // Disc lift/slide during horizontal track swipe
             let swipeLift = abs(swipeState.progress)
             let discOffsetX = swipeState.offsetX * 0.95
             let discLiftScale = 1.0 + CGFloat(swipeLift) * 0.03
+            let shadowDiameter = platterRadius * (2.28 + CGFloat(swipeLift) * 0.14)
 
             ZStack(alignment: .topLeading) {
-                // 1. Rotating Platter + Grooves + Label + Stationary Specular Sheen
+                // 0. Baked Radial Platter Drop Shadow (outside TimelineView; zero per-frame GPU blur!)
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            stops: [
+                                .init(color: .black.opacity(0.56), location: 0.68),
+                                .init(color: .black.opacity(0.26), location: 0.85),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: shadowDiameter * 0.5
+                        )
+                    )
+                    .frame(width: shadowDiameter, height: shadowDiameter)
+                    .scaleEffect(discLiftScale)
+                    .position(x: platterCenter.x + 4, y: platterCenter.y + 12 + CGFloat(swipeLift) * 8)
+                    .offset(x: discOffsetX)
+                    .allowsHitTesting(false)
+
+                // 1. Rotating Platter + Pre-Rasterized Grooves + Label
                 TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: pauseTimeline)) { timeline in
                     let angleDeg = spinDriver.advance(
                         now: timeline.date.timeIntervalSinceReferenceDate,
@@ -165,16 +485,10 @@ public struct VinylSkinView: View {
                         isScrubbing: isScrubbing,
                         reduceAnimation: reduceAnimation
                     )
+                    let _ = notifyCoastSettledIfNeeded()
 
                     ZStack {
-                        // Platter drop shadow (never clipped at stage seam)
-                        Circle()
-                            .fill(.black.opacity(0.54))
-                            .frame(width: platterRadius * 2.02, height: platterRadius * 2.02)
-                            .blur(radius: 18 + CGFloat(swipeLift) * 12)
-                            .offset(x: 4, y: 12 + CGFloat(swipeLift) * 8)
-
-                        // Rotating vinyl body + micro-grooves + finish textures
+                        // Rotating vinyl body + pre-rasterized micro-grooves + finish textures (pure GPU rotation)
                         if finish == .pictureDisc {
                             // Picture Disc: full-bleed rotating album artwork across the entire platter (Android VinylRecord.kt parity)
                             ZStack {
@@ -188,11 +502,12 @@ public struct VinylSkinView: View {
                                 )
                                 .clipShape(Circle())
 
-                                Canvas { ctx, canvasSize in
-                                    let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
-                                    drawPictureDiscGrooves(ctx: &ctx, center: c, radius: platterRadius)
+                                if let cachedDisc {
+                                    Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
+                                        .resizable()
+                                        .interpolation(.medium)
+                                        .frame(width: platterRadius * 2, height: platterRadius * 2)
                                 }
-                                .frame(width: platterRadius * 2, height: platterRadius * 2)
 
                                 Circle()
                                     .fill(Color(white: 0.08))
@@ -212,12 +527,17 @@ public struct VinylSkinView: View {
                             .frame(width: platterRadius * 2, height: platterRadius * 2)
                             .rotationEffect(.degrees(angleDeg))
                         } else {
-                            Canvas { ctx, canvasSize in
-                                let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
-                                drawRotatingDisc(ctx: &ctx, center: c, radius: platterRadius, palette: palette, finish: finish)
+                            if let cachedDisc {
+                                Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
+                                    .resizable()
+                                    .interpolation(.medium)
+                                    .frame(width: platterRadius * 2, height: platterRadius * 2)
+                                    .rotationEffect(.degrees(angleDeg))
+                            } else {
+                                Circle()
+                                    .fill(resolvedPalette.base)
+                                    .frame(width: platterRadius * 2, height: platterRadius * 2)
                             }
-                            .frame(width: platterRadius * 2, height: platterRadius * 2)
-                            .rotationEffect(.degrees(angleDeg))
 
                             // Rotating center artwork label (51.6% platter radius matching Android VinylRecord.kt)
                             ZStack {
@@ -257,19 +577,23 @@ public struct VinylSkinView: View {
                             }
                             .rotationEffect(.degrees(angleDeg))
                         }
-
-                        // STATIONARY overhead specular reflection (physically fixed in screen space!)
-                        Canvas { ctx, canvasSize in
-                            let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
-                            drawStationaryLighting(ctx: &ctx, center: c, radius: platterRadius, palette: palette)
-                        }
-                        .frame(width: platterRadius * 2, height: platterRadius * 2)
-                        .allowsHitTesting(false)
                     }
-                    .position(platterCenter)
+                    .frame(width: platterRadius * 2, height: platterRadius * 2)
                     .scaleEffect(discLiftScale)
+                    .position(platterCenter)
                     .offset(x: discOffsetX)
                 }
+
+                // 1.5 STATIONARY overhead specular reflection (outside TimelineView — zero per-frame redraw!)
+                Canvas { ctx, canvasSize in
+                    let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                    drawStationaryLighting(ctx: &ctx, center: c, radius: platterRadius, palette: resolvedPalette)
+                }
+                .frame(width: platterRadius * 2, height: platterRadius * 2)
+                .scaleEffect(discLiftScale)
+                .position(platterCenter)
+                .offset(x: discOffsetX)
+                .allowsHitTesting(false)
 
                 // 2. Seek arc indicator (visible while scrubbing or 3s peek on track start)
                 let arcAlpha = isScrubbing ? 1.0 : seekArcPeekAlpha
@@ -309,6 +633,7 @@ public struct VinylSkinView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
             .contentShape(Rectangle())
             // Hit-tested tonearm scrub: ONLY claims gestures starting on/near tonearm or stylus!
             .gesture(
@@ -355,6 +680,25 @@ public struct VinylSkinView: View {
                 onSkipPrevious: { onSkipPrevious?() }
             )
         }
+        .onAppear {
+            if deckActivelyPlaying && !reduceAnimation {
+                spinDriver.markMotionStarted()
+                isCoasting = true
+            }
+        }
+        .onChange(of: deckActivelyPlaying) { _, playing in
+            if playing && !reduceAnimation {
+                spinDriver.markMotionStarted()
+                isCoasting = true
+            } else if !playing && spinDriver.isMoving && !reduceAnimation {
+                isCoasting = true
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                spinDriver.lastTimestamp = nil
+            }
+        }
         .task(id: song?.id) {
             swipeState = TrackSwipeState()
             isScrubbing = false
@@ -387,108 +731,14 @@ public struct VinylSkinView: View {
         }
     }
 
-    // MARK: - Disc Drawing (Rotating Layer)
-
-    private func drawRotatingDisc(
-        ctx: inout GraphicsContext,
-        center: CGPoint,
-        radius: CGFloat,
-        palette: VinylFinishPalette,
-        finish: VinylFinish
-    ) {
-        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        let discPath = Path(ellipseIn: rect)
-
-        // Base disc material
-        ctx.fill(
-            discPath,
-            with: .radialGradient(
-                Gradient(colors: [palette.innerBase, palette.base, palette.edgeBase]),
-                center: center,
-                startRadius: radius * 0.28,
-                endRadius: radius
-            )
-        )
-
-        // Translucent frosted / smoked glass grain texture
-        if finish == .smokedClear || finish == .frostedIce {
-            ctx.drawLayer { layer in
-                layer.clip(to: discPath)
-                let frostTint = finish == .frostedIce ? Color.white.opacity(0.14) : Color.white.opacity(0.06)
-                for i in 0..<14 {
-                    let frac = 0.55 + CGFloat(i) * 0.029
-                    let r = radius * frac
-                    let ring = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-                    layer.stroke(ring, with: .color(frostTint), lineWidth: 1.8)
-                }
+    private func notifyCoastSettledIfNeeded() {
+        if spinDriver.consumeSettleNotificationIfNeeded(
+            isPlaying: deckActivelyPlaying && recordLanded && !swipeState.isSwiping,
+            isScrubbing: isScrubbing
+        ) {
+            Task { @MainActor in
+                isCoasting = false
             }
-        }
-
-        // Authentic Midnight Splatter paint flecks (deterministic polar seeds so they rotate cleanly with the record)
-        if finish == .midnightSplatter {
-            ctx.drawLayer { layer in
-                layer.clip(to: discPath)
-                let splatterColors: [Color] = [
-                    Color(red: 0.92, green: 0.94, blue: 0.98).opacity(0.62),
-                    Color(red: 0.34, green: 0.72, blue: 0.94).opacity(0.55),
-                    Color(red: 0.96, green: 0.76, blue: 0.30).opacity(0.48),
-                    Color(red: 0.94, green: 0.34, blue: 0.44).opacity(0.45),
-                ]
-                for i in 0..<46 {
-                    let seed = Double(i)
-                    let angle = (seed * 2.399963229728653) // golden angle distribution
-                    let radialFrac = 0.55 + (fmod(seed * 0.6180339887, 1.0)) * 0.40
-                    let r = radius * CGFloat(radialFrac)
-                    let px = center.x + cos(angle) * r
-                    let py = center.y + sin(angle) * r
-                    let streakLen = CGFloat(4.0 + fmod(seed * 7.3, 14.0))
-                    let streakW = CGFloat(1.4 + fmod(seed * 3.1, 3.6))
-                    var blob = Path(ellipseIn: CGRect(x: -streakLen * 0.5, y: -streakW * 0.5, width: streakLen, height: streakW))
-                    let t = CGAffineTransform(translationX: px, y: py).rotated(by: angle)
-                    blob = blob.applying(t)
-                    layer.fill(blob, with: .color(splatterColors[i % splatterColors.count]))
-                }
-            }
-        }
-
-        // Concentric micro-grooves + track band breaks (matching Android VinylRecord.kt 55%..95.5% groove band)
-        let grooveCount = 38
-        let innerR = radius * 0.55
-        let outerR = radius * 0.955
-        for i in 0..<grooveCount {
-            let t = CGFloat(i) / CGFloat(grooveCount - 1)
-            let r = innerR + (outerR - innerR) * t
-            let isBandGap = (i == 9 || i == 19 || i == 29)
-            let alpha: Double = isBandGap ? 0.34 : (i % 2 == 0 ? 0.20 : 0.10)
-            let lineW: CGFloat = isBandGap ? 1.15 : 0.55
-            let ring = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-            ctx.stroke(ring, with: .color(palette.groove.opacity(alpha)), lineWidth: lineW)
-        }
-
-        // Subtle phase reference mark near run-out groove so rotation is unmistakably perceptible even on black vinyl
-        let markR = radius * 0.538
-        let markAngle = 0.45
-        let mx = center.x + cos(markAngle) * markR
-        let my = center.y + sin(markAngle) * markR
-        ctx.fill(
-            Path(ellipseIn: CGRect(x: mx - 1.4, y: my - 1.4, width: 2.8, height: 2.8)),
-            with: .color(palette.accent.opacity(0.32))
-        )
-    }
-
-    private func drawPictureDiscGrooves(
-        ctx: inout GraphicsContext,
-        center: CGPoint,
-        radius: CGFloat
-    ) {
-        let grooveCount = 34
-        let innerR = radius * 0.55
-        let outerR = radius * 0.955
-        for i in 0..<grooveCount {
-            let t = CGFloat(i) / CGFloat(grooveCount - 1)
-            let r = innerR + (outerR - innerR) * t
-            let ring = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-            ctx.stroke(ring, with: .color(.white.opacity(i % 2 == 0 ? 0.10 : 0.05)), lineWidth: 0.55)
         }
     }
 
@@ -583,124 +833,218 @@ private struct VinylTonearmCanvasView: View {
             let pivot = CGPoint(x: geometry.pivot.x, y: geometry.pivot.y)
             let angle = geometry.armAngleRad(forProgress: progress)
             let armLen = CGFloat(geometry.armLength)
-            let liftOffset = CGFloat(lift) * 6.0
+            guard armLen > 8 else { return }
+            let unit = CGFloat(geometry.platterRadius / VinylTonearmGeometry.recordWidthFraction)
+            let scale = max(0.55, min(1.35, unit / 360.0))
+            let liftOffset = CGFloat(lift) * 6.0 * scale
 
-            // 1. Stationary brushed-aluminum gimbal base plate & armrest post
-            let baseR: CGFloat = 24
-            let baseRect = CGRect(x: pivot.x - baseR, y: pivot.y - baseR, width: baseR * 2, height: baseR * 2)
+            // 1. Stationary pill-shaped turntable mount plate + brushed gimbal base + cue lever
+            //    (matching Android VinylRecord.kt proportions & clean hardware styling)
+            let plateW = 52.0 * scale
+            let plateH = 92.0 * scale
+            let plateRect = CGRect(
+                x: pivot.x - plateW * 0.5,
+                y: pivot.y - plateH * 0.34,
+                width: plateW,
+                height: plateH
+            )
+            let platePath = Path(roundedRect: plateRect, cornerRadius: plateW * 0.5)
             ctx.fill(
-                Path(ellipseIn: baseRect),
-                with: .radialGradient(
-                    Gradient(colors: [Color(white: 0.30), Color(white: 0.14), Color(white: 0.08)]),
-                    center: CGPoint(x: pivot.x - 4, y: pivot.y - 4),
-                    startRadius: 2,
-                    endRadius: baseR
+                platePath.offsetBy(dx: 2.0 * scale, dy: 4.0 * scale),
+                with: .color(.black.opacity(0.32))
+            )
+            ctx.fill(
+                platePath,
+                with: .linearGradient(
+                    Gradient(colors: [Color(white: 0.14), Color(white: 0.08), Color(white: 0.05)]),
+                    startPoint: CGPoint(x: plateRect.minX, y: plateRect.minY),
+                    endPoint: CGPoint(x: plateRect.maxX, y: plateRect.maxY)
                 )
             )
-            ctx.stroke(Path(ellipseIn: baseRect), with: .color(.white.opacity(0.22)), lineWidth: 1.0)
+            ctx.stroke(platePath, with: .color(.white.opacity(0.14)), lineWidth: 0.9)
+
+            // Cueing lever stub on lower-right of mount plate
+            var cueLever = Path()
+            let cueStart = CGPoint(x: pivot.x + 12.0 * scale, y: pivot.y + 34.0 * scale)
+            let cueEnd = CGPoint(x: pivot.x + 25.0 * scale, y: pivot.y + 42.0 * scale)
+            cueLever.move(to: cueStart)
+            cueLever.addLine(to: cueEnd)
+            ctx.stroke(
+                cueLever,
+                with: .color(Color(white: 0.78)),
+                style: StrokeStyle(lineWidth: max(1.4, 2.0 * scale), lineCap: .round)
+            )
+            let cueTipR = 2.6 * scale
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: cueEnd.x - cueTipR, y: cueEnd.y - cueTipR, width: cueTipR * 2, height: cueTipR * 2)),
+                with: .color(.white.opacity(0.90))
+            )
 
             // Outer gimbal ring
-            let ringR: CGFloat = 17
+            let ringR = 19.0 * scale
             let ringRect = CGRect(x: pivot.x - ringR, y: pivot.y - ringR, width: ringR * 2, height: ringR * 2)
-            ctx.stroke(Path(ellipseIn: ringRect), with: .color(Color(white: 0.72).opacity(0.55)), lineWidth: 1.6)
+            ctx.fill(
+                Path(ellipseIn: ringRect),
+                with: .radialGradient(
+                    Gradient(colors: [Color(white: 0.28), Color(white: 0.12)]),
+                    center: CGPoint(x: pivot.x - 3 * scale, y: pivot.y - 3 * scale),
+                    startRadius: 1,
+                    endRadius: ringR
+                )
+            )
+            ctx.stroke(Path(ellipseIn: ringRect), with: .color(Color(white: 0.78).opacity(0.55)), lineWidth: max(1.2, 1.8 * scale))
 
             // 2. Rotating S-curve tonearm assembly centered EXACTLY on `pivot` (zero pivot wobble!)
-            let drawArmAssembly: (inout GraphicsContext, Bool) -> Void = { layerCtx, isShadow in
+            let drawArmAssembly: (inout GraphicsContext, Double?, CGPoint) -> Void = { layerCtx, shadowAlpha, shadowExtra in
+                let isShadow = shadowAlpha != nil
+                let shadowOpacity = shadowAlpha ?? 0
                 var t = CGAffineTransform.identity
                 if isShadow {
-                    t = t.translatedBy(x: pivot.x + 5 + liftOffset, y: pivot.y + 8 + liftOffset * 1.4)
+                    t = t.translatedBy(
+                        x: pivot.x + 5.0 * scale + liftOffset + shadowExtra.x,
+                        y: pivot.y + 8.0 * scale + liftOffset * 1.3 + shadowExtra.y
+                    )
                 } else {
                     t = t.translatedBy(x: pivot.x, y: pivot.y)
                 }
                 t = t.rotated(by: angle)
 
                 // Rear counterweight cylinder (extends backward along -X)
-                let cwRect = CGRect(x: -36, y: -7.5, width: 20, height: 15)
-                let cwPath = Path(roundedRect: cwRect, cornerRadius: 3.5).applying(t)
+                let cwRect = CGRect(x: -40.0 * scale, y: -8.5 * scale, width: 22.0 * scale, height: 17.0 * scale)
+                let cwPath = Path(roundedRect: cwRect, cornerRadius: 4.0 * scale).applying(t)
                 if isShadow {
-                    layerCtx.fill(cwPath, with: .color(.black.opacity(0.36)))
+                    layerCtx.fill(cwPath, with: .color(.black.opacity(shadowOpacity)))
                 } else {
-                    layerCtx.fill(cwPath, with: .color(Color(white: 0.26)))
-                    layerCtx.stroke(cwPath, with: .color(.white.opacity(0.25)), lineWidth: 0.8)
+                    layerCtx.fill(
+                        cwPath,
+                        with: .linearGradient(
+                            Gradient(colors: [Color(white: 0.86), Color(white: 0.56), Color(white: 0.28)]),
+                            startPoint: CGPoint(x: cwRect.midX, y: cwRect.minY).applying(t),
+                            endPoint: CGPoint(x: cwRect.midX, y: cwRect.maxY).applying(t)
+                        )
+                    )
+                    layerCtx.stroke(cwPath, with: .color(.white.opacity(0.28)), lineWidth: 0.8)
                 }
 
-                // Authentic S/J-curve tonearm tube from -16 to armLen - 18
-                let tubeEnd = max(32, armLen - 20)
+                // Authentic S/J-curve tonearm tube from -18 to armLen - 22*scale
+                let tubeEnd = max(0, armLen - 22.0 * scale)
                 var tube = Path()
-                tube.move(to: CGPoint(x: -16, y: 0))
-                tube.addLine(to: CGPoint(x: tubeEnd * 0.42, y: 0))
+                tube.move(to: CGPoint(x: -18.0 * scale, y: 0))
+                tube.addLine(to: CGPoint(x: tubeEnd * 0.44, y: 0))
                 tube.addCurve(
                     to: CGPoint(x: tubeEnd, y: 0),
-                    control1: CGPoint(x: tubeEnd * 0.64, y: -11),
-                    control2: CGPoint(x: tubeEnd * 0.84, y: 8)
+                    control1: CGPoint(x: tubeEnd * 0.66, y: -11.5 * scale),
+                    control2: CGPoint(x: tubeEnd * 0.85, y: 8.5 * scale)
                 )
                 let transformedTube = tube.applying(t)
                 if isShadow {
                     layerCtx.stroke(
                         transformedTube,
-                        with: .color(.black.opacity(0.34)),
-                        style: StrokeStyle(lineWidth: 5.2, lineCap: .round)
+                        with: .color(.black.opacity(shadowOpacity)),
+                        style: StrokeStyle(lineWidth: max(3.5, 5.6 * scale), lineCap: .round)
                     )
                 } else {
                     layerCtx.stroke(
                         transformedTube,
                         with: .color(Color(white: 0.78)),
-                        style: StrokeStyle(lineWidth: 4.4, lineCap: .round)
+                        style: StrokeStyle(lineWidth: max(3.2, 4.8 * scale), lineCap: .round)
                     )
                     layerCtx.stroke(
                         transformedTube,
-                        with: .color(.white.opacity(0.55)),
-                        style: StrokeStyle(lineWidth: 1.3, lineCap: .round)
+                        with: .color(.white.opacity(0.62)),
+                        style: StrokeStyle(lineWidth: max(1.0, 1.5 * scale), lineCap: .round)
                     )
                 }
 
-                // Angled headshell & cartridge at stylus end
+                // Brushed gimbal saddle block centered on pivot
+                let saddleRect = CGRect(x: -13.0 * scale, y: -11.0 * scale, width: 26.0 * scale, height: 22.0 * scale)
+                let saddlePath = Path(roundedRect: saddleRect, cornerRadius: 5.0 * scale).applying(t)
+                if isShadow {
+                    layerCtx.fill(saddlePath, with: .color(.black.opacity(shadowOpacity)))
+                } else {
+                    layerCtx.fill(
+                        saddlePath,
+                        with: .linearGradient(
+                            Gradient(colors: [Color(white: 0.88), Color(white: 0.64), Color(white: 0.44)]),
+                            startPoint: CGPoint(x: saddleRect.minX, y: saddleRect.minY).applying(t),
+                            endPoint: CGPoint(x: saddleRect.maxX, y: saddleRect.maxY).applying(t)
+                        )
+                    )
+                    layerCtx.stroke(saddlePath, with: .color(.white.opacity(0.34)), lineWidth: 0.8)
+                }
+
+                // Angled matte-black headshell & cartridge at stylus end
                 let hsTransform = t
                     .translatedBy(x: tubeEnd, y: 0)
                     .rotated(by: 0.24)
-                let hsPath = Path(roundedRect: CGRect(x: -2, y: -6.5, width: 24, height: 13), cornerRadius: 3.5)
-                    .applying(hsTransform)
+                let hsPath = Path(
+                    roundedRect: CGRect(x: -2.0 * scale, y: -7.2 * scale, width: 26.0 * scale, height: 14.4 * scale),
+                    cornerRadius: 3.8 * scale
+                ).applying(hsTransform)
                 if isShadow {
-                    layerCtx.fill(hsPath, with: .color(.black.opacity(0.42)))
+                    layerCtx.fill(hsPath, with: .color(.black.opacity(shadowOpacity * 1.15)))
                 } else {
-                    layerCtx.fill(hsPath, with: .color(Color(white: 0.16)))
-                    layerCtx.stroke(hsPath, with: .color(.white.opacity(0.34)), lineWidth: 0.9)
+                    // Silver collar joining tube to headshell
+                    let collarPath = Path(
+                        roundedRect: CGRect(x: -6.5 * scale, y: -4.2 * scale, width: 6.0 * scale, height: 8.4 * scale),
+                        cornerRadius: 1.5 * scale
+                    ).applying(hsTransform)
+                    layerCtx.fill(collarPath, with: .color(Color(white: 0.72)))
 
-                    // Finger lift tab
+                    layerCtx.fill(hsPath, with: .color(Color(white: 0.14)))
+                    layerCtx.stroke(hsPath, with: .color(.white.opacity(0.26)), lineWidth: 0.9)
+
+                    // Two silver cartridge mounting screws (matching Android VinylRecord.kt headshell)
+                    let screwR = 1.6 * scale
+                    for sy in [-2.6 * scale, 2.6 * scale] {
+                        let screwPath = Path(
+                            ellipseIn: CGRect(x: 10.5 * scale - screwR, y: sy - screwR, width: screwR * 2, height: screwR * 2)
+                        ).applying(hsTransform)
+                        layerCtx.fill(screwPath, with: .color(Color(white: 0.82)))
+                    }
+
+                    // Curved finger lift tab
                     var finger = Path()
-                    finger.move(to: CGPoint(x: 10, y: -6.5))
-                    finger.addLine(to: CGPoint(x: 17, y: -14))
+                    finger.move(to: CGPoint(x: 11.0 * scale, y: -7.0 * scale))
+                    finger.addQuadCurve(
+                        to: CGPoint(x: 20.0 * scale, y: -14.5 * scale),
+                        control: CGPoint(x: 14.5 * scale, y: -13.0 * scale)
+                    )
                     layerCtx.stroke(
                         finger.applying(hsTransform),
-                        with: .color(Color(white: 0.82)),
-                        style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
+                        with: .color(Color(white: 0.84)),
+                        style: StrokeStyle(lineWidth: max(1.4, 1.9 * scale), lineCap: .round)
                     )
 
                     // Diamond stylus tip indicator
-                    let tipPath = Path(ellipseIn: CGRect(x: 19, y: -2.2, width: 4.4, height: 4.4))
-                        .applying(hsTransform)
+                    let tipR = 2.2 * scale
+                    let tipPath = Path(
+                        ellipseIn: CGRect(x: 22.0 * scale - tipR, y: -tipR, width: tipR * 2, height: tipR * 2)
+                    ).applying(hsTransform)
                     layerCtx.fill(tipPath, with: .color(.white.opacity(0.92)))
                 }
             }
 
-            // Shadow layer (softens and shifts as tonearm lifts off the grooves)
-            ctx.drawLayer { shadowCtx in
-                shadowCtx.addFilter(.blur(radius: 3.5 + CGFloat(lift) * 4.5))
-                drawArmAssembly(&shadowCtx, true)
-            }
+            // Soft layered tonearm shadow (zero offscreen GPU blur or drawLayer allocation)
+            drawArmAssembly(&ctx, 0.22, .zero)
+            drawArmAssembly(
+                &ctx,
+                0.10,
+                CGPoint(x: (1.2 + CGFloat(lift) * 1.4) * scale, y: (1.8 + CGFloat(lift) * 1.8) * scale)
+            )
 
             // Crisp metallic tonearm layer
-            drawArmAssembly(&ctx, false)
+            drawArmAssembly(&ctx, nil, .zero)
 
-            // Gimbal pivot center cap
-            let capR: CGFloat = 7.5
+            // Gimbal pivot bearing screw
+            let capR = 3.8 * scale
             let capRect = CGRect(x: pivot.x - capR, y: pivot.y - capR, width: capR * 2, height: capR * 2)
             ctx.fill(
                 Path(ellipseIn: capRect),
                 with: .radialGradient(
-                    Gradient(colors: [Color(white: 0.90), Color(white: 0.48)]),
-                    center: CGPoint(x: pivot.x - 2, y: pivot.y - 2),
-                    startRadius: 1,
+                    Gradient(colors: [Color(white: 0.42), Color(white: 0.18)]),
+                    center: CGPoint(x: pivot.x - 1, y: pivot.y - 1),
+                    startRadius: 0.5,
                     endRadius: capR
                 )
             )

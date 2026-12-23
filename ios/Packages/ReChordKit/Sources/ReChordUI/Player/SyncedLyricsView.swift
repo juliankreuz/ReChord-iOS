@@ -21,6 +21,7 @@ public struct AnimatedLyricsDots: View {
     public let accessibilityLabelText: String
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(
         dotSize: CGFloat = 8,
@@ -45,7 +46,7 @@ public struct AnimatedLyricsDots: View {
             if staticMode {
                 dotsRow(phase: 0, animated: false)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: scenePhase != .active)) { context in
                     let phase = context.date.timeIntervalSinceReferenceDate * 3.2
                     dotsRow(phase: phase, animated: true)
                 }

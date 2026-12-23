@@ -108,24 +108,24 @@ public final class ReChordPlayerEngine {
     private var videoDisplayRequested: Bool = false
     private var spectrumRequested: Bool = false
     private var hasAttemptedFallbackForCurrentTrack: Bool = false
-    private var activeProgressiveStream: ProgressiveLosslessStream?
-    private var activeWebMOpusStream: ProgressiveWebMOpusStream?
+    private nonisolated(unsafe) var activeProgressiveStream: ProgressiveLosslessStream?
+    private nonisolated(unsafe) var activeWebMOpusStream: ProgressiveWebMOpusStream?
     private var activeLocalPlaybackURL: URL?
-    private var resolveTask: Task<Void, Never>?
-    private var seamlessUpgradeTask: Task<Void, Never>?
-    private var sessionActivationTask: Task<Void, Never>?
-    private var sleepTimerTask: Task<Void, Never>?
-    private var autoplayRefillTask: Task<Void, Never>?
-    private var videoResolveTask: Task<Void, Never>?
+    private nonisolated(unsafe) var resolveTask: Task<Void, Never>?
+    private nonisolated(unsafe) var seamlessUpgradeTask: Task<Void, Never>?
+    private nonisolated(unsafe) var sessionActivationTask: Task<Void, Never>?
+    private nonisolated(unsafe) var sleepTimerTask: Task<Void, Never>?
+    private nonisolated(unsafe) var autoplayRefillTask: Task<Void, Never>?
+    private nonisolated(unsafe) var videoResolveTask: Task<Void, Never>?
     private var trackLoadGeneration: UInt64 = 0
-    private var engine: AVAudioEngine?
+    private nonisolated(unsafe) var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var engineSampleRate: Double = 48_000
-    private var decodeTask: Task<Void, Never>?
-    private var clockTask: Task<Void, Never>?
-    private var idleReleaseTask: Task<Void, Never>?
-    private var configChangeObserver: NSObjectProtocol?
-    private var activeSecurityScopedURL: URL?
+    private nonisolated(unsafe) var decodeTask: Task<Void, Never>?
+    private nonisolated(unsafe) var clockTask: Task<Void, Never>?
+    private nonisolated(unsafe) var idleReleaseTask: Task<Void, Never>?
+    private nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var activeSecurityScopedURL: URL?
 
     public init(settings: AppSettings) {
         self.settings = settings
@@ -218,12 +218,124 @@ public final class ReChordPlayerEngine {
         recomputeFidelity()
     }
 
+    deinit {
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        resolveTask?.cancel()
+        seamlessUpgradeTask?.cancel()
+        sessionActivationTask?.cancel()
+        sleepTimerTask?.cancel()
+        autoplayRefillTask?.cancel()
+        videoResolveTask?.cancel()
+        decodeTask?.cancel()
+        clockTask?.cancel()
+        idleReleaseTask?.cancel()
+        activeProgressiveStream?.cancel()
+        activeWebMOpusStream?.cancel()
+        engine?.stop()
+        if let url = activeSecurityScopedURL {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    // MARK: - Local Only Mode Policy (Android QueueAutoplay.kt Parity)
+
+    /// Returns true if `song` can be played strictly on-device without online network streaming
+    /// (local library files or already-downloaded offline copies with a `file://` URL).
+    public static func isLocallyPlayable(_ song: Song) -> Bool {
+        guard let url = song.localURL else { return false }
+        return url.isFileURL
+    }
+
+    private var isLocalOnlyMode: Bool {
+        settings.appMode == .localOnly
+    }
+
+    /// Immediately purges online tracks and stops/blocks online playback when switching to Local Only mode
+    /// (matches Android `QueueAutoplay.purgeOnlineTracksForLocalOnlyMode()`).
+    public func purgeOnlineTracksForLocalOnlyMode() {
+        autoplayRefillTask?.cancel()
+        autoplayRefillTask = nil
+        resolveTask?.cancel()
+        resolveTask = nil
+        seamlessUpgradeTask?.cancel()
+        seamlessUpgradeTask = nil
+        videoResolveTask?.cancel()
+        videoResolveTask = nil
+        isUpgradingQuality = false
+
+        let previousSong = currentSong
+        let previousWasOnline = previousSong.map { !Self.isLocallyPlayable($0) } ?? false
+        let keptItems = queue.items.filter { song in
+            song.queueTier != .autoplay && Self.isLocallyPlayable(song)
+        }
+
+        if keptItems.count == queue.items.count && !previousWasOnline {
+            return
+        }
+
+        if keptItems.isEmpty {
+            queue = QueueState(repeatMode: queue.repeatMode)
+            stop()
+            lastError = nil
+            return
+        }
+
+        // Preserve the currently playing local track if it survived; otherwise point at the first
+        // remaining local track in a paused state without unexpectedly auto-starting audio.
+        let newIndex: Int
+        if let previousSong,
+           !previousWasOnline,
+           let survivingIdx = keptItems.firstIndex(where: { $0.id == previousSong.id }) {
+            newIndex = survivingIdx
+        } else {
+            newIndex = 0
+        }
+
+        queue = QueueState(
+            items: keptItems,
+            currentIndex: newIndex,
+            isShuffled: queue.isShuffled,
+            repeatMode: queue.repeatMode
+        )
+
+        if previousWasOnline {
+            // Stop the active online transport cleanly and settle paused on the remaining local track.
+            stop()
+            lastError = nil
+            if let surviving = currentSong {
+                clock.reset(duration: surviving.durationSeconds ?? 0)
+                updateNowPlayingMetadata()
+            }
+        }
+    }
+
     // MARK: - Queue & Transport Controls
 
     public func playCollection(_ songs: [Song], startIndex: Int = 0, shuffle: Bool = false) {
+        let effectiveSongs: [Song]
+        let effectiveStartIndex: Int
+        if isLocalOnlyMode {
+            let targetId = songs.indices.contains(startIndex) ? songs[startIndex].id : nil
+            let localOnly = songs.filter(Self.isLocallyPlayable)
+            guard !localOnly.isEmpty else {
+                lastError = "Online streaming is disabled in Local Only mode."
+                return
+            }
+            effectiveSongs = localOnly
+            if let targetId, let matchedIdx = localOnly.firstIndex(where: { $0.id == targetId }) {
+                effectiveStartIndex = matchedIdx
+            } else {
+                effectiveStartIndex = 0
+            }
+        } else {
+            effectiveSongs = songs
+            effectiveStartIndex = startIndex
+        }
         queue = QueueEngine.startContext(
-            songs: songs,
-            startIndex: startIndex,
+            songs: effectiveSongs,
+            startIndex: effectiveStartIndex,
             shuffle: shuffle,
             repeatMode: queue.repeatMode
         )
@@ -231,12 +343,20 @@ public final class ReChordPlayerEngine {
     }
 
     public func playNext(_ song: Song) {
+        if isLocalOnlyMode && !Self.isLocallyPlayable(song) {
+            lastError = "Online streaming is disabled in Local Only mode."
+            return
+        }
         let wasEmpty = queue.currentSong == nil
         queue = QueueEngine.playNext(song, in: queue)
         if wasEmpty { loadAndPlayCurrent() }
     }
 
     public func addToQueue(_ song: Song) {
+        if isLocalOnlyMode && !Self.isLocallyPlayable(song) {
+            lastError = "Online streaming is disabled in Local Only mode."
+            return
+        }
         let wasEmpty = queue.currentSong == nil
         queue = QueueEngine.addToQueue(song, in: queue)
         if wasEmpty { loadAndPlayCurrent() }
@@ -495,7 +615,11 @@ public final class ReChordPlayerEngine {
     }
 
     public func resume() {
-        guard currentSong != nil else { return }
+        guard let song = currentSong else { return }
+        if isLocalOnlyMode && !Self.isLocallyPlayable(song) {
+            purgeOnlineTracksForLocalOnlyMode()
+            return
+        }
         wantsPlayback = true
         cancelIdleHardwareRelease()
         sessionActivationTask?.cancel()
@@ -614,7 +738,8 @@ public final class ReChordPlayerEngine {
             return
         }
         // End of queue: if Autoplay is enabled (`!dontRepeatSongs`), extend with music-only RDAMVM tracks.
-        if !settings.dontRepeatSongs,
+        if !isLocalOnlyMode,
+           !settings.dontRepeatSongs,
            let seed = currentSong,
            seed.sourceKind != .local,
            let refill = autoplayRefillProvider {
@@ -629,7 +754,7 @@ public final class ReChordPlayerEngine {
             clockTask = nil
             autoplayRefillTask = Task { @MainActor [weak self] in
                 let additions = await refill(seed, existing)
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, !self.isLocalOnlyMode else { return }
                 self.autoplayRefillTask = nil
                 guard self.currentSong?.videoId == seedId else { return }
                 guard !additions.isEmpty else {
@@ -749,7 +874,7 @@ public final class ReChordPlayerEngine {
             return
         }
         wantsPlayback = true
-        if let url = song.localURL {
+        if let url = song.localURL, url.isFileURL {
             usingRemoteTransport = false
             activeStreamSourceKind = song.sourceKind
             activeStreamSourceName = song.sourceKind == .download ? "Downloads" : "Local Music"
@@ -758,6 +883,15 @@ public final class ReChordPlayerEngine {
             isPlaying = false
             remotePlayer.stop()
             startDecoding(url: url, song: song, startOffsetSeconds: 0, autoPlay: true)
+            return
+        }
+        if isLocalOnlyMode {
+            wantsPlayback = false
+            isPlaying = false
+            isBuffering = false
+            remotePlayer.stop()
+            lastError = "Online streaming is disabled in Local Only mode."
+            updateNowPlayingMetadata()
             return
         }
         guard let resolver = remoteStreamResolver else {
@@ -870,6 +1004,7 @@ public final class ReChordPlayerEngine {
         autoPlay: Bool = true,
         loadGeneration: UInt64? = nil
     ) async {
+        guard settings.appMode != .localOnly else { return }
         // Route verified remote lossless streams (FLAC / ALAC / WAV / AIFF) through CoreAudio AVAudioEngine
         // so raw HTTP FLAC plays natively with full bit-perfect / DSP / ReplayGain / Spectrum support.
         if ProgressiveLosslessStream.supportsCoreAudioStreaming(codecName: resolved.codecName) {
@@ -1730,20 +1865,32 @@ public final class ReChordPlayerEngine {
         }
 
         clockTask = Task { @MainActor [weak self] in
+            var tickCount: UInt64 = 0
             while !Task.isCancelled {
                 guard let self, self.isPlaying else { return }
+                tickCount &+= 1
                 if self.usingRemoteTransport {
                     if !self.isAppForeground { return }
                     let dur = self.remotePlayer.durationSeconds()
-                    if dur > 0 { self.clock.duration = dur }
-                    self.clock.currentTime = self.remotePlayer.currentSeconds()
-                    self.remotePlayer.syncVideoDriftIfNeeded()
+                    if dur > 0 && abs(dur - self.clock.duration) >= 0.05 {
+                        self.clock.duration = dur
+                    }
+                    let nextTime = self.remotePlayer.currentSeconds()
+                    if abs(nextTime - self.clock.currentTime) >= 0.02 {
+                        self.clock.currentTime = nextTime
+                    }
+                    if self.videoDisplayRequested && (tickCount % 5 == 0) {
+                        self.remotePlayer.syncVideoDriftIfNeeded()
+                    }
                     try? await Task.sleep(for: .milliseconds(100))
                 } else {
                     let snap = self.renderState.playbackSnapshot()
                     if snap.isPlaying {
-                        self.clock.currentTime = min(self.clock.duration, max(0, snap.seconds))
-                        if self.isAppForeground && self.videoDisplayRequested {
+                        let nextTime = min(self.clock.duration, max(0, snap.seconds))
+                        if abs(nextTime - self.clock.currentTime) >= 0.02 {
+                            self.clock.currentTime = nextTime
+                        }
+                        if self.isAppForeground && self.videoDisplayRequested && (tickCount % 5 == 0) {
                             self.remotePlayer.syncVideoToExternalClock(seconds: self.clock.currentTime, playing: true)
                         }
                         if snap.reachedEnd {

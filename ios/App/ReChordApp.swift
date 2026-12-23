@@ -79,10 +79,29 @@ struct ReChordApp: App {
         )
         let audioEngine = ReChordPlayerEngine(settings: appSettings)
         let onlineStore = OnlineMusicStore()
+        onlineStore.isLocalOnlyMode = (appSettings.appMode == .localOnly)
+        appSettings.onSongLiked = { [weak appSettings, weak onlineStore] song in
+            guard let settings = appSettings,
+                  let online = onlineStore,
+                  settings.autoDownloadLiked,
+                  settings.appMode != .localOnly,
+                  !online.isLocalOnlyMode,
+                  song.sourceKind != .local,
+                  song.localURL == nil,
+                  online.downloads.localSong(for: song.videoId) == nil else {
+                return
+            }
+            Task { @MainActor in
+                try? await online.downloadTrack(song, settings: settings)
+            }
+        }
 
         // Bridge ReChordNetwork stream resolution (including Add-on lossless priority, YouTube Opus, and fallbacks)
         // into ReChordAudio without creating circular module dependencies.
         audioEngine.remoteStreamResolver = { [weak audioEngine] song in
+            guard appSettings.appMode != .localOnly else {
+                throw InnerTubeError.unplayable("Online streaming is disabled in Local Only mode.")
+            }
             let tier = OnlineMusicStore.addonQualityTier(
                 for: appSettings.wifiAudioQuality,
                 dolbyAtmos: appSettings.dolbyAtmosSpatial
@@ -98,6 +117,9 @@ struct ReChordApp: App {
             return Self.makeRemoteSource(from: resolved)
         }
         audioEngine.remoteFallbackStreamResolver = { song in
+            guard appSettings.appMode != .localOnly else {
+                throw InnerTubeError.unplayable("Online streaming is disabled in Local Only mode.")
+            }
             let resolved = try await onlineStore.resolveYouTubeFallback(
                 for: song,
                 includeVideo: song.isVideo && !appSettings.preferAudioOnly,
@@ -107,6 +129,9 @@ struct ReChordApp: App {
             return Self.makeRemoteSource(from: resolved)
         }
         audioEngine.remoteMP4FallbackStreamResolver = { song in
+            guard appSettings.appMode != .localOnly else {
+                throw InnerTubeError.unplayable("Online streaming is disabled in Local Only mode.")
+            }
             let resolved = try await onlineStore.resolveYouTubeMP4Fallback(
                 for: song,
                 includeVideo: song.isVideo && !appSettings.preferAudioOnly,
@@ -115,6 +140,9 @@ struct ReChordApp: App {
             return Self.makeRemoteSource(from: resolved)
         }
         audioEngine.seamlessUpgradeResolver = { [weak audioEngine] song in
+            guard appSettings.appMode != .localOnly else {
+                return nil
+            }
             let inParty = audioEngine?.isInListenTogetherParty ?? false
             let tier = OnlineMusicStore.addonQualityTier(
                 for: appSettings.wifiAudioQuality,
@@ -131,9 +159,15 @@ struct ReChordApp: App {
             return Self.makeRemoteSource(from: resolved)
         }
         audioEngine.videoStreamResolver = { song in
-            await onlineStore.resolveVideoStream(for: song)
+            guard appSettings.appMode != .localOnly else {
+                return nil
+            }
+            return await onlineStore.resolveVideoStream(for: song)
         }
         audioEngine.autoplayRefillProvider = { [weak audioEngine] seed, existing in
+            guard appSettings.appMode != .localOnly else {
+                return []
+            }
             let inParty = audioEngine?.isInListenTogetherParty ?? false
             return await onlineStore.fetchRadioQueue(
                 for: seed,
@@ -174,11 +208,35 @@ struct ReChordApp: App {
                 }
                 #if canImport(UIKit)
                 .task {
-                    for await _ in NotificationCenter.default.notifications(named: UIApplication.didReceiveMemoryWarningNotification) {
+                    let warnings = AsyncStream<Void> { continuation in
+                        let token = NotificationCenter.default.addObserver(
+                            forName: UIApplication.didReceiveMemoryWarningNotification,
+                            object: nil,
+                            queue: .main
+                        ) { _ in
+                            continuation.yield(())
+                        }
+                        let box = ObserverTokenBox(token)
+                        continuation.onTermination = { _ in
+                            NotificationCenter.default.removeObserver(box.token)
+                        }
+                    }
+                    for await _ in warnings {
                         await ArtworkCache.shared.purgeAll()
+                        await online.purgeMemoryCaches()
+                        TapeDeckTextureCache.shared.purgeAll()
+                        VinylTextureCache.shared.purgeAll()
+                        MeshBackdropCache.shared.purgeAll()
                     }
                 }
                 #endif
         }
     }
 }
+
+#if canImport(UIKit)
+private final class ObserverTokenBox: @unchecked Sendable {
+    let token: NSObjectProtocol
+    init(_ token: NSObjectProtocol) { self.token = token }
+}
+#endif

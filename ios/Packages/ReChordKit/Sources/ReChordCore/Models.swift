@@ -630,6 +630,83 @@ public enum StreamingAudioQuality: String, Codable, Sendable, CaseIterable, Iden
     }
 }
 
+/// Offline download quality ceiling matching Android `DownloadQuality`.
+public enum DownloadQuality: String, Codable, Sendable, CaseIterable, Identifiable {
+    case standard
+    case high
+    case lossless
+
+    public var id: String { rawValue }
+
+    /// Best-first ordering for picker menus, matching Android `DownloadQuality.entries.reversed()`.
+    public static var bestFirst: [DownloadQuality] {
+        [.lossless, .high, .standard]
+    }
+
+    public var displayName: String {
+        switch self {
+        case .standard: return "Standard"
+        case .high: return "High"
+        case .lossless: return "Lossless"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .standard: return "~128 kbps · fits more on the device"
+        case .high: return "Best audio on offer; source quality first"
+        case .lossless: return "Bit-exact if a source has it, best lossy if not"
+        }
+    }
+
+    /// Rough per-track storage footprint for a four-minute song.
+    public var perTrackEstimate: String {
+        switch self {
+        case .standard: return "~4 MB"
+        case .high: return "~8 MB"
+        case .lossless: return "~35 MB"
+        }
+    }
+
+    /// Ceiling for lossy stream selection (`Int.max` means highest available).
+    public var maxKbps: Int {
+        switch self {
+        case .standard: return 128
+        case .high, .lossless: return Int.max
+        }
+    }
+
+    /// Whether a bit-exact lossless source should be preferred over a lossy stream.
+    public var keepsLossless: Bool {
+        self == .lossless
+    }
+}
+
+/// Download storage location policy matching Android `DownloadSaveMode`.
+public enum DownloadSaveMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case documentsFiles
+    case customFolder
+    case appPrivate
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .documentsFiles: return "ReChord Files"
+        case .customFolder: return "Custom Folder"
+        case .appPrivate: return "App Private"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .documentsFiles: return "Visible in the Files app under On My iPhone › ReChord"
+        case .customFolder: return "Save into any folder chosen in the Files app"
+        case .appPrivate: return "Kept inside ReChord only (hidden from Files)"
+        }
+    }
+}
+
 /// ReplayGain loudness mode matching Android `ReplayGainMode`.
 public enum ReplayGainMode: String, Codable, Sendable, CaseIterable, Identifiable {
     case off

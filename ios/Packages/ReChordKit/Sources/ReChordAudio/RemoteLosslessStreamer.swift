@@ -432,6 +432,8 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         if shouldPromote {
             didMoveToFinalCache = true
         }
+        self.dataTask = nil
+        self.session = nil
         condition.broadcast()
         condition.unlock()
 

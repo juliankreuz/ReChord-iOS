@@ -314,6 +314,8 @@ public actor ArtworkCache {
     private let session: URLSession
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
     private var tintCache: [String: ArtworkTintSample] = [:]
+    private var tintOrder: [String] = []
+    private static let maxTintEntries = 256
 
     public init(maxBytes: Int = 64 * 1024 * 1024, maxCount: Int = 320, session: URLSession? = nil) {
         let c = NSCache<NSString, CGImage>()
@@ -340,6 +342,7 @@ public actor ArtworkCache {
     public func purgeAll() {
         cache.removeAllObjects()
         tintCache.removeAll()
+        tintOrder.removeAll()
         session.configuration.urlCache?.removeAllCachedResponses()
     }
 
@@ -393,8 +396,8 @@ public actor ArtworkCache {
         }
 
         inFlight[key] = task
+        defer { inFlight[key] = nil }
         let result = await task.value
-        inFlight[key] = nil
 
         if let result {
             store(result, forKey: key)
@@ -445,8 +448,8 @@ public actor ArtworkCache {
         }
 
         inFlight[key] = task
+        defer { inFlight[key] = nil }
         let result = await task.value
-        inFlight[key] = nil
 
         if let result {
             store(result, forKey: key)
@@ -457,14 +460,25 @@ public actor ArtworkCache {
     /// Returns a cached or freshly extracted color sample for a track's artwork.
     public func tintSample(forKey key: String, image: CGImage) -> ArtworkTintSample {
         if let cached = tintCache[key] {
+            if let idx = tintOrder.firstIndex(of: key) {
+                tintOrder.remove(at: idx)
+            }
+            tintOrder.append(key)
             return cached
         }
         let sample = Self.extractTintSample(from: image)
-        if tintCache.count > 128 {
-            tintCache.removeAll(keepingCapacity: true)
-        }
         tintCache[key] = sample
+        tintOrder.append(key)
+        while tintOrder.count > Self.maxTintEntries {
+            let evicted = tintOrder.removeFirst()
+            tintCache.removeValue(forKey: evicted)
+        }
         return sample
+    }
+
+    /// Current tint cache count (used by unit tests to verify bounded LRU eviction).
+    public var tintCacheCount: Int {
+        tintCache.count
     }
 
     private func store(_ image: CGImage, forKey key: String) {

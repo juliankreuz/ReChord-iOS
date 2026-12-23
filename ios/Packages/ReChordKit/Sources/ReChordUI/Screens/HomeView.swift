@@ -1631,12 +1631,22 @@ struct BrowseCollectionDetailView: View {
                         )
                     }
                     .swipeActions(edge: .trailing) {
-                        Button {
-                            Task { try? await online.downloadTrack(song) }
-                        } label: {
-                            Label("Download", systemImage: "arrow.down.circle")
+                        if player.settings.appMode != .localOnly {
+                            Button {
+                                Task {
+                                    try? await online.downloadTrack(
+                                        song,
+                                        settings: player.settings,
+                                        playlistId: collection.kind == .playlist ? collection.browseId : nil,
+                                        playlistTitle: collection.kind == .playlist ? effectiveTitle : nil,
+                                        trackNumber: index + 1
+                                    )
+                                }
+                            } label: {
+                                Label("Download", systemImage: "arrow.down.circle")
+                            }
+                            .tint(Color(white: 0.32))
                         }
-                        .tint(Color(white: 0.32))
                     }
                 }
             }
@@ -1766,6 +1776,21 @@ struct BrowseCollectionDetailView: View {
                     online.recordPlaylistMembership(playlistId: collection.browseId, songs: songs)
                 }
                 recomputeSort()
+                if collection.kind == .playlist {
+                    let playlistId = collection.browseId
+                    let playlistTitle = effectiveTitle
+                    let loadedSongs = songs
+                    let store = online
+                    let settings = player.settings
+                    Task {
+                        await store.syncDownloadedPlaylistIfEnabled(
+                            playlistId: playlistId,
+                            playlistTitle: playlistTitle,
+                            songs: loadedSongs,
+                            settings: settings
+                        )
+                    }
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }

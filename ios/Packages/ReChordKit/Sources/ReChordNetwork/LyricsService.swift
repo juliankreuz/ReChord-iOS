@@ -11,6 +11,8 @@ public actor LyricsService {
 
     private let session: URLSession
     private var cache: [String: LyricsResult] = [:]
+    private var cacheOrder: [String] = []
+    private static let maxCacheEntries = 128
     private var lastGoodLyricsPlusHost: String?
 
     private static let lyricsPlusMirrors = [
@@ -63,6 +65,10 @@ public actor LyricsService {
     ) async -> LyricsResult? {
         let cacheKey = "\(song.id)#\(provider.rawValue)"
         if let cached = cache[cacheKey] {
+            if let idx = cacheOrder.firstIndex(of: cacheKey) {
+                cacheOrder.remove(at: idx)
+            }
+            cacheOrder.append(cacheKey)
             return cached
         }
 
@@ -83,13 +89,33 @@ public actor LyricsService {
         }
 
         if let fetched {
-            cache[cacheKey] = fetched
+            storeInCache(fetched, forKey: cacheKey)
         }
         return fetched
     }
 
     public func clearCache() {
         cache.removeAll()
+        cacheOrder.removeAll()
+    }
+
+    public func purgeMemoryCache() {
+        clearCache()
+    }
+
+    /// Current cached lyrics count (for bounded-cache diagnostics & tests).
+    public var cacheCount: Int {
+        cache.count
+    }
+
+    private func storeInCache(_ result: LyricsResult, forKey key: String) {
+        cache[key] = result
+        cacheOrder.removeAll { $0 == key }
+        cacheOrder.append(key)
+        while cacheOrder.count > Self.maxCacheEntries {
+            let evicted = cacheOrder.removeFirst()
+            cache.removeValue(forKey: evicted)
+        }
     }
 
     private func fetchWaterfall(for song: Song) async -> LyricsResult? {
@@ -562,8 +588,8 @@ public final class LyricsStore {
 
     private let service: LyricsService
     private let romanizer: any LyricsRomanizing
-    private var loadTask: Task<Void, Never>?
-    private var romanizationTask: Task<Void, Never>?
+    private nonisolated(unsafe) var loadTask: Task<Void, Never>?
+    private nonisolated(unsafe) var romanizationTask: Task<Void, Never>?
 
     public init(
         service: LyricsService = .shared,
@@ -571,6 +597,11 @@ public final class LyricsStore {
     ) {
         self.service = service
         self.romanizer = romanizer
+    }
+
+    deinit {
+        loadTask?.cancel()
+        romanizationTask?.cancel()
     }
 
     public func setAutoRomanize(_ enabled: Bool, targetLanguageTag: String? = nil) {
@@ -626,9 +657,9 @@ public final class LyricsStore {
         isLoading = true
 
         let provider = preferredProvider
-        loadTask = Task { [service] in
+        loadTask = Task { [weak self, service] in
             let fetched = await service.lyrics(for: song, provider: provider)
-            guard !Task.isCancelled, self.currentSongId == song.id else { return }
+            guard !Task.isCancelled, let self, self.currentSongId == song.id else { return }
             self.result = fetched
             self.isLoading = false
             if self.autoRomanizeEnabled,
@@ -657,13 +688,14 @@ public final class LyricsStore {
             romanizationState = .loading
             let target = targetLanguageTag
             let romanizer = self.romanizer
-            romanizationTask = Task {
+            romanizationTask = Task { [weak self] in
                 let outcome = await romanizer.romanize(
                     trackId: songId,
                     lines: lines,
                     targetLanguageTag: target
                 )
                 guard !Task.isCancelled,
+                      let self,
                       self.currentSongId == songId,
                       self.result?.lines == lines
                 else { return }
@@ -696,13 +728,13 @@ public final class LyricsStore {
         romanizationState = .loading
         let target = targetLanguageTag
         let romanizer = self.romanizer
-        romanizationTask = Task {
+        romanizationTask = Task { [weak self] in
             let outcome = await romanizer.romanize(
                 trackId: songId,
                 lines: lines,
                 targetLanguageTag: target
             )
-            guard self.currentSongId == songId, self.result?.lines == lines else { return }
+            guard let self, self.currentSongId == songId, self.result?.lines == lines else { return }
             if Task.isCancelled {
                 if self.romanizationState == .loading {
                     self.romanizationState = .idle

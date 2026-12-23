@@ -128,9 +128,10 @@ public struct VinylTonearmGeometry: Sendable, Equatable {
 
         let rawRadius: Double
         if landscape {
-            // Enlarged Android VinylRecord.kt proportions while keeping the entire left rim
-            // cleanly inside the leading safe area so the iOS Dynamic Island never overlaps the disc.
-            rawRadius = fullDisc ? min(h * 0.47, w * 0.44) : min(h * 0.54, w * 0.48)
+            // Exact Android VinylRecord.kt RecordGeometry landscape proportions:
+            // fullDisc shows the whole record cleanly beside the controls;
+            // cropped mode shows the enlarged close-up record cropped off the leading edge.
+            rawRadius = fullDisc ? min(h * 0.48, w * 0.44) : min(h * 0.56, w * 0.62)
         } else {
             let widthFraction = fullDisc ? 0.405 : Self.recordWidthFraction
             let base = min(w * widthFraction, h * Self.recordHeightFraction)
@@ -155,26 +156,24 @@ public struct VinylTonearmGeometry: Sendable, Equatable {
         if fullDisc {
             // Whole-disc placement matching Android RecordGeometry `beside` (landscape whole-disc + previews).
             let center = SkinPoint(
-                x: r + max(4.0, w * 0.015),
+                x: r + max(4.0, w * 0.025),
                 y: landscape ? h * 0.50 : r
             )
             self.platterCenter = center
             self.pivot = SkinPoint(
-                x: min(center.x + r * 1.09, w - unit * 0.08),
+                x: min(center.x + r * 1.11, w - unit * 0.09),
                 y: max(center.y - r * 0.62, max(topInset, 12.0) + unit * 0.08)
             )
         } else if landscape {
-            // Enlarged landscape close-up disc: gently cropped vertically while keeping left rim
-            // strictly at x >= 4 pt inside the safe stage (zero Dynamic Island overlap on Left or Right).
-            let pivotY = min(h * 0.34, max(h * 0.14, topInset + unit * 0.088))
-            let pivotPt = SkinPoint(x: w * 0.91, y: pivotY)
+            // Exact Android RecordGeometry landscape cropped close-up disc with natural 1.24x tonearm reach.
+            let pivotY = min(h * 0.35, max(h * 0.14, topInset + unit * 0.088))
+            let pivotPt = SkinPoint(x: w * 0.89, y: pivotY)
             self.pivot = pivotPt
             let centerY = h * 0.50
             let vertical = centerY - pivotY
             let maxDistance = max(0.0, reach + innerGrooveRadius - r * 0.02)
             let maxHorizontal = max(0.0, maxDistance * maxDistance - vertical * vertical).squareRoot()
-            let minSafeCenterX = r + 4.0
-            self.platterCenter = SkinPoint(x: max(minSafeCenterX, pivotPt.x - maxHorizontal), y: centerY)
+            self.platterCenter = SkinPoint(x: max(w * 0.16, pivotPt.x - maxHorizontal), y: centerY)
         } else {
             // Portrait cropped close-up disc matching Android RecordGeometry:
             // top edge starts at y = 0 (`center.y = r`), cropped off the left edge, reaching down to `maxDiscBottom`.
@@ -527,6 +526,10 @@ public struct TapePathNode: Sendable, Equatable {
 public struct TapeReelsGeometry: Sendable, Equatable {
     public static let reelHubFraction: Double = 0.34
     public static let maxPackFraction: Double = 0.90
+    public static let woundLayers: Int = 28
+    public static let tapeThicknessFraction: Double = (maxPackFraction - reelHubFraction) / Double(woundLayers)
+    /// Just short of a full 360° turn so the loose ribbon and outermost wound layer form one unbroken strip.
+    public static let packWrapDegrees: Double = 359.0
 
     public let layout: TapeReelLayoutMode
     public let radius: Double
@@ -863,6 +866,163 @@ public struct TapeReelsGeometry: Sendable, Equatable {
             y: center.y + sin(angle) * radius
         )
     }
+
+    /// Both external tangent points from `toward` to `(center, radius)`, or `nil` if `toward` is inside the circle.
+    public static func tangentPoints(
+        onCircle center: SkinPoint,
+        radius: Double,
+        toward target: SkinPoint
+    ) -> (SkinPoint, SkinPoint)? {
+        let diff = target - center
+        let dist = diff.length
+        guard dist > radius + 1e-3, radius > 0 else { return nil }
+        let base = atan2(diff.y, diff.x)
+        let offset = acos(max(-1.0, min(1.0, radius / dist)))
+        let p1 = SkinPoint(x: center.x + cos(base + offset) * radius, y: center.y + sin(base + offset) * radius)
+        let p2 = SkinPoint(x: center.x + cos(base - offset) * radius, y: center.y + sin(base - offset) * radius)
+        return (p1, p2)
+    }
+
+    /// Exact Android `TapeDeck.kt` `packTangent`: chooses the external tangent on a CCW-rotating reel
+    /// where the magnetic tape moves in the same direction as the reel's outer edge.
+    public static func packTangent(
+        center: SkinPoint,
+        radius: Double,
+        other: SkinPoint,
+        leaving: Bool
+    ) -> SkinPoint {
+        guard let (p1, p2) = tangentPoints(onCircle: center, radius: radius, toward: other) else {
+            return other
+        }
+        func agrees(_ p: SkinPoint) -> Bool {
+            let out = p - center
+            let travel = leaving ? (other - p) : (p - other)
+            // Counter-clockwise edge tangent in screen coordinates (y-down) is (out.y, -out.x).
+            return out.y * travel.x - out.x * travel.y > 0.0
+        }
+        return agrees(p1) ? p1 : p2
+    }
+
+    /// Picks the tangent point on `(center, radius)` facing `toward` that lies further from `awayFrom`
+    /// (so the tape wraps the outside of a guide roller).
+    public static func outsideTangentPoint(
+        center: SkinPoint,
+        radius: Double,
+        toward: SkinPoint,
+        awayFrom: SkinPoint
+    ) -> SkinPoint {
+        guard let (p1, p2) = tangentPoints(onCircle: center, radius: radius, toward: toward) else {
+            let away = center - awayFrom
+            let len = max(1e-3, away.length)
+            return center + (away / len) * radius
+        }
+        return p1.distance(to: awayFrom) >= p2.distance(to: awayFrom) ? p1 : p2
+    }
+
+    /// Angle in degrees of `point` around `center` (`0°` = +X, `90°` = +Y in screen coordinates).
+    public static func angleAroundDegrees(center: SkinPoint, point: SkinPoint) -> Double {
+        atan2(point.y - center.y, point.x - center.x) * (180.0 / .pi)
+    }
+
+    /// Shortest signed angular sweep in degrees from `fromDeg` to `toDeg` in `(-180, 180]`.
+    public static func shortestTurnDegrees(from fromDeg: Double, to toDeg: Double) -> Double {
+        var delta = (toDeg - fromDeg).truncatingRemainder(dividingBy: 360.0)
+        if delta > 180.0 { delta -= 360.0 }
+        if delta <= -180.0 { delta += 360.0 }
+        return delta
+    }
+
+    /// Describes one wrapped roller or zero-radius pass-through step along the magnetic tape path.
+    public enum TapeNodeStep: Sendable, Equatable {
+        case passThrough(SkinPoint)
+        case rollerArc(
+            center: SkinPoint,
+            radius: Double,
+            entry: SkinPoint,
+            exit: SkinPoint,
+            startAngleDeg: Double,
+            sweepAngleDeg: Double
+        )
+    }
+
+    /// Complete continuous magnetic tape path geometry matching Android `TapeDeck.kt` `fillTapePath`.
+    public struct TapeContinuousPathSpec: Sendable, Equatable {
+        public let supplyCenter: SkinPoint
+        public let supplyTurnRadius: Double
+        public let supplyExit: SkinPoint
+        public let supplyWrapStartDeg: Double
+        public let supplyWrapSweepDeg: Double
+        public let steps: [TapeNodeStep]
+        public let takeUpCenter: SkinPoint
+        public let takeUpTurnRadius: Double
+        public let takeUpEntry: SkinPoint
+        public let takeUpWrapStartDeg: Double
+        public let takeUpWrapSweepDeg: Double
+    }
+
+    /// Computes the exact continuous wrapped tape path (supply wrap -> outside rollers/capstan -> take-up wrap).
+    public func continuousTapePath(progress: Double) -> TapeContinuousPathSpec? {
+        guard radius > 1.0, let firstNode = tapeNodes.first, let lastNode = tapeNodes.last else {
+            return nil
+        }
+        let p = max(0.0, min(1.0, progress))
+        let tapeWidth = radius * Self.tapeThicknessFraction
+        let supplyTurn = max(0.5, packRadius(fraction: 1.0 - p) - tapeWidth * 0.5)
+        let takeUpTurn = max(0.5, packRadius(fraction: p) - tapeWidth * 0.5)
+
+        let start = Self.packTangent(center: supply, radius: supplyTurn, other: firstNode.center, leaving: true)
+        let end = Self.packTangent(center: takeUp, radius: takeUpTurn, other: lastNode.center, leaving: false)
+
+        let supplyExitDeg = Self.angleAroundDegrees(center: supply, point: start)
+        let takeUpEntryDeg = Self.angleAroundDegrees(center: takeUp, point: end)
+
+        var steps: [TapeNodeStep] = []
+        steps.reserveCapacity(tapeNodes.count)
+        var previous = start
+        for i in tapeNodes.indices {
+            let node = tapeNodes[i]
+            let next = (i + 1 < tapeNodes.count) ? tapeNodes[i + 1].center : end
+            let c = node.center
+            if node.radius < 0.5 {
+                steps.append(.passThrough(c))
+                previous = c
+                continue
+            }
+            let rawPrev = previous - c
+            let toPrev = rawPrev / max(0.001, rawPrev.length)
+            let rawNext = next - c
+            let toNext = rawNext / max(0.001, rawNext.length)
+            let inside = c + (toPrev + toNext) * (radius * 4.0)
+            let entry = Self.outsideTangentPoint(center: c, radius: node.radius, toward: previous, awayFrom: inside)
+            let exit = Self.outsideTangentPoint(center: c, radius: node.radius, toward: next, awayFrom: inside)
+            let fromDeg = Self.angleAroundDegrees(center: c, point: entry)
+            let toDeg = Self.angleAroundDegrees(center: c, point: exit)
+            let sweep = Self.shortestTurnDegrees(from: fromDeg, to: toDeg)
+            steps.append(.rollerArc(
+                center: c,
+                radius: node.radius,
+                entry: entry,
+                exit: exit,
+                startAngleDeg: fromDeg,
+                sweepAngleDeg: sweep
+            ))
+            previous = exit
+        }
+
+        return TapeContinuousPathSpec(
+            supplyCenter: supply,
+            supplyTurnRadius: supplyTurn,
+            supplyExit: start,
+            supplyWrapStartDeg: supplyExitDeg + Self.packWrapDegrees,
+            supplyWrapSweepDeg: -Self.packWrapDegrees,
+            steps: steps,
+            takeUpCenter: takeUp,
+            takeUpTurnRadius: takeUpTurn,
+            takeUpEntry: end,
+            takeUpWrapStartDeg: takeUpEntryDeg,
+            takeUpWrapSweepDeg: -Self.packWrapDegrees
+        )
+    }
 }
 
 /// Frame-by-frame angular integrator for Tape Deck supply reel, take-up reel, and guide rollers.
@@ -872,21 +1032,30 @@ public struct TapeDeckPhysics: Sendable, Equatable {
     public var supplyAngleDeg: Double
     public var takeUpAngleDeg: Double
     public var rollerAngleDeg: Double
+    /// Cumulative linear tape travel in reel radii (drives moving specular glints & pinch roller hub).
+    public var tapeTravelRadii: Double
     /// Current linear tape speed in normalized points/sec (0 when stopped).
     public var linearSpeed: Double
 
-    /// Nominal linear tape speed in normalized units/sec (scaled by `geometry.radius`).
-    public static let nominalLinearSpeedFactor: Double = 0.68
+    /// Nominal linear tape speed in normalized units/sec (scaled by `geometry.radius`),
+    /// aligned with Android `REEL_BASE_DEG_PER_SEC = 34°/s` at full pack (`0.90 * r * 34°/s ≈ 0.534 r/s`).
+    public static let nominalLinearSpeedFactor: Double = 0.54
+
+    public var isMoving: Bool {
+        abs(linearSpeed) > 0.05
+    }
 
     public init(
         supplyAngleDeg: Double = 0,
         takeUpAngleDeg: Double = 0,
         rollerAngleDeg: Double = 0,
+        tapeTravelRadii: Double = 0,
         linearSpeed: Double = 0
     ) {
         self.supplyAngleDeg = supplyAngleDeg
         self.takeUpAngleDeg = takeUpAngleDeg
         self.rollerAngleDeg = rollerAngleDeg
+        self.tapeTravelRadii = tapeTravelRadii
         self.linearSpeed = linearSpeed
     }
 
@@ -902,7 +1071,8 @@ public struct TapeDeckPhysics: Sendable, Equatable {
         guard clampedDt > 0, geometry.radius > 1 else { return }
 
         let targetSpeed = (isPlaying && !isScrubbing) ? (geometry.radius * Self.nominalLinearSpeedFactor) : 0.0
-        let tau = targetSpeed > linearSpeed ? 0.16 : 0.24
+        // Smooth motor spin-up (~0.24s tau) and coast-down (~0.30s tau) matching Android feel.
+        let tau = targetSpeed > linearSpeed ? 0.24 : 0.30
         let alpha = 1.0 - exp(-clampedDt / tau)
         linearSpeed += (targetSpeed - linearSpeed) * alpha
         if abs(linearSpeed) < 0.05 && targetSpeed == 0 {
@@ -916,17 +1086,23 @@ public struct TapeDeckPhysics: Sendable, Equatable {
         let takeUpR = max(geometry.hubRadius, geometry.packRadius(fraction: progress))
         let rollerR = max(2.0, geometry.rollerRadius)
 
-        // Direction: in portrait supply is upper-right & tape pays out counter-clockwise;
-        // in landscape supply is left & tape pays out counter-clockwise into bottom transport.
+        // Both reels rotate counter-clockwise while paying tape forward from supply to take-up.
         let sign: Double = -1.0
         let radToDeg = 180.0 / .pi
         supplyAngleDeg = (supplyAngleDeg + sign * (tapeTravel / supplyR) * radToDeg).truncatingRemainder(dividingBy: 36000.0)
         takeUpAngleDeg = (takeUpAngleDeg + sign * (tapeTravel / takeUpR) * radToDeg).truncatingRemainder(dividingBy: 36000.0)
         rollerAngleDeg = (rollerAngleDeg - sign * (tapeTravel / rollerR) * radToDeg).truncatingRemainder(dividingBy: 36000.0)
+        tapeTravelRadii += tapeTravel / geometry.radius
+        // Keep `tapeTravelRadii` bounded so floating-point precision never degrades over multi-hour sessions.
+        // Period of specular glint is `0.22 + 0.33 = 0.55` reel radii; 5500.0 is an exact multiple of 0.55.
+        if abs(tapeTravelRadii) > 5500.0 {
+            tapeTravelRadii = tapeTravelRadii.truncatingRemainder(dividingBy: 5500.0)
+        }
     }
 
-    /// Applies an interactive rotational scrub delta (radians) directly to both reels & rollers.
+    /// Applies an interactive rotational scrub delta (radians) directly to both reels, rollers, and tape glints.
     public mutating func applyScrubDelta(radians: Double, progress: Double, geometry: TapeReelsGeometry) {
+        guard geometry.radius > 1 else { return }
         let supplyR = max(geometry.hubRadius, geometry.packRadius(fraction: 1.0 - progress))
         let takeUpR = max(geometry.hubRadius, geometry.packRadius(fraction: progress))
         let rollerR = max(2.0, geometry.rollerRadius)
@@ -936,6 +1112,11 @@ public struct TapeDeckPhysics: Sendable, Equatable {
         supplyAngleDeg = (supplyAngleDeg + (travel / supplyR) * radToDeg).truncatingRemainder(dividingBy: 36000.0)
         takeUpAngleDeg = (takeUpAngleDeg + (travel / takeUpR) * radToDeg).truncatingRemainder(dividingBy: 36000.0)
         rollerAngleDeg = (rollerAngleDeg - (travel / rollerR) * radToDeg).truncatingRemainder(dividingBy: 36000.0)
+        // Negative radians = CCW = forward tape motion (increasing travel).
+        tapeTravelRadii -= travel / geometry.radius
+        if abs(tapeTravelRadii) > 5500.0 {
+            tapeTravelRadii = tapeTravelRadii.truncatingRemainder(dividingBy: 5500.0)
+        }
     }
 }
 

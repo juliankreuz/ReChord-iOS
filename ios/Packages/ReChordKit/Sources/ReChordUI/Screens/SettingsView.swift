@@ -3,22 +3,11 @@
 // Retains Android's EXACT top hub ordering and EXACT 12 SettingsCategory order.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
-import Network
 import ReChordAudio
 import ReChordCore
 import ReChordLibrary
 import ReChordNetwork
 import SwiftUI
-
-private enum ActiveNetworkKind: Sendable {
-    case wifi
-    case cellular
-    case unknown
-}
-
-private final class PathMonitorBox: @unchecked Sendable {
-    let monitor = NWPathMonitor()
-}
 
 public struct SettingsView: View {
     public let player: ReChordPlayerEngine
@@ -34,7 +23,6 @@ public struct SettingsView: View {
     @State private var showPipeline = false
     @State private var showEqualizer = false
     @State private var showSignIn = false
-    @State private var activeNetworkKind: ActiveNetworkKind = .unknown
     @State private var remoteLibraries: RemoteLibraryStore
     @State private var statsStore: ListeningStatsStore
     @State private var listenTogether: ListenTogetherStore
@@ -168,33 +156,8 @@ public struct SettingsView: View {
             .sheet(isPresented: $showSignIn) {
                 YouTubeSignInSheet(online: online)
             }
-            .task {
-                await monitorNetworkInterface()
-            }
         }
         .tint(colors.primary)
-    }
-
-    private func monitorNetworkInterface() async {
-        let stream = AsyncStream<ActiveNetworkKind> { continuation in
-            let box = PathMonitorBox()
-            box.monitor.pathUpdateHandler = { path in
-                if path.usesInterfaceType(.cellular) {
-                    continuation.yield(.cellular)
-                } else if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) {
-                    continuation.yield(.wifi)
-                } else {
-                    continuation.yield(.unknown)
-                }
-            }
-            box.monitor.start(queue: DispatchQueue(label: "rechord.settings.network"))
-            continuation.onTermination = { _ in
-                box.monitor.cancel()
-            }
-        }
-        for await kind in stream {
-            activeNetworkKind = kind
-        }
     }
 
     // MARK: - Top Hub: App Mode Card (Android SettingsSheet.kt parity)
@@ -388,7 +351,7 @@ public struct SettingsView: View {
                             icon: "wifi",
                             title: "On Wi-Fi",
                             value: player.settings.wifiAudioQuality.shortLabel,
-                            badge: activeNetworkKind == .wifi ? "In Use" : nil,
+                            badge: NetworkPathMonitor.shared.activeKind == .wifi ? "In Use" : nil,
                             showChevron: true,
                             colors: colors
                         )
@@ -411,7 +374,7 @@ public struct SettingsView: View {
                             icon: "cellularbars",
                             title: "On mobile data",
                             value: player.settings.mobileAudioQuality.shortLabel,
-                            badge: activeNetworkKind == .cellular ? "In Use" : nil,
+                            badge: NetworkPathMonitor.shared.activeKind == .cellular ? "In Use" : nil,
                             showChevron: true,
                             colors: colors
                         )
@@ -501,7 +464,7 @@ public struct SettingsView: View {
         var list: [CategoryRowEntry] = []
 
         // 1. Downloads (hidden in Local Only)
-        if !isLocalOnly && matches("Downloads", "Offline", "Wi-Fi", "Auto-Download") {
+        if !isLocalOnly && matches("Downloads", "Offline", "Wi-Fi", "Auto-Download", "Quality", "Save to", "Folder", "Template", "Naming", "Sync", "Liked") {
             list.append(CategoryRowEntry(id: "downloads", view: AnyView(
                 NavigationLink {
                     DownloadsSettingsSubmenu(player: player, online: online)
@@ -923,6 +886,7 @@ public struct ReChordSettingsSubRow: View {
     public let icon: String?
     public let title: String
     public let subtitle: String?
+    public let badge: String?
     @Binding public var isOn: Bool
     public let disabled: Bool
     public let colors: ReChordColors
@@ -931,6 +895,7 @@ public struct ReChordSettingsSubRow: View {
         icon: String? = nil,
         title: String,
         subtitle: String? = nil,
+        badge: String? = nil,
         isOn: Binding<Bool>,
         disabled: Bool = false,
         colors: ReChordColors
@@ -938,6 +903,7 @@ public struct ReChordSettingsSubRow: View {
         self.icon = icon
         self.title = title
         self.subtitle = subtitle
+        self.badge = badge
         self._isOn = isOn
         self.disabled = disabled
         self.colors = colors
@@ -954,10 +920,21 @@ public struct ReChordSettingsSubRow: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 16, weight: .regular))
-                        .foregroundStyle(colors.onBackground)
-                        .lineLimit(2)
+                    HStack(spacing: 8) {
+                        Text(title)
+                            .font(.system(size: 16, weight: .regular))
+                            .foregroundStyle(colors.onBackground)
+                            .lineLimit(2)
+
+                        if let badge {
+                            Text(badge.uppercased())
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(colors.primary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(colors.primary.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                    }
 
                     if let subtitle {
                         Text(subtitle)

@@ -1365,6 +1365,8 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         if shouldPromote {
             didMoveToFinalCache = true
         }
+        self.dataTask = nil
+        self.session = nil
         condition.broadcast()
         condition.unlock()
 

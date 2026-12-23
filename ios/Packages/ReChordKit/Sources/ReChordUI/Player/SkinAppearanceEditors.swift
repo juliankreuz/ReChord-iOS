@@ -93,7 +93,7 @@ public struct VinylAppearanceEditorView: View {
                 isPlaying: true,
                 finish: settings.vinylFinish,
                 reduceAnimation: settings.reduceAnimation,
-                wholeDisc: settings.vinylFullDisc,
+                wholeDisc: landscape ? settings.vinylFullDisc : false,
                 customColorHex: settings.vinylCustomColorHex,
                 landscape: landscape,
                 tintSample: tintSample,

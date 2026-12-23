@@ -238,10 +238,13 @@ public struct SongActionsMenuItems: View {
         Divider()
 
         // Group 3: Queue & Library Actions (Start Radio, Play Next, Add to Queue, Download, History, Tags — L385-454)
-        Button {
-            startRadio(for: song)
-        } label: {
-            Label("Start Radio", systemImage: "dot.radiowaves.left.and.right")
+        let isLocalOnly = player.settings.appMode == .localOnly
+        if !isLocalOnly {
+            Button {
+                startRadio(for: song)
+            } label: {
+                Label("Start Radio", systemImage: "dot.radiowaves.left.and.right")
+            }
         }
 
         if !fromQueue {
@@ -258,7 +261,7 @@ public struct SongActionsMenuItems: View {
             }
         }
 
-        if let onAddToPlaylist, online != nil, song.sourceKind != .local {
+        if !isLocalOnly, let onAddToPlaylist, online != nil, song.sourceKind != .local {
             Button(action: onAddToPlaylist) {
                 Label(
                     ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
@@ -275,9 +278,9 @@ public struct SongActionsMenuItems: View {
                 } label: {
                     Label("Remove Download", systemImage: "trash")
                 }
-            } else {
+            } else if !isLocalOnly {
                 Button {
-                    Task { try? await online.downloadTrack(song) }
+                    Task { try? await online.downloadTrack(song, settings: player.settings) }
                 } label: {
                     Label("Download", systemImage: "arrow.down.circle")
                 }

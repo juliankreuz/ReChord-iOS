@@ -589,7 +589,12 @@ public enum ReChordBackupCodec {
         map["wifiAudioQuality"] = .string(settings.wifiAudioQuality.rawValue)
         map["mobileAudioQuality"] = .string(settings.mobileAudioQuality.rawValue)
         map["dolbyAtmosSpatial"] = .bool(settings.dolbyAtmosSpatial)
+        map["downloadQuality"] = .string(settings.downloadQuality.rawValue)
         map["downloadWifiOnly"] = .bool(settings.downloadWifiOnly)
+        map["downloadSaveMode"] = .string(settings.downloadSaveMode.rawValue)
+        map["downloadTemplate"] = .string(settings.downloadTemplate)
+        map["downloadPlaylistTemplate"] = .string(settings.downloadPlaylistTemplate)
+        map["syncDownloadedPlaylists"] = .bool(settings.syncDownloadedPlaylists)
         map["autoDownloadLiked"] = .bool(settings.autoDownloadLiked)
         map["purePathBitPerfect"] = .bool(settings.purePathBitPerfect)
         map["nativeSampleRateMatching"] = .bool(settings.nativeSampleRateMatching)
@@ -675,7 +680,24 @@ public enum ReChordBackupCodec {
         if let v = s["wifiAudioQuality"]?.stringValue.flatMap(StreamingAudioQuality.init) { settings.wifiAudioQuality = v }
         if let v = s["mobileAudioQuality"]?.stringValue.flatMap(StreamingAudioQuality.init) { settings.mobileAudioQuality = v }
         if let v = s["dolbyAtmosSpatial"]?.boolValue { settings.dolbyAtmosSpatial = v }
+        if let v = s["downloadQuality"]?.stringValue.flatMap(DownloadQuality.init) { settings.downloadQuality = v }
         if let v = s["downloadWifiOnly"]?.boolValue { settings.downloadWifiOnly = v }
+        if let v = s["downloadSaveMode"]?.stringValue.flatMap(DownloadSaveMode.init) {
+            if v == .customFolder && settings.downloadFolderBookmarkData == nil {
+                settings.downloadSaveMode = .documentsFiles
+            } else {
+                settings.downloadSaveMode = v
+            }
+        }
+        if let v = s["downloadTemplate"]?.stringValue,
+           DownloadPathTemplate.validate(v, isPlaylist: false).isValid {
+            settings.downloadTemplate = v
+        }
+        if let v = s["downloadPlaylistTemplate"]?.stringValue,
+           DownloadPathTemplate.validate(v, isPlaylist: true).isValid {
+            settings.downloadPlaylistTemplate = v
+        }
+        if let v = s["syncDownloadedPlaylists"]?.boolValue { settings.syncDownloadedPlaylists = v }
         if let v = s["autoDownloadLiked"]?.boolValue { settings.autoDownloadLiked = v }
         if let v = s["purePathBitPerfect"]?.boolValue { settings.purePathBitPerfect = v }
         if let v = s["nativeSampleRateMatching"]?.boolValue { settings.nativeSampleRateMatching = v }

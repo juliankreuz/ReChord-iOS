@@ -449,9 +449,9 @@ public final class ListenTogetherStore {
         inParty
     }
 
-    private var socketTask: URLSessionWebSocketTask?
-    private var receiveTask: Task<Void, Never>?
-    private var pingTask: Task<Void, Never>?
+    private nonisolated(unsafe) var socketTask: URLSessionWebSocketTask?
+    private nonisolated(unsafe) var receiveTask: Task<Void, Never>?
+    private nonisolated(unsafe) var pingTask: Task<Void, Never>?
     private let session: URLSession
     private let defaults: UserDefaults
 
@@ -460,6 +460,12 @@ public final class ListenTogetherStore {
         self.defaults = defaults
         self.customServerURL = defaults.string(forKey: Self.customServerDefaultsKey) ?? ""
         self.nickname = defaults.string(forKey: Self.nicknameDefaultsKey) ?? ""
+    }
+
+    deinit {
+        receiveTask?.cancel()
+        pingTask?.cancel()
+        socketTask?.cancel(with: .normalClosure, reason: nil)
     }
 
     public static func validateServerURL(_ raw: String) -> ListenTogetherURLValidation {
@@ -723,13 +729,13 @@ public final class ListenTogetherStore {
     }
 
     private func sendControlPayload(_ dict: [String: Any]) {
-        guard let socketTask,
+        guard let task = socketTask,
               let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else {
             return
         }
-        Task {
-            try? await socketTask.send(.string(text))
+        Task { [weak task] in
+            try? await task?.send(.string(text))
         }
     }
 
@@ -792,14 +798,17 @@ public final class ListenTogetherStore {
               let text = String(data: data, encoding: .utf8) else {
             return
         }
-        Task {
-            try? await socketTask.send(.string(text))
+        let activeSocket = socketTask
+        Task { [weak activeSocket] in
+            try? await activeSocket?.send(.string(text))
         }
     }
 
     public func disconnect() {
         receiveTask?.cancel()
+        receiveTask = nil
         pingTask?.cancel()
+        pingTask = nil
         socketTask?.cancel(with: .normalClosure, reason: nil)
         socketTask = nil
         state = .disconnected

@@ -63,6 +63,8 @@ public final class OnlineMusicStore {
     public private(set) var isLoadingLibrary: Bool = false
     public private(set) var libraryError: String?
     public private(set) var playlistMembership = PlaylistMembershipIndex()
+    /// Mirrored from `AppSettings.appMode == .localOnly` as defense-in-depth against online streaming.
+    public var isLocalOnlyMode: Bool = false
 
     /// Active profile avatar URL for the top-right account button (prefers live `account_menu`, falls back to cached saved profile).
     public var activeAvatarURL: URL? {
@@ -1125,6 +1127,11 @@ public final class OnlineMusicStore {
             )
         }
 
+        // Defense-in-depth: never resolve or stream online sources while App Mode is Local Only.
+        if isLocalOnlyMode {
+            throw InnerTubeError.unplayable("Online streaming is disabled in Local Only mode.")
+        }
+
         // 2. Dispatch by source kind
         switch song.sourceKind {
         case .jiosaavn:
@@ -1180,8 +1187,12 @@ public final class OnlineMusicStore {
         for song: Song,
         includeVideo: Bool = false,
         preferAudioOnly: Bool = false,
-        preferOpus: Bool = true
+        preferOpus: Bool = true,
+        maxKbps: Int = Int.max
     ) async throws -> ResolvedStream {
+        if isLocalOnlyMode {
+            throw InnerTubeError.unplayable("Online streaming is disabled in Local Only mode.")
+        }
         var targetVideoId = song.videoId
         let shouldSwapToCatalogAudio = song.isVideo && preferAudioOnly && !includeVideo
         if shouldSwapToCatalogAudio,
@@ -1194,6 +1205,7 @@ public final class OnlineMusicStore {
         }
         let base = try await streamResolver.resolve(
             videoId: targetVideoId,
+            maxKbps: maxKbps,
             includeVideo: includeVideo,
             preferOpus: preferOpus
         )
@@ -1230,7 +1242,7 @@ public final class OnlineMusicStore {
 
     /// On-demand video stream lookup used strictly when the user turns Music Video mode ON.
     public func resolveVideoStream(for song: Song) async -> (url: URL, headers: [String: String])? {
-        guard song.sourceKind == .youtube else { return nil }
+        guard !isLocalOnlyMode, song.sourceKind == .youtube else { return nil }
         return await streamResolver.resolveVideoOnly(videoId: song.videoId)
     }
 
@@ -1245,7 +1257,7 @@ public final class OnlineMusicStore {
         preferAudioOnly: Bool = false,
         inParty: Bool = false
     ) async -> [Song] {
-        guard seed.sourceKind != .local else { return [] }
+        guard !isLocalOnlyMode, seed.sourceKind != .local else { return [] }
         let baseline = existingQueue.isEmpty ? [seed] : existingQueue
         let wantVideos = QueueBuilder.takesVideos(
             seed: seed,
@@ -1297,7 +1309,7 @@ public final class OnlineMusicStore {
     ) async -> ResolvedStream? {
         let activeAddons = addons.filter(\.enabled)
         let keepAsMusicVideo = song.isVideo && !preferAudioOnly
-        guard song.sourceKind == .youtube, !inParty, !keepAsMusicVideo, !activeAddons.isEmpty else { return nil }
+        guard !isLocalOnlyMode, song.sourceKind == .youtube, !inParty, !keepAsMusicVideo, !activeAddons.isEmpty else { return nil }
         return await resolveFromEnabledAddons(
             for: song,
             addons: activeAddons,
@@ -1337,9 +1349,96 @@ public final class OnlineMusicStore {
         }
     }
 
-    public func downloadTrack(_ song: Song) async throws {
-        let stream = try await resolvePlayableStream(for: song)
-        downloads.enqueueDownload(song: song, stream: stream)
+    public func downloadTrack(
+        _ song: Song,
+        settings: AppSettings? = nil,
+        playlistId: String? = nil,
+        playlistTitle: String? = nil,
+        trackNumber: Int? = nil,
+        explicitAlbumArtist: String? = nil
+    ) async throws {
+        if isLocalOnlyMode || settings?.appMode == .localOnly {
+            throw InnerTubeError.unplayable("Online downloads are disabled in Local Only mode.")
+        }
+
+        let wifiOnly = settings?.downloadWifiOnly ?? true
+        let onCellularOrExpensive = NetworkPathMonitor.shared.isOnCellularOrExpensive
+        if wifiOnly && onCellularOrExpensive {
+            downloads.markBlockedByWifiOnly(videoId: song.videoId)
+            throw InnerTubeError.unplayable("Waiting for Wi-Fi (Download over Wi-Fi only is enabled).")
+        }
+
+        let quality = settings?.downloadQuality ?? .high
+        let stream: ResolvedStream
+        if quality.keepsLossless {
+            stream = try await resolvePlayableStream(
+                for: song,
+                directSourceStream: true,
+                qualityTier: "LOSSLESS",
+                preferAudioOnly: true
+            )
+        } else if song.sourceKind == .jiosaavn || song.sourceKind == .addon {
+            stream = try await resolvePlayableStream(
+                for: song,
+                directSourceStream: false,
+                qualityTier: quality == .standard ? "LOW" : "HIGH",
+                preferAudioOnly: true
+            )
+        } else {
+            stream = try await resolveYouTubeFallback(
+                for: song,
+                includeVideo: false,
+                preferAudioOnly: true,
+                preferOpus: true,
+                maxKbps: quality.maxKbps
+            )
+        }
+
+        let isPlaylist = playlistTitle != nil
+        let template = isPlaylist
+            ? (settings?.downloadPlaylistTemplate ?? DownloadPathTemplate.defaultPlaylistTemplate)
+            : (settings?.downloadTemplate ?? DownloadPathTemplate.defaultTemplate)
+        let options = DownloadRequestOptions(
+            saveMode: settings?.downloadSaveMode ?? .documentsFiles,
+            customFolderBookmarkData: settings?.downloadFolderBookmarkData,
+            template: template,
+            isPlaylist: isPlaylist,
+            playlistTitle: playlistTitle,
+            trackNumber: trackNumber,
+            explicitAlbumArtist: explicitAlbumArtist,
+            wifiOnly: wifiOnly,
+            isCellularOrExpensive: onCellularOrExpensive
+        )
+        downloads.enqueueDownload(song: song, stream: stream, options: options, playlistId: playlistId)
+    }
+
+    /// Downloads any missing tracks from a previously downloaded playlist when `syncDownloadedPlaylists` is ON.
+    public func syncDownloadedPlaylistIfEnabled(
+        playlistId: String,
+        playlistTitle: String,
+        songs: [Song],
+        settings: AppSettings
+    ) async {
+        guard settings.syncDownloadedPlaylists,
+              !isLocalOnlyMode,
+              settings.appMode != .localOnly else { return }
+        if settings.downloadWifiOnly && NetworkPathMonitor.shared.isOnCellularOrExpensive {
+            return
+        }
+        let hasPlaylistDownloads = downloads.records.contains { $0.playlistId == playlistId }
+        guard hasPlaylistDownloads else { return }
+        for (index, song) in songs.enumerated() {
+            if Task.isCancelled { break }
+            if downloads.localSong(for: song.videoId) != nil { continue }
+            if case .downloading = downloads.activeStates[song.videoId] { continue }
+            try? await downloadTrack(
+                song,
+                settings: settings,
+                playlistId: playlistId,
+                playlistTitle: playlistTitle,
+                trackNumber: index + 1
+            )
+        }
     }
 
     // MARK: - Add-on Management (Single, Bulk Import, Priority Reordering)
@@ -1574,5 +1673,16 @@ public final class OnlineMusicStore {
     public func uploadOnlinePlaylistCover(playlistId: String, jpegData: Data) async throws {
         try await innerTube.uploadPlaylistCover(playlistId: playlistId, imageData: jpegData, mimeType: "image/jpeg")
         await loadLibrary(force: true)
+    }
+
+    /// Evicts transient stream, add-on, lyrics, mood-browse, and JS runtime caches under memory pressure.
+    public func purgeMemoryCaches() async {
+        moodCategoryCache.removeAll()
+        await streamResolver.clearCache()
+        for client in addonClients.values {
+            await client.clearCache()
+        }
+        await LyricsService.shared.clearCache()
+        await JavaScriptModuleRuntime.shared.purgeAll()
     }
 }

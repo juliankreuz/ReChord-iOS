@@ -952,59 +952,79 @@ public struct LibraryView: View {
 
     // MARK: - 5. Recently Played Quick Shelf
 
-    private var recentlyPlayedShelf: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Recently Played")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(colors.onBackground)
-                Spacer()
-                NavigationLink {
-                    ListeningHistoryView(player: player, online: online, stats: stats)
-                } label: {
-                    Text("Show all")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(colors.onSurfaceVariant)
-                }
-                .buttonStyle(.plain)
+    private var visibleRecentPlays: [(entry: RecentPlayItem, playableSong: Song)] {
+        if !isLocalOnly {
+            return stats.recentPlays.map { ($0, $0.song) }
+        }
+        return stats.recentPlays.compactMap { entry in
+            if entry.song.localURL?.isFileURL == true {
+                return (entry, entry.song)
             }
-            .padding(.horizontal, 16)
+            if let downloaded = online.downloads.localSong(for: entry.song.videoId) {
+                return (entry, downloaded)
+            }
+            return nil
+        }
+    }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 14) {
-                    ForEach(stats.recentPlays.prefix(10)) { entry in
-                        Button {
-                            player.playCollection(
-                                stats.recentPlays.map(\.song),
-                                startIndex: stats.recentPlays.firstIndex(where: { $0.id == entry.id }) ?? 0
-                            )
+    private var recentlyPlayedShelf: some View {
+        let items = visibleRecentPlays
+        return Group {
+            if !items.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("Recently Played")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundStyle(colors.onBackground)
+                        Spacer()
+                        NavigationLink {
+                            ListeningHistoryView(player: player, online: online, stats: stats)
                         } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                SongArtworkView(song: entry.song, size: 140, cornerRadius: 10)
-                                Text(entry.song.title)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(colors.onBackground)
-                                    .lineLimit(1)
-                                Text(entry.song.artist)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(colors.onSurfaceVariant)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: 140, alignment: .leading)
+                            Text("Show all")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(colors.onSurfaceVariant)
                         }
                         .buttonStyle(.plain)
-                        .contextMenu {
-                            SongActionsMenuItems(
-                                song: entry.song,
-                                player: player,
-                                online: online,
-                                onRemoveFromHistory: { stats.removeRecentPlay(id: entry.id) },
-                                onOpenSongInfo: { infoSong = entry.song }
-                            )
+                    }
+                    .padding(.horizontal, 16)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 14) {
+                            ForEach(Array(items.prefix(10).enumerated()), id: \.element.entry.id) { index, item in
+                                Button {
+                                    player.playCollection(
+                                        items.map(\.playableSong),
+                                        startIndex: index
+                                    )
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        SongArtworkView(song: item.playableSong, size: 140, cornerRadius: 10)
+                                        Text(item.playableSong.title)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(colors.onBackground)
+                                            .lineLimit(1)
+                                        Text(item.playableSong.artist)
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(colors.onSurfaceVariant)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(width: 140, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    SongActionsMenuItems(
+                                        song: item.playableSong,
+                                        player: player,
+                                        online: online,
+                                        onRemoveFromHistory: { stats.removeRecentPlay(id: item.entry.id) },
+                                        onOpenSongInfo: { infoSong = item.playableSong }
+                                    )
+                                }
+                            }
                         }
+                        .padding(.horizontal, 16)
                     }
                 }
-                .padding(.horizontal, 16)
             }
         }
     }
@@ -1458,30 +1478,56 @@ public struct ListeningHistoryView: View {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
+    private var isLocalOnly: Bool {
+        player.settings.appMode == .localOnly
+    }
+
+    private var visibleEntries: [(entry: RecentPlayItem, playableSong: Song)] {
+        if !isLocalOnly {
+            return stats.recentPlays.map { ($0, $0.song) }
+        }
+        return stats.recentPlays.compactMap { entry in
+            if entry.song.localURL?.isFileURL == true {
+                return (entry, entry.song)
+            }
+            if let downloaded = online.downloads.localSong(for: entry.song.videoId) {
+                return (entry, downloaded)
+            }
+            return nil
+        }
+    }
+
     public var body: some View {
+        let items = visibleEntries
         List {
-            if stats.recentPlays.isEmpty {
+            if items.isEmpty {
                 ContentUnavailableView(
                     "No Listening History",
                     systemImage: "clock.arrow.circlepath",
-                    description: Text("Tracks you play across Online and Local sources appear here automatically.")
+                    description: Text(
+                        isLocalOnly
+                            ? "Local and downloaded tracks you play appear here automatically."
+                            : "Tracks you play across Online and Local sources appear here automatically."
+                    )
                 )
                 .listRowBackground(Color.clear)
             } else {
-                ForEach(Array(stats.recentPlays.enumerated()), id: \.element.id) { index, entry in
+                ForEach(Array(items.enumerated()), id: \.element.entry.id) { index, item in
+                    let entry = item.entry
+                    let song = item.playableSong
                     HStack(spacing: 12) {
                         Button {
-                            player.playCollection(stats.recentPlays.map(\.song), startIndex: index)
+                            player.playCollection(items.map(\.playableSong), startIndex: index)
                         } label: {
                             HStack(spacing: 12) {
-                                SongArtworkView(song: entry.song, size: 46, cornerRadius: 8)
+                                SongArtworkView(song: song, size: 46, cornerRadius: 8)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.song.title)
+                                    Text(song.title)
                                         .font(.system(size: 15, weight: .medium))
                                         .foregroundStyle(colors.onBackground)
                                         .lineLimit(1)
                                     HStack(spacing: 6) {
-                                        Text(entry.song.artist)
+                                        Text(song.artist)
                                             .font(.system(size: 13))
                                             .foregroundStyle(colors.onSurfaceVariant)
                                             .lineLimit(1)
@@ -1500,12 +1546,12 @@ public struct ListeningHistoryView: View {
                         .buttonStyle(.plain)
 
                         SongRowOverflowButton(
-                            song: entry.song,
+                            song: song,
                             player: player,
                             online: online,
                             colors: colors,
                             onRemoveFromHistory: { stats.removeRecentPlay(id: entry.id) },
-                            onOpenSongInfo: { infoSong = entry.song }
+                            onOpenSongInfo: { infoSong = song }
                         )
                     }
                     .listRowBackground(colors.background)

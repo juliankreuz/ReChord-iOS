@@ -83,12 +83,12 @@ struct MeasuredRemoteAudioFormat: Sendable, Equatable {
 /// or via a lazily-attached muted secondary video `AVPlayer` synced to AVPlayer OR external AVAudioEngine clock).
 @MainActor
 final class RemoteStreamPlayer {
-    private(set) var audioPlayer: AVPlayer?
-    private(set) var videoPlayer: AVPlayer?
-    private var endObserver: NSObjectProtocol?
-    private var failObserver: NSObjectProtocol?
-    private var statusObservation: NSKeyValueObservation?
-    private var videoStatusObservation: NSKeyValueObservation?
+    private(set) nonisolated(unsafe) var audioPlayer: AVPlayer?
+    private(set) nonisolated(unsafe) var videoPlayer: AVPlayer?
+    private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var failObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var statusObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var videoStatusObservation: NSKeyValueObservation?
     private var pendingVideoURL: URL?
     private var pendingVideoAssetOptions: [String: Any] = [:]
     private var videoSharesAudioPlayer: Bool = false
@@ -101,11 +101,28 @@ final class RemoteStreamPlayer {
     var onPlaybackError: ((String) -> Void)?
     var onVideoStateChanged: ((_ hasVideo: Bool, _ activePlayer: AVPlayer?) -> Void)?
     var onMeasuredFormat: ((MeasuredRemoteAudioFormat) -> Void)?
-    private var formatInspectTask: Task<Void, Never>?
+    private nonisolated(unsafe) var formatInspectTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
     private var isSpectrumEnabled: Bool = false
     private var currentSourceIsHLS: Bool = false
     private var activeTapContext: HeardBassTapContext?
+
+    deinit {
+        formatInspectTask?.cancel()
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        if let failObserver {
+            NotificationCenter.default.removeObserver(failObserver)
+        }
+        statusObservation?.invalidate()
+        videoStatusObservation?.invalidate()
+        audioPlayer?.currentItem?.audioMix = nil
+        audioPlayer?.pause()
+        audioPlayer?.replaceCurrentItem(with: nil)
+        videoPlayer?.pause()
+        videoPlayer?.replaceCurrentItem(with: nil)
+    }
 
     func load(source: RemoteAudioSource, autoPlay: Bool, startAtSeconds: Double? = nil) {
         stop()

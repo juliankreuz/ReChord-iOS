@@ -93,7 +93,9 @@ public struct ReChordRootView: View {
             .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
             .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             .onAppear {
-                if isLocalOnly && selectedTab == .home {
+                let localOnly = player.settings.appMode == .localOnly
+                online.isLocalOnlyMode = localOnly
+                if localOnly && selectedTab == .home {
                     selectedTab = .local
                 }
                 player.isInListenTogetherParty = listenTogether.isConnected
@@ -106,8 +108,16 @@ public struct ReChordRootView: View {
                 player.isInListenTogetherParty = inParty
             }
             .onChange(of: player.settings.appMode) { _, mode in
-                if mode == .localOnly && selectedTab == .home {
-                    selectedTab = .local
+                let localOnly = (mode == .localOnly)
+                online.isLocalOnlyMode = localOnly
+                if localOnly {
+                    if selectedTab == .home {
+                        selectedTab = .local
+                    }
+                    player.purgeOnlineTracksForLocalOnlyMode()
+                    if listenTogether.isConnected {
+                        listenTogether.leaveParty()
+                    }
                 }
             }
             .onChange(of: player.settings.keepScreenOnMode) { _, _ in

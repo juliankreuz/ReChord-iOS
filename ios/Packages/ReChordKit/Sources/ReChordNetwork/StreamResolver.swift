@@ -20,7 +20,9 @@ public actor StreamResolver {
     private let innerTube: InnerTubeClient
     private let probeSession: URLSession
     private var cache: [String: ResolvedStream] = [:]
+    private var cacheOrder: [String] = []
     private var inFlight: [String: Task<ResolvedStream, Error>] = [:]
+    private static let maxCacheEntries = 128
 
     /// Client order aligned with Android InnerTubeX: Opus-capable adaptive clients first, Apple HLS/MP4 clients as fallback.
     private let clientOrder: [PlayerClientProfile] = [
@@ -52,10 +54,34 @@ public actor StreamResolver {
 
     public func invalidate(videoId: String) {
         cache.removeValue(forKey: videoId)
+        cache.removeValue(forKey: "\(videoId):mp4")
+        cacheOrder.removeAll { $0 == videoId || $0 == "\(videoId):mp4" }
     }
 
     public func clearCache() {
         cache.removeAll()
+        cacheOrder.removeAll()
+    }
+
+    /// Current cached stream count (for bounded-cache diagnostics & unit tests).
+    public var cacheCount: Int {
+        cache.count
+    }
+
+    private func storeInCache(_ stream: ResolvedStream, forKey key: String) {
+        // Sweep expired entries before storing so stale URLs never accumulate.
+        let expiredKeys = cache.compactMap { $0.value.isExpired ? $0.key : nil }
+        for expired in expiredKeys {
+            cache.removeValue(forKey: expired)
+            cacheOrder.removeAll { $0 == expired }
+        }
+        cache[key] = stream
+        cacheOrder.removeAll { $0 == key }
+        cacheOrder.append(key)
+        while cacheOrder.count > Self.maxCacheEntries {
+            let evicted = cacheOrder.removeFirst()
+            cache.removeValue(forKey: evicted)
+        }
     }
 
     /// Resolves and verifies the best playable audio stream for `videoId`.
@@ -95,7 +121,7 @@ public actor StreamResolver {
         }
 
         let resolved = try await task.value
-        cache[cacheKey] = resolved
+        storeInCache(resolved, forKey: cacheKey)
         return resolved
     }
 

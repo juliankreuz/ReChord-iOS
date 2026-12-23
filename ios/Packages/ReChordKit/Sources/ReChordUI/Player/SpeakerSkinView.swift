@@ -111,6 +111,12 @@ internal final class SpeakerTextureCache: NSObject {
         #endif
     }
 
+    deinit {
+        #if canImport(UIKit)
+        NotificationCenter.default.removeObserver(self)
+        #endif
+    }
+
     #if canImport(UIKit)
     @objc private func handleMemoryWarning() {
         purgeAll()

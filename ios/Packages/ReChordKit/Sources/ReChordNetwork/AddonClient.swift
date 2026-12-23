@@ -475,6 +475,8 @@ public actor AddonClient {
     private var cachedManifest: AddonManifest?
     private var quietUntil: Date = .distantPast
     private var searchCache: [String: (expiresAt: Date, tracks: [AddonTrack])] = [:]
+    private var searchCacheOrder: [String] = []
+    private static let maxSearchCacheEntries = 128
 
     public init(baseURL: String, preferredQuality: String? = nil, session: URLSession? = nil) {
         self.baseURL = Self.normalizeBaseURL(baseURL)
@@ -577,8 +579,25 @@ public actor AddonClient {
         guard let url = components.url else { throw AddonError.invalidBaseURL }
 
         let response: AddonSearchResponse = try await getJSON(url: url)
-        searchCache[cacheKey] = (Date().addingTimeInterval(60), response.tracks)
+        let now = Date()
+        let expired = searchCache.compactMap { $0.value.expiresAt <= now ? $0.key : nil }
+        for key in expired {
+            searchCache.removeValue(forKey: key)
+            searchCacheOrder.removeAll { $0 == key }
+        }
+        searchCache[cacheKey] = (now.addingTimeInterval(60), response.tracks)
+        searchCacheOrder.removeAll { $0 == cacheKey }
+        searchCacheOrder.append(cacheKey)
+        while searchCacheOrder.count > Self.maxSearchCacheEntries {
+            let evicted = searchCacheOrder.removeFirst()
+            searchCache.removeValue(forKey: evicted)
+        }
         return response.tracks
+    }
+
+    public func clearCache() {
+        searchCache.removeAll()
+        searchCacheOrder.removeAll()
     }
 
     public func search(query: String, configId: String, tier: String = "LOSSLESS") async throws -> [Song] {

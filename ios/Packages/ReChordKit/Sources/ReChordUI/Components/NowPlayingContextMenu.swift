@@ -256,8 +256,10 @@ public struct NowPlayingContextMenuOverlay: View {
             quickActionsRow(for: song)
             menuSeparator
 
+            let isLocalOnly = player.settings.appMode == .localOnly
+
             // 3. Playlist group (when wired)
-            if callbacks.onAddToPlaylist != nil || callbacks.onRemoveFromPlaylist != nil {
+            if !isLocalOnly && (callbacks.onAddToPlaylist != nil || callbacks.onRemoveFromPlaylist != nil) {
                 if let onAdd = callbacks.onAddToPlaylist {
                     menuRow(
                         title: ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
@@ -278,12 +280,14 @@ public struct NowPlayingContextMenuOverlay: View {
             }
 
             // 4. Queue & File group
-            menuRow(
-                title: ReChordL10n.string("start_radio", fallback: "Start radio"),
-                systemImage: "dot.radiowaves.left.and.right"
-            ) {
-                let seed = song
-                dismissAnimated { startRadio(for: seed) }
+            if !isLocalOnly {
+                menuRow(
+                    title: ReChordL10n.string("start_radio", fallback: "Start radio"),
+                    systemImage: "dot.radiowaves.left.and.right"
+                ) {
+                    let seed = song
+                    dismissAnimated { startRadio(for: seed) }
+                }
             }
 
             menuRow(
@@ -303,7 +307,10 @@ public struct NowPlayingContextMenuOverlay: View {
             }
 
             if let online, song.sourceKind != .local {
-                downloadRow(for: song, online: online)
+                let isDownloaded = online.downloads.localSong(for: song.videoId) != nil
+                if !isLocalOnly || isDownloaded {
+                    downloadRow(for: song, online: online)
+                }
             }
 
             if song.localURL != nil {
@@ -526,7 +533,7 @@ public struct NowPlayingContextMenuOverlay: View {
             ) {
                 let target = song
                 dismissAnimated {
-                    Task { try? await online.downloadTrack(target) }
+                    Task { try? await online.downloadTrack(target, settings: player.settings) }
                 }
             }
         } else {
@@ -536,7 +543,7 @@ public struct NowPlayingContextMenuOverlay: View {
             ) {
                 let target = song
                 dismissAnimated {
-                    Task { try? await online.downloadTrack(target) }
+                    Task { try? await online.downloadTrack(target, settings: player.settings) }
                 }
             }
         }

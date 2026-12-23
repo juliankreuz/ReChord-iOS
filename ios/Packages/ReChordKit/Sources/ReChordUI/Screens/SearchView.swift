@@ -338,7 +338,8 @@ public struct SearchView: View {
                             if isPlayingCurrent {
                                 SearchPlayingBarsOverlay(
                                     isPlaying: player.isPlaying,
-                                    cornerRadius: isArtist ? 26 : 8
+                                    cornerRadius: isArtist ? 26 : 8,
+                                    reduceMotion: player.settings.reduceAnimation || player.settings.highPerformanceMode
                                 )
                             }
                         }
@@ -755,7 +756,11 @@ public struct SearchView: View {
                     ZStack {
                         SongArtworkView(song: song, size: 52, cornerRadius: 8, showBorder: true)
                         if isCurrent {
-                            SearchPlayingBarsOverlay(isPlaying: player.isPlaying, cornerRadius: 8)
+                            SearchPlayingBarsOverlay(
+                                isPlaying: player.isPlaying,
+                                cornerRadius: 8,
+                                reduceMotion: player.settings.reduceAnimation || player.settings.highPerformanceMode
+                            )
                         }
                     }
 
@@ -801,9 +806,9 @@ public struct SearchView: View {
         }
         .swipeActions(edge: .trailing) {
             queueSwipeButton(for: song)
-            if song.sourceKind != .local {
+            if song.sourceKind != .local && player.settings.appMode != .localOnly {
                 Button {
-                    Task { try? await online.downloadTrack(song) }
+                    Task { try? await online.downloadTrack(song, settings: player.settings) }
                 } label: {
                     Label(ReChordL10n.string("download", fallback: "Download"), systemImage: "arrow.down.circle")
                 }
@@ -1388,7 +1393,7 @@ private struct SearchPlayingBarsOverlay: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(Color.black.opacity(0.48))
             if isPlaying && !reduceMotion {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: scenePhase != .active)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: scenePhase != .active)) { context in
                     let t = context.date.timeIntervalSinceReferenceDate
                     HStack(alignment: .bottom, spacing: 2.5) {
                         ForEach(0..<3, id: \.self) { idx in

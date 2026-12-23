@@ -73,8 +73,35 @@ public final class AppSettings {
     }
 
     // MARK: - Downloads
+    public var downloadQuality: DownloadQuality {
+        didSet { defaults.set(downloadQuality.rawValue, forKey: Keys.downloadQuality) }
+    }
     public var downloadWifiOnly: Bool {
         didSet { defaults.set(downloadWifiOnly, forKey: Keys.downloadWifiOnly) }
+    }
+    public var downloadSaveMode: DownloadSaveMode {
+        didSet { defaults.set(downloadSaveMode.rawValue, forKey: Keys.downloadSaveMode) }
+    }
+    public var downloadFolderBookmarkData: Data? {
+        didSet {
+            if let data = downloadFolderBookmarkData {
+                defaults.set(data, forKey: Keys.downloadFolderBookmarkData)
+            } else {
+                defaults.removeObject(forKey: Keys.downloadFolderBookmarkData)
+            }
+        }
+    }
+    public var downloadFolderDisplayName: String {
+        didSet { defaults.set(downloadFolderDisplayName, forKey: Keys.downloadFolderDisplayName) }
+    }
+    public var downloadTemplate: String {
+        didSet { defaults.set(downloadTemplate, forKey: Keys.downloadTemplate) }
+    }
+    public var downloadPlaylistTemplate: String {
+        didSet { defaults.set(downloadPlaylistTemplate, forKey: Keys.downloadPlaylistTemplate) }
+    }
+    public var syncDownloadedPlaylists: Bool {
+        didSet { defaults.set(syncDownloadedPlaylists, forKey: Keys.syncDownloadedPlaylists) }
     }
     public var autoDownloadLiked: Bool {
         didSet { defaults.set(autoDownloadLiked, forKey: Keys.autoDownloadLiked) }
@@ -448,7 +475,14 @@ public final class AppSettings {
         self.dolbyAtmosSpatial = defaults.object(forKey: Keys.dolbyAtmosSpatial) as? Bool ?? false
         self.jioSaavnEnabled = defaults.object(forKey: Keys.jioSaavnEnabled) as? Bool ?? true
 
+        self.downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .high
         self.downloadWifiOnly = defaults.object(forKey: Keys.downloadWifiOnly) as? Bool ?? true
+        self.downloadSaveMode = defaults.string(forKey: Keys.downloadSaveMode).flatMap(DownloadSaveMode.init) ?? .documentsFiles
+        self.downloadFolderBookmarkData = defaults.data(forKey: Keys.downloadFolderBookmarkData)
+        self.downloadFolderDisplayName = defaults.string(forKey: Keys.downloadFolderDisplayName) ?? ""
+        self.downloadTemplate = defaults.string(forKey: Keys.downloadTemplate) ?? DownloadPathTemplate.defaultTemplate
+        self.downloadPlaylistTemplate = defaults.string(forKey: Keys.downloadPlaylistTemplate) ?? DownloadPathTemplate.defaultPlaylistTemplate
+        self.syncDownloadedPlaylists = defaults.object(forKey: Keys.syncDownloadedPlaylists) as? Bool ?? false
         self.autoDownloadLiked = defaults.object(forKey: Keys.autoDownloadLiked) as? Bool ?? false
 
         self.purePathBitPerfect = defaults.object(forKey: Keys.purePathBitPerfect) as? Bool ?? false
@@ -679,12 +713,17 @@ public final class AppSettings {
         return dislikedSongIds.contains(song.videoId)
     }
 
+    /// Optional hook fired whenever the user adds a song to Liked Songs (used for `autoDownloadLiked`).
+    @ObservationIgnored
+    public var onSongLiked: (@MainActor (Song) -> Void)?
+
     public func toggleLike(_ song: Song) {
         if let idx = likedSongs.firstIndex(where: { $0.videoId == song.videoId }) {
             likedSongs.remove(at: idx)
         } else {
             likedSongs.insert(song, at: 0)
             dislikedSongIds.remove(song.videoId)
+            onSongLiked?(song)
         }
     }
 
@@ -738,7 +777,14 @@ public final class AppSettings {
         static let dolbyAtmosSpatial = "rechord.audio.dolbyAtmosSpatial"
         static let jioSaavnEnabled = "rechord.sources.jioSaavnEnabled"
 
+        static let downloadQuality = "rechord.downloads.quality"
         static let downloadWifiOnly = "rechord.downloads.wifiOnly"
+        static let downloadSaveMode = "rechord.downloads.saveMode"
+        static let downloadFolderBookmarkData = "rechord.downloads.folderBookmarkData"
+        static let downloadFolderDisplayName = "rechord.downloads.folderDisplayName"
+        static let downloadTemplate = "rechord.downloads.template"
+        static let downloadPlaylistTemplate = "rechord.downloads.playlistTemplate"
+        static let syncDownloadedPlaylists = "rechord.downloads.syncDownloadedPlaylists"
         static let autoDownloadLiked = "rechord.downloads.autoDownloadLiked"
 
         static let purePathBitPerfect = "rechord.audio.purePathBitPerfect"

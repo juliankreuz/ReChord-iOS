@@ -47,12 +47,24 @@ public final class AudioSessionSupervisor {
     public var onEvent: ((AudioSessionEvent) -> Void)?
 
     #if os(iOS)
-    private var notificationTokens: [NSObjectProtocol] = []
-    private var volumeObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var volumeObservation: NSKeyValueObservation?
     #endif
 
     public init() {
         refreshRouteSnapshot()
+    }
+
+    deinit {
+        #if os(iOS)
+        let center = NotificationCenter.default
+        for token in notificationTokens {
+            center.removeObserver(token)
+        }
+        notificationTokens.removeAll()
+        volumeObservation?.invalidate()
+        volumeObservation = nil
+        #endif
     }
 
     public func startObserving() {
