@@ -775,22 +775,25 @@ struct ReChordCoreTests {
         #expect(legacyDecoded.settings["vinylCustomColorHex"] == nil)
     }
 
-    @Test("VinylPlatterPhysics preserves phase on pause and VinylTonearmGeometry round-trips progress")
+    @Test("VinylPlatterPhysics preserves phase on pause, matches Android 28 deg/s cadence, and VinylTonearmGeometry round-trips progress")
     func vinylPhysicsAndTonearmGeometry() {
+        #expect(VinylPlatterPhysics.nominalVelocityDegPerSec == 28.0)
         var physics = VinylPlatterPhysics()
         for _ in 0..<60 {
             physics.step(dt: 1.0 / 60.0, isPlaying: true)
         }
         let angleBeforePause = physics.angleDegrees
         #expect(angleBeforePause > 15.0)
-        #expect(physics.angularVelocityDegPerSec > 35.0)
+        #expect(angleBeforePause < 28.5)
+        #expect(physics.angularVelocityDegPerSec > 27.0)
+        #expect(physics.angularVelocityDegPerSec <= 28.05)
 
         // Pausing must coast forward gently without ever snapping back to 0°
         for _ in 0..<90 {
             physics.step(dt: 1.0 / 60.0, isPlaying: false)
         }
         #expect(physics.angleDegrees >= angleBeforePause)
-        #expect(physics.angularVelocityDegPerSec < 5.0)
+        #expect(physics.angularVelocityDegPerSec == 0.0)
 
         // Tonearm geometry: stylus points at outer & inner groove radii and round-trips progress
         for (size, landscape, fullDisc) in [

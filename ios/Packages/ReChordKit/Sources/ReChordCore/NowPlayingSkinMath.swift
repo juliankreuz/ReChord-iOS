@@ -68,8 +68,8 @@ public struct VinylPlatterPhysics: Sendable, Equatable {
     /// Current angular speed in degrees per second.
     public var angularVelocityDegPerSec: Double
 
-    /// Standard 33⅓ RPM = 200°/s; tuned slightly calmer (45°/s) to match Android visual cadence.
-    public static let nominalVelocityDegPerSec: Double = 45.0
+    /// Exact Android `VinylRecord.kt` `VINYL_SPIN_DEG_PER_SEC = 28f` (one revolution every ~12.86 s).
+    public static let nominalVelocityDegPerSec: Double = 28.0
 
     public init(angleDegrees: Double = 0, angularVelocityDegPerSec: Double = 0) {
         self.angleDegrees = angleDegrees
@@ -83,8 +83,8 @@ public struct VinylPlatterPhysics: Sendable, Equatable {
         guard clampedDt > 0 else { return angleDegrees }
 
         let targetVelocity: Double = (isPlaying && !isScrubbing) ? Self.nominalVelocityDegPerSec : 0.0
-        // Spin-up is brisk (~0.28s tau); spin-down coasts gently (~0.42s tau).
-        let tau = targetVelocity > angularVelocityDegPerSec ? 0.24 : 0.40
+        // Matches Android `VinylRecord.kt` 260ms spin-up / 230ms coast-down cadence and settles cleanly to 0 Hz.
+        let tau = targetVelocity > angularVelocityDegPerSec ? 0.14 : 0.18
         let alpha = 1.0 - exp(-clampedDt / tau)
         angularVelocityDegPerSec += (targetVelocity - angularVelocityDegPerSec) * alpha
         if abs(angularVelocityDegPerSec) < 0.05 && targetVelocity == 0 {
