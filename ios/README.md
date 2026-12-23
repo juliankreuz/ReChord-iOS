@@ -13,8 +13,8 @@ Native SwiftUI, `AVAudioEngine`, CoreAudio, and C++17 DSP port of ReChord (`v1.3
 
 | Path | Responsibility |
 | --- | --- |
-| `App/` | SwiftUI app entry (`ReChordApp.swift`), `Info.plist` (including `rechord-auth` OAuth callback), `Localizable.xcstrings` (`2,074` keys × `20` locales), `PrivacyInfo.xcprivacy`, `Assets.xcassets` |
-| `Packages/ReChordKit/Sources/ReChordCore/` | Pure domain models, `ReChordVersion`, `AppSettings`, `SecureDnsConfig`, `StreamFormatProbe`, EQ curves, fidelity scoring, `LibrarySort`, `NowPlayingSkinMath`, `TrackMatcher`, `ImportedPlaylistStore`, lyrics parser, queue engine, Keychain, Replay stats & backups |
+| `App/` | SwiftUI app entry (`ReChordApp.swift`), `Info.plist` (including `rechord-auth` OAuth callback), `Localizable.xcstrings` (`2,107` keys × `20` locales), `PrivacyInfo.xcprivacy`, `Assets.xcassets` |
+| `Packages/ReChordKit/Sources/ReChordCore/` | Pure domain models, `ReChordVersion`, `ReChordSafeMath`, `AppSettings`, `SecureDnsConfig`, `StreamFormatProbe`, EQ curves, fidelity scoring, `LibrarySort`, `NowPlayingSkinMath`, `TrackMatcher`, `ImportedPlaylistStore`, lyrics parser, queue engine, Keychain, Replay stats & backups |
 | `Packages/ReChordKit/Sources/ReChordAnalyzerC/` | C++17 offline audio analyzer (`-fno-fast-math`, exact IEEE) |
 | `Packages/ReChordKit/Sources/ReChordLoopMixC/` | C++17 lock-free real-time DSP, ring buffer, 15-slot EQ, LoopMix, DSD decimator (`Accelerate`) |
 | `Packages/ReChordKit/Sources/ReChordDSP/` | Swift 6 bridges over `ReChordAnalyzerC` and `ReChordLoopMixC` |

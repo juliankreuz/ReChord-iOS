@@ -3,15 +3,15 @@
 Standard verification order, review policy, Simulator checks, and distribution workflow for `ios/`. Read alongside [AGENTS.md](../AGENTS.md) and repo-root [../.agents/workflows/neon-review.md](../../.agents/workflows/neon-review.md).
 
 ## Test Stack (`Packages/ReChordKit/Tests/`)
-All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, and free of flaky network dependencies.
+All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, and free of flaky network dependencies (`258` tests across `5` targets).
 
 | Test Target | Test Files & Coverage |
 | --- | --- |
-| `ReChordCoreTests` | `ReChordCoreTests` (`AppSettings`, `QueueEngine`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySortEngine`, `LyricsParser`, `ReChordBackupCodec`), `LandscapeSkinsAndVideoQueueTests` (landscape skin clearance, video queue parity), `V131ParityTests` (`ReChordVersion`, `SecureDnsConfig`, Speaker physics/geometry, `VideoBoxLayoutMath`, `TrackMatcher`, `LyricsQueryHelper`, v1.31.0 backup round-trip) |
-| `ReChordDSPTests` | `ReChordDSPTests` (`DsdEngine`, `RealtimeDsp`, `AutoMixEngine`, `TrackAnalyzer`), `Phase4Tests` |
-| `ReChordLibraryTests` | `ReChordLibraryTests` (`CueSheetParser`, `PlaylistParser`, `LocalLibraryScanner`, `ArtworkCache`), `TagEditorTests` (`AudioTagEditor`), `DynamicPaletteTests`, `TolerantFlacParserTests` (`TolerantFlacMetadataParser` ID3v2/CRC-8) |
-| `ReChordAudioTests` | `ReChordAudioTests` (`ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState`, `RemoteStreamPlayer`), `WebMOpusStreamerTests` (EBML/SimpleBlock demuxer, OpusHead, CoreAudio `kAudioFormatOpus`) |
-| `ReChordNetworkTests` | `ReChordNetworkTests` (`InnerTubeParser`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`), `LyricsEngineTests` (`LyricsService`, `LyricsRomanizer`), `OpusAndPartyTests`, `Phase5Tests` (`SocialServices`), `SearchCardArtistTests`, `V131NetworkParityTests` (`DiscordOAuthClient`, `PlaylistMembershipIndex`, `InnerTubeClient` XSSI/Scotty cover parsing, `SecureDnsManager`), `WebDAVTests` (`WebDAVClient`) |
+| `ReChordCoreTests` | `ReChordCoreTests` (`AppSettings`, `QueueEngine`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySortEngine`, `LyricsParser`, `ReChordBackupCodec`), `LandscapeSkinsAndVideoQueueTests`, `LibraryParityTests`, `V131ParityTests`, `LocalizableCatalogTests` (`2,107` keys × `20` locales, non-empty, format-specifier parity), `Wave1CoreHardeningTests`, `Wave2CoreHardeningTests` |
+| `ReChordDSPTests` | `ReChordDSPTests` (`DsdEngine`, `RealtimeDsp`, `AutoMixEngine`, `TrackAnalyzer`), `Phase4Tests`, `Wave1DspHardeningTests` |
+| `ReChordLibraryTests` | `ReChordLibraryTests` (`CueSheetParser`, `PlaylistParser`, `LocalLibraryScanner`, `ArtworkCache`), `TagEditorTests` (`AudioTagEditor`), `DynamicPaletteTests`, `TolerantFlacParserTests`, `Wave2LibraryHardeningTests` |
+| `ReChordAudioTests` | `ReChordAudioTests` (`ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState`, `RemoteStreamPlayer`), `LocalOnlyAndLifecycleTests`, `WebMOpusStreamerTests`, `Wave1AudioHardeningTests`, `Wave3AudioLifecycleTests` |
+| `ReChordNetworkTests` | `ReChordNetworkTests` (`InnerTubeParser`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`), `DownloadsAndMemoryHardeningTests`, `LyricsEngineTests` (`LyricsService`, `LyricsRomanizer`), `OpusAndPartyTests`, `Phase5Tests` (`SocialServices`), `SearchCardArtistTests`, `V131NetworkParityTests`, `WebDAVTests`, `Wave1NetworkHardeningTests`, `Wave2NetworkHardeningTests` |
 
 *(There is currently no `XCUIAutomation` UI test target; UI behavior is verified via Simulator inspection.)*
 
