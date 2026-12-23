@@ -9,6 +9,7 @@ import Observation
 import OSLog
 import ReChordCore
 import ReChordDSP
+import Synchronization
 
 /// High-frequency playback clock isolated from root UI state so 60/120Hz progress ticks
 /// never trigger unnecessary SwiftUI re-renders in lists, tabs, or player chrome.
@@ -129,34 +130,95 @@ public final class ReChordPlayerEngine {
     public var sleepTimerFadeDuration: Duration = .seconds(3)
 
     private static let logger = Logger(subsystem: "com.rechord.app", category: "PlayerEngine")
+    /// Dedicated non-cooperative queue for blocking PCM/Opus/FLAC decode loops so `Thread.sleep`
+    /// and `NSCondition.wait` never occupy Swift's cooperative concurrency thread pool.
+    nonisolated private static let decodeQueue = DispatchQueue(
+        label: "com.rechord.audio.decode",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private struct ManagedHandles: Sendable {
+        var activeProgressiveStream: ProgressiveLosslessStream?
+        var activeWebMOpusStream: ProgressiveWebMOpusStream?
+        var resolveTask: Task<Void, Never>?
+        var seamlessUpgradeTask: Task<Void, Never>?
+        var sessionActivationTask: Task<Void, Never>?
+        var sleepTimerTask: Task<Void, Never>?
+        var autoplayRefillTask: Task<Void, Never>?
+        var videoResolveTask: Task<Void, Never>?
+        var decodeTask: DecodeCancellationToken?
+        var clockTask: Task<Void, Never>?
+        var idleReleaseTask: Task<Void, Never>?
+        var activeSecurityScopedURL: URL?
+    }
 
     private let sessionSupervisor = AudioSessionSupervisor()
     private let nowPlayingBridge = NowPlayingBridge()
     private let renderState: PlaybackRenderState
     private let remotePlayer = RemoteStreamPlayer()
+    private let managedHandles = Mutex(ManagedHandles())
 
     private var usingRemoteTransport: Bool = false
     private var videoDisplayRequested: Bool = false
     private var spectrumRequested: Bool = false
     private var hasAttemptedFallbackForCurrentTrack: Bool = false
-    private nonisolated(unsafe) var activeProgressiveStream: ProgressiveLosslessStream?
-    private nonisolated(unsafe) var activeWebMOpusStream: ProgressiveWebMOpusStream?
     private var activeLocalPlaybackURL: URL?
-    private nonisolated(unsafe) var resolveTask: Task<Void, Never>?
-    private nonisolated(unsafe) var seamlessUpgradeTask: Task<Void, Never>?
-    private nonisolated(unsafe) var sessionActivationTask: Task<Void, Never>?
-    private nonisolated(unsafe) var sleepTimerTask: Task<Void, Never>?
-    private nonisolated(unsafe) var autoplayRefillTask: Task<Void, Never>?
-    private nonisolated(unsafe) var videoResolveTask: Task<Void, Never>?
     private var trackLoadGeneration: UInt64 = 0
-    private nonisolated(unsafe) var engine: AVAudioEngine?
-    private var sourceNode: AVAudioSourceNode?
-    private var engineSampleRate: Double = 48_000
-    private nonisolated(unsafe) var decodeTask: Task<Void, Never>?
-    private nonisolated(unsafe) var clockTask: Task<Void, Never>?
-    private nonisolated(unsafe) var idleReleaseTask: Task<Void, Never>?
-    private nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var activeSecurityScopedURL: URL?
+    // Mutated strictly on @MainActor; stopped/removed in deinit when no other references exist.
+    @ObservationIgnored private nonisolated(unsafe) var engine: AVAudioEngine?
+    @ObservationIgnored private var sourceNode: AVAudioSourceNode?
+    @ObservationIgnored private var engineSampleRate: Double = 48_000
+    @ObservationIgnored private nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
+
+    private var activeProgressiveStream: ProgressiveLosslessStream? {
+        get { managedHandles.withLock { $0.activeProgressiveStream } }
+        set { managedHandles.withLock { $0.activeProgressiveStream = newValue } }
+    }
+    private var activeWebMOpusStream: ProgressiveWebMOpusStream? {
+        get { managedHandles.withLock { $0.activeWebMOpusStream } }
+        set { managedHandles.withLock { $0.activeWebMOpusStream = newValue } }
+    }
+    private var resolveTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.resolveTask } }
+        set { managedHandles.withLock { $0.resolveTask = newValue } }
+    }
+    private var seamlessUpgradeTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.seamlessUpgradeTask } }
+        set { managedHandles.withLock { $0.seamlessUpgradeTask = newValue } }
+    }
+    private var sessionActivationTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.sessionActivationTask } }
+        set { managedHandles.withLock { $0.sessionActivationTask = newValue } }
+    }
+    private var sleepTimerTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.sleepTimerTask } }
+        set { managedHandles.withLock { $0.sleepTimerTask = newValue } }
+    }
+    private var autoplayRefillTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.autoplayRefillTask } }
+        set { managedHandles.withLock { $0.autoplayRefillTask = newValue } }
+    }
+    private var videoResolveTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.videoResolveTask } }
+        set { managedHandles.withLock { $0.videoResolveTask = newValue } }
+    }
+    private var decodeTask: DecodeCancellationToken? {
+        get { managedHandles.withLock { $0.decodeTask } }
+        set { managedHandles.withLock { $0.decodeTask = newValue } }
+    }
+    private var clockTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.clockTask } }
+        set { managedHandles.withLock { $0.clockTask = newValue } }
+    }
+    private var idleReleaseTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.idleReleaseTask } }
+        set { managedHandles.withLock { $0.idleReleaseTask = newValue } }
+    }
+    private var activeSecurityScopedURL: URL? {
+        get { managedHandles.withLock { $0.activeSecurityScopedURL } }
+        set { managedHandles.withLock { $0.activeSecurityScopedURL = newValue } }
+    }
 
     public init(settings: AppSettings) {
         self.settings = settings
@@ -253,19 +315,24 @@ public final class ReChordPlayerEngine {
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        resolveTask?.cancel()
-        seamlessUpgradeTask?.cancel()
-        sessionActivationTask?.cancel()
-        sleepTimerTask?.cancel()
-        autoplayRefillTask?.cancel()
-        videoResolveTask?.cancel()
-        decodeTask?.cancel()
-        clockTask?.cancel()
-        idleReleaseTask?.cancel()
-        activeProgressiveStream?.cancel()
-        activeWebMOpusStream?.cancel()
+        let handles = managedHandles.withLock { state -> ManagedHandles in
+            let old = state
+            state = ManagedHandles()
+            return old
+        }
+        handles.resolveTask?.cancel()
+        handles.seamlessUpgradeTask?.cancel()
+        handles.sessionActivationTask?.cancel()
+        handles.sleepTimerTask?.cancel()
+        handles.autoplayRefillTask?.cancel()
+        handles.videoResolveTask?.cancel()
+        handles.decodeTask?.cancel()
+        handles.clockTask?.cancel()
+        handles.idleReleaseTask?.cancel()
+        handles.activeProgressiveStream?.cancel()
+        handles.activeWebMOpusStream?.cancel()
         engine?.stop()
-        if let url = activeSecurityScopedURL {
+        if let url = handles.activeSecurityScopedURL {
             url.stopAccessingSecurityScopedResource()
         }
     }
@@ -1603,16 +1670,14 @@ public final class ReChordPlayerEngine {
                     let renderStateRef = self.renderState
                     let targetRate = targetGraphRate
 
-                    self.decodeTask = Task.detached(priority: .userInitiated) {
-                        AudioTrackDecoder.decodeLoop(
-                            url: url,
-                            startFrame: startFrameInFile,
-                            endFrame: endFrameInFile,
-                            targetSampleRate: targetRate,
-                            generation: generation,
-                            renderState: renderStateRef
-                        )
-                    }
+                    self.decodeTask = Self.makeLocalDecodeTask(
+                        url: url,
+                        startFrame: startFrameInFile,
+                        endFrame: endFrameInFile,
+                        targetGraphRate: targetRate,
+                        generation: generation,
+                        renderState: renderStateRef
+                    )
 
                     self.startEngineIfNeeded()
                     self.isBuffering = false
@@ -1712,7 +1777,31 @@ public final class ReChordPlayerEngine {
         }
     }
 
-    /// Launches the detached progressive CoreAudio decode loop strictly outside `@MainActor` isolation.
+    /// Launches the local `AVAudioFile` decode loop on a dedicated non-cooperative decode queue.
+    nonisolated private static func makeLocalDecodeTask(
+        url: URL,
+        startFrame: AVAudioFramePosition,
+        endFrame: AVAudioFramePosition,
+        targetGraphRate: Double,
+        generation: UInt64,
+        renderState: PlaybackRenderState
+    ) -> DecodeCancellationToken {
+        let token = DecodeCancellationToken()
+        decodeQueue.async {
+            AudioTrackDecoder.decodeLoop(
+                url: url,
+                startFrame: startFrame,
+                endFrame: endFrame,
+                targetSampleRate: targetGraphRate,
+                generation: generation,
+                renderState: renderState,
+                cancellationToken: token
+            )
+        }
+        return token
+    }
+
+    /// Launches the progressive CoreAudio decode loop on a dedicated non-cooperative decode queue.
     nonisolated private static func makeProgressiveDecodeTask(
         stream: ProgressiveLosslessStream,
         startOffset: Double,
@@ -1720,19 +1809,22 @@ public final class ReChordPlayerEngine {
         generation: UInt64,
         renderState: PlaybackRenderState,
         onDurationUpdated: (@Sendable (Double) -> Void)?
-    ) -> Task<Void, Never> {
-        Task.detached(priority: .userInitiated) {
+    ) -> DecodeCancellationToken {
+        let token = DecodeCancellationToken()
+        decodeQueue.async {
             stream.decodeLoop(
                 startSeconds: startOffset,
                 targetSampleRate: targetGraphRate,
                 generation: generation,
                 renderState: renderState,
+                cancellationToken: token,
                 onDurationUpdated: onDurationUpdated
             )
         }
+        return token
     }
 
-    /// Launches the detached WebM/Opus EBML demux + CoreAudio Opus decode loop outside `@MainActor` isolation.
+    /// Launches the WebM/Opus EBML demux + CoreAudio Opus decode loop on a dedicated non-cooperative decode queue.
     nonisolated private static func makeWebMOpusDecodeTask(
         stream: ProgressiveWebMOpusStream,
         startOffset: Double,
@@ -1740,22 +1832,30 @@ public final class ReChordPlayerEngine {
         generation: UInt64,
         renderState: PlaybackRenderState,
         onDurationUpdated: (@Sendable (Double) -> Void)?
-    ) -> Task<Void, Never> {
-        Task.detached(priority: .userInitiated) {
+    ) -> DecodeCancellationToken {
+        let token = DecodeCancellationToken()
+        decodeQueue.async {
             stream.decodeLoop(
                 startSeconds: startOffset,
                 targetSampleRate: targetGraphRate,
                 generation: generation,
                 renderState: renderState,
+                cancellationToken: token,
                 onDurationUpdated: onDurationUpdated
             )
         }
+        return token
     }
 
     private func startEngineIfNeeded() {
         guard let engine else { return }
         if !engine.isRunning {
-            try? engine.start()
+            do {
+                try engine.start()
+            } catch {
+                Self.logger.error("AVAudioEngine.start() failed: \(error.localizedDescription, privacy: .public)")
+                lastError = "Audio output could not start: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1779,19 +1879,25 @@ public final class ReChordPlayerEngine {
         if let progressive = activeProgressiveStream {
             let route = sessionSupervisor.currentRoute
             let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : (activeFormat.sourceSampleRateHz ?? 48_000))
-            if (try? ensureEngineConfigured(sampleRate: targetRate)) != nil {
+            do {
+                try ensureEngineConfigured(sampleRate: targetRate)
                 restartProgressiveDecode(stream: progressive, startOffsetSeconds: resumePos, autoPlay: wasPlaying)
                 updateActiveRouteSnapshot()
                 return
+            } catch {
+                Self.logger.error("Failed to reconfigure engine for progressive lossless stream: \(error.localizedDescription, privacy: .public)")
             }
         }
         if let webmOpus = activeWebMOpusStream {
             let route = sessionSupervisor.currentRoute
             let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : 48_000)
-            if (try? ensureEngineConfigured(sampleRate: targetRate)) != nil {
+            do {
+                try ensureEngineConfigured(sampleRate: targetRate)
                 restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: resumePos, autoPlay: wasPlaying)
                 updateActiveRouteSnapshot()
                 return
+            } catch {
+                Self.logger.error("Failed to reconfigure engine for WebM/Opus stream: \(error.localizedDescription, privacy: .public)")
             }
         }
         if let song = currentSong, let url = activeLocalPlaybackURL ?? song.localURL {

@@ -66,24 +66,24 @@ Keep dependencies strictly acyclic:
 ## File Size & Split Guidance
 - Aim to split files crossing ~400–500 lines or mixing unrelated layers before adding substantial new features.
 - Current large files (read in targeted line ranges, never rewrite whole files casually):
-  - `ReChordUI/Player/NowPlayingView.swift` (`~2,366` lines)
-  - `ReChordUI/Screens/SettingsView.swift` (`~2,347` lines)
+  - `ReChordUI/Player/NowPlayingView.swift` (`~2,622` lines)
+  - `ReChordCore/NowPlayingSkinMath.swift` (`~2,580` lines)
+  - `ReChordUI/Screens/SettingsView.swift` (`~2,327` lines)
+  - `ReChordAudio/ReChordPlayerEngine.swift` (`~2,085` lines)
   - `ReChordUI/Screens/LibraryView.swift` (`~2,050` lines)
   - `ReChordNetwork/OnlineMusicCoordinator.swift` (`~1,943` lines)
+  - `ReChordUI/Screens/SocialAndBackupView.swift` (`~1,938` lines)
   - `ReChordUI/Screens/LocalMusicView.swift` (`~1,905` lines)
-  - `ReChordCore/NowPlayingSkinMath.swift` (`~1,899` lines)
-  - `ReChordUI/Screens/SocialAndBackupView.swift` (`~1,873` lines)
-  - `ReChordUI/Screens/HomeView.swift` (`~1,774` lines)
-  - `ReChordAudio/ReChordPlayerEngine.swift` (`~1,750` lines)
-  - `ReChordNetwork/InnerTubeClient.swift` (`~1,514` lines)
-  - `ReChordAudio/WebMOpusStreamer.swift` (`~1,437` lines)
-  - `ReChordUI/Screens/SearchView.swift` (`~1,417` lines)
+  - `ReChordUI/Screens/HomeView.swift` (`~1,889` lines)
+  - `ReChordUI/Screens/SearchView.swift` (`~1,736` lines)
+  - `ReChordNetwork/InnerTubeClient.swift` (`~1,519` lines)
+  - `ReChordUI/Screens/SettingsSubmenus.swift` (`~1,511` lines)
+  - `ReChordAudio/WebMOpusStreamer.swift` (`~1,443` lines)
   - `ReChordCore/ListeningStatsAndBackup.swift` (`~1,051` lines)
+  - `ReChordUI/Screens/AddonsAndDownloadsView.swift` (`~1,001` lines)
   - `ReChordCore/LyricsModels.swift` (`~992` lines)
-  - `ReChordUI/Screens/SettingsSubmenus.swift` (`~937` lines)
-  - `ReChordUI/Screens/AddonsAndDownloadsView.swift` (`~934` lines)
-  - `ReChordUI/Player/SyncedLyricsView.swift` (`~772` lines)
-  - `ReChordUI/Components/SongActionsMenu.swift` (`~709` lines)
+  - `ReChordUI/Player/SyncedLyricsView.swift` (`~773` lines)
+  - `ReChordUI/Components/SongActionsMenu.swift` (`~718` lines)
 
 ## Intentionally Omitted Features & Policy Parity
 Matches repo-root [`docs/UPSTREAM-SYNC-POLICY.md`](../../docs/UPSTREAM-SYNC-POLICY.md):

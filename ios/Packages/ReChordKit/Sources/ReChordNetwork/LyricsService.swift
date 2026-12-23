@@ -4,6 +4,7 @@
 import Foundation
 import Observation
 import ReChordCore
+import Synchronization
 
 /// Actor-isolated multi-provider synced lyrics fetcher with caching and per-song offset persistence.
 public actor LyricsService {
@@ -586,10 +587,24 @@ public final class LyricsStore {
         return LyricsResult(songId: result.songId, lines: secondary, provider: result.provider)
     }
 
+    private struct TaskHandles: Sendable {
+        var loadTask: Task<Void, Never>?
+        var romanizationTask: Task<Void, Never>?
+    }
+
     private let service: LyricsService
     private let romanizer: any LyricsRomanizing
-    private nonisolated(unsafe) var loadTask: Task<Void, Never>?
-    private nonisolated(unsafe) var romanizationTask: Task<Void, Never>?
+    private let taskHandles = Mutex(TaskHandles())
+
+    private var loadTask: Task<Void, Never>? {
+        get { taskHandles.withLock { $0.loadTask } }
+        set { taskHandles.withLock { $0.loadTask = newValue } }
+    }
+
+    private var romanizationTask: Task<Void, Never>? {
+        get { taskHandles.withLock { $0.romanizationTask } }
+        set { taskHandles.withLock { $0.romanizationTask = newValue } }
+    }
 
     public init(
         service: LyricsService = .shared,
@@ -600,8 +615,13 @@ public final class LyricsStore {
     }
 
     deinit {
-        loadTask?.cancel()
-        romanizationTask?.cancel()
+        let handles = taskHandles.withLock { state -> TaskHandles in
+            let old = state
+            state = TaskHandles()
+            return old
+        }
+        handles.loadTask?.cancel()
+        handles.romanizationTask?.cancel()
     }
 
     public func setAutoRomanize(_ enabled: Bool, targetLanguageTag: String? = nil) {

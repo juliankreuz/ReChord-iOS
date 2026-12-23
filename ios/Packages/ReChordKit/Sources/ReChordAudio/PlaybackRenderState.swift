@@ -5,7 +5,23 @@
 import AVFAudio
 import Darwin
 import Foundation
+import OSLog
 import ReChordDSP
+import Synchronization
+
+/// Wait-free cancellation token for dedicated-queue blocking audio decode loops.
+/// Prevents `Thread.sleep` / `NSCondition.wait` decode loops from occupying Swift's cooperative thread pool.
+final class DecodeCancellationToken: Sendable {
+    private let cancelled = Atomic<Bool>(false)
+
+    var isCancelled: Bool {
+        cancelled.load(ordering: .acquiring)
+    }
+
+    func cancel() {
+        cancelled.store(true, ordering: .releasing)
+    }
+}
 
 /// Wait-free, lock-free Mach monotonic clock helper for aligning CoreAudio render host timestamps
 /// with UI display-link reads.
@@ -178,7 +194,9 @@ enum AudioTrackDecoder {
         return min(0.060, max(0.012, bufferedSeconds * 0.25))
     }
 
-    /// Decodes stereo Float32 PCM on a detached background thread.
+    private static let logger = Logger(subsystem: "com.rechord.app", category: "AudioTrackDecoder")
+
+    /// Decodes stereo Float32 PCM on a dedicated non-cooperative background decode queue.
     /// Uses mastering-grade `AVAudioConverter` only when source sample rate or channel layout differs.
     static func decodeLoop(
         url: URL,
@@ -186,9 +204,14 @@ enum AudioTrackDecoder {
         endFrame: AVAudioFramePosition,
         targetSampleRate: Double,
         generation: UInt64,
-        renderState: PlaybackRenderState
+        renderState: PlaybackRenderState,
+        cancellationToken: DecodeCancellationToken = DecodeCancellationToken()
     ) {
-        guard let file = try? AVAudioFile(forReading: url) else {
+        let file: AVAudioFile
+        do {
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            Self.logger.error("Failed to open audio file for decoding: \(error.localizedDescription, privacy: .public)")
             renderState.markEOF(generation: generation)
             return
         }
@@ -218,7 +241,7 @@ enum AudioTrackDecoder {
             return
         }
 
-        while !Task.isCancelled && renderState.currentGeneration() == generation {
+        while !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
             let remainingFileFrames = endFrame - file.framePosition
             if remainingFileFrames <= 0 { break }
 
@@ -236,6 +259,7 @@ enum AudioTrackDecoder {
             do {
                 try file.read(into: readBuffer, frameCount: framesToRead)
             } catch {
+                Self.logger.error("Audio file read failed during decode: \(error.localizedDescription, privacy: .public)")
                 break
             }
             if readBuffer.frameLength == 0 { break }
@@ -267,7 +291,7 @@ enum AudioTrackDecoder {
             let rightPtr = bufferToPush.format.channelCount >= 2 ? channels[1] : channels[0]
             var written = 0
             let total = Int(bufferToPush.frameLength)
-            while written < total && !Task.isCancelled && renderState.currentGeneration() == generation {
+            while written < total && !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
                 let n = renderState.ring.writePlanar(
                     left: leftPtr.advanced(by: written),
                     right: rightPtr.advanced(by: written),

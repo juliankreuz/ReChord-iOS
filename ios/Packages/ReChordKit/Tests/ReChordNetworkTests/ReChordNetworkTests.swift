@@ -367,6 +367,156 @@ struct ReChordNetworkTests {
         #expect(jsonOut.contains("Found: Daft Punk"))
     }
 
+    @Test("ModuleSandboxPolicy blocks CIDR, IPv4-mapped IPv6, non-canonical IPv4, credentials, redirects, and oversized bodies")
+    func javaScriptSandboxHardening() throws {
+        // Private / loopback / CGNAT / ULA / non-canonical IPv4 / credentials must be blocked by default
+        let blockedByDefault = [
+            "https://127.0.0.2/admin",
+            "https://0.0.0.0/",
+            "https://0.1.2.3/",
+            "https://10.0.0.1/",
+            "https://172.16.0.1/",
+            "https://172.31.255.254/",
+            "https://192.168.1.1/",
+            "https://100.64.0.1/",
+            "https://[fc00::1]/",
+            "https://[fd12:3456::1]/",
+            "https://[::1]/",
+            "https://[::]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:10.0.0.1]/",
+            "https://localhost./",
+            "https://nas.local./",
+            "https://nas/",
+            "https://2130706433/",
+            "https://0x7f000001/",
+            "https://0177.0.0.1/",
+            "https://127.1/",
+            "https://user:pass@api.example.com/",
+        ]
+        for raw in blockedByDefault {
+            let url = try #require(URL(string: raw), "Invalid test URL: \(raw)")
+            #expect(!ModuleSandboxPolicy.isAllowedURL(url, allowPrivateLAN: false), "Expected blocked: \(raw)")
+        }
+
+        // Link-local metadata & multicast must remain blocked even when allowPrivateLAN == true
+        let alwaysBlocked = [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://2852039166/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[fe80::1]/",
+            "http://[febf::1]/",
+            "http://224.0.0.1/",
+            "https://user:pass@192.168.1.5/",
+        ]
+        for raw in alwaysBlocked {
+            let url = try #require(URL(string: raw), "Invalid test URL: \(raw)")
+            #expect(!ModuleSandboxPolicy.isAllowedURL(url, allowPrivateLAN: true), "Expected always blocked: \(raw)")
+        }
+
+        // Legitimate private LAN hosts work when explicitly enabled
+        let allowedOnLAN = [
+            "http://192.168.1.10:4533/rest/ping",
+            "http://100.64.0.5:8080/api",
+            "http://[fd00::1]:8080/api",
+            "http://127.0.0.1:8080/api",
+        ]
+        for raw in allowedOnLAN {
+            let url = try #require(URL(string: raw), "Invalid test URL: \(raw)")
+            #expect(ModuleSandboxPolicy.isAllowedURL(url, allowPrivateLAN: true), "Expected allowed on LAN: \(raw)")
+        }
+
+        // Redirect & streaming byte-limit tests via ephemeral URLProtocol (zero external network)
+        final class SandboxStubURLProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                guard let url = request.url else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                switch url.path {
+                case "/redirect-to-metadata":
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 302,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Location": "http://169.254.169.254/latest/meta-data/"]
+                    )!
+                    let nextReq = URLRequest(url: URL(string: "http://169.254.169.254/latest/meta-data/")!)
+                    client?.urlProtocol(self, wasRedirectedTo: nextReq, redirectResponse: resp)
+                case "/oversize":
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: nil
+                    )!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    let chunk = Data(repeating: 0x41, count: 600)
+                    client?.urlProtocol(self, didLoad: chunk)
+                    client?.urlProtocol(self, didLoad: chunk)
+                    client?.urlProtocolDidFinishLoading(self)
+                default:
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: nil
+                    )!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data("hello-sandbox".utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                }
+            }
+
+            override func stopLoading() {}
+        }
+
+        let makeConfig: () -> URLSessionConfiguration = {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [SandboxStubURLProtocol.self]
+            return cfg
+        }
+
+        // 1. Forbidden redirect is blocked
+        let redirectURL = try #require(URL(string: "https://public.example.com/redirect-to-metadata"))
+        let redirectJSON = JavaScriptModuleRuntime.boundedSyncFetch(
+            url: redirectURL,
+            allowPrivateLAN: false,
+            maxBytes: 1024,
+            sessionConfiguration: makeConfig(),
+            resolveDNS: false
+        )
+        #expect(redirectJSON.contains("\"ok\":false"))
+        #expect(redirectJSON.contains("Blocked redirect"))
+
+        // 2. Oversized streaming response is cancelled mid-transfer
+        let oversizeURL = try #require(URL(string: "https://public.example.com/oversize"))
+        let oversizeJSON = JavaScriptModuleRuntime.boundedSyncFetch(
+            url: oversizeURL,
+            allowPrivateLAN: false,
+            maxBytes: 1024,
+            sessionConfiguration: makeConfig(),
+            resolveDNS: false
+        )
+        #expect(oversizeJSON.contains("\"ok\":false"))
+        #expect(oversizeJSON.contains("size limit"))
+
+        // 3. Bounded normal response succeeds
+        let okURL = try #require(URL(string: "https://public.example.com/ok"))
+        let okJSON = JavaScriptModuleRuntime.boundedSyncFetch(
+            url: okURL,
+            allowPrivateLAN: false,
+            maxBytes: 1024,
+            sessionConfiguration: makeConfig(),
+            resolveDNS: false
+        )
+        #expect(okJSON.contains("\"ok\":true"))
+        #expect(okJSON.contains("hello-sandbox"))
+    }
+
     @Test("InnerTubeClient generates authentic iOS/iPadOS Mobile Safari User-Agent without desktop Chrome spoofing")
     func mobileSafariUserAgentFormat() {
         let iphoneUA = InnerTubeClient.mobileSafariUserAgent(systemVersion: "18.5", isPad: false)

@@ -211,13 +211,14 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         }
     }
 
-    /// Runs the CoreAudio progressive decode loop off the main thread, pushing float32 stereo PCM
-    /// into the lock-free SPSC ring buffer inside `PlaybackRenderState`.
+    /// Runs the CoreAudio progressive decode loop on a dedicated non-cooperative decode queue,
+    /// pushing float32 stereo PCM into the lock-free SPSC ring buffer inside `PlaybackRenderState`.
     func decodeLoop(
         startSeconds: Double,
         targetSampleRate: Double,
         generation: UInt64,
         renderState: PlaybackRenderState,
+        cancellationToken: DecodeCancellationToken = DecodeCancellationToken(),
         onDurationUpdated: (@Sendable (Double) -> Void)? = nil
     ) {
         var audioFileID: AudioFileID?
@@ -294,7 +295,7 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
         let ablPtr = AudioBufferList.allocate(maximumBuffers: 2)
         defer { free(ablPtr.unsafeMutablePointer) }
 
-        while !Task.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
+        while !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
             if renderState.ring.availableWriteFrames < Int(chunkFrames * 2) {
                 let sleepSec = AudioTrackDecoder.idleSleepInterval(
                     isPlaying: renderState.isPlaying,
@@ -335,7 +336,7 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
             leftBuf.withUnsafeBufferPointer { lPtr in
                 rightBuf.withUnsafeBufferPointer { rPtr in
                     guard let lBase = lPtr.baseAddress, let rBase = rPtr.baseAddress else { return }
-                    while written < total && !Task.isCancelled && renderState.currentGeneration() == generation {
+                    while written < total && !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
                         let n = renderState.ring.writePlanar(
                             left: lBase.advanced(by: written),
                             right: rBase.advanced(by: written),

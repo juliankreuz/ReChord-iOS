@@ -36,16 +36,19 @@ Inside Xcode, prefer `xcode-tools` MCP tools (`XcodeRead`, `XcodeWrite`, `XcodeG
 
 ## Hard Guardrails
 - **Large Files (Read in Targeted Ranges, Never Full Unless Required):**
-  - `Packages/ReChordKit/Sources/ReChordUI/Player/NowPlayingView.swift` (`~2,366` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SettingsView.swift` (`~2,347` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Player/NowPlayingView.swift` (`~2,622` lines)
+  - `Packages/ReChordKit/Sources/ReChordCore/NowPlayingSkinMath.swift` (`~2,580` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SettingsView.swift` (`~2,327` lines)
+  - `Packages/ReChordKit/Sources/ReChordAudio/ReChordPlayerEngine.swift` (`~2,085` lines)
   - `Packages/ReChordKit/Sources/ReChordUI/Screens/LibraryView.swift` (`~2,050` lines)
   - `Packages/ReChordKit/Sources/ReChordNetwork/OnlineMusicCoordinator.swift` (`~1,943` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SocialAndBackupView.swift` (`~1,938` lines)
   - `Packages/ReChordKit/Sources/ReChordUI/Screens/LocalMusicView.swift` (`~1,905` lines)
-  - `Packages/ReChordKit/Sources/ReChordCore/NowPlayingSkinMath.swift` (`~1,899` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SocialAndBackupView.swift` (`~1,873` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/HomeView.swift` (`~1,774` lines)
-  - `Packages/ReChordKit/Sources/ReChordAudio/ReChordPlayerEngine.swift` (`~1,750` lines)
-  - `Packages/ReChordKit/Sources/ReChordAudio/WebMOpusStreamer.swift` (`~1,437` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/HomeView.swift` (`~1,889` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SearchView.swift` (`~1,736` lines)
+  - `Packages/ReChordKit/Sources/ReChordNetwork/InnerTubeClient.swift` (`~1,519` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SettingsSubmenus.swift` (`~1,511` lines)
+  - `Packages/ReChordKit/Sources/ReChordAudio/WebMOpusStreamer.swift` (`~1,443` lines)
   - `Packages/ReChordKit/Sources/ReChordCore/ListeningStatsAndBackup.swift` (`~1,051` lines)
   - `Packages/ReChordKit/Sources/ReChordCore/LyricsModels.swift` (`~992` lines)
 - **Strict Real-Time Audio Safety:** Zero heap allocations, zero blocking locks, zero disk/network calls inside C++17 `*_process` / `*_read` / `*_write` callbacks or `AVAudioEngine` render blocks.

@@ -927,13 +927,14 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         }
     }
 
-    /// Runs the progressive EBML demux + CoreAudio Opus decode loop off the main thread,
+    /// Runs the progressive EBML demux + CoreAudio Opus decode loop on a dedicated non-cooperative decode queue,
     /// pushing planar Float32 stereo PCM into `renderState.ring`.
     func decodeLoop(
         startSeconds: Double,
         targetSampleRate: Double,
         generation: UInt64,
         renderState: PlaybackRenderState,
+        cancellationToken: DecodeCancellationToken = DecodeCancellationToken(),
         onDurationUpdated: (@Sendable (Double) -> Void)? = nil
     ) {
         condition.lock()
@@ -973,7 +974,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         var rightBuf = [Float](repeating: 0, count: 4096)
         let scaleMs = Double(header.timestampScaleNs) / 1_000_000.0
 
-        while !Task.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
+        while !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
             guard let (elemId, elemSizeOpt, payloadOffset) = readElementHeader(at: filePos) else {
                 break
             }
@@ -988,7 +989,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             var clusterPos = payloadOffset
             var clusterTimestampMs: Double = 0
 
-            while !Task.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
+            while !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
                 if let end = clusterEnd, clusterPos >= end {
                     break
                 }
@@ -1026,7 +1027,8 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                             leftBuf: &leftBuf,
                             rightBuf: &rightBuf,
                             generation: generation,
-                            renderState: renderState
+                            renderState: renderState,
+                            cancellationToken: cancellationToken
                         )
                     }
                 } else if childId == WebMOpusDemuxer.idBlockGroup {
@@ -1054,7 +1056,8 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                                     leftBuf: &leftBuf,
                                     rightBuf: &rightBuf,
                                     generation: generation,
-                                    renderState: renderState
+                                    renderState: renderState,
+                                    cancellationToken: cancellationToken
                                 )
                             }
                             gPos = gEnd
@@ -1090,7 +1093,8 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         leftBuf: inout [Float],
         rightBuf: inout [Float],
         generation: UInt64,
-        renderState: PlaybackRenderState
+        renderState: PlaybackRenderState,
+        cancellationToken: DecodeCancellationToken
     ) {
         let packets = WebMOpusDemuxer.parseBlockPackets(
             payload: payload,
@@ -1099,7 +1103,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             timestampScaleNs: header.timestampScaleNs
         )
         for pkt in packets {
-            if Task.isCancelled || renderState.currentGeneration() != generation || checkCancelled() {
+            if cancellationToken.isCancelled || renderState.currentGeneration() != generation || checkCancelled() {
                 return
             }
             // Skip packets strictly before our seek pre-roll window
@@ -1131,7 +1135,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
 
             // Backpressure on SPSC ring buffer
             while renderState.ring.availableWriteFrames < framesToWrite {
-                if Task.isCancelled || renderState.currentGeneration() != generation || checkCancelled() {
+                if cancellationToken.isCancelled || renderState.currentGeneration() != generation || checkCancelled() {
                     return
                 }
                 let sleepSec = AudioTrackDecoder.idleSleepInterval(
@@ -1146,7 +1150,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             leftBuf.withUnsafeBufferPointer { lPtr in
                 rightBuf.withUnsafeBufferPointer { rPtr in
                     guard let lBase = lPtr.baseAddress, let rBase = rPtr.baseAddress else { return }
-                    while written < framesToWrite && !Task.isCancelled && renderState.currentGeneration() == generation {
+                    while written < framesToWrite && !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
                         let n = renderState.ring.writePlanar(
                             left: lBase.advanced(by: startOffset + written),
                             right: rBase.advanced(by: startOffset + written),

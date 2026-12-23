@@ -4,6 +4,7 @@
 import Foundation
 import Observation
 import ReChordCore
+import Synchronization
 
 // MARK: - ListenBrainz Scrobbling + Durable Retry Outbox
 
@@ -449,9 +450,13 @@ public final class ListenTogetherStore {
         inParty
     }
 
-    private nonisolated(unsafe) var socketTask: URLSessionWebSocketTask?
-    private nonisolated(unsafe) var receiveTask: Task<Void, Never>?
-    private nonisolated(unsafe) var pingTask: Task<Void, Never>?
+    private struct TransportHandles: Sendable {
+        var socketTask: URLSessionWebSocketTask?
+        var receiveTask: Task<Void, Never>?
+        var pingTask: Task<Void, Never>?
+    }
+
+    private let transportHandles = Mutex(TransportHandles())
     private let session: URLSession
     private let defaults: UserDefaults
 
@@ -463,9 +468,14 @@ public final class ListenTogetherStore {
     }
 
     deinit {
-        receiveTask?.cancel()
-        pingTask?.cancel()
-        socketTask?.cancel(with: .normalClosure, reason: nil)
+        let handles = transportHandles.withLock { state -> TransportHandles in
+            let old = state
+            state = TransportHandles()
+            return old
+        }
+        handles.receiveTask?.cancel()
+        handles.pingTask?.cancel()
+        handles.socketTask?.cancel(with: .normalClosure, reason: nil)
     }
 
     public static func validateServerURL(_ raw: String) -> ListenTogetherURLValidation {
@@ -479,8 +489,14 @@ public final class ListenTogetherStore {
               let host = comps.host, !host.isEmpty else {
             return .invalid("Use a valid https:// or wss:// server address.")
         }
+        if comps.user != nil || comps.password != nil {
+            return .invalid("Server URL must not contain embedded credentials.")
+        }
         if comps.query != nil || comps.fragment != nil {
             return .invalid("Server URL must not contain query parameters or fragments.")
+        }
+        if (scheme == "ws" || scheme == "http") && !ModuleSandboxPolicy.isPrivateOrLocalHost(host) {
+            return .invalid("Use https:// or wss:// for public servers (http:// and ws:// are only allowed on local networks).")
         }
         var normalized = comps
         if scheme == "https" { normalized.scheme = "wss" }
@@ -500,11 +516,15 @@ public final class ListenTogetherStore {
     public func inviteLink(for code: String) -> String {
         let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let custom = customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !custom.isEmpty,
-           let encoded = custom.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-            return "rechord://party/\(clean)?server=\(encoded)"
+        guard !custom.isEmpty else {
+            return "rechord://party/\(clean)"
         }
-        return "rechord://party/\(clean)"
+        var comps = URLComponents()
+        comps.scheme = "rechord"
+        comps.host = "party"
+        comps.path = "/\(clean)"
+        comps.queryItems = [URLQueryItem(name: "server", value: custom)]
+        return comps.url?.absoluteString ?? "rechord://party/\(clean)"
     }
 
     /// Probes `/health` on the supplied server URL and returns `(isOnline, latencyMs)`.
@@ -578,8 +598,8 @@ public final class ListenTogetherStore {
             customServerURL = ""
             return await refreshServerStatus()
         }
-        guard case .valid = Self.validateServerURL(trimmed) else {
-            lastError = "Use a valid https:// or wss:// server address."
+        if case .invalid(let reason) = Self.validateServerURL(trimmed) {
+            lastError = reason
             return .offline
         }
         customServerURL = trimmed
@@ -729,7 +749,7 @@ public final class ListenTogetherStore {
     }
 
     private func sendControlPayload(_ dict: [String: Any]) {
-        guard let task = socketTask,
+        guard let task = transportHandles.withLock({ $0.socketTask }),
               let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else {
             return
@@ -769,7 +789,7 @@ public final class ListenTogetherStore {
             }
 
             let task = session.webSocketTask(with: wsURL)
-            socketTask = task
+            transportHandles.withLock { $0.socketTask = task }
             task.resume()
             state = .connected
             startReceiveLoop(task: task)
@@ -778,7 +798,7 @@ public final class ListenTogetherStore {
     }
 
     public func sendPlaybackCommand(type: String, positionMs: Double, song: Song? = nil) {
-        guard let socketTask else { return }
+        guard let activeSocket = transportHandles.withLock({ $0.socketTask }) else { return }
         var dict: [String: Any] = [
             "type": type,
             "positionMs": Int64(positionMs.rounded()),
@@ -798,24 +818,25 @@ public final class ListenTogetherStore {
               let text = String(data: data, encoding: .utf8) else {
             return
         }
-        let activeSocket = socketTask
         Task { [weak activeSocket] in
             try? await activeSocket?.send(.string(text))
         }
     }
 
     public func disconnect() {
-        receiveTask?.cancel()
-        receiveTask = nil
-        pingTask?.cancel()
-        pingTask = nil
-        socketTask?.cancel(with: .normalClosure, reason: nil)
-        socketTask = nil
+        let handles = transportHandles.withLock { state -> TransportHandles in
+            let old = state
+            state = TransportHandles()
+            return old
+        }
+        handles.receiveTask?.cancel()
+        handles.pingTask?.cancel()
+        handles.socketTask?.cancel(with: .normalClosure, reason: nil)
         state = .disconnected
     }
 
     private func startReceiveLoop(task: URLSessionWebSocketTask) {
-        receiveTask = Task { [weak self] in
+        let receiveTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
                     let message = try await task.receive()
@@ -831,10 +852,16 @@ public final class ListenTogetherStore {
                 }
             }
         }
+        let previous = transportHandles.withLock { state -> Task<Void, Never>? in
+            let old = state.receiveTask
+            state.receiveTask = receiveTask
+            return old
+        }
+        previous?.cancel()
     }
 
     private func startPingLoop(task: URLSessionWebSocketTask) {
-        pingTask = Task { [weak self] in
+        let pingTask = Task { [weak self] in
             while !Task.isCancelled {
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
                 let ping = "{\"type\":\"ping\",\"t0\":\(nowMs)}"
@@ -844,6 +871,12 @@ public final class ListenTogetherStore {
                 try? await Task.sleep(for: .seconds(intervalSeconds))
             }
         }
+        let previous = transportHandles.withLock { state -> Task<Void, Never>? in
+            let old = state.pingTask
+            state.pingTask = pingTask
+            return old
+        }
+        previous?.cancel()
     }
 
     private func handleInboundMessage(_ text: String) {

@@ -101,14 +101,23 @@ final class RemoteStreamPlayer {
     var onPlaybackError: ((String) -> Void)?
     var onVideoStateChanged: ((_ hasVideo: Bool, _ activePlayer: AVPlayer?) -> Void)?
     var onMeasuredFormat: ((MeasuredRemoteAudioFormat) -> Void)?
-    private nonisolated(unsafe) var formatInspectTask: Task<Void, Never>?
+    private let formatInspectTaskBox = Mutex<Task<Void, Never>?>(nil)
+    private var formatInspectTask: Task<Void, Never>? {
+        get { formatInspectTaskBox.withLock { $0 } }
+        set { formatInspectTaskBox.withLock { $0 = newValue } }
+    }
     private var loadGeneration: UInt64 = 0
     private var isSpectrumEnabled: Bool = false
     private var currentSourceIsHLS: Bool = false
     private var activeTapContext: HeardBassTapContext?
 
     deinit {
-        formatInspectTask?.cancel()
+        let task = formatInspectTaskBox.withLock { box -> Task<Void, Never>? in
+            let old = box
+            box = nil
+            return old
+        }
+        task?.cancel()
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }

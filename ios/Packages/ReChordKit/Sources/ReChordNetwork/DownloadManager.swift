@@ -3,7 +3,9 @@
 
 import Foundation
 import Observation
+import OSLog
 import ReChordCore
+import Synchronization
 
 public enum DownloadState: Sendable, Equatable {
     case idle
@@ -87,17 +89,23 @@ public final class DownloadStore {
     public private(set) var records: [DownloadedTrackRecord] = []
     public private(set) var activeStates: [String: DownloadState] = [:]
 
+    private struct ManagedResources: Sendable {
+        var tasks: [String: Task<Void, Never>] = [:]
+        var activeSecurityScopedFolders: [String: URL] = [:]
+    }
+
+    private static let logger = Logger(subsystem: "com.rechord.app", category: "DownloadStore")
+
     private let baseDirectory: URL
     private let documentsDirectory: URL
     private let indexURL: URL
-    private nonisolated(unsafe) var tasks: [String: Task<Void, Never>] = [:]
+    private let managedResources = Mutex(ManagedResources())
     private var taskTokens: [String: UUID] = [:]
-    private nonisolated(unsafe) var activeSecurityScopedFolders: [String: URL] = [:]
     private static let maxTrackedInactiveStates = 128
 
     /// Number of currently running download tasks (used by tests to verify zero task leaks).
     public var activeTaskCount: Int {
-        tasks.count
+        managedResources.withLock { $0.tasks.count }
     }
 
     public init(directory: URL? = nil, documentsDirectory: URL? = nil) {
@@ -105,15 +113,24 @@ public final class DownloadStore {
         self.baseDirectory = dir
         self.documentsDirectory = documentsDirectory ?? (directory ?? Self.defaultDocumentsDownloadsDirectory())
         self.indexURL = dir.appendingPathComponent("downloads-index.json")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            Self.logger.error("Failed to create downloads directory: \(error.localizedDescription, privacy: .public)")
+        }
         loadIndex()
     }
 
     deinit {
-        for task in tasks.values {
+        let resources = managedResources.withLock { state -> ManagedResources in
+            let old = state
+            state = ManagedResources()
+            return old
+        }
+        for task in resources.tasks.values {
             task.cancel()
         }
-        for folderURL in activeSecurityScopedFolders.values {
+        for folderURL in resources.activeSecurityScopedFolders.values {
             folderURL.stopAccessingSecurityScopedResource()
         }
     }
@@ -169,7 +186,8 @@ public final class DownloadStore {
             return
         }
 
-        tasks[videoId]?.cancel()
+        let previousTask = managedResources.withLock { $0.tasks.removeValue(forKey: videoId) }
+        previousTask?.cancel()
         let token = UUID()
         taskTokens[videoId] = token
         activeStates[videoId] = .downloading(progress: 0.05)
@@ -188,10 +206,10 @@ public final class DownloadStore {
             isPlaylist: options.isPlaylist
         )
 
-        tasks[videoId] = Task { [weak self] in
+        let downloadTask = Task { [weak self] in
             defer {
                 if let self, self.taskTokens[videoId] == token {
-                    self.tasks[videoId] = nil
+                    self.managedResources.withLock { $0.tasks[videoId] = nil }
                     self.taskTokens[videoId] = nil
                     self.trimInactiveStatesIfNeeded()
                 }
@@ -275,11 +293,12 @@ public final class DownloadStore {
                 self.activeStates[videoId] = .failed(error.localizedDescription)
             }
         }
+        managedResources.withLock { $0.tasks[videoId] = downloadTask }
     }
 
     public func deleteDownload(videoId: String) {
-        tasks[videoId]?.cancel()
-        tasks[videoId] = nil
+        let active = managedResources.withLock { $0.tasks.removeValue(forKey: videoId) }
+        active?.cancel()
         taskTokens[videoId] = nil
         if let record = records.first(where: { $0.song.videoId == videoId }) {
             let (root, _, _, needsStop) = resolveRootDirectory(
@@ -288,7 +307,13 @@ public final class DownloadStore {
             )
             defer { if needsStop { root.stopAccessingSecurityScopedResource() } }
             let fileURL = root.appendingPathComponent(record.relativeFileName)
-            try? FileManager.default.removeItem(at: fileURL)
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                do {
+                    try FileManager.default.removeItem(at: fileURL)
+                } catch {
+                    Self.logger.warning("Failed to remove downloaded audio file: \(error.localizedDescription, privacy: .public)")
+                }
+            }
         }
         records.removeAll { $0.song.videoId == videoId }
         activeStates.removeValue(forKey: videoId)
@@ -303,20 +328,24 @@ public final class DownloadStore {
         let options: URL.BookmarkResolutionOptions = []
         #endif
         var isStale = false
-        guard let folderURL = try? URL(
-            resolvingBookmarkData: bookmarkData,
-            options: options,
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale
-        ) else {
+        let folderURL: URL
+        do {
+            folderURL = try URL(
+                resolvingBookmarkData: bookmarkData,
+                options: options,
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            )
+        } catch {
+            Self.logger.warning("Failed to resolve custom download folder bookmark: \(error.localizedDescription, privacy: .public)")
             return nil
         }
         let key = folderURL.path
-        if let existing = activeSecurityScopedFolders[key] {
+        if let existing = managedResources.withLock({ $0.activeSecurityScopedFolders[key] }) {
             return existing
         }
         if folderURL.startAccessingSecurityScopedResource() {
-            activeSecurityScopedFolders[key] = folderURL
+            managedResources.withLock { $0.activeSecurityScopedFolders[key] = folderURL }
         }
         return folderURL
     }
@@ -347,13 +376,21 @@ public final class DownloadStore {
         case .appPrivate:
             return (baseDirectory, .appPrivate, nil, false)
         case .documentsFiles:
-            try? FileManager.default.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
+            } catch {
+                Self.logger.error("Failed to create Documents downloads directory: \(error.localizedDescription, privacy: .public)")
+            }
             return (documentsDirectory, .documentsFiles, nil, false)
         case .customFolder:
             if let bookmarkData, let folderURL = accessCustomFolder(bookmarkData: bookmarkData) {
                 return (folderURL, .customFolder, bookmarkData, false)
             }
-            try? FileManager.default.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
+            } catch {
+                Self.logger.error("Failed to create fallback downloads directory: \(error.localizedDescription, privacy: .public)")
+            }
             return (documentsDirectory, .documentsFiles, nil, false)
         }
     }
@@ -371,8 +408,21 @@ public final class DownloadStore {
     }
 
     private func loadIndex() {
-        guard let data = try? Data(contentsOf: indexURL),
-              let decoded = try? JSONDecoder().decode([DownloadedTrackRecord].self, from: data) else {
+        guard FileManager.default.fileExists(atPath: indexURL.path) else {
+            return
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: indexURL)
+        } catch {
+            Self.logger.error("Failed to read downloads index: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+        let decoded: [DownloadedTrackRecord]
+        do {
+            decoded = try JSONDecoder().decode([DownloadedTrackRecord].self, from: data)
+        } catch {
+            Self.logger.error("Failed to decode downloads index: \(error.localizedDescription, privacy: .public)")
             return
         }
         records = decoded.filter { record in
@@ -386,8 +436,11 @@ public final class DownloadStore {
     }
 
     private func saveIndex() {
-        if let data = try? JSONEncoder().encode(records) {
-            try? data.write(to: indexURL, options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(records)
+            try data.write(to: indexURL, options: .atomic)
+        } catch {
+            Self.logger.error("Failed to persist downloads index: \(error.localizedDescription, privacy: .public)")
         }
     }
 

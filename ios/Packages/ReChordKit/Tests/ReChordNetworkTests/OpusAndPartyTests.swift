@@ -85,6 +85,33 @@ struct OpusAndPartyTests {
         if case .valid = ListenTogetherStore.validateServerURL("ftp://party.example.com") {
             Issue.record("Unsupported schemes should be rejected")
         }
+        if case .valid = ListenTogetherStore.validateServerURL("ws://party.example.com") {
+            Issue.record("Cleartext ws:// on public hosts should be rejected")
+        }
+        if case .valid = ListenTogetherStore.validateServerURL("http://party.example.com") {
+            Issue.record("Cleartext http:// on public hosts should be rejected")
+        }
+        if case .valid = ListenTogetherStore.validateServerURL("https://user:pass@party.example.com") {
+            Issue.record("URLs with embedded credentials should be rejected")
+        }
+        if case .valid = ListenTogetherStore.validateServerURL("http://169.254.169.254") {
+            Issue.record("Link-local metadata addresses should be rejected")
+        }
+        switch ListenTogetherStore.validateServerURL("http://192.168.1.50:8080") {
+        case .valid(let url):
+            #expect(url.scheme == "ws")
+            #expect(url.host == "192.168.1.50")
+            #expect(url.port == 8080)
+        case .invalid(let reason):
+            Issue.record("Local LAN http:// server should be allowed, got: \(reason)")
+        }
+        switch ListenTogetherStore.validateServerURL("ws://localhost:8080") {
+        case .valid(let url):
+            #expect(url.scheme == "ws")
+            #expect(url.host == "localhost")
+        case .invalid(let reason):
+            Issue.record("Localhost ws:// server should be allowed, got: \(reason)")
+        }
     }
 
     @Test("ListenTogetherStore room code generation omits ambiguous characters")
