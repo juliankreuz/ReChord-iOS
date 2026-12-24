@@ -21,6 +21,7 @@ public struct SongArtworkView: View {
     public let onImageLoaded: ((CGImage?) -> Void)?
 
     @Environment(\.rechordSquareVideoThumbnails) private var squareVideoThumbnails
+    @Environment(\.rechordArtworkReloadNonce) private var artworkReloadNonce
     @State private var image: CGImage?
     @State private var loadedKey: String = ""
 
@@ -87,7 +88,7 @@ public struct SongArtworkView: View {
     }
 
     private var requestKey: String {
-        "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(effectiveRemoteURL?.absoluteString ?? "")|\(targetPixels)"
+        "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(effectiveRemoteURL?.absoluteString ?? "")|\(targetPixels)|\(artworkReloadNonce)"
     }
 
     public var body: some View {

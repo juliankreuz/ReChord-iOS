@@ -819,11 +819,28 @@ public actor LocalLibraryScanner {
     }
 }
 
+public enum LocalLibraryError: Error, Sendable, LocalizedError {
+    case cueSplitDeleteUnsupported
+    case missingFileURL
+    case deleteFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .cueSplitDeleteUnsupported:
+            return "CUE-split tracks share a single album audio file and cannot be deleted individually."
+        case .missingFileURL:
+            return "This track does not point to a local audio file."
+        case .deleteFailed(let msg):
+            return "Could not delete audio file: \(msg)"
+        }
+    }
+}
+
 /// Observable store owning the app's Local Hi-Res Library & Security-Scoped Folder Bookmarks.
 @MainActor
 @Observable
 public final class LocalLibraryStore {
-    public private(set) var snapshot: LocalLibrarySnapshot = .empty
+    public internal(set) var snapshot: LocalLibrarySnapshot = .empty
     public private(set) var isScanning: Bool = false
     public private(set) var scanProcessedCount: Int = 0
     public private(set) var scanTotalCount: Int = 0
@@ -831,6 +848,7 @@ public final class LocalLibraryStore {
     public private(set) var bookmarkedFolders: [BookmarkedFolder] = []
     public private(set) var excludedFolders: [BookmarkedFolder] = []
     public private(set) var expiredFolderIds: Set<String> = []
+    public private(set) var hiddenSongKeys: Set<String> = []
     public var minDurationSeconds: Int = 0
 
     private let scanner = LocalLibraryScanner()
@@ -841,6 +859,7 @@ public final class LocalLibraryStore {
     private static let bookmarksKey = "rechord.library.folderBookmarks"
     private static let excludedKey = "rechord.library.excludedFolders"
     private static let scanModeKey = "rechord.library.scanMode"
+    private static let hiddenSongsKey = "rechord.library.hiddenSongs"
 
     public var isConfigured: Bool {
         scanMode != .notConfigured
@@ -859,6 +878,9 @@ public final class LocalLibraryStore {
         if let data = defaults.data(forKey: Self.excludedKey),
            let decoded = try? JSONDecoder().decode([BookmarkedFolder].self, from: data) {
             self.excludedFolders = decoded
+        }
+        if let hidden = defaults.array(forKey: Self.hiddenSongsKey) as? [String] {
+            self.hiddenSongKeys = Set(hidden)
         }
         if let rawMode = defaults.string(forKey: Self.scanModeKey),
            let mode = LocalMusicScanMode(rawValue: rawMode) {
@@ -1055,6 +1077,70 @@ public final class LocalLibraryStore {
         refresh(minDurationSeconds: minDurationSeconds)
     }
 
+    /// Canonical hide key for a local song (includes CUE track identity via `videoId`).
+    public static func hiddenKey(for song: Song) -> String {
+        song.videoId
+    }
+
+    /// Removes a local song from the in-app library index without deleting the underlying audio file.
+    public func removeSongFromLibrary(_ song: Song) {
+        let key = Self.hiddenKey(for: song)
+        hiddenSongKeys.insert(key)
+        persistState()
+        snapshot = Self.filteringSnapshot(snapshot, excludingKeys: hiddenSongKeys)
+    }
+
+    /// Restores all tracks previously hidden with `removeSongFromLibrary(_:)` and rescans if configured.
+    public func restoreHiddenSongs() {
+        guard !hiddenSongKeys.isEmpty else { return }
+        hiddenSongKeys.removeAll()
+        persistState()
+        if isConfigured {
+            refresh()
+        }
+    }
+
+    /// Permanently moves a standalone local audio file to Trash (or deletes it if Trash is unavailable),
+    /// invalidates its cached artwork, and removes it from the library snapshot.
+    /// Strictly refuses CUE-split tracks so shared album image files are never deleted.
+    public func deleteSongFromDevice(_ song: Song) async throws {
+        guard !song.isCueSplitTrack else {
+            throw LocalLibraryError.cueSplitDeleteUnsupported
+        }
+        guard let url = song.localURL else {
+            throw LocalLibraryError.missingFileURL
+        }
+        let targetURL = url
+        try await withFolderAccess(for: targetURL) {
+            try await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                guard fm.fileExists(atPath: targetURL.path) else { return }
+                do {
+                    #if os(iOS) || os(macOS)
+                    do {
+                        try fm.trashItem(at: targetURL, resultingItemURL: nil)
+                    } catch {
+                        try fm.removeItem(at: targetURL)
+                    }
+                    #else
+                    try fm.removeItem(at: targetURL)
+                    #endif
+                } catch {
+                    throw LocalLibraryError.deleteFailed(error.localizedDescription)
+                }
+            }.value
+        }
+        await ArtworkCache.shared.invalidate(forAudioURL: targetURL)
+        let key = Self.hiddenKey(for: song)
+        hiddenSongKeys.remove(key)
+        let stdPath = targetURL.standardizedFileURL.path
+        snapshot = Self.filteringSnapshot(snapshot) { candidate in
+            candidate.videoId == song.videoId
+                || (!candidate.isCueSplitTrack && candidate.localURL?.standardizedFileURL.path == stdPath)
+        }
+        persistState()
+    }
+
     /// Safely clears the in-app local library index and resets scan configuration without touching user audio files.
     public func clearIndex() {
         cancelScan()
@@ -1063,6 +1149,7 @@ public final class LocalLibraryStore {
         bookmarkedFolders = []
         excludedFolders = []
         expiredFolderIds = []
+        hiddenSongKeys = []
         persistState()
     }
 
@@ -1194,12 +1281,71 @@ public final class LocalLibraryStore {
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.scanGeneration == activeGeneration else { return }
-                self.snapshot = result
+                self.snapshot = Self.filteringSnapshot(result, excludingKeys: self.hiddenSongKeys)
                 self.isScanning = false
                 self.scanProcessedCount = 0
                 self.scanTotalCount = 0
             }
         }
+    }
+
+    private static func filteringSnapshot(
+        _ source: LocalLibrarySnapshot,
+        excludingKeys keys: Set<String>
+    ) -> LocalLibrarySnapshot {
+        guard !keys.isEmpty else { return source }
+        return filteringSnapshot(source) { keys.contains(hiddenKey(for: $0)) }
+    }
+
+    private static func filteringSnapshot(
+        _ source: LocalLibrarySnapshot,
+        removing shouldRemove: (Song) -> Bool
+    ) -> LocalLibrarySnapshot {
+        let songs = source.songs.filter { !shouldRemove($0) }
+        guard songs.count != source.songs.count else { return source }
+
+        let albums: [LocalAlbumGroup] = source.albums.compactMap { group in
+            let kept = group.songs.filter { !shouldRemove($0) }
+            guard !kept.isEmpty else { return nil }
+            return LocalAlbumGroup(
+                title: group.title,
+                artist: group.artist,
+                songs: kept,
+                isHiRes: kept.contains(where: \.isHiRes),
+                isLossless: kept.contains(where: \.isLossless)
+            )
+        }
+        let playlists: [LocalPlaylistGroup] = source.playlists.compactMap { group in
+            let kept = group.songs.filter { !shouldRemove($0) }
+            guard !kept.isEmpty else { return nil }
+            return LocalPlaylistGroup(
+                id: group.id,
+                name: group.name,
+                fileURL: group.fileURL,
+                songs: kept
+            )
+        }
+        let directories: [LocalDirectoryGroup] = source.directories.compactMap { group in
+            let kept = group.songs.filter { !shouldRemove($0) }
+            guard !kept.isEmpty else { return nil }
+            return LocalDirectoryGroup(
+                id: group.id,
+                name: group.name,
+                path: group.path,
+                songs: kept,
+                isHiRes: kept.contains(where: \.isHiRes),
+                isLossless: kept.contains(where: \.isLossless)
+            )
+        }
+        return LocalLibrarySnapshot(
+            songs: songs,
+            albums: albums,
+            playlists: playlists,
+            directories: directories,
+            hiResCount: songs.filter(\.isHiRes).count,
+            losslessCount: songs.filter(\.isLossless).count,
+            scannedFolderCount: source.scannedFolderCount
+        )
     }
 
     private func persistState() {
@@ -1210,6 +1356,7 @@ public final class LocalLibraryStore {
         if let data = try? JSONEncoder().encode(excludedFolders) {
             defaults.set(data, forKey: Self.excludedKey)
         }
+        defaults.set(Array(hiddenSongKeys).sorted(), forKey: Self.hiddenSongsKey)
     }
 }
 

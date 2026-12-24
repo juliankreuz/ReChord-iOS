@@ -15,6 +15,7 @@ import UIKit
 /// reset crop, and export a 1080×1080 JPEG payload ready for YouTube Music playlist cover upload.
 public struct SquareCropSheet: View {
     public let playlistTitle: String
+    public let customNavigationTitle: String?
     public let onSaveJPEG: (Data) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -37,10 +38,16 @@ public struct SquareCropSheet: View {
 
     public init(
         playlistTitle: String,
+        navigationTitle: String? = nil,
         onSaveJPEG: @escaping (Data) async throws -> Void
     ) {
         self.playlistTitle = playlistTitle
+        self.customNavigationTitle = navigationTitle
         self.onSaveJPEG = onSaveJPEG
+    }
+
+    private var resolvedTitle: String {
+        customNavigationTitle ?? ReChordL10n.string("change_cover", fallback: "Change cover")
     }
 
     private var colors: ReChordColors {
@@ -103,7 +110,7 @@ public struct SquareCropSheet: View {
                                 Image(systemName: "photo.badge.plus")
                                     .font(.system(size: 42, weight: .light))
                                     .foregroundStyle(colors.onSurfaceVariant)
-                                Text(ReChordL10n.string("change_cover", fallback: "Change cover"))
+                                Text(resolvedTitle)
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundStyle(colors.onBackground)
                                 Text("Pick a square image from your Photos library for \"\(playlistTitle)\".")
@@ -157,7 +164,7 @@ public struct SquareCropSheet: View {
                 }
             }
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle(ReChordL10n.string("change_cover", fallback: "Change cover"))
+            .navigationTitle(resolvedTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

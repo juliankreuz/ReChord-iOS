@@ -271,9 +271,12 @@ public struct TagEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var tags = AudioTagPayload()
     @State private var isLoading = true
     @State private var isSaving = false
+    @State private var showChangeArtwork = false
+    @State private var artworkRefreshNonce = 0
     @State private var errorMessage: String?
 
     public init(song: Song, library: LocalLibraryStore? = nil, onSaved: @escaping () -> Void = {}) {
@@ -288,50 +291,74 @@ public struct TagEditorSheet: View {
 
     public var body: some View {
         NavigationStack {
-            Form {
-                if isLoading {
-                    ProgressView("Reading embedded tags…")
-                        .listRowBackground(colors.surfaceVariant)
-                } else {
-                    Section("Metadata") {
-                        TextField("Title", text: $tags.title)
-                        TextField("Artist", text: $tags.artist)
-                        TextField("Album", text: $tags.album)
-                        TextField("Year", text: $tags.year)
-                        TextField("Track Number", text: $tags.trackNumber)
-                    }
-                    .listRowBackground(colors.surfaceVariant)
-
-                    if let errorMessage {
-                        Section {
-                            Text(errorMessage)
-                                .font(.caption)
-                                .foregroundStyle(ReChordPalette.accentRed)
+            GeometryReader { geo in
+                let isLandscape = verticalSizeClass == .compact
+                    || (geo.size.width > geo.size.height && geo.size.width >= 560)
+                Group {
+                    if isLoading {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .tint(colors.primary)
+                            Text("Reading embedded tags…")
+                                .font(.subheadline)
+                                .foregroundStyle(colors.onSurfaceVariant)
                         }
-                        .listRowBackground(colors.surfaceVariant)
-                    }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if isLandscape {
+                        HStack(alignment: .top, spacing: 20) {
+                            ScrollView(.vertical, showsIndicators: false) {
+                                artworkSummaryColumn(artworkSize: min(176, max(120, geo.size.height * 0.44)))
+                                    .padding(.vertical, 12)
+                            }
+                            .frame(width: min(280, max(210, geo.size.width * 0.36)))
 
-                    Section {
-                        Text("Tags are written atomically to a temporary file and swapped cleanly so lossless FLAC and MP3 audio frames are never corrupted.")
-                            .font(.caption)
-                            .foregroundStyle(colors.onSurfaceVariant)
+                            ScrollView(.vertical, showsIndicators: true) {
+                                metadataFieldsColumn
+                                    .padding(.vertical, 12)
+                            }
+                            .scrollDismissesKeyboard(.interactively)
+                            .frame(maxWidth: .infinity)
+                        }
+                        .padding(.horizontal, 16)
+                    } else {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(spacing: 16) {
+                                artworkSummaryColumn(artworkSize: 132)
+                                metadataFieldsColumn
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 14)
+                        }
+                        .scrollDismissesKeyboard(.interactively)
                     }
-                    .listRowBackground(colors.surfaceVariant)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .scrollContentBackground(.hidden)
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle("Edit Audio Tags")
+            .navigationTitle(ReChordL10n.string("local_edit_tags", fallback: "Edit tags"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(ReChordL10n.string("cancel", fallback: "Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
+                    Button(ReChordL10n.string("save", fallback: "Save")) {
                         save()
                     }
+                    .fontWeight(.semibold)
                     .disabled(isLoading || isSaving || !AudioTagEditor.canEditTags(for: song))
                 }
+            }
+            .sheet(isPresented: $showChangeArtwork) {
+                SquareCropSheet(
+                    playlistTitle: song.title,
+                    navigationTitle: ReChordL10n.string("change_artwork", fallback: "Change artwork")
+                ) { jpegData in
+                    try await saveEmbeddedArtwork(jpegData)
+                }
+                .environment(\.rechordThemePreference, themePreference)
             }
             .task {
                 guard !song.isCueSplitTrack, let url = song.localURL else {
@@ -360,6 +387,126 @@ public struct TagEditorSheet: View {
             }
         }
         .tint(colors.primary)
+    }
+
+    private func artworkSummaryColumn(artworkSize: CGFloat) -> some View {
+        VStack(spacing: 12) {
+            SongArtworkView(song: song, size: artworkSize, cornerRadius: 12)
+                .id(artworkRefreshNonce)
+                .shadow(color: .black.opacity(0.24), radius: 12, y: 5)
+
+            if let fileName = song.localURL?.lastPathComponent {
+                Text(fileName)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+
+            if let badge = song.technicalBadgeText {
+                QualityBadge(text: badge, isHiRes: song.isHiRes)
+            }
+
+            if AudioTagEditor.canEditTags(for: song) {
+                Button {
+                    showChangeArtwork = true
+                } label: {
+                    Label(
+                        ReChordL10n.string("change_artwork", fallback: "Change artwork"),
+                        systemImage: "photo"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(colors.onBackground)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 40)
+                    .background(colors.surfaceVariant, in: Capsule())
+                    .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("Tags are written atomically to a temporary file and swapped cleanly so lossless FLAC and MP3 audio frames are never corrupted.")
+                .font(.caption)
+                .foregroundStyle(colors.onSurfaceVariant)
+                .multilineTextAlignment(.center)
+                .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(14)
+        .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(colors.isAmoled ? colors.outline : Color.clear, lineWidth: 0.75)
+        )
+    }
+
+    private var metadataFieldsColumn: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("METADATA")
+                .font(.caption.weight(.semibold))
+                .tracking(0.4)
+                .foregroundStyle(colors.onSurfaceVariant)
+                .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                tagFieldRow(label: "Title", text: $tags.title)
+                Divider().overlay(colors.outline).padding(.leading, 14)
+                tagFieldRow(label: "Artist", text: $tags.artist)
+                Divider().overlay(colors.outline).padding(.leading, 14)
+                tagFieldRow(label: "Album", text: $tags.album)
+                Divider().overlay(colors.outline).padding(.leading, 14)
+                tagFieldRow(label: "Year", text: $tags.year)
+                Divider().overlay(colors.outline).padding(.leading, 14)
+                tagFieldRow(label: "Track Number", text: $tags.trackNumber)
+            }
+            .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(colors.isAmoled ? colors.outline : Color.clear, lineWidth: 0.75)
+            )
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(ReChordPalette.accentRed)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+    }
+
+    private func tagFieldRow(label: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(colors.onSurfaceVariant)
+            TextField(label, text: text)
+                .font(.body)
+                .foregroundStyle(colors.onBackground)
+                .disabled(!AudioTagEditor.canEditTags(for: song) || isSaving)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func saveEmbeddedArtwork(_ jpegData: Data) async throws {
+        guard AudioTagEditor.canEditTags(for: song), let url = song.localURL else {
+            throw AudioTagEditorError.cueSplitTrackUnsupported
+        }
+        let songSnapshot = song
+        if let library {
+            try await library.withFolderAccess(for: url) {
+                try await AudioTagEditor.writeArtwork(jpegData, to: url, for: songSnapshot)
+            }
+        } else {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            try await AudioTagEditor.writeArtwork(jpegData, to: url, for: songSnapshot)
+        }
+        await ArtworkCache.shared.invalidate(forAudioURL: url)
+        artworkRefreshNonce &+= 1
+        onSaved()
     }
 
     private func save() {

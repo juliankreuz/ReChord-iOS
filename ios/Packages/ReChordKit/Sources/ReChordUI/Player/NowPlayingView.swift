@@ -28,11 +28,17 @@ private struct SharePayload: Identifiable {
     let text: String
 }
 
+private struct NowPlayingFolderRequest: Identifiable {
+    let id = UUID()
+    let folderURL: URL
+}
+
 public struct NowPlayingView: View {
     public let player: ReChordPlayerEngine
     public let online: OnlineMusicStore?
     public let listenTogether: ListenTogetherStore?
     public let library: LocalLibraryStore?
+    public let remoteLibraries: RemoteLibraryStore?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.rechordReduceDynamicBlur) private var envReduceDynamicBlur
@@ -52,7 +58,14 @@ public struct NowPlayingView: View {
     @State private var showLayoutPicker = false
     @State private var showContextMenu = false
     @State private var showAutoMixOverview = false
-    @State private var showTagEditor = false
+    @State private var editingTagSong: Song?
+    @State private var playlistPickerSong: Song?
+    @State private var webdavUploadSong: Song?
+    @State private var changeArtworkSong: Song?
+    @State private var openFolderRequest: NowPlayingFolderRequest?
+    @State private var pendingDeleteSong: Song?
+    @State private var actionErrorMessage: String?
+    @State private var artworkReloadNonce: UInt64 = 0
     @State private var relatedBrowse: RelatedBrowseRequest?
     @State private var sharePayload: SharePayload?
     @State private var infoSongOverride: Song?
@@ -75,12 +88,14 @@ public struct NowPlayingView: View {
         player: ReChordPlayerEngine,
         online: OnlineMusicStore? = nil,
         listenTogether: ListenTogetherStore? = nil,
-        library: LocalLibraryStore? = nil
+        library: LocalLibraryStore? = nil,
+        remoteLibraries: RemoteLibraryStore? = nil
     ) {
         self.player = player
         self.online = online
         self.listenTogether = listenTogether
         self.library = library
+        self.remoteLibraries = remoteLibraries
     }
 
     private var skin: NowPlayingSkin {
@@ -378,13 +393,95 @@ public struct NowPlayingView: View {
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
                 .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
         }
-        .sheet(isPresented: $showTagEditor) {
-            if let song = player.currentSong, AudioTagEditor.canEditTags(for: song) {
-                TagEditorSheet(song: song, library: library)
+        .sheet(item: $editingTagSong) { song in
+            if AudioTagEditor.canEditTags(for: song) {
+                TagEditorSheet(song: song, library: library) {
+                    artworkReloadNonce &+= 1
+                }
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            }
+        }
+        .sheet(item: $playlistPickerSong) { song in
+            if let online {
+                PlaylistPickerSheet(songs: [song], online: online)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceBlur)
                     .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             }
+        }
+        .sheet(item: $webdavUploadSong) { song in
+            if let remoteLibraries {
+                WebDAVUploadSheet(song: song, library: library, remoteLibraries: remoteLibraries)
+                    .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                    .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            }
+        }
+        .sheet(item: $changeArtworkSong) { song in
+            if AudioTagEditor.canEditTags(for: song) {
+                SquareCropSheet(
+                    playlistTitle: song.title,
+                    navigationTitle: ReChordL10n.string("change_artwork", fallback: "Change artwork")
+                ) { jpegData in
+                    try await saveEmbeddedArtwork(jpegData, for: song)
+                }
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            }
+        }
+        .sheet(item: $openFolderRequest) { request in
+            if let library {
+                LocalFolderTracksSheet(folderURL: request.folderURL, library: library, player: player)
+                    .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                    .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            }
+        }
+        .confirmationDialog(
+            ReChordL10n.string("local_delete_from_device", fallback: "Delete from device"),
+            isPresented: Binding(
+                get: { pendingDeleteSong != nil },
+                set: { if !$0 { pendingDeleteSong = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let song = pendingDeleteSong, let library, !song.isCueSplitTrack {
+                Button(ReChordL10n.string("local_delete_from_device", fallback: "Delete from device"), role: .destructive) {
+                    let target = song
+                    pendingDeleteSong = nil
+                    Task { @MainActor in
+                        do {
+                            try await library.deleteSongFromDevice(target)
+                            player.removeSongsFromQueue(matching: target)
+                        } catch {
+                            actionErrorMessage = error.localizedDescription
+                        }
+                    }
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {
+                pendingDeleteSong = nil
+            }
+        } message: {
+            Text(ReChordL10n.string(
+                "delete_from_device_confirm_message",
+                fallback: "Permanently move this audio file to Trash and remove it from your library?"
+            ))
+        }
+        .environment(\.rechordArtworkReloadNonce, artworkReloadNonce)
+        .alert(
+            ReChordL10n.string("error", fallback: "Error"),
+            isPresented: Binding(
+                get: { actionErrorMessage != nil },
+                set: { if !$0 { actionErrorMessage = nil } }
+            )
+        ) {
+            Button(ReChordL10n.string("ok", fallback: "OK"), role: .cancel) {}
+        } message: {
+            Text(actionErrorMessage ?? "")
         }
         .sheet(item: $relatedBrowse) { request in
             NowPlayingRelatedTracksSheet(
@@ -406,8 +503,33 @@ public struct NowPlayingView: View {
         #endif
     }
 
+    private func saveEmbeddedArtwork(_ jpegData: Data, for song: Song) async throws {
+        guard AudioTagEditor.canEditTags(for: song), let url = song.localURL else {
+            throw AudioTagEditorError.cueSplitTrackUnsupported
+        }
+        if let library {
+            try await library.withFolderAccess(for: url) {
+                try await AudioTagEditor.writeArtwork(jpegData, to: url, for: song)
+            }
+        } else {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            try await AudioTagEditor.writeArtwork(jpegData, to: url, for: song)
+        }
+        await ArtworkCache.shared.invalidate(forAudioURL: url)
+        artworkReloadNonce &+= 1
+    }
+
     private var menuCallbacks: NowPlayingMenuCallbacks {
         let song = player.currentSong
+        let isLocalTrack = song?.localURL != nil
+        let isOnlineCatalogTrack = song.map {
+            !$0.videoId.isEmpty && ($0.isYouTubeTrack || $0.sourceKind == .jiosaavn || $0.sourceKind == .addon)
+        } ?? false
+        let hasWebDAVServer = remoteLibraries?.servers.contains(where: { $0.kind == .webdav && $0.enabled }) == true
+        let canEditLocal = song.map(AudioTagEditor.canEditTags(for:)) == true
+        let canDeleteLocal = library != nil && isLocalTrack && song?.isCueSplitTrack == false
+
         return NowPlayingMenuCallbacks(
             onOpenLayoutPicker: { showLayoutPicker = true },
             onToggleVideoMode: {
@@ -417,7 +539,21 @@ public struct NowPlayingView: View {
             },
             onOpenEqualizer: { showEqualizer = true },
             onOpenAudioPipeline: { showAudioPipeline = true },
-            onEditTags: song.map(AudioTagEditor.canEditTags(for:)) == true ? { showTagEditor = true } : nil,
+            onAddToPlaylist: (online != nil && isOnlineCatalogTrack && player.settings.appMode != .localOnly)
+                ? { if let song { playlistPickerSong = song } }
+                : nil,
+            onUploadToWebDAV: (hasWebDAVServer && isLocalTrack && song?.isCueSplitTrack == false)
+                ? { if let song { webdavUploadSong = song } }
+                : nil,
+            onEditTags: canEditLocal ? { if let song { editingTagSong = song } } : nil,
+            onChangeArtwork: canEditLocal ? { if let song { changeArtworkSong = song } } : nil,
+            onRemoveFromLibrary: (library != nil && isLocalTrack) ? {
+                if let song, let library {
+                    library.removeSongFromLibrary(song)
+                    player.removeSongsFromQueue(matching: song)
+                }
+            } : nil,
+            onDeleteFromDevice: canDeleteLocal ? { if let song { pendingDeleteSong = song } } : nil,
             onOpenAlbum: {
                 guard let album = song?.albumName, !album.isEmpty else { return nil }
                 return {
@@ -430,6 +566,11 @@ public struct NowPlayingView: View {
                     relatedBrowse = RelatedBrowseRequest(title: artist, query: artist)
                 }
             }(),
+            onOpenFolder: (library != nil && isLocalTrack) ? {
+                if let folderURL = song?.localURL?.deletingLastPathComponent() {
+                    openFolderRequest = NowPlayingFolderRequest(folderURL: folderURL)
+                }
+            } : nil,
             onOpenSongInfo: {
                 infoSongOverride = nil
                 showSongInfo = true
@@ -441,6 +582,11 @@ public struct NowPlayingView: View {
                 #if os(iOS)
                 sharePayload = SharePayload(text: text)
                 #endif
+            },
+            onMediaModeConverted: { nowVideo in
+                showLyrics = false
+                showQueue = false
+                showMusicVideo = nowVideo
             }
         )
     }
@@ -449,7 +595,7 @@ public struct NowPlayingView: View {
 
     private var backdropTintTaskKey: String {
         let song = player.currentSong
-        return "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(song?.thumbnailURL?.absoluteString ?? "")|\(player.settings.dynamicArtworkTint)"
+        return "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(song?.thumbnailURL?.absoluteString ?? "")|\(player.settings.dynamicArtworkTint)|\(artworkReloadNonce)"
     }
 
     private var dynamicLyricAccent: Color {

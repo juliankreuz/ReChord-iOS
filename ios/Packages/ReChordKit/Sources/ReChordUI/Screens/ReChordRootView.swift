@@ -29,11 +29,16 @@ public struct ReChordRootView: View {
     public let listenTogether: ListenTogetherStore
 
     @Environment(\.colorScheme) private var systemColorScheme
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @State private var selectedTab: ReChordTab = .home
     @State private var showNowPlaying = false
     @State private var showSettings = false
     @State private var showAccountSelector = false
     @State private var showAddAccountSheet = false
+    @State private var viewportFullSize: CGSize = .zero
+    @State private var viewportSafeArea: EdgeInsets = EdgeInsets()
 
     public init(
         player: ReChordPlayerEngine,
@@ -168,14 +173,26 @@ public struct ReChordRootView: View {
             }
             #if os(iOS)
             .fullScreenCover(isPresented: $showNowPlaying) {
-                NowPlayingView(player: player, online: online, listenTogether: listenTogether, library: library)
+                NowPlayingView(
+                    player: player,
+                    online: online,
+                    listenTogether: listenTogether,
+                    library: library,
+                    remoteLibraries: remoteLibraries
+                )
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
                     .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
             }
             #else
             .sheet(isPresented: $showNowPlaying) {
-                NowPlayingView(player: player, online: online, listenTogether: listenTogether, library: library)
+                NowPlayingView(
+                    player: player,
+                    online: online,
+                    listenTogether: listenTogether,
+                    library: library,
+                    remoteLibraries: remoteLibraries
+                )
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
                     .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
@@ -197,208 +214,377 @@ public struct ReChordRootView: View {
 
     @ViewBuilder
     private var rootTabShell: some View {
-        if #available(iOS 26.0, macOS 26.0, *) {
-            TabView(selection: $selectedTab) {
-                if !isLocalOnly {
-                    Tab("Home", systemImage: "house", value: .home) {
-                        HomeView(
-                            player: player,
-                            library: library,
-                            online: online,
-                            stats: statsStore,
-                            onOpenSettings: { showSettings = true },
-                            onOpenAccountMenu: handleTopBarAccountTap,
-                            onSwipeProfile: handleTopBarProfileSwipe
-                        )
-                    }
-
-                    Tab("Library", systemImage: "music.note.list", value: .library) {
-                        LibraryView(
-                            player: player,
-                            library: library,
-                            online: online,
-                            stats: statsStore,
-                            remoteLibraries: remoteLibraries,
-                            jellyfin: jellyfin,
-                            onOpenSettings: { showSettings = true },
-                            onOpenAccountMenu: handleTopBarAccountTap,
-                            onSwipeProfile: handleTopBarProfileSwipe,
-                            onSwitchToLocalTab: { selectedTab = .local }
-                        )
-                    }
-
-                    Tab("Local", systemImage: "hifispeaker.2", value: .local) {
-                        LocalMusicView(
-                            library: library,
-                            player: player,
-                            online: online,
-                            stats: statsStore,
-                            onOpenSettings: { showSettings = true },
-                            onOpenAccountMenu: handleTopBarAccountTap,
-                            onSwipeProfile: handleTopBarProfileSwipe
-                        )
-                    }
-                } else {
-                    // Exact Android Local Only order: Local · Library · Search
-                    Tab("Local", systemImage: "hifispeaker.2", value: .local) {
-                        LocalMusicView(
-                            library: library,
-                            player: player,
-                            online: online,
-                            stats: statsStore,
-                            onOpenSettings: { showSettings = true },
-                            onOpenAccountMenu: handleTopBarAccountTap,
-                            onSwipeProfile: handleTopBarProfileSwipe
-                        )
-                    }
-
-                    Tab("Library", systemImage: "music.note.list", value: .library) {
-                        LibraryView(
-                            player: player,
-                            library: library,
-                            online: online,
-                            stats: statsStore,
-                            remoteLibraries: remoteLibraries,
-                            jellyfin: jellyfin,
-                            onOpenSettings: { showSettings = true },
-                            onOpenAccountMenu: handleTopBarAccountTap,
-                            onSwipeProfile: handleTopBarProfileSwipe,
-                            onSwitchToLocalTab: { selectedTab = .local }
-                        )
-                    }
+        #if os(iOS)
+        let useLandscapeBar = LandscapeChromeLayoutMath.shouldUseSideBySideBar(
+            viewportWidth: Double(viewportFullSize.width),
+            viewportHeight: Double(viewportFullSize.height),
+            isCompactVertical: verticalSizeClass == .compact
+        )
+        let combinedWidth = CGFloat(LandscapeChromeLayoutMath.combinedContainerWidth(
+            viewportWidth: Double(viewportFullSize.width),
+            leadingSafeArea: Double(viewportSafeArea.leading),
+            trailingSafeArea: Double(viewportSafeArea.trailing)
+        ))
+        iosTabShell(useLandscapeBar: useLandscapeBar, combinedWidth: combinedWidth)
+            .environment(\.rechordHideSystemTabBar, useLandscapeBar)
+            .background {
+                GeometryReader { geo in
+                    let fullSize = CGSize(
+                        width: geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
+                        height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom
+                    )
+                    Color.clear
+                        .onAppear {
+                            viewportFullSize = fullSize
+                            viewportSafeArea = geo.safeAreaInsets
+                        }
+                        .onChange(of: fullSize) { _, newSize in
+                            viewportFullSize = newSize
+                            viewportSafeArea = geo.safeAreaInsets
+                        }
+                        .onChange(of: geo.safeAreaInsets) { _, newInsets in
+                            viewportSafeArea = newInsets
+                            viewportFullSize = CGSize(
+                                width: geo.size.width + newInsets.leading + newInsets.trailing,
+                                height: geo.size.height + newInsets.top + newInsets.bottom
+                            )
+                        }
                 }
+            }
+        #else
+        macTabShell
+        #endif
+    }
 
-                Tab("Search", systemImage: "magnifyingglass", value: .search) {
-                    SearchView(
+    #if os(iOS)
+    @ViewBuilder
+    private func iosTabShell(useLandscapeBar: Bool, combinedWidth: CGFloat) -> some View {
+        if #available(iOS 26.1, *) {
+            TabView(selection: $selectedTab) {
+                tabItems(includeLegacyMiniPlayer: false)
+            }
+            .tabViewStyle(.sidebarAdaptable)
+            .tabBarMinimizeBehavior(.onScrollDown)
+            .tabViewBottomAccessory(isEnabled: !useLandscapeBar) {
+                MiniPlayerAccessory(player: player) {
+                    showNowPlaying = true
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if useLandscapeBar {
+                    landscapeSideBySideBottomChrome(combinedWidth: combinedWidth)
+                }
+            }
+        } else if #available(iOS 26.0, *) {
+            TabView(selection: $selectedTab) {
+                tabItems(includeLegacyMiniPlayer: !useLandscapeBar)
+            }
+            .tabViewStyle(.sidebarAdaptable)
+            .tabBarMinimizeBehavior(.onScrollDown)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if useLandscapeBar {
+                    landscapeSideBySideBottomChrome(combinedWidth: combinedWidth)
+                }
+            }
+        } else {
+            TabView(selection: $selectedTab) {
+                tabItems(includeLegacyMiniPlayer: !useLandscapeBar)
+            }
+            .tabViewStyle(.sidebarAdaptable)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if useLandscapeBar {
+                    landscapeSideBySideBottomChrome(combinedWidth: combinedWidth)
+                }
+            }
+        }
+    }
+
+    @TabContentBuilder<ReChordTab>
+    private func tabItems(includeLegacyMiniPlayer: Bool) -> some TabContent<ReChordTab> {
+        if !isLocalOnly {
+            Tab("Home", systemImage: "house", value: .home) {
+                tabContentWrapper(
+                    HomeView(
                         player: player,
                         library: library,
                         online: online,
+                        stats: statsStore,
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe
+                    ),
+                    includeLegacyMiniPlayer: includeLegacyMiniPlayer
+                )
+            }
+
+            Tab("Library", systemImage: "music.note.list", value: .library) {
+                tabContentWrapper(
+                    LibraryView(
+                        player: player,
+                        library: library,
+                        online: online,
+                        stats: statsStore,
+                        remoteLibraries: remoteLibraries,
+                        jellyfin: jellyfin,
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        onSwitchToLocalTab: { selectedTab = .local }
+                    ),
+                    includeLegacyMiniPlayer: includeLegacyMiniPlayer
+                )
+            }
+
+            Tab("Local", systemImage: "hifispeaker.2", value: .local) {
+                tabContentWrapper(
+                    LocalMusicView(
+                        library: library,
+                        player: player,
+                        online: online,
+                        stats: statsStore,
+                        remoteLibraries: remoteLibraries,
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe
+                    ),
+                    includeLegacyMiniPlayer: includeLegacyMiniPlayer
+                )
+            }
+        } else {
+            // Exact Android Local Only order: Local · Library · Search
+            Tab("Local", systemImage: "hifispeaker.2", value: .local) {
+                tabContentWrapper(
+                    LocalMusicView(
+                        library: library,
+                        player: player,
+                        online: online,
+                        stats: statsStore,
+                        remoteLibraries: remoteLibraries,
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe
+                    ),
+                    includeLegacyMiniPlayer: includeLegacyMiniPlayer
+                )
+            }
+
+            Tab("Library", systemImage: "music.note.list", value: .library) {
+                tabContentWrapper(
+                    LibraryView(
+                        player: player,
+                        library: library,
+                        online: online,
+                        stats: statsStore,
+                        remoteLibraries: remoteLibraries,
+                        jellyfin: jellyfin,
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        onSwitchToLocalTab: { selectedTab = .local }
+                    ),
+                    includeLegacyMiniPlayer: includeLegacyMiniPlayer
+                )
+            }
+        }
+
+        Tab("Search", systemImage: "magnifyingglass", value: .search) {
+            tabContentWrapper(
+                SearchView(
+                    player: player,
+                    library: library,
+                    online: online,
+                    onOpenSettings: { showSettings = true },
+                    onOpenAccountMenu: handleTopBarAccountTap,
+                    onSwipeProfile: handleTopBarProfileSwipe
+                ),
+                includeLegacyMiniPlayer: includeLegacyMiniPlayer
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func tabContentWrapper<Content: View>(
+        _ content: Content,
+        includeLegacyMiniPlayer: Bool
+    ) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            if includeLegacyMiniPlayer {
+                MiniPlayerAccessory(player: player) {
+                    showNowPlaying = true
+                }
+                .rechordGlassSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private var orderedLandscapeTabs: [(tab: ReChordTab, title: String, icon: String)] {
+        if isLocalOnly {
+            return [
+                (.local, "Local", "hifispeaker.2"),
+                (.library, "Library", "music.note.list"),
+                (.search, "Search", "magnifyingglass"),
+            ]
+        }
+        return [
+            (.home, "Home", "house"),
+            (.library, "Library", "music.note.list"),
+            (.local, "Local", "hifispeaker.2"),
+            (.search, "Search", "magnifyingglass"),
+        ]
+    }
+
+    /// Side-by-side landscape FloatingBottomBar + MiniPlayer capped at `<= 880 pt` (Android `AppChromeBars.kt` parity).
+    private func landscapeSideBySideBottomChrome(combinedWidth: CGFloat) -> some View {
+        let tabs = orderedLandscapeTabs
+        let widths = LandscapeChromeLayoutMath.pillWidths(
+            containerWidth: Double(combinedWidth),
+            tabCount: tabs.count,
+            hasMiniPlayer: true
+        )
+        return HStack(spacing: CGFloat(LandscapeChromeLayoutMath.interPillSpacing)) {
+            // Left pill: Floating monochrome tab bar
+            HStack(spacing: 2) {
+                ForEach(tabs, id: \.tab) { item in
+                    let isSelected = selectedTab == item.tab
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            selectedTab = item.tab
+                        }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
+                            Text(item.title)
+                                .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isSelected ? colors.onBackground : colors.onBackground.opacity(0.78))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(colors.onBackground.opacity(0.14))
+                                    .padding(4)
+                            }
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .frame(width: CGFloat(widths.tabBarWidth), height: 52)
+            .rechordGlassSurface(in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(colors.outline.opacity(colors.isAmoled ? 0.65 : 0.3), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+
+            // Right pill: Compact side-by-side MiniPlayer
+            MiniPlayerAccessory(player: player, compactSideBySide: true) {
+                showNowPlaying = true
+            }
+            .frame(width: CGFloat(widths.miniPlayerWidth), height: 52)
+            .rechordGlassSurface(in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(colors.outline.opacity(colors.isAmoled ? 0.65 : 0.3), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.bottom, 6)
+        .padding(.top, 4)
+    }
+    #else
+    private var macTabShell: some View {
+        TabView(selection: $selectedTab) {
+            if !isLocalOnly {
+                Tab("Home", systemImage: "house", value: .home) {
+                    HomeView(
+                        player: player,
+                        library: library,
+                        online: online,
+                        stats: statsStore,
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
                         onSwipeProfile: handleTopBarProfileSwipe
                     )
                 }
-            }
-            .tabViewStyle(.sidebarAdaptable)
-            #if os(iOS)
-            .tabBarMinimizeBehavior(.onScrollDown)
-            .tabViewBottomAccessory {
-                MiniPlayerAccessory(player: player) {
-                    showNowPlaying = true
-                }
-            }
-            #endif
-        } else {
-            TabView(selection: $selectedTab) {
-                if !isLocalOnly {
-                    Tab("Home", systemImage: "house", value: .home) {
-                        withFloatingMiniPlayer(
-                            HomeView(
-                                player: player,
-                                library: library,
-                                online: online,
-                                stats: statsStore,
-                                onOpenSettings: { showSettings = true },
-                                onOpenAccountMenu: handleTopBarAccountTap,
-                                onSwipeProfile: handleTopBarProfileSwipe
-                            )
-                        )
-                    }
 
-                    Tab("Library", systemImage: "music.note.list", value: .library) {
-                        withFloatingMiniPlayer(
-                            LibraryView(
-                                player: player,
-                                library: library,
-                                online: online,
-                                stats: statsStore,
-                                remoteLibraries: remoteLibraries,
-                                jellyfin: jellyfin,
-                                onOpenSettings: { showSettings = true },
-                                onOpenAccountMenu: handleTopBarAccountTap,
-                                onSwipeProfile: handleTopBarProfileSwipe,
-                                onSwitchToLocalTab: { selectedTab = .local }
-                            )
-                        )
-                    }
-
-                    Tab("Local", systemImage: "hifispeaker.2", value: .local) {
-                        withFloatingMiniPlayer(
-                            LocalMusicView(
-                                library: library,
-                                player: player,
-                                online: online,
-                                stats: statsStore,
-                                onOpenSettings: { showSettings = true },
-                                onOpenAccountMenu: handleTopBarAccountTap,
-                                onSwipeProfile: handleTopBarProfileSwipe
-                            )
-                        )
-                    }
-                } else {
-                    Tab("Local", systemImage: "hifispeaker.2", value: .local) {
-                        withFloatingMiniPlayer(
-                            LocalMusicView(
-                                library: library,
-                                player: player,
-                                online: online,
-                                stats: statsStore,
-                                onOpenSettings: { showSettings = true },
-                                onOpenAccountMenu: handleTopBarAccountTap,
-                                onSwipeProfile: handleTopBarProfileSwipe
-                            )
-                        )
-                    }
-
-                    Tab("Library", systemImage: "music.note.list", value: .library) {
-                        withFloatingMiniPlayer(
-                            LibraryView(
-                                player: player,
-                                library: library,
-                                online: online,
-                                stats: statsStore,
-                                remoteLibraries: remoteLibraries,
-                                jellyfin: jellyfin,
-                                onOpenSettings: { showSettings = true },
-                                onOpenAccountMenu: handleTopBarAccountTap,
-                                onSwipeProfile: handleTopBarProfileSwipe,
-                                onSwitchToLocalTab: { selectedTab = .local }
-                            )
-                        )
-                    }
+                Tab("Library", systemImage: "music.note.list", value: .library) {
+                    LibraryView(
+                        player: player,
+                        library: library,
+                        online: online,
+                        stats: statsStore,
+                        remoteLibraries: remoteLibraries,
+                        jellyfin: jellyfin,
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        onSwitchToLocalTab: { selectedTab = .local }
+                    )
                 }
 
-                Tab("Search", systemImage: "magnifyingglass", value: .search) {
-                    withFloatingMiniPlayer(
-                        SearchView(
-                            player: player,
-                            library: library,
-                            online: online,
-                            onOpenSettings: { showSettings = true },
-                            onOpenAccountMenu: handleTopBarAccountTap,
-                            onSwipeProfile: handleTopBarProfileSwipe
-                        )
+                Tab("Local", systemImage: "hifispeaker.2", value: .local) {
+                    LocalMusicView(
+                        library: library,
+                        player: player,
+                        online: online,
+                        stats: statsStore,
+                        remoteLibraries: remoteLibraries,
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe
+                    )
+                }
+            } else {
+                Tab("Local", systemImage: "hifispeaker.2", value: .local) {
+                    LocalMusicView(
+                        library: library,
+                        player: player,
+                        online: online,
+                        stats: statsStore,
+                        remoteLibraries: remoteLibraries,
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe
+                    )
+                }
+
+                Tab("Library", systemImage: "music.note.list", value: .library) {
+                    LibraryView(
+                        player: player,
+                        library: library,
+                        online: online,
+                        stats: statsStore,
+                        remoteLibraries: remoteLibraries,
+                        jellyfin: jellyfin,
+                        onOpenSettings: { showSettings = true },
+                        onOpenAccountMenu: handleTopBarAccountTap,
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        onSwitchToLocalTab: { selectedTab = .local }
                     )
                 }
             }
-            .tabViewStyle(.sidebarAdaptable)
-        }
-    }
 
-    @ViewBuilder
-    private func withFloatingMiniPlayer<Content: View>(_ content: Content) -> some View {
-        #if os(iOS)
-        content.safeAreaInset(edge: .bottom, spacing: 0) {
-            MiniPlayerAccessory(player: player) {
-                showNowPlaying = true
+            Tab("Search", systemImage: "magnifyingglass", value: .search) {
+                SearchView(
+                    player: player,
+                    library: library,
+                    online: online,
+                    onOpenSettings: { showSettings = true },
+                    onOpenAccountMenu: handleTopBarAccountTap,
+                    onSwipeProfile: handleTopBarProfileSwipe
+                )
             }
-            .rechordGlassSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
-            .padding(.horizontal, 12)
-            .padding(.bottom, 6)
         }
-        #else
-        content
-        #endif
+        .tabViewStyle(.sidebarAdaptable)
     }
+    #endif
 }

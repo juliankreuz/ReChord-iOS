@@ -1626,6 +1626,55 @@ public final class OnlineMusicStore {
         return await streamResolver.resolveVideoOnly(videoId: song.videoId)
     }
 
+    /// Finds the official Music Video counterpart (`toVideo == true`) or audio-only catalog track
+    /// (`toVideo == false`) for an online YouTube track (Android `Convert to video` / `Convert to audio` parity).
+    public func findCounterpartMediaVersion(for song: Song, toVideo: Bool) async -> Song? {
+        guard !isLocalOnlyMode, song.isYouTubeTrack else { return nil }
+        if toVideo {
+            if await resolveVideoStream(for: song) != nil {
+                return Song(
+                    videoId: song.videoId,
+                    title: song.title,
+                    artist: song.artist,
+                    thumbnailURL: song.thumbnailURL,
+                    durationSeconds: song.durationSeconds,
+                    artistId: song.artistId,
+                    artists: song.artists,
+                    albumId: song.albumId,
+                    albumName: song.albumName,
+                    albumArtist: song.albumArtist,
+                    genre: song.genre,
+                    trackNumber: song.trackNumber,
+                    discNumber: song.discNumber,
+                    year: song.year,
+                    isVideo: true,
+                    isVideoOrigin: true,
+                    isExplicit: song.isExplicit,
+                    setVideoId: song.setVideoId,
+                    queueTier: song.queueTier,
+                    queueEntryId: song.queueEntryId,
+                    radioName: song.radioName,
+                    localURL: song.localURL,
+                    sourceKind: song.sourceKind
+                )
+            }
+        }
+
+        let query = "\(song.title) \(song.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+        let hits = await search(query: query, scope: .youtube)
+        let matchingKind = hits.filter { candidate in
+            candidate.isYouTubeTrack && candidate.isVideo == toVideo
+        }
+        if let best = matchingKind.first(where: {
+            $0.videoId != song.videoId
+                && $0.title.localizedCaseInsensitiveContains(song.title)
+        }) ?? matchingKind.first(where: { $0.videoId != song.videoId }) {
+            return best
+        }
+        return nil
+    }
+
     /// Fetches a YouTube Music radio / autoplay queue seeded by `seed` using `RDAMVM` +
     /// `playlistPanelVideoWrapperRenderer` + `QueueBuilder.extend` (Android `Autoplay.takesVideos` parity).
     /// - Audio seeds ALWAYS prefer catalog audio tracks (`!isVideo`).

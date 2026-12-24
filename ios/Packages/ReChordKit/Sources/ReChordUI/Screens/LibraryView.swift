@@ -24,6 +24,7 @@ public struct LibraryView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.rechordHideSystemTabBar) private var hideSystemTabBar
 
     @State private var infoSong: Song?
     @State private var selectedCollection: BrowseCollection?
@@ -215,6 +216,9 @@ public struct LibraryView: View {
                 }
             }
             .navigationTitle(ReChordL10n.string("library", fallback: "Library"))
+            #if os(iOS)
+            .toolbar(hideSystemTabBar ? .hidden : .visible, for: .tabBar)
+            #endif
             .refreshable {
                 if !isLocalOnly && online.isSignedInToYouTube {
                     await online.loadLibrary(force: true)
@@ -1822,100 +1826,121 @@ public struct LikedSongsDetailView: View {
 
     public var body: some View {
         let songs = sortedSongs.isEmpty ? combinedLikedSongs : sortedSongs
-        List {
-            if combinedLikedSongs.isEmpty {
-                ContentUnavailableView(
-                    "No Liked Songs Yet",
-                    systemImage: "heart",
-                    description: Text("Tap the heart on Now Playing or any track menu to save songs here.")
-                )
-                .listRowBackground(Color.clear)
-            } else {
-                Section {
-                    HStack(spacing: 12) {
-                        Button {
-                            player.playCollection(songs, startIndex: 0, shuffle: false)
-                        } label: {
-                            Label("Play", systemImage: "play.fill")
-                        }
-                        .buttonStyle(ReChordActionButtonStyle(prominent: true))
+        let activeSortField = player.settings.likedSongsSort.field
+        let indexModel: AlphabetIndexModel = AlphabetIndexModel.supportsQuickJump(for: activeSortField)
+            ? AlphabetIndexModel.build(
+                from: songs.map { AlphabetIndexModel.label(for: $0, field: activeSortField) },
+                ignoreArticles: player.settings.localIgnoreArticles
+            )
+            : AlphabetIndexModel(sections: [])
 
-                        Button {
-                            player.playCollection(songs, startIndex: 0, shuffle: true)
-                        } label: {
-                            Label("Shuffle", systemImage: "shuffle")
-                        }
-                        .buttonStyle(ReChordActionButtonStyle(prominent: false))
-                    }
-                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 10, trailing: 16))
+        ScrollViewReader { proxy in
+            List {
+                if combinedLikedSongs.isEmpty {
+                    ContentUnavailableView(
+                        "No Liked Songs Yet",
+                        systemImage: "heart",
+                        description: Text("Tap the heart on Now Playing or any track menu to save songs here.")
+                    )
                     .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-
-                    ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
+                } else {
+                    Section {
                         HStack(spacing: 12) {
                             Button {
-                                player.playCollection(songs, startIndex: index)
+                                player.playCollection(songs, startIndex: 0, shuffle: false)
                             } label: {
-                                HStack(spacing: 12) {
-                                    SongArtworkView(song: song, size: 46, cornerRadius: 8)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(song.title)
-                                            .font(.system(size: 15, weight: .medium))
-                                            .foregroundStyle(colors.onBackground)
-                                            .lineLimit(1)
-                                        Text(song.artist)
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(colors.onSurfaceVariant)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 4)
-                                }
-                                .contentShape(Rectangle())
+                                Label("Play", systemImage: "play.fill")
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ReChordActionButtonStyle(prominent: true))
 
-                            SongRowOverflowButton(
-                                song: song,
-                                player: player,
-                                online: online,
-                                colors: colors,
-                                onOpenSongInfo: { infoSong = song }
-                            )
-                        }
-                        .listRowBackground(colors.background)
-                    }
-
-                    if online.likedContinuationToken != nil {
-                        HStack {
-                            Spacer()
-                            if online.isLoadingMoreLikedSongs {
-                                ProgressView()
-                                    .tint(colors.primary)
-                            } else {
-                                Button {
-                                    Task { await online.loadMoreLikedSongs() }
-                                } label: {
-                                    Text("Load More")
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(colors.onBackground)
-                                        .padding(.horizontal, 20)
-                                        .padding(.vertical, 9)
-                                        .background(colors.surfaceVariant, in: Capsule())
-                                        .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
-                                }
-                                .buttonStyle(.plain)
+                            Button {
+                                player.playCollection(songs, startIndex: 0, shuffle: true)
+                            } label: {
+                                Label("Shuffle", systemImage: "shuffle")
                             }
-                            Spacer()
+                            .buttonStyle(ReChordActionButtonStyle(prominent: false))
                         }
-                        .padding(.vertical, 12)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 10, trailing: 16))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
+
+                        ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
+                            HStack(spacing: 12) {
+                                Button {
+                                    player.playCollection(songs, startIndex: index)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        SongArtworkView(song: song, size: 46, cornerRadius: 8)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(song.title)
+                                                .font(.system(size: 15, weight: .medium))
+                                                .foregroundStyle(colors.onBackground)
+                                                .lineLimit(1)
+                                            Text(song.artist)
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(colors.onSurfaceVariant)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 4)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                SongRowOverflowButton(
+                                    song: song,
+                                    player: player,
+                                    online: online,
+                                    colors: colors,
+                                    onOpenSongInfo: { infoSong = song }
+                                )
+                            }
+                            .id(index)
+                            .padding(.trailing, indexModel.isEmpty ? 0 : 24)
+                            .listRowBackground(colors.background)
+                        }
+
+                        if online.likedContinuationToken != nil {
+                            HStack {
+                                Spacer()
+                                if online.isLoadingMoreLikedSongs {
+                                    ProgressView()
+                                        .tint(colors.primary)
+                                } else {
+                                    Button {
+                                        Task { await online.loadMoreLikedSongs() }
+                                    } label: {
+                                        Text("Load More")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(colors.onBackground)
+                                            .padding(.horizontal, 20)
+                                            .padding(.vertical, 9)
+                                            .background(colors.surfaceVariant, in: Capsule())
+                                            .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Spacer()
+                            }
+                            .padding(.vertical, 12)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                        }
                     }
                 }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .overlay(alignment: .trailing) {
+                AlphabetQuickJumpRail(
+                    model: indexModel,
+                    colors: colors,
+                    hapticsEnabled: player.settings.hapticFeedback
+                ) { section in
+                    proxy.scrollTo(section.firstItemIndex, anchor: .top)
+                }
+            }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
         .background(colors.background.ignoresSafeArea())
         .refreshable {
             if online.isSignedInToYouTube {

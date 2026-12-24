@@ -7,6 +7,7 @@
 
 import AVFoundation
 import Foundation
+import ImageIO
 import ReChordCore
 
 public struct AudioTagPayload: Sendable, Equatable {
@@ -244,6 +245,424 @@ public enum AudioTagEditor {
                 throw AudioTagEditorError.ioFailed(error.localizedDescription)
             }
         }.value
+    }
+
+    /// Atomically embeds or replaces front-cover JPEG artwork off the main thread for standalone
+    /// FLAC (`METADATA_BLOCK_PICTURE`, block type 6) and MP3 (`APIC` ID3v2.3/v2.4) files.
+    /// Preserves all existing tags and unmanaged blocks/frames, verifies read-back before atomic swap,
+    /// and refuses CUE-split tracks.
+    public static func writeArtwork(_ jpegData: Data, to url: URL, for song: Song? = nil) async throws {
+        if let song, song.isCueSplitTrack {
+            throw AudioTagEditorError.cueSplitTrackUnsupported
+        }
+        let ext = url.pathExtension.lowercased()
+        guard canWrite(url: url) else {
+            throw AudioTagEditorError.unsupportedFormat(ext)
+        }
+        guard !jpegData.isEmpty else {
+            throw AudioTagEditorError.malformedContainer("Artwork image data is empty.")
+        }
+        guard jpegData.count <= 15 * 1024 * 1024 else {
+            throw AudioTagEditorError.malformedContainer("Artwork image exceeds 15 MiB limit.")
+        }
+
+        try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let initialAttrs: [FileAttributeKey: Any]
+            do {
+                initialAttrs = try fm.attributesOfItem(atPath: url.path)
+            } catch {
+                throw AudioTagEditorError.ioFailed(error.localizedDescription)
+            }
+            let initialSize = (initialAttrs[.size] as? NSNumber)?.uint64Value ?? 0
+            let initialMtime = initialAttrs[.modificationDate] as? Date
+            guard initialSize > 0 else {
+                throw AudioTagEditorError.malformedContainer("Audio file is empty.")
+            }
+
+            let newHeader: Data
+            let audioOffset: UInt64
+
+            switch ext {
+            case "flac":
+                let (headerData, offset) = try readFlacHeaderSection(from: url)
+                guard offset < initialSize else {
+                    throw AudioTagEditorError.malformedContainer("FLAC file contains no audio frames.")
+                }
+                newHeader = try buildUpdatedFlacArtworkHeader(headerData, jpegData: jpegData)
+                audioOffset = offset
+            case "mp3":
+                let (headerData, offset) = try readID3HeaderSection(from: url)
+                guard offset < initialSize else {
+                    throw AudioTagEditorError.malformedContainer("MP3 file contains no audio frames.")
+                }
+                newHeader = try buildUpdatedID3ArtworkHeader(headerData, jpegData: jpegData)
+                audioOffset = offset
+            default:
+                throw AudioTagEditorError.unsupportedFormat(ext)
+            }
+
+            let expectedAudioBytes = initialSize - audioOffset
+            let expectedFinalSize = UInt64(newHeader.count) + expectedAudioBytes
+
+            let tempURL = url.deletingLastPathComponent()
+                .appendingPathComponent(".\(url.lastPathComponent).rechord-art-tmp-\(UUID().uuidString)")
+            var swapSucceeded = false
+            defer {
+                if !swapSucceeded {
+                    try? fm.removeItem(at: tempURL)
+                }
+            }
+
+            do {
+                guard fm.createFile(atPath: tempURL.path, contents: nil) else {
+                    throw AudioTagEditorError.ioFailed("Unable to create temporary file for atomic artwork write.")
+                }
+                let outHandle = try FileHandle(forWritingTo: tempURL)
+                let inHandle = try FileHandle(forReadingFrom: url)
+                defer {
+                    try? inHandle.close()
+                    try? outHandle.close()
+                }
+
+                try outHandle.write(contentsOf: newHeader)
+                try inHandle.seek(toOffset: audioOffset)
+
+                var copiedBytes: UInt64 = 0
+                while copiedBytes < expectedAudioBytes {
+                    let remaining = expectedAudioBytes - copiedBytes
+                    let toRead = Int(min(UInt64(streamChunkBytes), remaining))
+                    guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
+                        break
+                    }
+                    try outHandle.write(contentsOf: chunk)
+                    copiedBytes += UInt64(chunk.count)
+                }
+                guard copiedBytes == expectedAudioBytes else {
+                    throw AudioTagEditorError.readBackVerificationFailed("Copied audio payload length mismatch.")
+                }
+                try outHandle.synchronize()
+            } catch let err as AudioTagEditorError {
+                throw err
+            } catch {
+                throw AudioTagEditorError.ioFailed(error.localizedDescription)
+            }
+
+            let tempAttrs = try? fm.attributesOfItem(atPath: tempURL.path)
+            let actualTempSize = (tempAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
+            guard actualTempSize == expectedFinalSize else {
+                throw AudioTagEditorError.readBackVerificationFailed("Output file size mismatch.")
+            }
+
+            switch ext {
+            case "flac":
+                let (verifyHeader, verifyAudioOffset) = try readFlacHeaderSection(from: tempURL)
+                guard verifyAudioOffset == UInt64(newHeader.count) else {
+                    throw AudioTagEditorError.readBackVerificationFailed("FLAC audio offset changed on read-back.")
+                }
+                guard flacHeaderContainsPicture(verifyHeader) else {
+                    throw AudioTagEditorError.readBackVerificationFailed("FLAC picture block missing on read-back.")
+                }
+            case "mp3":
+                let (verifyHeader, verifyAudioOffset) = try readID3HeaderSection(from: tempURL)
+                guard verifyAudioOffset == UInt64(newHeader.count) else {
+                    throw AudioTagEditorError.readBackVerificationFailed("ID3 audio offset changed on read-back.")
+                }
+                guard id3HeaderContainsAPIC(verifyHeader) else {
+                    throw AudioTagEditorError.readBackVerificationFailed("ID3 APIC frame missing on read-back.")
+                }
+            default:
+                break
+            }
+
+            guard let currentAttrs = try? fm.attributesOfItem(atPath: url.path) else {
+                throw AudioTagEditorError.sourceModifiedConcurrently
+            }
+            let currentSize = (currentAttrs[.size] as? NSNumber)?.uint64Value ?? 0
+            let currentMtime = currentAttrs[.modificationDate] as? Date
+            if currentSize != initialSize || currentMtime != initialMtime {
+                throw AudioTagEditorError.sourceModifiedConcurrently
+            }
+
+            do {
+                _ = try fm.replaceItemAt(url, withItemAt: tempURL)
+                swapSucceeded = true
+            } catch {
+                throw AudioTagEditorError.ioFailed(error.localizedDescription)
+            }
+        }.value
+    }
+
+    /// Pure in-memory FLAC `METADATA_BLOCK_PICTURE` rewriter (preserving all other metadata blocks & audio frames).
+    public static func rewriteFlacArtwork(_ rawData: Data, jpegData: Data) throws -> Data {
+        let bytes = [UInt8](rawData)
+        let flacStart = try locateFlacSignature(in: bytes)
+        var offset = flacStart + 4
+        var sawLast = false
+        while offset + 4 <= bytes.count {
+            let isLast = (bytes[offset] & 0x80) != 0
+            let blockLen = (Int(bytes[offset + 1]) << 16) | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
+            offset += 4
+            guard offset + blockLen <= bytes.count else {
+                throw AudioTagEditorError.malformedContainer("Truncated FLAC metadata block.")
+            }
+            offset += blockLen
+            if isLast {
+                sawLast = true
+                break
+            }
+        }
+        guard sawLast else {
+            throw AudioTagEditorError.malformedContainer("FLAC container missing terminal metadata block.")
+        }
+        let headerOnly = Data(bytes[0..<offset])
+        var output = try buildUpdatedFlacArtworkHeader(headerOnly, jpegData: jpegData)
+        output.append(contentsOf: bytes[offset...])
+        return output
+    }
+
+    /// Pure in-memory MP3 ID3v2.3/v2.4 `APIC` rewriter (preserving all text/unmanaged frames & audio frames).
+    public static func rewriteID3v2Artwork(_ rawData: Data, jpegData: Data) throws -> Data {
+        let bytes = [UInt8](rawData)
+        var audioOffset = 0
+        var existingHeader = Data()
+        if bytes.count >= 10, bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 {
+            let version = bytes[3]
+            let flags = bytes[5]
+            let tagSize = decodeSynchsafe(bytes[6], bytes[7], bytes[8], bytes[9])
+            let footerLen = (version == 4 && (flags & 0x10) != 0) ? 10 : 0
+            let headerEnd = 10 + tagSize + footerLen
+            guard headerEnd <= bytes.count else {
+                throw AudioTagEditorError.malformedContainer("Truncated ID3v2 header.")
+            }
+            existingHeader = Data(bytes[0..<headerEnd])
+            audioOffset = headerEnd
+        }
+        var output = try buildUpdatedID3ArtworkHeader(existingHeader, jpegData: jpegData)
+        output.append(contentsOf: bytes[audioOffset...])
+        return output
+    }
+
+    private static func imageDimensions(for imageData: Data) -> (width: Int, height: Int) {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (0, 0)
+        }
+        let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        return (max(0, w), max(0, h))
+    }
+
+    private static func buildUpdatedFlacArtworkHeader(_ headerData: Data, jpegData: Data) throws -> Data {
+        let bytes = [UInt8](headerData)
+        let flacStart = try locateFlacSignature(in: bytes)
+
+        struct Block {
+            let type: UInt8
+            let payload: Data
+        }
+
+        var blocks: [Block] = []
+        var offset = flacStart + 4
+        var sawStreamInfo = false
+        var sawLast = false
+
+        while offset + 4 <= bytes.count {
+            let headerByte = bytes[offset]
+            let isLast = (headerByte & 0x80) != 0
+            let blockType = headerByte & 0x7F
+            let blockLen = (Int(bytes[offset + 1]) << 16) | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
+            offset += 4
+            guard offset + blockLen <= bytes.count else {
+                throw AudioTagEditorError.malformedContainer("Truncated FLAC metadata block.")
+            }
+            let slice = Array(bytes[offset..<(offset + blockLen)])
+            if blockType == 0 && blockLen >= 34 {
+                sawStreamInfo = true
+            }
+            // Replace existing PICTURE (blockType == 6) blocks; preserve everything else verbatim.
+            if blockType != 6 {
+                blocks.append(Block(type: blockType, payload: Data(slice)))
+            }
+            offset += blockLen
+            if isLast {
+                sawLast = true
+                break
+            }
+        }
+
+        guard sawStreamInfo, sawLast else {
+            throw AudioTagEditorError.malformedContainer("FLAC container missing STREAMINFO or terminal metadata block.")
+        }
+
+        let dims = imageDimensions(for: jpegData)
+        let mime = Data("image/jpeg".utf8)
+        var picturePayload = Data()
+        picturePayload.append(contentsOf: encodeUInt32BE(3)) // Picture type 3: Cover (front)
+        picturePayload.append(contentsOf: encodeUInt32BE(mime.count))
+        picturePayload.append(mime)
+        picturePayload.append(contentsOf: encodeUInt32BE(0)) // Empty UTF-8 description
+        picturePayload.append(contentsOf: encodeUInt32BE(dims.width))
+        picturePayload.append(contentsOf: encodeUInt32BE(dims.height))
+        picturePayload.append(contentsOf: encodeUInt32BE(24)) // 24-bit color depth
+        picturePayload.append(contentsOf: encodeUInt32BE(0)) // Non-indexed
+        picturePayload.append(contentsOf: encodeUInt32BE(jpegData.count))
+        picturePayload.append(jpegData)
+
+        guard picturePayload.count <= 0xFFFFFF else {
+            throw AudioTagEditorError.malformedContainer("Picture block exceeds 16 MB FLAC limit.")
+        }
+        blocks.append(Block(type: 6, payload: picturePayload))
+
+        var output = Data()
+        if flacStart > 0 {
+            output.append(contentsOf: bytes[0..<flacStart])
+        }
+        output.append(contentsOf: "fLaC".utf8)
+        for (idx, blk) in blocks.enumerated() {
+            let isLast = (idx == blocks.count - 1)
+            let len = blk.payload.count
+            guard len <= 0xFFFFFF else {
+                throw AudioTagEditorError.malformedContainer("Metadata block exceeds 16 MB FLAC limit.")
+            }
+            output.append(blk.type | (isLast ? 0x80 : 0x00))
+            output.append(UInt8((len >> 16) & 0xFF))
+            output.append(UInt8((len >> 8) & 0xFF))
+            output.append(UInt8(len & 0xFF))
+            output.append(blk.payload)
+        }
+        return output
+    }
+
+    private static func buildUpdatedID3ArtworkHeader(_ existingHeaderData: Data, jpegData: Data) throws -> Data {
+        let bytes = [UInt8](existingHeaderData)
+        var targetVersion: UInt8 = 4
+        var preservedFrames = Data()
+
+        if bytes.count >= 10, bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 {
+            let version = bytes[3]
+            let flags = bytes[5]
+            guard version == 3 || version == 4 else {
+                throw AudioTagEditorError.unsupportedFormat("ID3v2.\(version)")
+            }
+            guard (flags & 0x80) == 0 else {
+                throw AudioTagEditorError.malformedContainer("Unsynchronised ID3v2 tags are not supported for safe editing.")
+            }
+            targetVersion = version
+
+            let tagSize = decodeSynchsafe(bytes[6], bytes[7], bytes[8], bytes[9])
+            let footerLen = (version == 4 && (flags & 0x10) != 0) ? 10 : 0
+            guard 10 + tagSize + footerLen <= bytes.count else {
+                throw AudioTagEditorError.malformedContainer("Truncated ID3v2 header.")
+            }
+            let end = 10 + tagSize
+            var offset = 10
+
+            if (flags & 0x40) != 0 {
+                guard offset + 4 <= end else {
+                    throw AudioTagEditorError.malformedContainer("Truncated ID3v2 extended header.")
+                }
+                if version == 4 {
+                    let extSize = decodeSynchsafe(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3])
+                    guard extSize >= 6, offset + extSize <= end else {
+                        throw AudioTagEditorError.malformedContainer("Invalid ID3v2.4 extended header.")
+                    }
+                    offset += extSize
+                } else {
+                    let extSize = readUInt32BE(bytes, at: offset)
+                    guard extSize >= 0, offset + 4 + extSize <= end else {
+                        throw AudioTagEditorError.malformedContainer("Invalid ID3v2.3 extended header.")
+                    }
+                    offset += 4 + extSize
+                }
+            }
+
+            while offset + 10 <= end {
+                if bytes[offset] == 0x00 { break }
+                guard let frameId = String(bytes: bytes[offset..<(offset + 4)], encoding: .ascii),
+                      isValidID3FrameID(frameId) else {
+                    throw AudioTagEditorError.malformedContainer("Unrecognized ID3v2 frame header while preserving frames.")
+                }
+                let frameSize = (version == 4)
+                    ? decodeSynchsafe(bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7])
+                    : readUInt32BE(bytes, at: offset + 4)
+                let frameTotal = 10 + frameSize
+                guard frameSize > 0, offset + frameTotal <= end else {
+                    throw AudioTagEditorError.malformedContainer("Truncated ID3v2 frame \(frameId).")
+                }
+                // Replace existing APIC frames; preserve all other frames verbatim.
+                if frameId != "APIC" {
+                    preservedFrames.append(contentsOf: bytes[offset..<(offset + frameTotal)])
+                }
+                offset += frameTotal
+            }
+        }
+
+        // APIC payload: encoding(0x00 ISO-8859-1) + "image/jpeg\0" + pictureType(0x03 front cover) + "\0" + jpegData
+        var apicPayload = Data([0x00])
+        apicPayload.append(contentsOf: "image/jpeg".utf8)
+        apicPayload.append(0x00)
+        apicPayload.append(0x03)
+        apicPayload.append(0x00)
+        apicPayload.append(jpegData)
+
+        var frames = preservedFrames
+        frames.append(contentsOf: "APIC".utf8)
+        if targetVersion == 4 {
+            frames.append(contentsOf: encodeSynchsafe(apicPayload.count))
+        } else {
+            frames.append(contentsOf: encodeUInt32BE(apicPayload.count))
+        }
+        frames.append(contentsOf: [0x00, 0x00])
+        frames.append(apicPayload)
+
+        guard frames.count <= 0x0FFFFFFF else {
+            throw AudioTagEditorError.malformedContainer("ID3v2 tag exceeds 256 MiB synchsafe limit.")
+        }
+
+        var output = Data("ID3".utf8)
+        output.append(contentsOf: [targetVersion, 0x00, 0x00])
+        output.append(contentsOf: encodeSynchsafe(frames.count))
+        output.append(frames)
+        return output
+    }
+
+    private static func flacHeaderContainsPicture(_ headerData: Data) -> Bool {
+        let bytes = [UInt8](headerData)
+        guard let flacStart = try? locateFlacSignature(in: bytes) else { return false }
+        var offset = flacStart + 4
+        while offset + 4 <= bytes.count {
+            let isLast = (bytes[offset] & 0x80) != 0
+            let blockType = bytes[offset] & 0x7F
+            let blockLen = (Int(bytes[offset + 1]) << 16) | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
+            offset += 4
+            guard offset + blockLen <= bytes.count else { return false }
+            if blockType == 6 && blockLen > 32 { return true }
+            offset += blockLen
+            if isLast { break }
+        }
+        return false
+    }
+
+    private static func id3HeaderContainsAPIC(_ headerData: Data) -> Bool {
+        let bytes = [UInt8](headerData)
+        guard bytes.count >= 10, bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 else { return false }
+        let version = bytes[3]
+        let tagSize = decodeSynchsafe(bytes[6], bytes[7], bytes[8], bytes[9])
+        let end = min(bytes.count, 10 + tagSize)
+        var offset = 10
+        while offset + 10 <= end {
+            if bytes[offset] == 0x00 { break }
+            guard let frameId = String(bytes: bytes[offset..<(offset + 4)], encoding: .ascii),
+                  isValidID3FrameID(frameId) else { return false }
+            let frameSize = (version == 4)
+                ? decodeSynchsafe(bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7])
+                : readUInt32BE(bytes, at: offset + 4)
+            guard frameSize > 0, offset + 10 + frameSize <= end else { return false }
+            if frameId == "APIC" { return true }
+            offset += 10 + frameSize
+        }
+        return false
     }
 
     // MARK: - Streaming Header Section Readers

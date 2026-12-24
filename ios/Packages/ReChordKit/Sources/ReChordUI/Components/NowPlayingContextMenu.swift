@@ -33,6 +33,7 @@ public struct NowPlayingMenuCallbacks {
     public var onOpenLyricsOffset: () -> Void
     public var onCopyLog: () -> Void
     public var onShare: (String) -> Void
+    public var onMediaModeConverted: ((Bool) -> Void)?
 
     public init(
         onOpenLayoutPicker: @escaping () -> Void,
@@ -53,7 +54,8 @@ public struct NowPlayingMenuCallbacks {
         onOpenAutoMixOverview: @escaping () -> Void,
         onOpenLyricsOffset: @escaping () -> Void,
         onCopyLog: @escaping () -> Void,
-        onShare: @escaping (String) -> Void
+        onShare: @escaping (String) -> Void,
+        onMediaModeConverted: ((Bool) -> Void)? = nil
     ) {
         self.onOpenLayoutPicker = onOpenLayoutPicker
         self.onToggleVideoMode = onToggleVideoMode
@@ -74,6 +76,7 @@ public struct NowPlayingMenuCallbacks {
         self.onOpenLyricsOffset = onOpenLyricsOffset
         self.onCopyLog = onCopyLog
         self.onShare = onShare
+        self.onMediaModeConverted = onMediaModeConverted
     }
 }
 
@@ -289,6 +292,55 @@ public struct NowPlayingContextMenuOverlay: View {
             let isLocalOnly = player.settings.appMode == .localOnly
             let isCatalogTrack = isOnlineCatalogTrack(song)
 
+            // 2b. Source & Version group (Upgrade Quality / Revert, Convert to Video / Audio)
+            let isUpgraded = player.isTrackUpgraded(song)
+            let hasEnabledAddon = online?.addons.contains(where: \.enabled) == true
+            let canToggleQuality = !isLocalOnly && song.localURL == nil && song.isYouTubeTrack
+                && (isUpgraded || (hasEnabledAddon && player.seamlessUpgradeResolver != nil))
+            let canConvertMedia = !isLocalOnly && song.localURL == nil && song.isYouTubeTrack
+                && player.trackVersionConverter != nil
+
+            if canToggleQuality || canConvertMedia {
+                if canToggleQuality {
+                    if isUpgraded {
+                        menuRow(
+                            title: ReChordL10n.string("revert_to_original", fallback: "Revert to original"),
+                            systemImage: "arrow.uturn.backward"
+                        ) {
+                            let target = song
+                            dismissAnimated { player.revertToOriginal(for: target) }
+                        }
+                    } else {
+                        menuRow(
+                            title: ReChordL10n.string("upgrade_quality", fallback: "Upgrade quality"),
+                            systemImage: "sparkles"
+                        ) {
+                            let target = song
+                            dismissAnimated { player.upgradeQuality(for: target) }
+                        }
+                    }
+                }
+                if canConvertMedia {
+                    let targetVideo = !song.isVideo
+                    menuRow(
+                        title: targetVideo
+                            ? ReChordL10n.string("convert_to_video", fallback: "Convert to video")
+                            : ReChordL10n.string("convert_to_audio", fallback: "Convert to audio"),
+                        systemImage: targetVideo ? "play.rectangle" : "music.note"
+                    ) {
+                        let target = song
+                        let onConverted = callbacks.onMediaModeConverted
+                        dismissAnimated {
+                            Task {
+                                let nowVideo = await player.convertTrackMediaMode(for: target, toVideo: targetVideo)
+                                onConverted?(nowVideo)
+                            }
+                        }
+                    }
+                }
+                menuSeparator
+            }
+
             // 3. Playlist group (when wired)
             let showAddToPlaylist = !isLocalOnly && isCatalogTrack && callbacks.onAddToPlaylist != nil
             let showRemoveFromPlaylist = !isLocalOnly && callbacks.onRemoveFromPlaylist != nil
@@ -346,8 +398,21 @@ public struct NowPlayingContextMenuOverlay: View {
                 }
             }
 
+            if StreamAudioCacheStatus.shared.isCached(videoId: song.videoId) {
+                menuRow(
+                    title: ReChordL10n.string("remove_from_cache", fallback: "Remove from cache"),
+                    systemImage: "xmark.bin",
+                    destructive: true
+                ) {
+                    let vid = song.videoId
+                    dismissAnimated {
+                        Task { await StreamAudioCache.shared.remove(videoId: vid) }
+                    }
+                }
+            }
+
             if song.localURL != nil {
-                if let onUpload = callbacks.onUploadToWebDAV {
+                if !song.isCueSplitTrack, let onUpload = callbacks.onUploadToWebDAV {
                     menuRow(
                         title: ReChordL10n.string("upload_to_webdav", fallback: "Upload to WebDAV"),
                         systemImage: "icloud.and.arrow.up"
@@ -363,7 +428,7 @@ public struct NowPlayingContextMenuOverlay: View {
                         dismissAnimated(onEditTags)
                     }
                 }
-                if !song.isCueSplitTrack, let onChangeArtwork = callbacks.onChangeArtwork {
+                if !song.isCueSplitTrack, AudioTagEditor.canEditTags(for: song), let onChangeArtwork = callbacks.onChangeArtwork {
                     menuRow(
                         title: ReChordL10n.string("change_artwork", fallback: "Change artwork"),
                         systemImage: "photo"

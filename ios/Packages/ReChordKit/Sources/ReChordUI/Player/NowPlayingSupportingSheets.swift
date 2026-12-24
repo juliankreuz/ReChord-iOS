@@ -18,6 +18,9 @@ public struct InlineQueuePaneView: View {
     public let onOpenSongInfo: (Song) -> Void
 
     @State private var isReordering = false
+    @State private var isSelecting = false
+    @State private var selectedEntryIds: Set<String> = []
+    @State private var bulkPlaylistSongs: [Song]?
 
     public init(
         player: ReChordPlayerEngine,
@@ -29,6 +32,39 @@ public struct InlineQueuePaneView: View {
         self.onOpenSongInfo = onOpenSongInfo
     }
 
+    private func selectionKey(for song: Song) -> String {
+        song.queueEntryId ?? song.id
+    }
+
+    private func isOnlinePlaylistEligible(_ song: Song) -> Bool {
+        guard !song.videoId.isEmpty else { return false }
+        return song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon
+    }
+
+    private func enterSelection(with song: Song? = nil) {
+        isReordering = false
+        isSelecting = true
+        if let song {
+            selectedEntryIds = [selectionKey(for: song)]
+        } else {
+            selectedEntryIds.removeAll()
+        }
+    }
+
+    private func exitSelection() {
+        isSelecting = false
+        selectedEntryIds.removeAll()
+    }
+
+    private func toggleSelection(for song: Song) {
+        let key = selectionKey(for: song)
+        if selectedEntryIds.contains(key) {
+            selectedEntryIds.remove(key)
+        } else {
+            selectedEntryIds.insert(key)
+        }
+    }
+
     public var body: some View {
         let items = player.queue.items
         let currentIdx = player.queue.currentIndex ?? -1
@@ -38,6 +74,9 @@ public struct InlineQueuePaneView: View {
             showHistory: player.settings.showQueueHistory
         )
         let visibleRows = visibleIndices.enumerated().map { (pos: $0.offset, realIndex: $0.element, song: items[$0.element]) }
+        let visibleEntryIds = visibleRows.map { selectionKey(for: $0.song) }
+        let selectedVisibleSongs = visibleRows.map(\.song).filter { selectedEntryIds.contains(selectionKey(for: $0)) }
+        let allSelected = !visibleRows.isEmpty && visibleRows.allSatisfy { selectedEntryIds.contains(selectionKey(for: $0.song)) }
 
         Group {
             if items.isEmpty {
@@ -52,30 +91,101 @@ public struct InlineQueuePaneView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 6) {
-                    if visibleRows.count > 1 {
-                        HStack {
+                    if isSelecting {
+                        HStack(spacing: 8) {
+                            Text(
+                                String(
+                                    format: ReChordL10n.string("queue_selected_count", fallback: "%lld selected"),
+                                    Int64(selectedVisibleSongs.count)
+                                )
+                            )
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+
                             Spacer()
+
+                            Button {
+                                ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                                if allSelected {
+                                    selectedEntryIds.removeAll()
+                                } else {
+                                    selectedEntryIds = Set(visibleEntryIds)
+                                }
+                            } label: {
+                                Text(
+                                    allSelected
+                                        ? ReChordL10n.string("deselect_all", fallback: "Deselect all")
+                                        : ReChordL10n.string("select_all", fallback: "Select all")
+                                )
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(Color.white.opacity(0.12)))
+                            }
+                            .buttonStyle(.plain)
+
                             Button {
                                 ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
                                 withAnimation(.snappy(duration: 0.2)) {
-                                    isReordering.toggle()
+                                    exitSelection()
+                                }
+                            } label: {
+                                Text(ReChordL10n.string("done", fallback: "Done"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Capsule().fill(Color.white.opacity(0.22)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 4)
+                    } else if !visibleRows.isEmpty {
+                        HStack(spacing: 8) {
+                            Spacer()
+
+                            Button {
+                                ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    enterSelection()
                                 }
                             } label: {
                                 Label(
-                                    isReordering
-                                        ? ReChordL10n.string("done", fallback: "Done")
-                                        : ReChordL10n.string("reorder", fallback: "Reorder"),
-                                    systemImage: isReordering ? "checkmark" : "line.3.horizontal"
+                                    ReChordL10n.string("select_songs", fallback: "Select songs"),
+                                    systemImage: "checkmark.circle"
                                 )
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.88))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
-                                .background(
-                                    Capsule().fill(Color.white.opacity(isReordering ? 0.22 : 0.10))
-                                )
+                                .background(Capsule().fill(Color.white.opacity(0.10)))
                             }
                             .buttonStyle(.plain)
+
+                            if visibleRows.count > 1 {
+                                Button {
+                                    ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                                    withAnimation(.snappy(duration: 0.2)) {
+                                        isReordering.toggle()
+                                    }
+                                } label: {
+                                    Label(
+                                        isReordering
+                                            ? ReChordL10n.string("done", fallback: "Done")
+                                            : ReChordL10n.string("reorder", fallback: "Reorder"),
+                                        systemImage: isReordering ? "checkmark" : "line.3.horizontal"
+                                    )
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.88))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule().fill(Color.white.opacity(isReordering ? 0.22 : 0.10))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                         .padding(.horizontal, 4)
                     }
@@ -85,6 +195,7 @@ public struct InlineQueuePaneView: View {
                             let index = row.realIndex
                             let song = row.song
                             let isCurrent = index == currentIdx
+                            let isRowSelected = selectedEntryIds.contains(selectionKey(for: song))
                             VStack(alignment: .leading, spacing: 4) {
                                 if let header = tierHeader(at: index, items: items, currentIdx: currentIdx) {
                                     Text(header.uppercased())
@@ -99,9 +210,18 @@ public struct InlineQueuePaneView: View {
                                 HStack(spacing: 12) {
                                     Button {
                                         ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
-                                        player.jumpToQueueIndex(index)
+                                        if isSelecting {
+                                            toggleSelection(for: song)
+                                        } else {
+                                            player.jumpToQueueIndex(index)
+                                        }
                                     } label: {
                                         HStack(spacing: 12) {
+                                            if isSelecting {
+                                                Image(systemName: isRowSelected ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 20, weight: .medium))
+                                                    .foregroundStyle(isRowSelected ? .white : .white.opacity(0.48))
+                                            }
                                             SongArtworkView(song: song, size: 46, cornerRadius: 8)
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(song.title)
@@ -124,7 +244,7 @@ public struct InlineQueuePaneView: View {
                                     }
                                     .buttonStyle(.plain)
 
-                                    if !isReordering {
+                                    if !isReordering && !isSelecting {
                                         Button {
                                             ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
                                             player.removeFromQueue(at: index)
@@ -142,13 +262,32 @@ public struct InlineQueuePaneView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
                                 .background(
-                                    isCurrent ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
+                                    (isSelecting && isRowSelected)
+                                        ? Color.white.opacity(0.18)
+                                        : (isCurrent ? Color.white.opacity(0.14) : Color.white.opacity(0.05)),
                                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 )
                             }
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 3, leading: 0, bottom: 3, trailing: 0))
+                            .contextMenu {
+                                if !isSelecting {
+                                    SongActionsMenuItems(
+                                        song: song,
+                                        player: player,
+                                        online: online,
+                                        fromQueue: true,
+                                        onSelectSongs: {
+                                            withAnimation(.snappy(duration: 0.2)) {
+                                                enterSelection(with: song)
+                                            }
+                                        },
+                                        onRemoveFromQueue: { player.removeFromQueue(at: index) },
+                                        onOpenSongInfo: { onOpenSongInfo(song) }
+                                    )
+                                }
+                            }
                         }
                         .onMove { sourceOffsets, destination in
                             guard let fromOffset = sourceOffsets.first,
@@ -166,6 +305,73 @@ public struct InlineQueuePaneView: View {
                     #if os(iOS)
                     .environment(\.editMode, .constant(isReordering ? .active : .inactive))
                     #endif
+
+                    if isSelecting {
+                        let onlineEligible = selectedVisibleSongs.filter(isOnlinePlaylistEligible)
+                        HStack(spacing: 10) {
+                            if online != nil && !onlineEligible.isEmpty {
+                                Button {
+                                    ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                                    bulkPlaylistSongs = onlineEligible
+                                } label: {
+                                    Label(
+                                        ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
+                                        systemImage: "text.badge.plus"
+                                    )
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Capsule().fill(Color.white.opacity(0.16)))
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                                let targetIds = Set(selectedVisibleSongs.map { selectionKey(for: $0) })
+                                guard !targetIds.isEmpty else { return }
+                                player.removeSongsFromQueue { targetIds.contains(selectionKey(for: $0)) }
+                                exitSelection()
+                            } label: {
+                                Label(
+                                    ReChordL10n.string("remove", fallback: "Remove"),
+                                    systemImage: "trash"
+                                )
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(selectedVisibleSongs.isEmpty ? .white.opacity(0.4) : .white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(
+                                    Capsule().fill(
+                                        Color.white.opacity(selectedVisibleSongs.isEmpty ? 0.08 : 0.22)
+                                    )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(selectedVisibleSongs.isEmpty)
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.top, 4)
+                    }
+                }
+            }
+        }
+        .onChange(of: visibleEntryIds) { _, currentIds in
+            let valid = Set(currentIds)
+            selectedEntryIds.formIntersection(valid)
+            if valid.isEmpty && isSelecting {
+                exitSelection()
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { bulkPlaylistSongs != nil },
+            set: { if !$0 { bulkPlaylistSongs = nil } }
+        )) {
+            if let songsToAdd = bulkPlaylistSongs, let online {
+                PlaylistPickerSheet(songs: songsToAdd, online: online) { _ in
+                    bulkPlaylistSongs = nil
+                    exitSelection()
                 }
             }
         }

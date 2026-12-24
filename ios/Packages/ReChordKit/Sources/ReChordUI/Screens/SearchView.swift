@@ -21,6 +21,7 @@ public struct SearchView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.rechordHideSystemTabBar) private var hideSystemTabBar
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     @State private var query = ""
@@ -237,6 +238,9 @@ public struct SearchView: View {
             .sheet(item: $playlistPickerSong) { song in
                 PlaylistPickerSheet(songs: [song], online: online)
             }
+            #if os(iOS)
+            .toolbar(hideSystemTabBar ? .hidden : .visible, for: .tabBar)
+            #endif
         }
         .tint(colors.primary)
     }

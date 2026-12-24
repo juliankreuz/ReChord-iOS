@@ -36,7 +36,7 @@ public final class PlaybackClock {
 @MainActor
 @Observable
 public final class ReChordPlayerEngine {
-    public private(set) var queue: QueueState = QueueState()
+    public internal(set) var queue: QueueState = QueueState()
     public private(set) var isPlaying: Bool = false
     public private(set) var isBuffering: Bool = false
     public private(set) var lastError: String?
@@ -61,6 +61,8 @@ public final class ReChordPlayerEngine {
     public var seamlessUpgradeResolver: (@MainActor (Song) async -> RemoteAudioSource?)?
     /// Optional on-demand video stream resolver invoked strictly when the user enables Music Video mode.
     public var videoStreamResolver: (@MainActor (Song) async -> (url: URL, headers: [String: String])?)?
+    /// Optional online track version converter invoked by "Convert to video" / "Convert to audio".
+    public var trackVersionConverter: (@MainActor (Song, Bool) async -> Song?)?
     /// Optional music-only Autoplay refill provider invoked when reaching the end of the queue.
     public var autoplayRefillProvider: (@MainActor (Song, [Song]) async -> [Song])?
     /// Optional provider invoked at the end of a non-repeating album when `continueNextAlbum` is enabled.
@@ -112,6 +114,14 @@ public final class ReChordPlayerEngine {
     public private(set) var hasActiveVideoTrack: Bool = false
     public private(set) var isAppForeground: Bool = true
     public private(set) var isAudioHardwareSuspendedForIdle: Bool = false
+
+    // MARK: - Per-Track Quality & Version Overrides (SongActionsMenu Parity)
+    public enum TrackQualityOverride: Sendable, Equatable {
+        case upgraded
+        case original
+    }
+    public internal(set) var manualQualityOverrides: [String: TrackQualityOverride] = [:]
+    public private(set) var isConvertingMediaVersion: Bool = false
 
     // MARK: - Sleep Timer
     public private(set) var sleepTimerEndDate: Date? = nil
@@ -577,6 +587,229 @@ public final class ReChordPlayerEngine {
                 stop()
             }
         }
+    }
+
+    /// Convenience overload removing all queue entries matching `song` (by local path when local, or `videoId`).
+    public func removeSongsFromQueue(matching song: Song) {
+        if let localPath = song.localURL?.standardizedFileURL.path {
+            removeSongsFromQueue { candidate in
+                candidate.localURL?.standardizedFileURL.path == localPath
+                    && candidate.cueStartSeconds == song.cueStartSeconds
+                    && candidate.cueEndSeconds == song.cueEndSeconds
+            }
+        } else {
+            let targetId = song.videoId
+            removeSongsFromQueue { $0.videoId == targetId }
+        }
+    }
+
+    /// Removes all queue entries matching `predicate` in reverse index order, stopping or advancing safely if current was removed.
+    public func removeSongsFromQueue(matching predicate: (Song) -> Bool) {
+        let indices = queue.items.enumerated().compactMap { predicate($0.element) ? $0.offset : nil }
+        guard !indices.isEmpty else { return }
+        let removedCurrent = queue.currentIndex.map { indices.contains($0) } ?? false
+        for idx in indices.sorted(by: >) {
+            queue = QueueEngine.remove(at: idx, in: queue)
+        }
+        if removedCurrent {
+            if queue.currentSong != nil {
+                loadAndPlayCurrent()
+            } else {
+                stop()
+            }
+        }
+    }
+
+    /// Returns true if `song` is currently playing from an upgraded add-on source or marked as upgraded.
+    public func isTrackUpgraded(_ song: Song) -> Bool {
+        if currentSong?.videoId == song.videoId {
+            if manualQualityOverrides[song.videoId] == .original { return false }
+            return activeStreamSourceKind == .addon || manualQualityOverrides[song.videoId] == .upgraded
+        }
+        return manualQualityOverrides[song.videoId] == .upgraded
+    }
+
+    /// Manually upgrades `song` to an add-on lossless/high-res stream when available.
+    /// If `song` is currently playing, swaps seamlessly at the active playback position.
+    public func upgradeQuality(for song: Song) {
+        guard !isLocalOnlyMode, song.localURL == nil, song.isYouTubeTrack,
+              let upgrader = seamlessUpgradeResolver else { return }
+        if manualQualityOverrides[song.videoId] == .original {
+            manualQualityOverrides.removeValue(forKey: song.videoId)
+        }
+        if currentSong?.videoId == song.videoId {
+            seamlessUpgradeTask?.cancel()
+            seamlessUpgradeTask = nil
+            scheduleSeamlessUpgrade(
+                for: song,
+                loadGeneration: trackLoadGeneration,
+                upgrader: upgrader,
+                manualRequest: true
+            )
+        } else {
+            playCollection([song], startIndex: 0, shuffle: false)
+            if currentSong?.videoId == song.videoId {
+                seamlessUpgradeTask?.cancel()
+                seamlessUpgradeTask = nil
+                scheduleSeamlessUpgrade(
+                    for: song,
+                    loadGeneration: trackLoadGeneration,
+                    upgrader: upgrader,
+                    manualRequest: true
+                )
+            }
+        }
+    }
+
+    /// Reverts `song` back to its original YouTube audio source, clearing any cached add-on upgrade.
+    public func revertToOriginal(for song: Song) {
+        manualQualityOverrides[song.videoId] = .original
+        streamCacheTask?.cancel()
+        streamCacheTask = nil
+        let targetVideoId = song.videoId
+        Task {
+            await StreamAudioCache.shared.remove(videoId: targetVideoId)
+        }
+        guard currentSong?.videoId == song.videoId else { return }
+        seamlessUpgradeTask?.cancel()
+        seamlessUpgradeTask = nil
+        isUpgradingQuality = false
+        guard let fallback = remoteFallbackStreamResolver else { return }
+        let loadGen = trackLoadGeneration
+        resolveTask?.cancel()
+        resolveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let original = try await fallback(song)
+                guard !Task.isCancelled,
+                      !self.isLocalOnlyMode,
+                      self.trackLoadGeneration == loadGen,
+                      self.currentSong?.videoId == song.videoId else { return }
+                let resumePos = self.clock.currentTime
+                let wasPlaying = self.wantsPlayback
+                let activeSeamless = self.isPlaying && self.wantsPlayback
+                await self.activateAndPlayRemote(
+                    resolved: original,
+                    for: song,
+                    startAtSeconds: resumePos > 0.5 ? resumePos : nil,
+                    notifyStarted: false,
+                    autoPlay: wasPlaying,
+                    loadGeneration: loadGen,
+                    seamlessUpgrade: activeSeamless
+                )
+            } catch {
+                Self.logger.warning("Revert to original failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    /// Converts an online YouTube track between Audio and Music Video mode.
+    /// Returns true if the track is now in Video mode, false if in Audio mode.
+    @discardableResult
+    public func convertTrackMediaMode(for song: Song, toVideo: Bool) async -> Bool {
+        guard !isLocalOnlyMode, song.isYouTubeTrack else { return false }
+        guard !isConvertingMediaVersion else { return videoDisplayRequested }
+        isConvertingMediaVersion = true
+        defer { isConvertingMediaVersion = false }
+
+        let wasCurrent = currentSong?.videoId == song.videoId
+        let loadGen = trackLoadGeneration
+
+        let convertedCandidate: Song
+        if let converter = trackVersionConverter, let resolved = await converter(song, toVideo) {
+            convertedCandidate = resolved
+        } else {
+            convertedCandidate = Song(
+                videoId: song.videoId,
+                title: song.title,
+                artist: song.artist,
+                thumbnailURL: song.thumbnailURL,
+                durationSeconds: song.durationSeconds,
+                artistId: song.artistId,
+                artists: song.artists,
+                albumId: song.albumId,
+                albumName: song.albumName,
+                albumArtist: song.albumArtist,
+                genre: song.genre,
+                trackNumber: song.trackNumber,
+                discNumber: song.discNumber,
+                year: song.year,
+                isVideo: toVideo,
+                isVideoOrigin: song.isVideoOrigin,
+                isExplicit: song.isExplicit,
+                setVideoId: song.setVideoId,
+                queueTier: song.queueTier,
+                queueEntryId: song.queueEntryId,
+                radioName: song.radioName,
+                localURL: song.localURL,
+                sourceKind: song.sourceKind
+            )
+        }
+
+        guard !isLocalOnlyMode else { return false }
+        if wasCurrent && (trackLoadGeneration != loadGen || currentSong?.videoId != song.videoId) {
+            return videoDisplayRequested
+        }
+
+        let wasInQueue = queue.items.contains(where: { $0.videoId == song.videoId })
+        // Update matching queue items in place while preserving queueEntryId & tier.
+        if wasInQueue {
+            let updatedItems = queue.items.map { item -> Song in
+                guard item.videoId == song.videoId else { return item }
+                return Song(
+                    videoId: convertedCandidate.videoId,
+                    title: convertedCandidate.title,
+                    artist: convertedCandidate.artist,
+                    thumbnailURL: convertedCandidate.thumbnailURL ?? item.thumbnailURL,
+                    durationSeconds: convertedCandidate.durationSeconds ?? item.durationSeconds,
+                    artistId: convertedCandidate.artistId ?? item.artistId,
+                    artists: convertedCandidate.artists.isEmpty ? item.artists : convertedCandidate.artists,
+                    albumId: convertedCandidate.albumId ?? item.albumId,
+                    albumName: convertedCandidate.albumName ?? item.albumName,
+                    albumArtist: convertedCandidate.albumArtist ?? item.albumArtist,
+                    genre: convertedCandidate.genre ?? item.genre,
+                    trackNumber: item.trackNumber,
+                    discNumber: item.discNumber,
+                    year: item.year,
+                    isVideo: toVideo,
+                    isVideoOrigin: toVideo,
+                    isExplicit: convertedCandidate.isExplicit || item.isExplicit,
+                    setVideoId: item.setVideoId,
+                    queueTier: item.queueTier,
+                    queueEntryId: item.queueEntryId,
+                    radioName: item.radioName,
+                    localURL: item.localURL,
+                    sourceKind: convertedCandidate.sourceKind
+                )
+            }
+            queue = QueueState(
+                items: updatedItems,
+                currentIndex: queue.currentIndex,
+                isShuffled: queue.isShuffled,
+                repeatMode: queue.repeatMode,
+                unshuffledContextOrder: queue.unshuffledContextOrder
+            )
+        }
+
+        if wasCurrent {
+            if convertedCandidate.videoId == song.videoId {
+                setVideoDisplayActive(toVideo)
+                if !toVideo,
+                   activeStreamSourceKind == .youtube,
+                   settings.seamlessQualityUpgrade,
+                   manualQualityOverrides[song.videoId] != .original,
+                   let upgrader = seamlessUpgradeResolver {
+                    scheduleSeamlessUpgrade(for: convertedCandidate, loadGeneration: trackLoadGeneration, upgrader: upgrader)
+                }
+            } else {
+                videoDisplayRequested = toVideo
+                loadAndPlayCurrent()
+            }
+        } else if !wasInQueue {
+            videoDisplayRequested = toVideo
+            playCollection([convertedCandidate], startIndex: 0, shuffle: false)
+        }
+        return toVideo
     }
 
     public func moveQueueItem(from source: Int, to destination: Int) {
@@ -1481,6 +1714,7 @@ public final class ReChordPlayerEngine {
                        !self.settings.directSourceStream,
                        !self.isInListenTogetherParty,
                        !keepAsMusicVideo,
+                       self.manualQualityOverrides[song.videoId] != .original,
                        let upgrader = self.seamlessUpgradeResolver {
                         self.scheduleSeamlessUpgrade(for: song, loadGeneration: loadGen, upgrader: upgrader)
                     }
@@ -1524,6 +1758,7 @@ public final class ReChordPlayerEngine {
                    !self.settings.directSourceStream,
                    !self.isInListenTogetherParty,
                    !keepAsMusicVideo,
+                   self.manualQualityOverrides[song.videoId] != .original,
                    let upgrader = self.seamlessUpgradeResolver {
                     self.scheduleSeamlessUpgrade(for: song, loadGeneration: loadGen, upgrader: upgrader)
                 }
@@ -1542,7 +1777,8 @@ public final class ReChordPlayerEngine {
     private func scheduleSeamlessUpgrade(
         for song: Song,
         loadGeneration loadGen: UInt64,
-        upgrader: @escaping @MainActor (Song) async -> RemoteAudioSource?
+        upgrader: @escaping @MainActor (Song) async -> RemoteAudioSource?,
+        manualRequest: Bool = false
     ) {
         isUpgradingQuality = true
         seamlessUpgradeTask = Task { @MainActor [weak self] in
@@ -1554,19 +1790,27 @@ public final class ReChordPlayerEngine {
             guard let self else { return }
             guard let upgraded = await upgrader(song) else { return }
             guard !Task.isCancelled,
+                  !self.isLocalOnlyMode,
                   self.trackLoadGeneration == loadGen,
                   self.currentSong?.videoId == song.videoId,
                   self.activeStreamSourceKind != .addon else { return }
+            if manualRequest {
+                // Cancel any still-in-flight YouTube resolve so it cannot overwrite the manual upgrade.
+                self.resolveTask?.cancel()
+                self.resolveTask = nil
+                self.manualQualityOverrides[song.videoId] = .upgraded
+            }
             let resumePos = self.clock.currentTime
-            let wasPlaying = self.isPlaying && self.wantsPlayback
+            let wasPlaying = self.wantsPlayback
+            let activeSeamless = self.isPlaying && self.wantsPlayback
             await self.activateAndPlayRemote(
                 resolved: upgraded,
                 for: song,
                 startAtSeconds: resumePos > 0.5 ? resumePos : nil,
                 notifyStarted: false,
-                autoPlay: wasPlaying,
+                autoPlay: manualRequest ? wasPlaying : activeSeamless,
                 loadGeneration: loadGen,
-                seamlessUpgrade: true
+                seamlessUpgrade: manualRequest ? activeSeamless : true
             )
             if self.settings.cacheStreamedAudio && !self.videoDisplayRequested {
                 self.scheduleStreamAudioCachingIfEligible(source: upgraded, videoId: song.videoId, loadGeneration: loadGen)

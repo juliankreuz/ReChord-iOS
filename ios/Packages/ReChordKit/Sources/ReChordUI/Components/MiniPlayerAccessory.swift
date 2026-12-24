@@ -8,23 +8,38 @@ import SwiftUI
 
 public struct MiniPlayerAccessory: View {
     public let player: ReChordPlayerEngine
+    public let compactSideBySide: Bool
     public let onExpand: () -> Void
 
-    public init(player: ReChordPlayerEngine, onExpand: @escaping () -> Void) {
+    public init(
+        player: ReChordPlayerEngine,
+        compactSideBySide: Bool = false,
+        onExpand: @escaping () -> Void
+    ) {
         self.player = player
+        self.compactSideBySide = compactSideBySide
         self.onExpand = onExpand
     }
 
     public var body: some View {
-        #if os(iOS)
-        if #available(iOS 26.0, *) {
-            LiquidGlassMiniPlayerAccessory(player: player, onExpand: onExpand)
+        if compactSideBySide {
+            MiniPlayerAccessoryContent(
+                player: player,
+                isInline: false,
+                isLandscapeCompact: true,
+                onExpand: onExpand
+            )
         } else {
-            MiniPlayerAccessoryContent(player: player, isInline: false, onExpand: onExpand)
+            #if os(iOS)
+            if #available(iOS 26.0, *) {
+                LiquidGlassMiniPlayerAccessory(player: player, onExpand: onExpand)
+            } else {
+                MiniPlayerAccessoryContent(player: player, isInline: false, isLandscapeCompact: false, onExpand: onExpand)
+            }
+            #else
+            MiniPlayerAccessoryContent(player: player, isInline: false, isLandscapeCompact: false, onExpand: onExpand)
+            #endif
         }
-        #else
-        MiniPlayerAccessoryContent(player: player, isInline: false, onExpand: onExpand)
-        #endif
     }
 }
 
@@ -40,6 +55,7 @@ private struct LiquidGlassMiniPlayerAccessory: View {
         MiniPlayerAccessoryContent(
             player: player,
             isInline: placement == .inline,
+            isLandscapeCompact: false,
             onExpand: onExpand
         )
     }
@@ -49,35 +65,42 @@ private struct LiquidGlassMiniPlayerAccessory: View {
 private struct MiniPlayerAccessoryContent: View {
     let player: ReChordPlayerEngine
     let isInline: Bool
+    let isLandscapeCompact: Bool
     let onExpand: () -> Void
 
     var body: some View {
-        HStack(spacing: isInline ? 8 : 12) {
+        let artSize: CGFloat = isInline ? 30 : (isLandscapeCompact ? 34 : 40)
+        let artCorner: CGFloat = isInline ? 6 : (isLandscapeCompact ? 7 : 8)
+        HStack(spacing: isInline ? 8 : (isLandscapeCompact ? 10 : 12)) {
             SongArtworkView(
                 song: player.currentSong,
-                size: isInline ? 30 : 40,
-                cornerRadius: isInline ? 6 : 8
+                size: artSize,
+                cornerRadius: artCorner
             )
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(player.currentSong?.title ?? "Not Playing")
-                    .font(isInline ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                    .font(
+                        isInline
+                            ? .caption.weight(.semibold)
+                            : (isLandscapeCompact ? .system(size: 13, weight: .semibold) : .subheadline.weight(.semibold))
+                    )
                     .lineLimit(1)
                 if !isInline {
                     Text(player.currentSong?.artist ?? "Choose a track to listen")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(isLandscapeCompact ? .system(size: 11) : .caption)
+                        .foregroundStyle(isLandscapeCompact ? Color.primary.opacity(0.72) : Color.secondary)
                         .lineLimit(1)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: isInline ? 8 : 14) {
+            HStack(spacing: isInline ? 8 : (isLandscapeCompact ? 12 : 14)) {
                 Button {
                     player.togglePlayPause()
                 } label: {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(isInline ? .subheadline : .title3)
+                        .font(isInline ? .subheadline : (isLandscapeCompact ? .body.weight(.semibold) : .title3))
                         .contentTransition(.symbolEffect(.replace))
                 }
                 .buttonStyle(.plain)
@@ -88,15 +111,15 @@ private struct MiniPlayerAccessoryContent: View {
                         player.skipNext(manual: true)
                     } label: {
                         Image(systemName: "forward.fill")
-                            .font(.body)
+                            .font(isLandscapeCompact ? .subheadline : .body)
                     }
                     .buttonStyle(.plain)
                     .disabled(player.queue.nextSong == nil)
                 }
             }
         }
-        .padding(.horizontal, isInline ? 10 : 14)
-        .padding(.vertical, isInline ? 4 : 6)
+        .padding(.horizontal, isInline ? 10 : (isLandscapeCompact ? 12 : 14))
+        .padding(.vertical, isInline ? 4 : (isLandscapeCompact ? 6 : 6))
         .contentShape(Rectangle())
         .onTapGesture {
             if player.currentSong != nil {

@@ -96,6 +96,14 @@ private struct ReChordSquareVideoThumbnailsKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct ReChordArtworkReloadNonceKey: EnvironmentKey {
+    static let defaultValue: UInt64 = 0
+}
+
+private struct ReChordHideSystemTabBarKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
 public extension EnvironmentValues {
     var rechordThemePreference: AppThemePreference {
         get { self[ReChordThemePreferenceKey.self] }
@@ -110,6 +118,16 @@ public extension EnvironmentValues {
     var rechordSquareVideoThumbnails: Bool {
         get { self[ReChordSquareVideoThumbnailsKey.self] }
         set { self[ReChordSquareVideoThumbnailsKey.self] = newValue }
+    }
+
+    var rechordArtworkReloadNonce: UInt64 {
+        get { self[ReChordArtworkReloadNonceKey.self] }
+        set { self[ReChordArtworkReloadNonceKey.self] = newValue }
+    }
+
+    var rechordHideSystemTabBar: Bool {
+        get { self[ReChordHideSystemTabBarKey.self] }
+        set { self[ReChordHideSystemTabBarKey.self] = newValue }
     }
 }
 

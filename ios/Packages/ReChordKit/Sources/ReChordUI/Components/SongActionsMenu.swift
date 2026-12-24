@@ -101,6 +101,7 @@ public struct SongActionsMenuItems: View {
     public let isNowPlayingContext: Bool
 
     // Optional Now Playing / contextual callbacks
+    public var onSelectSongs: (() -> Void)?
     public var onSelectSkin: ((NowPlayingSkin) -> Void)?
     public var onToggleVideoMode: (() -> Void)?
     public var isVideoModeActive: Bool
@@ -109,11 +110,18 @@ public struct SongActionsMenuItems: View {
     public var onRemoveFromQueue: (() -> Void)?
     public var onRemoveFromHistory: (() -> Void)?
     public var onAddToPlaylist: (() -> Void)?
+    public var onRemoveFromPlaylist: (() -> Void)?
+    public var onUploadToWebDAV: (() -> Void)?
     public var onEditTags: (() -> Void)?
+    public var onChangeArtwork: (() -> Void)?
+    public var onRemoveFromLibrary: (() -> Void)?
+    public var onDeleteFromDevice: (() -> Void)?
     public var onOpenAlbum: (() -> Void)?
     public var onOpenArtist: (() -> Void)?
+    public var onOpenFolder: (() -> Void)?
     public var onOpenSongInfo: (() -> Void)?
     public var onOpenSleepTimer: (() -> Void)?
+    public var onOpenAutoMixOverview: (() -> Void)?
     public var onLyricsOffset: (() -> Void)?
     public var onCopyDiagnosticLog: (() -> Void)?
 
@@ -123,6 +131,7 @@ public struct SongActionsMenuItems: View {
         online: OnlineMusicStore? = nil,
         fromQueue: Bool = false,
         isNowPlayingContext: Bool = false,
+        onSelectSongs: (() -> Void)? = nil,
         onSelectSkin: ((NowPlayingSkin) -> Void)? = nil,
         onToggleVideoMode: (() -> Void)? = nil,
         isVideoModeActive: Bool = false,
@@ -131,11 +140,18 @@ public struct SongActionsMenuItems: View {
         onRemoveFromQueue: (() -> Void)? = nil,
         onRemoveFromHistory: (() -> Void)? = nil,
         onAddToPlaylist: (() -> Void)? = nil,
+        onRemoveFromPlaylist: (() -> Void)? = nil,
+        onUploadToWebDAV: (() -> Void)? = nil,
         onEditTags: (() -> Void)? = nil,
+        onChangeArtwork: (() -> Void)? = nil,
+        onRemoveFromLibrary: (() -> Void)? = nil,
+        onDeleteFromDevice: (() -> Void)? = nil,
         onOpenAlbum: (() -> Void)? = nil,
         onOpenArtist: (() -> Void)? = nil,
+        onOpenFolder: (() -> Void)? = nil,
         onOpenSongInfo: (() -> Void)? = nil,
         onOpenSleepTimer: (() -> Void)? = nil,
+        onOpenAutoMixOverview: (() -> Void)? = nil,
         onLyricsOffset: (() -> Void)? = nil,
         onCopyDiagnosticLog: (() -> Void)? = nil
     ) {
@@ -144,6 +160,7 @@ public struct SongActionsMenuItems: View {
         self.online = online
         self.fromQueue = fromQueue
         self.isNowPlayingContext = isNowPlayingContext
+        self.onSelectSongs = onSelectSongs
         self.onSelectSkin = onSelectSkin
         self.onToggleVideoMode = onToggleVideoMode
         self.isVideoModeActive = isVideoModeActive
@@ -152,17 +169,28 @@ public struct SongActionsMenuItems: View {
         self.onRemoveFromQueue = onRemoveFromQueue
         self.onRemoveFromHistory = onRemoveFromHistory
         self.onAddToPlaylist = onAddToPlaylist
+        self.onRemoveFromPlaylist = onRemoveFromPlaylist
+        self.onUploadToWebDAV = onUploadToWebDAV
         self.onEditTags = onEditTags
+        self.onChangeArtwork = onChangeArtwork
+        self.onRemoveFromLibrary = onRemoveFromLibrary
+        self.onDeleteFromDevice = onDeleteFromDevice
         self.onOpenAlbum = onOpenAlbum
         self.onOpenArtist = onOpenArtist
+        self.onOpenFolder = onOpenFolder
         self.onOpenSongInfo = onOpenSongInfo
         self.onOpenSleepTimer = onOpenSleepTimer
+        self.onOpenAutoMixOverview = onOpenAutoMixOverview
         self.onLyricsOffset = onLyricsOffset
         self.onCopyDiagnosticLog = onCopyDiagnosticLog
     }
 
     private var isOnlineCatalogTrack: Bool {
         song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon
+    }
+
+    private var hasEnabledUpgradeAddon: Bool {
+        online?.addons.contains(where: \.enabled) == true
     }
 
     private var shareText: String {
@@ -173,15 +201,22 @@ public struct SongActionsMenuItems: View {
     }
 
     public var body: some View {
-        // Group 0: Queue-specific removal (matches SongActionsMenu.kt L250)
-        if let onRemoveFromQueue {
-            Button(role: .destructive, action: onRemoveFromQueue) {
-                Label("Remove from Queue", systemImage: "trash")
+        // Group 1: Queue & Selection (matches Android SongActionsMenu.kt L250)
+        if onSelectSongs != nil || onRemoveFromQueue != nil {
+            if let onSelectSongs {
+                Button(action: onSelectSongs) {
+                    Label(ReChordL10n.string("select_songs", fallback: "Select songs"), systemImage: "checkmark.circle")
+                }
+            }
+            if let onRemoveFromQueue {
+                Button(role: .destructive, action: onRemoveFromQueue) {
+                    Label(ReChordL10n.string("remove_from_queue", fallback: "Remove from Queue"), systemImage: "trash")
+                }
             }
             Divider()
         }
 
-        // Group 1: Now Playing Controls (Layout, Video Mode, Equalizer — exact Android SongActionsMenu.kt)
+        // Group 2: Now Playing Controls (Layout, Video Mode, Equalizer, Audio Pipeline)
         if isNowPlayingContext {
             if let onSelectSkin {
                 Menu {
@@ -224,12 +259,12 @@ public struct SongActionsMenuItems: View {
             Divider()
         }
 
-        // Group 2: Quick Actions (Like, Dislike for online, Share — L281-306)
+        // Group 3: Quick Actions (Like, Dislike for online, Share)
         let liked = player.settings.isLiked(song)
         Button {
             player.settings.toggleLike(song)
         } label: {
-            Label(liked ? "Remove Like" : "Like", systemImage: liked ? "heart.fill" : "heart")
+            Label(liked ? "Remove Like" : ReChordL10n.string("like", fallback: "Like"), systemImage: liked ? "heart.fill" : "heart")
         }
 
         if isOnlineCatalogTrack {
@@ -237,23 +272,88 @@ public struct SongActionsMenuItems: View {
             Button {
                 player.settings.toggleDislike(song)
             } label: {
-                Label(disliked ? "Remove Dislike" : "Dislike", systemImage: disliked ? "heart.slash.fill" : "heart.slash")
+                Label(disliked ? "Remove Dislike" : ReChordL10n.string("dislike", fallback: "Dislike"), systemImage: disliked ? "heart.slash.fill" : "heart.slash")
             }
         }
 
         ShareLink(item: shareText) {
-            Label("Share", systemImage: "square.and.arrow.up")
+            Label(ReChordL10n.string("share", fallback: "Share"), systemImage: "square.and.arrow.up")
+        }
+
+        // Group 4: Source & Version Actions (Upgrade Quality / Revert, Convert to Video / Audio)
+        let isLocalOnly = player.settings.appMode == .localOnly
+        let isUpgraded = player.isTrackUpgraded(song)
+        let canToggleQuality = !isLocalOnly && song.localURL == nil && song.isYouTubeTrack
+            && (isUpgraded || (hasEnabledUpgradeAddon && player.seamlessUpgradeResolver != nil))
+        let canConvertMedia = !isLocalOnly && song.localURL == nil && song.isYouTubeTrack
+            && player.trackVersionConverter != nil
+
+        if canToggleQuality || canConvertMedia {
+            Divider()
+            if canToggleQuality {
+                if isUpgraded {
+                    Button {
+                        player.revertToOriginal(for: song)
+                    } label: {
+                        Label(
+                            ReChordL10n.string("revert_to_original", fallback: "Revert to original"),
+                            systemImage: "arrow.uturn.backward"
+                        )
+                    }
+                } else {
+                    Button {
+                        player.upgradeQuality(for: song)
+                    } label: {
+                        Label(
+                            ReChordL10n.string("upgrade_quality", fallback: "Upgrade quality"),
+                            systemImage: "sparkles"
+                        )
+                    }
+                }
+            }
+            if canConvertMedia {
+                let targetVideo = !song.isVideo
+                Button {
+                    Task {
+                        _ = await player.convertTrackMediaMode(for: song, toVideo: targetVideo)
+                    }
+                } label: {
+                    Label(
+                        targetVideo
+                            ? ReChordL10n.string("convert_to_video", fallback: "Convert to video")
+                            : ReChordL10n.string("convert_to_audio", fallback: "Convert to audio"),
+                        systemImage: targetVideo ? "play.rectangle" : "music.note"
+                    )
+                }
+            }
         }
 
         Divider()
 
-        // Group 3: Queue & Library Actions (Start Radio, Play Next, Add to Queue, Download, History, Tags — L385-454)
-        let isLocalOnly = player.settings.appMode == .localOnly
+        // Group 5: Queue & Library Actions
+        if !isLocalOnly, let onAddToPlaylist, online != nil, isOnlineCatalogTrack {
+            Button(action: onAddToPlaylist) {
+                Label(
+                    ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
+                    systemImage: "text.badge.plus"
+                )
+            }
+        }
+
+        if let onRemoveFromPlaylist {
+            Button(role: .destructive, action: onRemoveFromPlaylist) {
+                Label(
+                    ReChordL10n.string("remove_from_playlist", fallback: "Remove from this playlist"),
+                    systemImage: "text.badge.minus"
+                )
+            }
+        }
+
         if !isLocalOnly && isOnlineCatalogTrack {
             Button {
                 startRadio(for: song)
             } label: {
-                Label("Start Radio", systemImage: "dot.radiowaves.left.and.right")
+                Label(ReChordL10n.string("start_radio", fallback: "Start radio"), systemImage: "dot.radiowaves.left.and.right")
             }
         }
 
@@ -261,22 +361,13 @@ public struct SongActionsMenuItems: View {
             Button {
                 player.playNext(song)
             } label: {
-                Label("Play Next", systemImage: "text.insert")
+                Label(ReChordL10n.string("play_next", fallback: "Play next"), systemImage: "text.insert")
             }
 
             Button {
                 player.addToQueue(song)
             } label: {
-                Label("Add to Queue", systemImage: "text.append")
-            }
-        }
-
-        if !isLocalOnly, let onAddToPlaylist, online != nil, isOnlineCatalogTrack {
-            Button(action: onAddToPlaylist) {
-                Label(
-                    ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
-                    systemImage: "text.badge.plus"
-                )
+                Label(ReChordL10n.string("add_to_queue", fallback: "Add to queue"), systemImage: "text.append")
             }
         }
 
@@ -292,8 +383,23 @@ public struct SongActionsMenuItems: View {
                 Button {
                     Task { try? await online.downloadTrack(song, settings: player.settings) }
                 } label: {
-                    Label("Download", systemImage: "arrow.down.circle")
+                    Label(ReChordL10n.string("download", fallback: "Download"), systemImage: "arrow.down.circle")
                 }
+            }
+        }
+
+        if let onUploadToWebDAV, song.localURL != nil, !song.isCueSplitTrack {
+            Button(action: onUploadToWebDAV) {
+                Label(ReChordL10n.string("upload_to_webdav", fallback: "Upload to WebDAV"), systemImage: "icloud.and.arrow.up")
+            }
+        }
+
+        if StreamAudioCacheStatus.shared.isCached(videoId: song.videoId) {
+            Button(role: .destructive) {
+                let vid = song.videoId
+                Task { await StreamAudioCache.shared.remove(videoId: vid) }
+            } label: {
+                Label(ReChordL10n.string("remove_from_cache", fallback: "Remove from cache"), systemImage: "xmark.bin")
             }
         }
 
@@ -305,44 +411,74 @@ public struct SongActionsMenuItems: View {
 
         if let onEditTags, AudioTagEditor.canEditTags(for: song) {
             Button(action: onEditTags) {
-                Label("Edit Audio Tags", systemImage: "pencil")
+                Label(ReChordL10n.string("local_edit_tags", fallback: "Edit tags"), systemImage: "pencil")
             }
         }
 
-        // Group 4: Navigation & Info (Open Album, Open Artist, Song Info — L456-509)
-        if onOpenAlbum != nil || onOpenArtist != nil || onOpenSongInfo != nil {
+        if let onChangeArtwork, AudioTagEditor.canEditTags(for: song) {
+            Button(action: onChangeArtwork) {
+                Label(ReChordL10n.string("change_artwork", fallback: "Change artwork"), systemImage: "photo")
+            }
+        }
+
+        if let onRemoveFromLibrary, song.localURL != nil {
+            Button(action: onRemoveFromLibrary) {
+                Label(ReChordL10n.string("remove_from_library", fallback: "Remove from library"), systemImage: "minus.circle")
+            }
+        }
+
+        if let onDeleteFromDevice, song.localURL != nil, !song.isCueSplitTrack {
+            Button(role: .destructive, action: onDeleteFromDevice) {
+                Label(ReChordL10n.string("local_delete_from_device", fallback: "Delete from device"), systemImage: "trash")
+            }
+        }
+
+        // Group 6: Navigation & Info (Open Album, Open Artist, Open Folder, Song Info)
+        let hasFolderAction = onOpenFolder != nil && song.localURL != nil
+        if onOpenAlbum != nil || onOpenArtist != nil || hasFolderAction || onOpenSongInfo != nil {
             Divider()
             if let onOpenAlbum, let album = song.albumName, !album.isEmpty {
                 Button(action: onOpenAlbum) {
-                    Label("Open Album", systemImage: "square.stack")
+                    Label(ReChordL10n.string("open_album", fallback: "Open album"), systemImage: "square.stack")
                 }
             }
             if let onOpenArtist, !song.artist.isEmpty {
                 Button(action: onOpenArtist) {
-                    Label("Open Artist", systemImage: "person.wave.2")
+                    Label(ReChordL10n.string("open_artist", fallback: "Open artist"), systemImage: "person.wave.2")
+                }
+            }
+            if let onOpenFolder, song.localURL != nil {
+                Button(action: onOpenFolder) {
+                    Label(ReChordL10n.string("local_open_folder", fallback: "Open folder"), systemImage: "folder")
                 }
             }
             if let onOpenSongInfo {
                 Button(action: onOpenSongInfo) {
-                    Label("Song Info", systemImage: "info.circle")
+                    Label(ReChordL10n.string("song_info", fallback: "Song info"), systemImage: "info.circle")
                 }
             }
         }
 
-        // Group 5: Player Tools (Sleep Timer, Lyrics Offset, Copy Log — L513-548)
-        if onOpenSleepTimer != nil || onLyricsOffset != nil || onCopyDiagnosticLog != nil {
+        // Group 7: Player Tools (Sleep Timer, AutoMix Overview, Lyrics Offset, Copy Log)
+        if onOpenSleepTimer != nil || onOpenAutoMixOverview != nil || onLyricsOffset != nil || onCopyDiagnosticLog != nil {
             Divider()
 
             if let onOpenSleepTimer {
                 let status = player.sleepTimerStatusLabel.map { " (\($0))" } ?? ""
                 Button(action: onOpenSleepTimer) {
-                    Label("Sleep Timer\(status)", systemImage: "moon.zzz")
+                    Label("\(ReChordL10n.string("sleep_timer", fallback: "Sleep timer"))\(status)", systemImage: "moon.zzz")
+                }
+            }
+
+            if let onOpenAutoMixOverview {
+                Button(action: onOpenAutoMixOverview) {
+                    Label(ReChordL10n.string("automix_overview", fallback: "AutoMix overview"), systemImage: "waveform.path")
                 }
             }
 
             if let onLyricsOffset {
                 Button(action: onLyricsOffset) {
-                    Label("Lyrics Offset", systemImage: "slider.horizontal.3")
+                    Label(ReChordL10n.string("lyrics_offset", fallback: "Lyrics offset"), systemImage: "slider.horizontal.3")
                 }
             }
 
@@ -390,11 +526,18 @@ public struct SongRowOverflowButton: View {
     public let online: OnlineMusicStore?
     public let fromQueue: Bool
     public let colors: ReChordColors
+    public var onSelectSongs: (() -> Void)?
     public var onRemoveFromQueue: (() -> Void)?
+    public var onRemoveFromPlaylist: (() -> Void)?
     public var onRemoveFromHistory: (() -> Void)?
+    public var onUploadToWebDAV: (() -> Void)?
     public var onEditTags: (() -> Void)?
+    public var onChangeArtwork: (() -> Void)?
+    public var onRemoveFromLibrary: (() -> Void)?
+    public var onDeleteFromDevice: (() -> Void)?
     public var onOpenAlbum: (() -> Void)?
     public var onOpenArtist: (() -> Void)?
+    public var onOpenFolder: (() -> Void)?
     public var onOpenSongInfo: (() -> Void)?
     @State private var showPlaylistPicker = false
 
@@ -404,11 +547,18 @@ public struct SongRowOverflowButton: View {
         online: OnlineMusicStore? = nil,
         fromQueue: Bool = false,
         colors: ReChordColors,
+        onSelectSongs: (() -> Void)? = nil,
         onRemoveFromQueue: (() -> Void)? = nil,
+        onRemoveFromPlaylist: (() -> Void)? = nil,
         onRemoveFromHistory: (() -> Void)? = nil,
+        onUploadToWebDAV: (() -> Void)? = nil,
         onEditTags: (() -> Void)? = nil,
+        onChangeArtwork: (() -> Void)? = nil,
+        onRemoveFromLibrary: (() -> Void)? = nil,
+        onDeleteFromDevice: (() -> Void)? = nil,
         onOpenAlbum: (() -> Void)? = nil,
         onOpenArtist: (() -> Void)? = nil,
+        onOpenFolder: (() -> Void)? = nil,
         onOpenSongInfo: (() -> Void)? = nil
     ) {
         self.song = song
@@ -416,11 +566,18 @@ public struct SongRowOverflowButton: View {
         self.online = online
         self.fromQueue = fromQueue
         self.colors = colors
+        self.onSelectSongs = onSelectSongs
         self.onRemoveFromQueue = onRemoveFromQueue
+        self.onRemoveFromPlaylist = onRemoveFromPlaylist
         self.onRemoveFromHistory = onRemoveFromHistory
+        self.onUploadToWebDAV = onUploadToWebDAV
         self.onEditTags = onEditTags
+        self.onChangeArtwork = onChangeArtwork
+        self.onRemoveFromLibrary = onRemoveFromLibrary
+        self.onDeleteFromDevice = onDeleteFromDevice
         self.onOpenAlbum = onOpenAlbum
         self.onOpenArtist = onOpenArtist
+        self.onOpenFolder = onOpenFolder
         self.onOpenSongInfo = onOpenSongInfo
     }
 
@@ -432,12 +589,19 @@ public struct SongRowOverflowButton: View {
                 online: online,
                 fromQueue: fromQueue,
                 isNowPlayingContext: false,
+                onSelectSongs: onSelectSongs,
                 onRemoveFromQueue: onRemoveFromQueue,
                 onRemoveFromHistory: onRemoveFromHistory,
                 onAddToPlaylist: (online != nil && song.sourceKind != .local) ? { showPlaylistPicker = true } : nil,
+                onRemoveFromPlaylist: onRemoveFromPlaylist,
+                onUploadToWebDAV: onUploadToWebDAV,
                 onEditTags: onEditTags,
+                onChangeArtwork: onChangeArtwork,
+                onRemoveFromLibrary: onRemoveFromLibrary,
+                onDeleteFromDevice: onDeleteFromDevice,
                 onOpenAlbum: onOpenAlbum,
                 onOpenArtist: onOpenArtist,
+                onOpenFolder: onOpenFolder,
                 onOpenSongInfo: onOpenSongInfo
             )
         } label: {

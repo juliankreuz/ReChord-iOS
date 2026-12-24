@@ -16,6 +16,9 @@ public struct QueueSheet: View {
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var infoSong: Song?
     @State private var showClearQueueConfirm = false
+    @State private var isSelecting = false
+    @State private var selectedEntryIds: Set<String> = []
+    @State private var bulkPlaylistSongs: [Song]?
 
     public init(player: ReChordPlayerEngine, online: OnlineMusicStore? = nil) {
         self.player = player
@@ -30,7 +33,11 @@ public struct QueueSheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if !player.queue.items.isEmpty {
-                    queueHeaderControls
+                    if isSelecting {
+                        selectionHeaderBar
+                    } else {
+                        queueHeaderControls
+                    }
                 }
 
                 List {
@@ -55,6 +62,7 @@ public struct QueueSheet: View {
                             let index = row.realIndex
                             let song = row.song
                             let isCurrent = index == currentIdx
+                            let isRowSelected = selectedEntryIds.contains(song.id)
                             let headerTitle = tierSectionHeader(at: index, items: items, currentIdx: currentIdx)
 
                             VStack(alignment: .leading, spacing: 6) {
@@ -68,9 +76,18 @@ public struct QueueSheet: View {
 
                                 HStack(spacing: 10) {
                                     Button {
-                                        player.jumpToQueueIndex(index)
+                                        if isSelecting {
+                                            toggleSelection(for: song)
+                                        } else {
+                                            player.jumpToQueueIndex(index)
+                                        }
                                     } label: {
                                         HStack(spacing: 12) {
+                                            if isSelecting {
+                                                Image(systemName: isRowSelected ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 20, weight: .medium))
+                                                    .foregroundStyle(isRowSelected ? colors.primary : colors.onSurfaceVariant)
+                                            }
                                             SongArtworkView(song: song, size: 44, cornerRadius: 8)
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(song.title)
@@ -96,19 +113,40 @@ public struct QueueSheet: View {
                                     }
                                     .buttonStyle(.plain)
 
-                                    SongRowOverflowButton(
+                                    if !isSelecting {
+                                        SongRowOverflowButton(
+                                            song: song,
+                                            player: player,
+                                            online: online,
+                                            fromQueue: true,
+                                            colors: colors,
+                                            onSelectSongs: { enterSelection(with: song) },
+                                            onRemoveFromQueue: { player.removeFromQueue(at: index) },
+                                            onOpenSongInfo: { infoSong = song }
+                                        )
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .listRowBackground(
+                                (isSelecting && isRowSelected) || isCurrent
+                                    ? colors.surfaceContainerHigh
+                                    : colors.surfaceVariant
+                            )
+                            .contextMenu {
+                                if !isSelecting {
+                                    SongActionsMenuItems(
                                         song: song,
                                         player: player,
                                         online: online,
                                         fromQueue: true,
-                                        colors: colors,
+                                        onSelectSongs: { enterSelection(with: song) },
                                         onRemoveFromQueue: { player.removeFromQueue(at: index) },
+                                        onAddToPlaylist: (online != nil && isOnlinePlaylistEligible(song)) ? { bulkPlaylistSongs = [song] } : nil,
                                         onOpenSongInfo: { infoSong = song }
                                     )
                                 }
-                                .padding(.vertical, 2)
                             }
-                            .listRowBackground(isCurrent ? colors.surfaceContainerHigh : colors.surfaceVariant)
                         }
                         .onDelete { offsets in
                             let realIndices = offsets.compactMap { offset in
@@ -131,24 +169,62 @@ public struct QueueSheet: View {
                     }
                 }
                 .scrollContentBackground(.hidden)
+
+                if isSelecting && !player.queue.items.isEmpty {
+                    selectionBottomActionBar
+                }
             }
             .background(colors.background.ignoresSafeArea())
-            .navigationTitle(ReChordL10n.string("up_next", fallback: "Up Next"))
+            .navigationTitle(
+                isSelecting
+                    ? "\(selectedSongs.count) selected"
+                    : ReChordL10n.string("up_next", fallback: "Up Next")
+            )
+            .onChange(of: visibleQueueSongs.map(\.id)) { _, visibleIds in
+                let valid = Set(visibleIds)
+                selectedEntryIds.formIntersection(valid)
+                if visibleIds.isEmpty {
+                    exitSelection()
+                }
+            }
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 #if os(iOS)
                 ToolbarItem(placement: .topBarLeading) {
-                    EditButton()
+                    if isSelecting {
+                        Button(ReChordL10n.string("cancel", fallback: "Cancel")) {
+                            exitSelection()
+                        }
+                    } else {
+                        EditButton()
+                    }
                 }
                 #endif
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(ReChordL10n.string("done", fallback: "Done")) { dismiss() }
+                    if isSelecting {
+                        Button(ReChordL10n.string("done", fallback: "Done")) {
+                            exitSelection()
+                        }
+                    } else {
+                        Button(ReChordL10n.string("done", fallback: "Done")) { dismiss() }
+                    }
                 }
             }
             .sheet(item: $infoSong) { song in
                 SongInfoSheet(song: song)
+            }
+            .sheet(isPresented: Binding(
+                get: { bulkPlaylistSongs != nil },
+                set: { if !$0 { bulkPlaylistSongs = nil } }
+            )) {
+                if let songsToAdd = bulkPlaylistSongs, let online {
+                    PlaylistPickerSheet(songs: songsToAdd, online: online) { _ in
+                        bulkPlaylistSongs = nil
+                        exitSelection()
+                    }
+                }
             }
             .confirmationDialog(
                 ReChordL10n.string("clear_queue", fallback: "Clear Queue"),
@@ -164,6 +240,105 @@ public struct QueueSheet: View {
             }
         }
         .tint(colors.primary)
+    }
+
+    // MARK: - Multi-Select Bar & Helpers
+
+    private var visibleQueueSongs: [Song] {
+        let items = player.queue.items
+        let visibleIndices = QueueEngine.visibleQueueIndices(
+            itemCount: items.count,
+            currentIndex: player.queue.currentIndex,
+            showHistory: player.settings.showQueueHistory
+        )
+        return visibleIndices.map { items[$0] }
+    }
+
+    private var selectedSongs: [Song] {
+        visibleQueueSongs.filter { selectedEntryIds.contains($0.id) }
+    }
+
+    private var selectionHeaderBar: some View {
+        let allVisible = visibleQueueSongs
+        let allSelected = !allVisible.isEmpty && allVisible.allSatisfy { selectedEntryIds.contains($0.id) }
+        return HStack(spacing: 10) {
+            queuePill(
+                title: allSelected
+                    ? ReChordL10n.string("deselect_all", fallback: "Deselect All")
+                    : ReChordL10n.string("select_all", fallback: "Select All"),
+                systemImage: allSelected ? "checkmark.circle.fill" : "checkmark.circle",
+                isActive: allSelected
+            ) {
+                if allSelected {
+                    selectedEntryIds.removeAll()
+                } else {
+                    selectedEntryIds = Set(allVisible.map(\.id))
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func isOnlinePlaylistEligible(_ song: Song) -> Bool {
+        guard !song.videoId.isEmpty else { return false }
+        return song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon
+    }
+
+    private var selectionBottomActionBar: some View {
+        let chosen = selectedSongs
+        let onlineEligible = chosen.filter(isOnlinePlaylistEligible)
+        return HStack(spacing: 10) {
+            if online != nil && !onlineEligible.isEmpty {
+                queuePill(
+                    title: ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
+                    systemImage: "text.badge.plus",
+                    isActive: false
+                ) {
+                    bulkPlaylistSongs = onlineEligible
+                }
+            }
+
+            queuePill(
+                title: ReChordL10n.string("remove", fallback: "Remove"),
+                systemImage: "trash",
+                isActive: !chosen.isEmpty
+            ) {
+                removeSelectedSongs()
+            }
+            .disabled(chosen.isEmpty)
+            .opacity(chosen.isEmpty ? 0.45 : 1.0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(colors.background.overlay(alignment: .top) {
+            Rectangle().fill(colors.outline.opacity(0.45)).frame(height: 0.5)
+        })
+    }
+
+    private func enterSelection(with song: Song) {
+        isSelecting = true
+        selectedEntryIds = [song.id]
+    }
+
+    private func exitSelection() {
+        isSelecting = false
+        selectedEntryIds.removeAll()
+    }
+
+    private func toggleSelection(for song: Song) {
+        if selectedEntryIds.contains(song.id) {
+            selectedEntryIds.remove(song.id)
+        } else {
+            selectedEntryIds.insert(song.id)
+        }
+    }
+
+    private func removeSelectedSongs() {
+        let visibleSelectedIds = Set(selectedSongs.map(\.id))
+        guard !visibleSelectedIds.isEmpty else { return }
+        player.removeSongsFromQueue { visibleSelectedIds.contains($0.id) }
+        exitSelection()
     }
 
     // MARK: - Header Shuffle / Repeat / Clear Queue Controls

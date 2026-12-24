@@ -2209,6 +2209,22 @@ private struct LocalMusicSettingsSubmenu: View {
 
                         ReChordRowDivider(colors: colors)
 
+                        if !library.hiddenSongKeys.isEmpty {
+                            Button {
+                                library.restoreHiddenSongs()
+                            } label: {
+                                ReChordSettingsRow(
+                                    icon: "arrow.uturn.backward.circle",
+                                    title: ReChordL10n.string("restore_hidden_songs", fallback: "Restore hidden tracks"),
+                                    subtitle: "\(library.hiddenSongKeys.count)",
+                                    colors: colors
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            ReChordRowDivider(colors: colors)
+                        }
+
                         Button {
                             showClearIndexConfirm = true
                         } label: {

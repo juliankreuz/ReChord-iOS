@@ -105,9 +105,11 @@ private final class WebDAVRedirectDelegate: NSObject, URLSessionTaskDelegate, @u
             completionHandler(nil)
             return
         }
-        // Strip credentials on cross-origin redirects; block cross-origin redirects when Authorization was sent.
+        // Block cross-origin redirects unconditionally when Authorization was sent OR for state-changing methods (PUT/PROPFIND/etc.).
         if !WebDAVClient.sameOrigin(originalURL, nextURL) {
-            if task.originalRequest?.value(forHTTPHeaderField: "Authorization") != nil {
+            let method = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+            if task.originalRequest?.value(forHTTPHeaderField: "Authorization") != nil
+                || (method != "GET" && method != "HEAD") {
                 completionHandler(nil)
                 return
             }
@@ -126,13 +128,18 @@ public actor WebDAVClient {
     public static let shared = WebDAVClient()
 
     private let session: URLSession
+    private let uploadSession: URLSession
     private let redirectDelegate: WebDAVRedirectDelegate?
 
     public init(session: URLSession? = nil) {
         if let session {
             self.session = session
+            self.uploadSession = session
             self.redirectDelegate = nil
         } else {
+            let delegate = WebDAVRedirectDelegate()
+            self.redirectDelegate = delegate
+
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
             config.httpCookieStorage = nil
@@ -141,15 +148,24 @@ public actor WebDAVClient {
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.timeoutIntervalForRequest = 15
             config.timeoutIntervalForResource = 30
-            let delegate = WebDAVRedirectDelegate()
-            self.redirectDelegate = delegate
             self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+
+            let uploadConfig = URLSessionConfiguration.ephemeral
+            uploadConfig.httpShouldSetCookies = false
+            uploadConfig.httpCookieStorage = nil
+            uploadConfig.httpCookieAcceptPolicy = .never
+            uploadConfig.urlCache = nil
+            uploadConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+            uploadConfig.timeoutIntervalForRequest = 60
+            uploadConfig.timeoutIntervalForResource = 1800
+            self.uploadSession = URLSession(configuration: uploadConfig, delegate: delegate, delegateQueue: nil)
         }
     }
 
     deinit {
         if redirectDelegate != nil {
             session.finishTasksAndInvalidate()
+            uploadSession.finishTasksAndInvalidate()
         }
     }
 
@@ -201,7 +217,8 @@ public actor WebDAVClient {
         username: String = "",
         password: String = ""
     ) async throws -> [WebDAVEntry] {
-        guard Self.normalizedOrigin(for: url) != nil else {
+        guard let origin = Self.normalizedOrigin(for: url),
+              ModuleSandboxPolicy.classifyHost(origin.host) != .alwaysBlocked else {
             throw WebDAVError.invalidURL
         }
         var req = URLRequest(url: url)
@@ -232,6 +249,87 @@ public actor WebDAVClient {
             throw WebDAVError.httpStatus(http.statusCode)
         }
         return Self.parsePropfindXML(data, baseURL: url)
+    }
+
+    /// Sanitizes an upload filename to prevent path traversal (`/` / `\` / `..`) or empty segments.
+    public static func sanitizedUploadFileName(_ raw: String) -> String {
+        let normalized = raw
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\\", with: "/")
+        let leaf = normalized
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .last
+            .map(String.init) ?? ""
+        var cleaned = leaf.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let first = cleaned.first, first == "." || first.isWhitespace {
+            cleaned.removeFirst()
+        }
+        cleaned = cleaned
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "track.bin" : cleaned
+    }
+
+    public static func mimeType(forAudioFileName fileName: String) -> String {
+        switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
+        case "flac": return "audio/flac"
+        case "mp3": return "audio/mpeg"
+        case "m4a", "mp4": return "audio/mp4"
+        case "wav": return "audio/wav"
+        case "aif", "aiff": return "audio/aiff"
+        case "ogg", "opus": return "audio/ogg"
+        case "webm": return "audio/webm"
+        case "dsf", "dff": return "audio/x-dsf"
+        default: return "application/octet-stream"
+        }
+    }
+
+    /// Streams a local audio file via RFC 4918 HTTP `PUT` to a configured WebDAV directory.
+    /// Enforces strict same-origin validation and rejects embedded credentials, SSRF metadata hosts, or path traversal.
+    @discardableResult
+    public func uploadFile(
+        localURL: URL,
+        to directoryURL: URL,
+        fileName: String? = nil,
+        username: String = "",
+        password: String = ""
+    ) async throws -> URL {
+        guard let origin = Self.normalizedOrigin(for: directoryURL),
+              ModuleSandboxPolicy.classifyHost(origin.host) != .alwaysBlocked,
+              directoryURL.user == nil,
+              directoryURL.password == nil else {
+            throw WebDAVError.invalidURL
+        }
+        let safeName = Self.sanitizedUploadFileName(fileName ?? localURL.lastPathComponent)
+        let dirWithSlash: URL
+        if directoryURL.absoluteString.hasSuffix("/") {
+            dirWithSlash = directoryURL
+        } else {
+            dirWithSlash = directoryURL.appendingPathComponent("", isDirectory: true)
+        }
+        let destURL = dirWithSlash.appendingPathComponent(safeName, isDirectory: false)
+        guard Self.sameOrigin(destURL, directoryURL),
+              destURL.user == nil,
+              destURL.password == nil else {
+            throw WebDAVError.invalidURL
+        }
+
+        var req = URLRequest(url: destURL)
+        req.httpMethod = "PUT"
+        req.setValue(Self.mimeType(forAudioFileName: safeName), forHTTPHeaderField: "Content-Type")
+        if let auth = Self.basicAuthHeader(username: username, password: password) {
+            req.setValue(auth, forHTTPHeaderField: "Authorization")
+        }
+
+        let (_, response) = try await uploadSession.upload(for: req, fromFile: localURL)
+        guard let http = response as? HTTPURLResponse else {
+            throw WebDAVError.httpStatus(0)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw WebDAVError.httpStatus(http.statusCode)
+        }
+        return destURL
     }
 
     /// Parses RFC 4918 WebDAV `multistatus` XML into sorted directories and audio files.

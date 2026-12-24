@@ -5,9 +5,40 @@
 
 import CryptoKit
 import Foundation
+import Observation
 import OSLog
 import ReChordCore
 import Synchronization
+
+/// MainActor-observable, zero-disk-I/O mirror of cached stream video IDs for instant SwiftUI menu state.
+@MainActor
+@Observable
+public final class StreamAudioCacheStatus {
+    public static let shared = StreamAudioCacheStatus()
+
+    public private(set) var cachedVideoIds: Set<String> = []
+    private var lastGeneration: UInt64 = 0
+
+    public init() {}
+
+    public func isCached(videoId: String) -> Bool {
+        cachedVideoIds.contains(videoId)
+    }
+
+    public func warmUp() {
+        Task {
+            await StreamAudioCache.shared.refreshSharedStatus()
+        }
+    }
+
+    internal func sync(videoIds: Set<String>, generation: UInt64) {
+        guard generation >= lastGeneration else { return }
+        lastGeneration = generation
+        if cachedVideoIds != videoIds {
+            cachedVideoIds = videoIds
+        }
+    }
+}
 
 /// Chunk-streaming `URLSessionDataDelegate` that writes HTTP response bodies directly into a `.part`
 /// file in OS buffer chunks (zero byte-by-byte async hops), enforces a hard byte cap, verifies
@@ -284,7 +315,7 @@ public struct StreamAudioCacheEntry: Codable, Sendable, Equatable {
 
 /// Actor-isolated disk LRU cache for recently streamed online audio tracks.
 public actor StreamAudioCache {
-    public static let shared = StreamAudioCache()
+    public static let shared = StreamAudioCache(syncsSharedStatus: true)
 
     /// Maximum single-track size eligible for automatic stream caching (128 MiB).
     public static let maxSingleFileBytes: Int64 = 128 * 1024 * 1024
@@ -301,20 +332,24 @@ public actor StreamAudioCache {
     private let indexURL: URL
     private let customSession: URLSession?
     private let transferDelegate: StreamCacheTransferDelegate?
+    private let syncsSharedStatus: Bool
     private var maxBytes: Int64
     private var entries: [String: StreamAudioCacheEntry] = [:]
     private var inFlightDownloads: [String: InFlightDownload] = [:]
     private var hasLoadedIndex = false
+    private var publishGeneration: UInt64 = 0
 
     public init(
         directory: URL? = nil,
         maxBytes: Int64 = 512 * 1024 * 1024,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        syncsSharedStatus: Bool = false
     ) {
         let dir = directory ?? Self.defaultDirectory()
         self.directory = dir
         self.indexURL = dir.appendingPathComponent("stream-cache-index.json")
         self.maxBytes = max(1, maxBytes)
+        self.syncsSharedStatus = syncsSharedStatus
         if let session {
             self.customSession = session
             self.transferDelegate = nil
@@ -662,6 +697,18 @@ public actor StreamAudioCache {
         return entries.count
     }
 
+    /// Snapshot of all currently cached video IDs without touching LRU timestamps.
+    public func cachedVideoIdsSnapshot() -> Set<String> {
+        ensureLoaded()
+        return Set(entries.keys)
+    }
+
+    /// Loads the disk index if needed and publishes the current cached video IDs to `StreamAudioCacheStatus.shared`.
+    public func refreshSharedStatus() {
+        ensureLoaded()
+        publishStatusIfShared()
+    }
+
     // MARK: - Internal Helpers
 
     private func clearInFlight(videoId: String, tokenId: UUID) {
@@ -807,12 +854,25 @@ public actor StreamAudioCache {
         entries = valid
         if valid.count != decoded.count {
             persistIndex()
+        } else {
+            publishStatusIfShared()
         }
     }
 
     private func persistIndex() {
+        publishStatusIfShared()
         let list = Array(entries.values)
         guard let data = try? JSONEncoder().encode(list) else { return }
         try? data.write(to: indexURL, options: .atomic)
+    }
+
+    private func publishStatusIfShared() {
+        guard syncsSharedStatus else { return }
+        publishGeneration &+= 1
+        let gen = publishGeneration
+        let ids = Set(entries.keys)
+        Task { @MainActor in
+            StreamAudioCacheStatus.shared.sync(videoIds: ids, generation: gen)
+        }
     }
 }

@@ -23,6 +23,21 @@ private struct LocalNamedGroup: Identifiable, Hashable {
     let isLossless: Bool
 }
 
+private struct LocalFolderOpenRequest: Identifiable {
+    let id = UUID()
+    let folderURL: URL
+}
+
+private struct LocalTrackActions {
+    let onEditTags: (Song) -> Void
+    let onChangeArtwork: (Song) -> Void
+    let onUploadToWebDAV: ((Song) -> Void)?
+    let onRemoveFromLibrary: (Song) -> Void
+    let onDeleteFromDevice: (Song) -> Void
+    let onOpenFolder: (Song) -> Void
+    let onOpenSongInfo: (Song) -> Void
+}
+
 // MARK: - LocalMusicView
 
 public struct LocalMusicView: View {
@@ -30,12 +45,14 @@ public struct LocalMusicView: View {
     public let player: ReChordPlayerEngine
     public let online: OnlineMusicStore?
     public let stats: ListeningStatsStore?
+    public let remoteLibraries: RemoteLibraryStore?
     public let onOpenSettings: (() -> Void)?
     public let onOpenAccountMenu: (() -> Void)?
     public let onSwipeProfile: ((Bool) -> Bool)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.rechordHideSystemTabBar) private var hideSystemTabBar
 
     @State private var selectedTab: LocalMusicCategory = .songs
     @State private var activeHubCategory: LocalMusicCategory?
@@ -45,6 +62,12 @@ public struct LocalMusicView: View {
     @State private var showClearLibraryConfirm = false
     @State private var searchText = ""
     @State private var editingTagSong: Song?
+    @State private var changeArtworkSong: Song?
+    @State private var webdavUploadSong: Song?
+    @State private var pendingDeleteSong: Song?
+    @State private var openFolderRequest: LocalFolderOpenRequest?
+    @State private var actionErrorMessage: String?
+    @State private var artworkReloadNonce: UInt64 = 0
     @State private var infoSong: Song?
     @State private var containerWidth: CGFloat = 390
 
@@ -56,11 +79,47 @@ public struct LocalMusicView: View {
         ReChordL10n.string(category.localizationKey, fallback: category.displayName)
     }
 
+    private var hasEnabledWebDAVServer: Bool {
+        remoteLibraries?.servers.contains(where: { $0.kind == .webdav && $0.enabled }) == true
+    }
+
+    private var trackActions: LocalTrackActions {
+        LocalTrackActions(
+            onEditTags: { editingTagSong = $0 },
+            onChangeArtwork: { changeArtworkSong = $0 },
+            onUploadToWebDAV: hasEnabledWebDAVServer ? { webdavUploadSong = $0 } : nil,
+            onRemoveFromLibrary: { song in
+                library.removeSongFromLibrary(song)
+                player.removeSongsFromQueue(matching: song)
+            },
+            onDeleteFromDevice: { pendingDeleteSong = $0 },
+            onOpenFolder: { song in
+                if let folderURL = song.localURL?.deletingLastPathComponent() {
+                    openFolderRequest = LocalFolderOpenRequest(folderURL: folderURL)
+                }
+            },
+            onOpenSongInfo: { infoSong = $0 }
+        )
+    }
+
+    private func saveEmbeddedArtwork(_ jpegData: Data, for song: Song) async throws {
+        guard AudioTagEditor.canEditTags(for: song), let url = song.localURL else {
+            throw AudioTagEditorError.cueSplitTrackUnsupported
+        }
+        try await library.withFolderAccess(for: url) {
+            try await AudioTagEditor.writeArtwork(jpegData, to: url, for: song)
+        }
+        await ArtworkCache.shared.invalidate(forAudioURL: url)
+        artworkReloadNonce &+= 1
+        library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+    }
+
     public init(
         library: LocalLibraryStore,
         player: ReChordPlayerEngine,
         online: OnlineMusicStore? = nil,
         stats: ListeningStatsStore? = nil,
+        remoteLibraries: RemoteLibraryStore? = nil,
         onOpenSettings: (() -> Void)? = nil,
         onOpenAccountMenu: (() -> Void)? = nil,
         onSwipeProfile: ((Bool) -> Bool)? = nil
@@ -69,6 +128,7 @@ public struct LocalMusicView: View {
         self.player = player
         self.online = online
         self.stats = stats
+        self.remoteLibraries = remoteLibraries
         self.onOpenSettings = onOpenSettings
         self.onOpenAccountMenu = onOpenAccountMenu
         self.onSwipeProfile = onSwipeProfile
@@ -419,6 +479,9 @@ public struct LocalMusicView: View {
             }
             .background(colors.background.ignoresSafeArea())
             .navigationTitle(ReChordL10n.string("local_music", fallback: "Local Music"))
+            #if os(iOS)
+            .toolbar(hideSystemTabBar ? .hidden : .visible, for: .tabBar)
+            #endif
             .searchable(
                 text: $searchText,
                 prompt: ReChordL10n.string("search_this_folder", fallback: "Search this folder")
@@ -446,7 +509,7 @@ public struct LocalMusicView: View {
                     group: group,
                     player: player,
                     online: online,
-                    onEditTags: { editingTagSong = $0 }
+                    actions: trackActions
                 )
             }
             .task {
@@ -480,12 +543,76 @@ public struct LocalMusicView: View {
             .sheet(item: $editingTagSong) { song in
                 if AudioTagEditor.canEditTags(for: song) {
                     TagEditorSheet(song: song, library: library) {
+                        artworkReloadNonce &+= 1
                         library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
                     }
                 }
             }
+            .sheet(item: $changeArtworkSong) { song in
+                if AudioTagEditor.canEditTags(for: song) {
+                    SquareCropSheet(
+                        playlistTitle: song.title,
+                        navigationTitle: ReChordL10n.string("change_artwork", fallback: "Change artwork")
+                    ) { jpegData in
+                        try await saveEmbeddedArtwork(jpegData, for: song)
+                    }
+                }
+            }
+            .sheet(item: $webdavUploadSong) { song in
+                if let remoteLibraries {
+                    WebDAVUploadSheet(song: song, library: library, remoteLibraries: remoteLibraries)
+                }
+            }
+            .sheet(item: $openFolderRequest) { request in
+                LocalFolderTracksSheet(folderURL: request.folderURL, library: library, player: player)
+            }
             .sheet(item: $infoSong) { song in
                 SongInfoSheet(song: song)
+            }
+            .confirmationDialog(
+                ReChordL10n.string("local_delete_from_device", fallback: "Delete from device"),
+                isPresented: Binding(
+                    get: { pendingDeleteSong != nil },
+                    set: { if !$0 { pendingDeleteSong = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let song = pendingDeleteSong, !song.isCueSplitTrack {
+                    Button(
+                        ReChordL10n.string("local_delete_from_device", fallback: "Delete from device"),
+                        role: .destructive
+                    ) {
+                        let target = song
+                        pendingDeleteSong = nil
+                        Task { @MainActor in
+                            do {
+                                try await library.deleteSongFromDevice(target)
+                                player.removeSongsFromQueue(matching: target)
+                            } catch {
+                                actionErrorMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {
+                    pendingDeleteSong = nil
+                }
+            } message: {
+                Text(ReChordL10n.string(
+                    "delete_from_device_confirm_message",
+                    fallback: "Permanently move this audio file to Trash and remove it from your library?"
+                ))
+            }
+            .alert(
+                ReChordL10n.string("error", fallback: "Error"),
+                isPresented: Binding(
+                    get: { actionErrorMessage != nil },
+                    set: { if !$0 { actionErrorMessage = nil } }
+                )
+            ) {
+                Button(ReChordL10n.string("ok", fallback: "OK"), role: .cancel) {}
+            } message: {
+                Text(actionErrorMessage ?? "")
             }
             .alert(
                 ReChordL10n.string("local_clear_library_confirm_title", fallback: "Clear local music library?"),
@@ -506,6 +633,7 @@ public struct LocalMusicView: View {
             }
         }
         .tint(colors.primary)
+        .environment(\.rechordArtworkReloadNonce, artworkReloadNonce)
     }
 
     // MARK: - Top-Bar Context Menu (Android FrostedFolderMenu Parity)
@@ -979,8 +1107,13 @@ public struct LocalMusicView: View {
                                             song: song,
                                             player: player,
                                             online: online,
-                                            onEditTags: AudioTagEditor.canEditTags(for: song) ? { editingTagSong = song } : nil,
-                                            onOpenSongInfo: { infoSong = song }
+                                            onUploadToWebDAV: trackActions.onUploadToWebDAV.map { handler in { handler(song) } },
+                                            onEditTags: AudioTagEditor.canEditTags(for: song) ? { trackActions.onEditTags(song) } : nil,
+                                            onChangeArtwork: AudioTagEditor.canEditTags(for: song) ? { trackActions.onChangeArtwork(song) } : nil,
+                                            onRemoveFromLibrary: song.localURL != nil ? { trackActions.onRemoveFromLibrary(song) } : nil,
+                                            onDeleteFromDevice: (song.localURL != nil && !song.isCueSplitTrack) ? { trackActions.onDeleteFromDevice(song) } : nil,
+                                            onOpenFolder: song.localURL != nil ? { trackActions.onOpenFolder(song) } : nil,
+                                            onOpenSongInfo: { trackActions.onOpenSongInfo(song) }
                                         )
                                     }
                                 }
@@ -1108,8 +1241,7 @@ public struct LocalMusicView: View {
                                     player: player,
                                     online: online,
                                     colors: colors,
-                                    onEditTags: { editingTagSong = $0 },
-                                    onOpenSongInfo: { infoSong = $0 }
+                                    actions: trackActions
                                 )
                             }
                         }
@@ -1391,13 +1523,17 @@ public struct LocalMusicView: View {
                     viewMode: player.settings.localViewMode,
                     gridColumnCount: gridColumnCount,
                     colors: colors,
+                    ignoreArticles: player.settings.localIgnoreArticles,
+                    hapticsEnabled: player.settings.hapticFeedback,
+                    showAlphabetIndex: selectedTab != .years,
                     onSelectGroup: { selectedGroup = $0 }
                 )
             }
         } else {
             let raw = songsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
+            let isSortableTab = selectedTab == .songs || selectedTab == .hiRes
             let sorted: [Song] = {
-                if selectedTab == .songs || selectedTab == .hiRes {
+                if isSortableTab {
                     return LibrarySortEngine.sortSongs(
                         raw,
                         by: player.settings.localSongsSort,
@@ -1414,30 +1550,53 @@ public struct LocalMusicView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List {
-                    Section {
-                        playShuffleBar(songs: sorted)
-                            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
+                let indexModel: AlphabetIndexModel = {
+                    guard isSortableTab,
+                          AlphabetIndexModel.supportsQuickJump(for: player.settings.localSongsSort.field) else {
+                        return AlphabetIndexModel(sections: [])
+                    }
+                    let labels = sorted.map { AlphabetIndexModel.label(for: $0, field: player.settings.localSongsSort.field) }
+                    return AlphabetIndexModel.build(
+                        from: labels,
+                        ignoreArticles: player.settings.localIgnoreArticles
+                    )
+                }()
+                ScrollViewReader { proxy in
+                    List {
+                        Section {
+                            playShuffleBar(songs: sorted)
+                                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
 
-                        ForEach(Array(sorted.enumerated()), id: \.offset) { index, song in
-                            LocalTrackRow(
-                                song: song,
-                                list: sorted,
-                                index: index,
-                                player: player,
-                                online: online,
-                                colors: colors,
-                                onEditTags: { editingTagSong = $0 },
-                                onOpenSongInfo: { infoSong = $0 }
-                            )
+                            ForEach(Array(sorted.enumerated()), id: \.offset) { index, song in
+                                LocalTrackRow(
+                                    song: song,
+                                    list: sorted,
+                                    index: index,
+                                    player: player,
+                                    online: online,
+                                    colors: colors,
+                                    actions: trackActions
+                                )
+                                .id(index)
+                                .padding(.trailing, indexModel.isEmpty ? 0 : 22)
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .background(colors.background)
+                    .overlay(alignment: .trailing) {
+                        AlphabetQuickJumpRail(
+                            model: indexModel,
+                            colors: colors,
+                            hapticsEnabled: player.settings.hapticFeedback
+                        ) { section in
+                            proxy.scrollTo(section.firstItemIndex, anchor: .top)
                         }
                     }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
-                .background(colors.background)
             }
         }
     }
@@ -1454,7 +1613,7 @@ public struct LocalMusicView: View {
                 player: player,
                 online: online,
                 gridColumnCount: gridColumnCount,
-                onEditTags: { editingTagSong = $0 },
+                actions: trackActions,
                 onManageFolders: { openFolderPicker() }
             )
         } else {
@@ -1466,7 +1625,7 @@ public struct LocalMusicView: View {
                 emptySymbol: category.systemImage,
                 player: player,
                 online: online,
-                onEditTags: { editingTagSong = $0 }
+                actions: trackActions
             )
         }
     }
@@ -1518,15 +1677,34 @@ private struct LocalTrackRow: View {
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore?
     let colors: ReChordColors
-    let onEditTags: (Song) -> Void
-    let onOpenSongInfo: (Song) -> Void
+    let actions: LocalTrackActions
+    var isSelecting: Bool = false
+    var isSelected: Bool = false
+    var onToggleSelect: (() -> Void)? = nil
+    var onEnterSelect: (() -> Void)? = nil
 
     var body: some View {
+        let canEdit = AudioTagEditor.canEditTags(for: song)
+        let isLocal = song.localURL != nil
+        let canDelete = isLocal && !song.isCueSplitTrack
+        let uploadHandler: (() -> Void)? = (isLocal && !song.isCueSplitTrack)
+            ? actions.onUploadToWebDAV.map { handler in { handler(song) } }
+            : nil
+
         HStack(spacing: 10) {
             Button {
-                player.playCollection(list, startIndex: index, shuffle: false)
+                if isSelecting, let onToggleSelect {
+                    onToggleSelect()
+                } else {
+                    player.playCollection(list, startIndex: index, shuffle: false)
+                }
             } label: {
                 HStack(spacing: 12) {
+                    if isSelecting {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(isSelected ? colors.primary : colors.onSurfaceVariant)
+                    }
                     SongArtworkView(song: song, size: 46, cornerRadius: 8)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(song.title)
@@ -1554,24 +1732,40 @@ private struct LocalTrackRow: View {
             }
             .buttonStyle(.plain)
 
-            SongRowOverflowButton(
-                song: song,
-                player: player,
-                online: online,
-                colors: colors,
-                onEditTags: AudioTagEditor.canEditTags(for: song) ? { onEditTags(song) } : nil,
-                onOpenSongInfo: { onOpenSongInfo(song) }
-            )
+            if !isSelecting {
+                SongRowOverflowButton(
+                    song: song,
+                    player: player,
+                    online: online,
+                    colors: colors,
+                    onSelectSongs: onEnterSelect,
+                    onUploadToWebDAV: uploadHandler,
+                    onEditTags: canEdit ? { actions.onEditTags(song) } : nil,
+                    onChangeArtwork: canEdit ? { actions.onChangeArtwork(song) } : nil,
+                    onRemoveFromLibrary: isLocal ? { actions.onRemoveFromLibrary(song) } : nil,
+                    onDeleteFromDevice: canDelete ? { actions.onDeleteFromDevice(song) } : nil,
+                    onOpenFolder: isLocal ? { actions.onOpenFolder(song) } : nil,
+                    onOpenSongInfo: { actions.onOpenSongInfo(song) }
+                )
+            }
         }
-        .listRowBackground(colors.background)
+        .listRowBackground(isSelecting && isSelected ? colors.surfaceContainerHigh : colors.background)
         .contextMenu {
-            SongActionsMenuItems(
-                song: song,
-                player: player,
-                online: online,
-                onEditTags: AudioTagEditor.canEditTags(for: song) ? { onEditTags(song) } : nil,
-                onOpenSongInfo: { onOpenSongInfo(song) }
-            )
+            if !isSelecting {
+                SongActionsMenuItems(
+                    song: song,
+                    player: player,
+                    online: online,
+                    onSelectSongs: onEnterSelect,
+                    onUploadToWebDAV: uploadHandler,
+                    onEditTags: canEdit ? { actions.onEditTags(song) } : nil,
+                    onChangeArtwork: canEdit ? { actions.onChangeArtwork(song) } : nil,
+                    onRemoveFromLibrary: isLocal ? { actions.onRemoveFromLibrary(song) } : nil,
+                    onDeleteFromDevice: canDelete ? { actions.onDeleteFromDevice(song) } : nil,
+                    onOpenFolder: isLocal ? { actions.onOpenFolder(song) } : nil,
+                    onOpenSongInfo: { actions.onOpenSongInfo(song) }
+                )
+            }
         }
     }
 }
@@ -1585,7 +1779,18 @@ private struct LocalCollectionBrowseContent: View {
     let viewMode: LocalViewMode
     let gridColumnCount: Int
     let colors: ReChordColors
+    var ignoreArticles: LocalIgnoreArticlesMode = .none
+    var hapticsEnabled: Bool = true
+    var showAlphabetIndex: Bool = true
     let onSelectGroup: (LocalNamedGroup) -> Void
+
+    private var alphabetIndexModel: AlphabetIndexModel {
+        guard showAlphabetIndex else { return AlphabetIndexModel(sections: []) }
+        return AlphabetIndexModel.build(
+            from: groups.map(\.title),
+            ignoreArticles: ignoreArticles
+        )
+    }
 
     var body: some View {
         if groups.isEmpty {
@@ -1630,47 +1835,62 @@ private struct LocalCollectionBrowseContent: View {
             }
             .background(colors.background)
         } else {
-            List {
-                ForEach(groups) { group in
-                    Button {
-                        onSelectGroup(group)
-                    } label: {
-                        HStack(spacing: 12) {
-                            SongArtworkView(
-                                song: group.songs.first,
-                                size: 50,
-                                cornerRadius: group.isCircularArtwork ? 25 : 10,
-                                placeholderSymbol: group.placeholderSymbol
-                            )
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(group.title)
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(colors.onBackground)
-                                    .lineLimit(1)
-                                Text(group.subtitle)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(colors.onSurfaceVariant)
-                                    .lineLimit(1)
+            let indexModel = alphabetIndexModel
+            ScrollViewReader { proxy in
+                List {
+                    ForEach(groups) { group in
+                        Button {
+                            onSelectGroup(group)
+                        } label: {
+                            HStack(spacing: 12) {
+                                SongArtworkView(
+                                    song: group.songs.first,
+                                    size: 50,
+                                    cornerRadius: group.isCircularArtwork ? 25 : 10,
+                                    placeholderSymbol: group.placeholderSymbol
+                                )
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(group.title)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(colors.onBackground)
+                                        .lineLimit(1)
+                                    Text(group.subtitle)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                if group.isHiRes {
+                                    QualityBadge(text: "HI-RES", isHiRes: true)
+                                } else if group.isLossless {
+                                    QualityBadge(text: "LOSSLESS")
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(colors.onSurfaceVariant.opacity(0.6))
                             }
-                            Spacer(minLength: 8)
-                            if group.isHiRes {
-                                QualityBadge(text: "HI-RES", isHiRes: true)
-                            } else if group.isLossless {
-                                QualityBadge(text: "LOSSLESS")
-                            }
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(colors.onSurfaceVariant.opacity(0.6))
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .padding(.trailing, indexModel.isEmpty ? 0 : 22)
+                        .listRowBackground(colors.background)
                     }
-                    .buttonStyle(.plain)
-                    .listRowBackground(colors.background)
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(colors.background)
+                .overlay(alignment: .trailing) {
+                    AlphabetQuickJumpRail(
+                        model: indexModel,
+                        colors: colors,
+                        hapticsEnabled: hapticsEnabled
+                    ) { section in
+                        if groups.indices.contains(section.firstItemIndex) {
+                            proxy.scrollTo(groups[section.firstItemIndex].id, anchor: .top)
+                        }
+                    }
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(colors.background)
         }
     }
 }
@@ -1789,7 +2009,7 @@ private struct LocalCategoryGroupsScreen: View {
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore?
     let gridColumnCount: Int
-    let onEditTags: (Song) -> Void
+    let actions: LocalTrackActions
     let onManageFolders: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1829,6 +2049,9 @@ private struct LocalCategoryGroupsScreen: View {
                     viewMode: player.settings.localViewMode,
                     gridColumnCount: gridColumnCount,
                     colors: colors,
+                    ignoreArticles: player.settings.localIgnoreArticles,
+                    hapticsEnabled: player.settings.hapticFeedback,
+                    showAlphabetIndex: category != .years,
                     onSelectGroup: { selectedGroup = $0 }
                 )
             }
@@ -1893,7 +2116,7 @@ private struct LocalCategoryGroupsScreen: View {
                 group: group,
                 player: player,
                 online: online,
-                onEditTags: onEditTags
+                actions: actions
             )
         }
     }
@@ -1905,11 +2128,10 @@ private struct LocalCollectionDetailView: View {
     let group: LocalNamedGroup
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore?
-    let onEditTags: (Song) -> Void
+    let actions: LocalTrackActions
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
-    @State private var infoSong: Song?
     @State private var sortedSongs: [Song] = []
     @State private var availableSortFields: [LibrarySortField] = [.title]
 
@@ -1990,8 +2212,7 @@ private struct LocalCollectionDetailView: View {
                         player: player,
                         online: online,
                         colors: colors,
-                        onEditTags: onEditTags,
-                        onOpenSongInfo: { infoSong = $0 }
+                        actions: actions
                     )
                 }
             }
@@ -2021,9 +2242,6 @@ private struct LocalCollectionDetailView: View {
         .onAppear { recomputeSort() }
         .onChange(of: player.settings.localSongsSort) { _, _ in recomputeSort() }
         .onChange(of: player.settings.localIgnoreArticles) { _, _ in recomputeSort() }
-        .sheet(item: $infoSong) { song in
-            SongInfoSheet(song: song)
-        }
     }
 }
 
@@ -2037,13 +2255,52 @@ private struct LocalSongListDetailView: View {
     let emptySymbol: String
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore?
-    let onEditTags: (Song) -> Void
+    let actions: LocalTrackActions
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
-    @State private var infoSong: Song?
     @State private var sortedSongs: [Song] = []
     @State private var availableSortFields: [LibrarySortField] = [.title]
+    @State private var isSelecting = false
+    @State private var selectedSongIds: Set<String> = []
+
+    private var activeSongs: [Song] {
+        sortedSongs.isEmpty ? songs : sortedSongs
+    }
+
+    private var alphabetIndexModel: AlphabetIndexModel {
+        guard allowSorting,
+              AlphabetIndexModel.supportsQuickJump(for: player.settings.localSongsSort.field) else {
+            return AlphabetIndexModel(sections: [])
+        }
+        let labels = activeSongs.map { AlphabetIndexModel.label(for: $0, field: player.settings.localSongsSort.field) }
+        return AlphabetIndexModel.build(
+            from: labels,
+            ignoreArticles: player.settings.localIgnoreArticles
+        )
+    }
+
+    private var selectedSongs: [Song] {
+        activeSongs.filter { selectedSongIds.contains($0.id) }
+    }
+
+    private func enterSelection(with song: Song) {
+        isSelecting = true
+        selectedSongIds = [song.id]
+    }
+
+    private func exitSelection() {
+        isSelecting = false
+        selectedSongIds.removeAll()
+    }
+
+    private func toggleSelection(for song: Song) {
+        if selectedSongIds.contains(song.id) {
+            selectedSongIds.remove(song.id)
+        } else {
+            selectedSongIds.insert(song.id)
+        }
+    }
 
     private func recomputeSort() {
         guard allowSorting else {
@@ -2061,59 +2318,102 @@ private struct LocalSongListDetailView: View {
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
-        let activeSongs = sortedSongs.isEmpty ? songs : sortedSongs
-        Group {
-            if activeSongs.isEmpty {
-                ContentUnavailableView(
-                    "No \(title)",
-                    systemImage: emptySymbol,
-                    description: Text(emptyDescription)
-                )
-            } else {
-                List {
-                    HStack(spacing: 12) {
-                        Button {
-                            player.playCollection(activeSongs, startIndex: 0, shuffle: false)
-                        } label: {
-                            Label("Play", systemImage: "play.fill")
-                        }
-                        .buttonStyle(ReChordActionButtonStyle(prominent: true))
+        let currentSongs = activeSongs
+        let indexModel = alphabetIndexModel
+        VStack(spacing: 0) {
+            Group {
+                if currentSongs.isEmpty {
+                    ContentUnavailableView(
+                        "No \(title)",
+                        systemImage: emptySymbol,
+                        description: Text(emptyDescription)
+                    )
+                } else {
+                    ScrollViewReader { proxy in
+                        List {
+                            HStack(spacing: 12) {
+                                Button {
+                                    player.playCollection(currentSongs, startIndex: 0, shuffle: false)
+                                } label: {
+                                    Label("Play", systemImage: "play.fill")
+                                }
+                                .buttonStyle(ReChordActionButtonStyle(prominent: true))
 
-                        Button {
-                            player.playCollection(activeSongs, startIndex: 0, shuffle: true)
-                        } label: {
-                            Label("Shuffle", systemImage: "shuffle")
-                        }
-                        .buttonStyle(ReChordActionButtonStyle(prominent: false))
-                    }
-                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 10, trailing: 16))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
+                                Button {
+                                    player.playCollection(currentSongs, startIndex: 0, shuffle: true)
+                                } label: {
+                                    Label("Shuffle", systemImage: "shuffle")
+                                }
+                                .buttonStyle(ReChordActionButtonStyle(prominent: false))
+                            }
+                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 10, trailing: 16))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
 
-                    ForEach(Array(activeSongs.enumerated()), id: \.offset) { index, song in
-                        LocalTrackRow(
-                            song: song,
-                            list: activeSongs,
-                            index: index,
-                            player: player,
-                            online: online,
-                            colors: colors,
-                            onEditTags: onEditTags,
-                            onOpenSongInfo: { infoSong = $0 }
-                        )
+                            ForEach(Array(currentSongs.enumerated()), id: \.offset) { index, song in
+                                LocalTrackRow(
+                                    song: song,
+                                    list: currentSongs,
+                                    index: index,
+                                    player: player,
+                                    online: online,
+                                    colors: colors,
+                                    actions: actions,
+                                    isSelecting: isSelecting,
+                                    isSelected: selectedSongIds.contains(song.id),
+                                    onToggleSelect: { toggleSelection(for: song) },
+                                    onEnterSelect: { enterSelection(with: song) }
+                                )
+                                .id(index)
+                                .padding(.trailing, indexModel.isEmpty ? 0 : 22)
+                            }
+                        }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .overlay(alignment: .trailing) {
+                            AlphabetQuickJumpRail(
+                                model: indexModel,
+                                colors: colors,
+                                hapticsEnabled: player.settings.hapticFeedback
+                            ) { section in
+                                proxy.scrollTo(section.firstItemIndex, anchor: .top)
+                            }
+                        }
                     }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+            }
+
+            if isSelecting && !currentSongs.isEmpty {
+                localSelectionBar(colors: colors)
             }
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle(title)
+        .navigationTitle(isSelecting ? "\(selectedSongs.count) selected" : title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            if allowSorting && !songs.isEmpty {
+            if isSelecting {
+                ToolbarItem(placement: .primaryAction) {
+                    let allSelected = !currentSongs.isEmpty && currentSongs.allSatisfy { selectedSongIds.contains($0.id) }
+                    Button(
+                        allSelected
+                            ? ReChordL10n.string("deselect_all", fallback: "Deselect All")
+                            : ReChordL10n.string("select_all", fallback: "Select All")
+                    ) {
+                        if allSelected {
+                            selectedSongIds.removeAll()
+                        } else {
+                            selectedSongIds = Set(currentSongs.map(\.id))
+                        }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(ReChordL10n.string("done", fallback: "Done")) {
+                        exitSelection()
+                    }
+                }
+            } else if allowSorting && !songs.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
                     LibrarySortMenuButton(
                         scope: .songs,
@@ -2128,12 +2428,67 @@ private struct LocalSongListDetailView: View {
             }
         }
         .onAppear { recomputeSort() }
-        .onChange(of: songs) { _, _ in recomputeSort() }
+        .onChange(of: songs) { _, updatedSongs in
+            recomputeSort()
+            let validIds = Set(updatedSongs.map(\.id))
+            selectedSongIds.formIntersection(validIds)
+            if updatedSongs.isEmpty {
+                exitSelection()
+            }
+        }
         .onChange(of: player.settings.localSongsSort) { _, _ in recomputeSort() }
         .onChange(of: player.settings.localIgnoreArticles) { _, _ in recomputeSort() }
-        .sheet(item: $infoSong) { song in
-            SongInfoSheet(song: song)
+    }
+
+    @ViewBuilder
+    private func localSelectionBar(colors: ReChordColors) -> some View {
+        let chosen = selectedSongs
+        let disabled = chosen.isEmpty
+        HStack(spacing: 10) {
+            Button {
+                for song in chosen.reversed() {
+                    player.playNext(song)
+                }
+                exitSelection()
+            } label: {
+                Label(ReChordL10n.string("play_next", fallback: "Play next"), systemImage: "text.insert")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.onBackground)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(colors.surfaceVariant)
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+
+            Button {
+                for song in chosen {
+                    player.addToQueue(song)
+                }
+                exitSelection()
+            } label: {
+                Label(ReChordL10n.string("add_to_queue", fallback: "Add to queue"), systemImage: "text.append")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.onPrimary)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(colors.primary)
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
         }
+        .opacity(disabled ? 0.45 : 1.0)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+            colors.background.overlay(alignment: .top) {
+                Rectangle().fill(colors.outline.opacity(0.45)).frame(height: 0.5)
+            }
+        )
     }
 }
 

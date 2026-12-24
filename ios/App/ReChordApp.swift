@@ -204,9 +204,11 @@ struct ReChordApp: App {
                 dolbyAtmos: appSettings.dolbyAtmosSpatial
             )
             let inParty = audioEngine?.isInListenTogetherParty ?? false
+            let effectiveDirectStream = appSettings.directSourceStream
+                && audioEngine?.manualQualityOverrides[song.videoId] != .original
             let resolved = try await onlineStore.resolvePlayableStream(
                 for: song,
-                directSourceStream: appSettings.directSourceStream,
+                directSourceStream: effectiveDirectStream,
                 qualityTier: tier,
                 inParty: inParty,
                 preferAudioOnly: appSettings.preferAudioOnly
@@ -274,9 +276,11 @@ struct ReChordApp: App {
                 dolbyAtmos: appSettings.dolbyAtmosSpatial
             )
             let inParty = audioEngine?.isInListenTogetherParty ?? false
+            let effectiveDirectStream = appSettings.directSourceStream
+                && audioEngine?.manualQualityOverrides[nextSong.videoId] != .original
             guard let resolved = try? await onlineStore.resolvePlayableStream(
                 for: nextSong,
-                directSourceStream: appSettings.directSourceStream,
+                directSourceStream: effectiveDirectStream,
                 qualityTier: tier,
                 inParty: inParty,
                 preferAudioOnly: appSettings.preferAudioOnly
@@ -319,6 +323,13 @@ struct ReChordApp: App {
             }
             return await onlineStore.resolveVideoStream(for: song)
         }
+        audioEngine.trackVersionConverter = { song, toVideo in
+            guard appSettings.appMode != .localOnly else {
+                return nil
+            }
+            return await onlineStore.findCounterpartMediaVersion(for: song, toVideo: toVideo)
+        }
+        StreamAudioCacheStatus.shared.warmUp()
         audioEngine.autoplayRefillProvider = { [weak audioEngine] seed, existing in
             guard appSettings.appMode != .localOnly else {
                 return []
