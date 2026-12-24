@@ -1675,6 +1675,26 @@ public final class OnlineMusicStore {
         return nil
     }
 
+    /// Resolves metadata for a single YouTube Music track ID opened from a `rechord://track/<id>` deep link.
+    /// Returns `nil` in `Local Only` mode or when cancelled so no stale online tracks are emitted.
+    public func resolveSongForDeepLink(videoId: String) async -> Song? {
+        let cleanId = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isLocalOnlyMode, !cleanId.isEmpty else { return nil }
+        if let page = try? await innerTube.watchRadioQueue(seedVideoId: cleanId, preferAudio: true) {
+            guard !Task.isCancelled, !isLocalOnlyMode else { return nil }
+            if let exact = page.songs.first(where: { $0.videoId == cleanId }) {
+                return exact
+            }
+        }
+        guard !Task.isCancelled, !isLocalOnlyMode else { return nil }
+        return Song(
+            videoId: cleanId,
+            title: cleanId,
+            artist: "YouTube Music",
+            sourceKind: .youtube
+        )
+    }
+
     /// Fetches a YouTube Music radio / autoplay queue seeded by `seed` using `RDAMVM` +
     /// `playlistPanelVideoWrapperRenderer` + `QueueBuilder.extend` (Android `Autoplay.takesVideos` parity).
     /// - Audio seeds ALWAYS prefer catalog audio tracks (`!isVideo`).

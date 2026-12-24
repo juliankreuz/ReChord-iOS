@@ -219,7 +219,11 @@ public struct ListenTogetherView: View {
     public let player: ReChordPlayerEngine
     public let avatarURL: URL?
     public let defaultDisplayName: String?
+    public let initialInviteCode: String?
+    public let initialInviteServerURL: String?
+    public let showDoneButton: Bool
 
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
@@ -230,17 +234,25 @@ public struct ListenTogetherView: View {
     @State private var showLeavePartyConfirm = false
     @State private var inviteFollowupTask: Task<Void, Never>?
     @State private var copyCodeResetTask: Task<Void, Never>?
+    @State private var didHandleInitialInvite = false
+    @State private var inviteLookupError: String?
 
     public init(
         store: ListenTogetherStore,
         player: ReChordPlayerEngine,
         avatarURL: URL? = nil,
-        defaultDisplayName: String? = nil
+        defaultDisplayName: String? = nil,
+        initialInviteCode: String? = nil,
+        initialInviteServerURL: String? = nil,
+        showDoneButton: Bool = false
     ) {
         self.store = store
         self.player = player
         self.avatarURL = avatarURL
         self.defaultDisplayName = defaultDisplayName
+        self.initialInviteCode = initialInviteCode
+        self.initialInviteServerURL = initialInviteServerURL
+        self.showDoneButton = showDoneButton
     }
 
     private var colors: ReChordColors {
@@ -278,8 +290,57 @@ public struct ListenTogetherView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .toolbar {
+            if showDoneButton {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(ReChordL10n.string("done", fallback: "Done")) {
+                        dismiss()
+                    }
+                }
+            }
+        }
         .task {
             await store.refreshServerStatus()
+        }
+        .task(id: initialInviteCode) {
+            guard !didHandleInitialInvite,
+                  let code = initialInviteCode,
+                  !code.isEmpty else {
+                return
+            }
+            didHandleInitialInvite = true
+            if store.inParty {
+                if store.party.roomCode.uppercased() != code.uppercased() {
+                    inviteLookupError = "Leave your current Listen Together party before joining \(code.uppercased())."
+                }
+                return
+            }
+            let result = await store.previewParty(code: code, serverURL: initialInviteServerURL)
+            guard !Task.isCancelled,
+                  !store.inParty,
+                  activeSheet == nil,
+                  !showServerEditor else {
+                return
+            }
+            switch result {
+            case .success(let preview):
+                activeSheet = .confirm(preview, initialInviteServerURL)
+            case .failure(let error):
+                inviteLookupError = error.localizedDescription
+            }
+        }
+        .alert(
+            ReChordL10n.string("listen_together", fallback: "Listen Together"),
+            isPresented: Binding(
+                get: { inviteLookupError != nil },
+                set: { if !$0 { inviteLookupError = nil } }
+            )
+        ) {
+            Button(ReChordL10n.string("ok", fallback: "OK"), role: .cancel) {
+                inviteLookupError = nil
+            }
+        } message: {
+            Text(inviteLookupError ?? "")
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -1334,6 +1395,25 @@ private struct JoinConfirmSheet: View {
                     Text("\(preview.memberCount) of \(preview.maxMembers) listeners")
                         .font(.system(size: 13))
                         .foregroundStyle(colors.onSurfaceVariant)
+
+                    if let serverOverride = serverOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !serverOverride.isEmpty {
+                        let serverLabel = URLComponents(string: serverOverride)?.host ?? serverOverride
+                        HStack(spacing: 5) {
+                            Image(systemName: "server.rack")
+                                .font(.system(size: 11))
+                            Text("Custom server: \(serverLabel)")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(colors.surface))
+                        .overlay(Capsule().stroke(colors.outline.opacity(0.6), lineWidth: 0.5))
+                        .padding(.top, 2)
+                    }
 
                     if let title = preview.currentTrackTitle, !title.isEmpty {
                         HStack(spacing: 6) {

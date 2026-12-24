@@ -2033,6 +2033,14 @@ struct BrowseCollectionDetailView: View {
             defer { isLoading = false }
             do {
                 let page = try await online.browseCollection(browseId: collection.browseId)
+                if playlistTitleOverride == nil,
+                   let loadedTitle = page.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !loadedTitle.isEmpty {
+                    let currentTitle = collection.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if currentTitle.isEmpty || currentTitle == "Album" || currentTitle == "Playlist" || currentTitle == "Artist" {
+                        playlistTitleOverride = loadedTitle
+                    }
+                }
                 songs = page.shelves.flatMap { shelf in
                     shelf.items.compactMap { item -> Song? in
                         if case .song(let s) = item { return s }

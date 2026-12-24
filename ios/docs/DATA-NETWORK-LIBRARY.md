@@ -3,22 +3,28 @@
 Covers `ReChordCore` persistence, `ReChordLibrary`, and `ReChordNetwork`. Read alongside [AGENTS.md](../AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Single Write Owner, Caching & Concurrency
-- **Single Write Owner:** Route each store/cache mutation through its owning `actor` or store (`AppSettings`, `LocalLibraryStore`, `OnlineMusicStore`, `LyricsStore`, `DownloadStore`, `RemoteLibraryStore`, `ListeningStatsStore`, `ListenTogetherStore`, `ArtworkCache`, `PlaylistMembershipIndex`).
+- **Single Write Owner:** Route each store/cache mutation through its owning `actor` or store (`AppSettings`, `LocalLibraryStore`, `OnlineMusicStore`, `LyricsStore`, `DownloadStore`, `RemoteLibraryStore`, `JellyfinStore`, `ListeningStatsStore`, `ListenTogetherStore`, `ArtworkCache`, `PlaylistMembershipIndex`).
 - **Singleflight Coalescing:** Deduplicate concurrent identical fetches (artwork, stream resolution, lyrics, add-on requests) by key so multiple views or rows trigger only one network/disk request.
 - **Transient Failure Hygiene:** Never cache offline errors, timeouts, or malformed/partial responses over valid cached data. Retain valid caches across transient failures.
-- **Memory & Downsampling Hygiene:** Cap in-memory caches and use bounded `ImageIO` downsampling (`CGImageSourceCreateThumbnailAtIndex` + safe RGBA redraw to prevent `-6680` pixel buffer failures) inside `ArtworkCache`. Never decode full-resolution artwork into small list thumbnails.
+- **Memory & Downsampling Hygiene:** Cap in-memory caches and use bounded `ImageIO` downsampling (`CGImageSourceCreateThumbnailAtIndex` + safe RGBA redraw to prevent `-6680` pixel buffer failures) inside `ArtworkCache`. Pin `URLCache` explicitly to `FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)` (never a relative `diskPath` that leaks into CWD during tests). Never decode full-resolution artwork into small list thumbnails.
 - **Task Cancellation:** Cancel obsolete fetches on track change, search query update, account switch, or view disappearance. Guard late results by track ID / request key so stale responses never flash onto the current item.
 - **Compute Once & Avoid `O(n²)`:** Index large libraries by unique track ID (`Dictionary` / `Set`) instead of repeated linear array scans inside loops. Derive sorted/filtered projections once on state change, never inside SwiftUI `body`.
 
 ## Secrets, Privacy, Secure DNS & Diagnostics
-- **Secrets in Keychain Only:** Store YouTube/Spotify cookies, Discord OAuth2 PKCE & legacy tokens (`DiscordOAuthClient`), WebDAV/server secrets, and ListenBrainz tokens exclusively in `KeychainStore`—never in `UserDefaults`, `AppSettings`, backups, logs, or source code.
+- **Secrets in Keychain Only:** Store YouTube/Spotify cookies, Discord OAuth2 PKCE & legacy tokens (`DiscordOAuthClient`), WebDAV/Jellyfin/server secrets, and ListenBrainz tokens exclusively in `KeychainStore`—never in `UserDefaults`, `AppSettings`, backups, logs, or source code.
 - **No Hardcoded Endpoints/Keys:** Never hardcode private hosting URLs, API secrets, or personal accounts in Swift or C++.
 - **Secure DNS (DNS-over-HTTPS — `SecureDnsConfig` / `SecureDnsManager`):**
   - Configure encrypted DNS natively via Apple `Network.framework` (`NWParameters.PrivacyContext.default`) without requiring a VPN profile or Network Extension.
   - Validate custom DoH URLs strictly via `SecureDnsConfig.normalizeCustomURL(_:)` (HTTPS only, no embedded credentials) and preserve LAN/local-address bypass (`shouldBypassSecureDns(host:customDoHHost:)`).
   - Apply saved Secure DNS configuration at app launch in `App/ReChordApp.swift` and immediately on provider change in **Settings → Miscellaneous → Secure DNS**.
+- **Single-App-ID Deep Links (`ReChordDeepLink` / `rechord://`):**
+  - Register `rechord://` in `App/Info.plist` alongside `rechord-auth://` (zero App Extensions).
+  - Parse strictly and fail closed in `ReChordDeepLink.parse(_:)`: validate 6-char alphanumeric party codes, safe track/collection identifiers (no `..` or extra path segments), and `http(s)` import URLs without embedded credentials.
+  - Validate optional Listen Together `?server=` overrides with `ListenTogetherStore.validateServerURL(_:)`.
+  - Never auto-join a Listen Together party or auto-import a playlist from an external link—always present the confirmation sheet (`ListenTogetherView` preview or pre-populated `PlaylistLinkImportSheet`).
+  - Strictly block online routes (`requiresOnlineMode == true`) when `AppMode == .localOnly` with a localized alert (`deep_link_local_only_title` / `deep_link_local_only_message`) and zero network calls.
 - **Privacy Manifest:** Keep `App/PrivacyInfo.xcprivacy` updated whenever adding APIs that require privacy reason declarations.
-- **Local Network Permission:** Preserve `NSAllowsLocalNetworking` and `NSLocalNetworkUsageDescription` in `App/Info.plist` for WebDAV/SMB servers, local add-ons, and Listen Together.
+- **Local Network Permission:** Preserve `NSAllowsLocalNetworking` and `NSLocalNetworkUsageDescription` in `App/Info.plist` for WebDAV/SMB/Jellyfin servers, local add-ons, and Listen Together.
 - **Redacted Diagnostics:** Diagnostics logs and `Copy Diagnostic Log` must stay opt-in, bounded, and redacted—never include credentials, cookies, signed stream URLs, tokens, or private local file paths.
 
 ## Local Music, Bookmarks, Tolerant FLAC & Split `.cue` Safety (`ReChordLibrary`)
@@ -40,9 +46,10 @@ Covers `ReChordCore` persistence, `ReChordLibrary`, and `ReChordNetwork`. Read a
   - Enforce `ModuleSandboxPolicy` on all JS-backed add-on executions; fail closed with `ModuleSandboxError` / `AddonError`.
   - Preserve `q`-only add-on compatibility (ranking up to 15 candidates) and structured metadata decoding (`AddonManifest`, `AddonTrack`, `AddonSearchResponse`, `AddonStreamResponse`).
   - Keep bulk add-on import (`BulkAddonImportResult`) resilient—one invalid line must not discard valid add-ons.
-- **Remote Libraries (`WebDAVClient` / `RemoteLibraryStore`):**
+- **Remote Libraries (`WebDAVClient` / `RemoteLibraryStore` / `JellyfinClient`):**
   - Close/cancel URLSession tasks and file streams cleanly on every error, cancellation, or early-exit path.
   - Keep server credentials in `KeychainStore` (not plain `RemoteServerConfig` JSON).
+  - Validate WebDAV upload paths strictly and keep uploads off `@MainActor`.
 - **Downloads (`DownloadStore`):** Track states deterministically (`DownloadState`), write atomically to final destination only after completion, and avoid losing already-downloaded tracks on failed retries.
 - **Lyrics, Translation & Romanization (`LyricsService` / `LyricsStore` / `LyricsParser` / `LyricsQueryHelper` / `LyricsRomanizer`):** Clean search titles/artists while preserving recording markers (such as `(Remastered)`), support karaoke fallback queries, retain original lyrics in memory when displaying translations or romanizations (`LyricsRomanizer`), keep timestamps/alignment (`LyricLine`, `LyricWord`, `LyricSyllable`) intact, batch translation slots cleanly, cancel pending requests on song/locale change, discard partial/malformed responses without overwriting valid lyrics, project word-synced progress proportionally onto translated text, honor `reduceAnimation` with instant swap, and keep any translation cache bounded (memory + compressed disk).
 - **Social, Discord OAuth2 & Listen Together (`DiscordOAuthClient` / `ListenBrainzClient` / `ListenTogetherStore`):**

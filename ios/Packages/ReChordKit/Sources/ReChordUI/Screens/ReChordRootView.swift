@@ -27,6 +27,21 @@ public struct ReChordRootView: View {
     public let remoteLibraries: RemoteLibraryStore
     public let jellyfin: JellyfinStore
     public let listenTogether: ListenTogetherStore
+    public let incomingDeepLink: ReChordDeepLinkRequest?
+    public let onConsumeDeepLink: (() -> Void)?
+
+    private enum DeepLinkSheet: Identifiable {
+        case party(id: UUID, code: String, serverURL: String?)
+        case importPlaylist(id: UUID, urlString: String)
+        case collection(id: UUID, BrowseCollection)
+
+        var id: UUID {
+            switch self {
+            case .party(let id, _, _), .importPlaylist(let id, _), .collection(let id, _):
+                return id
+            }
+        }
+    }
 
     @Environment(\.colorScheme) private var systemColorScheme
     #if os(iOS)
@@ -37,6 +52,11 @@ public struct ReChordRootView: View {
     @State private var showSettings = false
     @State private var showAccountSelector = false
     @State private var showAddAccountSheet = false
+    @State private var activeDeepLinkSheet: DeepLinkSheet?
+    @State private var deepLinkAlertTitle: String?
+    @State private var deepLinkAlertMessage: String?
+    @State private var deepLinkTrackTask: Task<Void, Never>?
+    @State private var deepLinkPresentationTask: Task<Void, Never>?
     @State private var viewportFullSize: CGSize = .zero
     @State private var viewportSafeArea: EdgeInsets = EdgeInsets()
 
@@ -47,7 +67,9 @@ public struct ReChordRootView: View {
         statsStore: ListeningStatsStore,
         remoteLibraries: RemoteLibraryStore,
         jellyfin: JellyfinStore,
-        listenTogether: ListenTogetherStore
+        listenTogether: ListenTogetherStore,
+        incomingDeepLink: ReChordDeepLinkRequest? = nil,
+        onConsumeDeepLink: (() -> Void)? = nil
     ) {
         self.player = player
         self.library = library
@@ -56,6 +78,8 @@ public struct ReChordRootView: View {
         self.remoteLibraries = remoteLibraries
         self.jellyfin = jellyfin
         self.listenTogether = listenTogether
+        self.incomingDeepLink = incomingDeepLink
+        self.onConsumeDeepLink = onConsumeDeepLink
     }
 
     private func handleTopBarAccountTap() {
@@ -134,6 +158,11 @@ public struct ReChordRootView: View {
                 let localOnly = (mode == .localOnly)
                 online.isLocalOnlyMode = localOnly
                 if localOnly {
+                    deepLinkTrackTask?.cancel()
+                    deepLinkTrackTask = nil
+                    deepLinkPresentationTask?.cancel()
+                    deepLinkPresentationTask = nil
+                    activeDeepLinkSheet = nil
                     if selectedTab == .home {
                         selectedTab = .local
                     }
@@ -142,6 +171,15 @@ public struct ReChordRootView: View {
                         listenTogether.leaveParty()
                     }
                 }
+            }
+            .onChange(of: incomingDeepLink?.id, initial: true) { _, _ in
+                handleDeepLinkIfNeeded()
+            }
+            .onDisappear {
+                deepLinkTrackTask?.cancel()
+                deepLinkTrackTask = nil
+                deepLinkPresentationTask?.cancel()
+                deepLinkPresentationTask = nil
             }
             .onChange(of: player.settings.keepScreenOnMode) { _, _ in
                 updateIdleTimerPolicy()
@@ -171,6 +209,29 @@ public struct ReChordRootView: View {
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
                     .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             }
+            .sheet(item: $activeDeepLinkSheet) { sheet in
+                deepLinkSheetContent(sheet)
+                    .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                    .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
+                    .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
+                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            }
+            .alert(
+                deepLinkAlertTitle ?? ReChordL10n.string("deep_link_local_only_title", fallback: "Online Mode Required"),
+                isPresented: Binding(
+                    get: { deepLinkAlertMessage != nil },
+                    set: { if !$0 { deepLinkAlertMessage = nil; deepLinkAlertTitle = nil } }
+                )
+            ) {
+                Button(ReChordL10n.string("ok", fallback: "OK"), role: .cancel) {
+                    deepLinkAlertMessage = nil
+                    deepLinkAlertTitle = nil
+                }
+            } message: {
+                if let msg = deepLinkAlertMessage {
+                    Text(msg)
+                }
+            }
             #if os(iOS)
             .fullScreenCover(isPresented: $showNowPlaying) {
                 NowPlayingView(
@@ -198,6 +259,216 @@ public struct ReChordRootView: View {
                     .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
             }
             #endif
+    }
+
+    @ViewBuilder
+    private func deepLinkSheetContent(_ sheet: DeepLinkSheet) -> some View {
+        switch sheet {
+        case .party(_, let code, let serverURL):
+            NavigationStack {
+                ListenTogetherView(
+                    store: listenTogether,
+                    player: player,
+                    avatarURL: online.activeAvatarURL,
+                    defaultDisplayName: online.activeAccountDisplayName,
+                    initialInviteCode: code,
+                    initialInviteServerURL: serverURL,
+                    showDoneButton: true
+                )
+            }
+        case .importPlaylist(_, let urlString):
+            PlaylistLinkImportSheet(
+                online: online,
+                initialLinkText: urlString
+            ) { _ in }
+        case .collection(_, let collection):
+            NavigationStack {
+                BrowseCollectionDetailView(
+                    collection: collection,
+                    player: player,
+                    online: online
+                )
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(ReChordL10n.string("done", fallback: "Done")) {
+                            activeDeepLinkSheet = nil
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleDeepLinkIfNeeded() {
+        guard let request = incomingDeepLink else { return }
+        let link = request.link
+        onConsumeDeepLink?()
+
+        online.isLocalOnlyMode = isLocalOnly
+        deepLinkTrackTask?.cancel()
+        deepLinkTrackTask = nil
+        deepLinkPresentationTask?.cancel()
+        deepLinkPresentationTask = nil
+
+        if link.requiresOnlineMode && isLocalOnly {
+            presentDeepLinkAlert(
+                title: ReChordL10n.string(
+                    "deep_link_local_only_title",
+                    fallback: "Online Mode Required"
+                ),
+                message: ReChordL10n.string(
+                    "deep_link_local_only_message",
+                    fallback: "Switch to Online & Local mode in Settings to open this ReChord link."
+                )
+            )
+            return
+        }
+
+        switch link {
+        case .tab(let targetTab):
+            showAccountSelector = false
+            showSettings = false
+            showAddAccountSheet = false
+            activeDeepLinkSheet = nil
+            showNowPlaying = false
+            deepLinkAlertTitle = nil
+            deepLinkAlertMessage = nil
+            switch targetTab {
+            case .home:
+                selectedTab = isLocalOnly ? .local : .home
+            case .library:
+                selectedTab = .library
+            case .local:
+                selectedTab = .local
+            case .search:
+                selectedTab = .search
+            }
+
+        case .party(let code, let rawServerURL):
+            let validatedServerURL: String?
+            if let rawServerURL, !rawServerURL.isEmpty {
+                switch ListenTogetherStore.validateServerURL(rawServerURL) {
+                case .valid(let url):
+                    validatedServerURL = url.absoluteString
+                case .invalid(let message):
+                    presentDeepLinkAlert(
+                        title: ReChordL10n.string("listen_together", fallback: "Listen Together"),
+                        message: message
+                    )
+                    return
+                }
+            } else {
+                validatedServerURL = nil
+            }
+            presentDeepLinkSheet(.party(id: request.id, code: code, serverURL: validatedServerURL))
+
+        case .importPlaylist(let url):
+            presentDeepLinkSheet(.importPlaylist(id: request.id, urlString: url.absoluteString))
+
+        case .collection(let kind, let browseId):
+            let mappedKind: BrowseCollectionKind
+            let fallbackTitle: String
+            let effectiveBrowseId: String
+            switch kind {
+            case .album:
+                mappedKind = .album
+                fallbackTitle = "Album"
+                effectiveBrowseId = browseId
+            case .playlist:
+                mappedKind = .playlist
+                fallbackTitle = "Playlist"
+                effectiveBrowseId = browseId.hasPrefix("VL") ? browseId : "VL\(browseId)"
+            case .artist:
+                mappedKind = .artist
+                fallbackTitle = "Artist"
+                effectiveBrowseId = browseId
+            }
+            let collection = BrowseCollection(
+                browseId: effectiveBrowseId,
+                title: fallbackTitle,
+                subtitle: "",
+                thumbnailURL: nil,
+                kind: mappedKind
+            )
+            presentDeepLinkSheet(.collection(id: request.id, collection))
+
+        case .track(let videoId):
+            deepLinkTrackTask = Task { @MainActor in
+                guard let song = await online.resolveSongForDeepLink(videoId: videoId),
+                      !Task.isCancelled,
+                      !isLocalOnly else {
+                    return
+                }
+                let hadBlockingSheet = showSettings
+                    || showAddAccountSheet
+                    || activeDeepLinkSheet != nil
+                    || deepLinkAlertMessage != nil
+                showAccountSelector = false
+                showSettings = false
+                showAddAccountSheet = false
+                activeDeepLinkSheet = nil
+                deepLinkAlertTitle = nil
+                deepLinkAlertMessage = nil
+                player.playCollection([song], startIndex: 0)
+                if hadBlockingSheet && !showNowPlaying {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard !Task.isCancelled, !isLocalOnly else { return }
+                }
+                showNowPlaying = true
+            }
+        }
+    }
+
+    private func presentDeepLinkSheet(_ sheet: DeepLinkSheet) {
+        let hadModal = showSettings
+            || showAddAccountSheet
+            || showNowPlaying
+            || activeDeepLinkSheet != nil
+            || deepLinkAlertMessage != nil
+        showAccountSelector = false
+        showSettings = false
+        showAddAccountSheet = false
+        showNowPlaying = false
+        activeDeepLinkSheet = nil
+        deepLinkAlertTitle = nil
+        deepLinkAlertMessage = nil
+
+        if hadModal {
+            deepLinkPresentationTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, !isLocalOnly else { return }
+                activeDeepLinkSheet = sheet
+            }
+        } else {
+            activeDeepLinkSheet = sheet
+        }
+    }
+
+    private func presentDeepLinkAlert(title: String, message: String) {
+        let hadPresentation = showSettings
+            || showAddAccountSheet
+            || showNowPlaying
+            || activeDeepLinkSheet != nil
+            || deepLinkAlertMessage != nil
+        showAccountSelector = false
+        showSettings = false
+        showAddAccountSheet = false
+        showNowPlaying = false
+        activeDeepLinkSheet = nil
+        deepLinkAlertTitle = nil
+        deepLinkAlertMessage = nil
+
+        if hadPresentation {
+            deepLinkPresentationTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
+                deepLinkAlertTitle = title
+                deepLinkAlertMessage = message
+            }
+        } else {
+            deepLinkAlertTitle = title
+            deepLinkAlertMessage = message
+        }
     }
 
     private func updateIdleTimerPolicy() {

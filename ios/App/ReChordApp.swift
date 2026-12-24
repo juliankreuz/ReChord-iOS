@@ -98,6 +98,7 @@ struct ReChordApp: App {
     @State private var remoteLibraries: RemoteLibraryStore
     @State private var jellyfinStore: JellyfinStore
     @State private var listenTogether: ListenTogetherStore
+    @State private var incomingDeepLink: ReChordDeepLinkRequest?
     @State private var hasActivatedScene = false
     @State private var didRunPostLaunchBootstrap = false
     private let metricsSubscriber = ReChordMetricsSubscriber()
@@ -372,6 +373,10 @@ struct ReChordApp: App {
 
     @MainActor
     private func handleIncomingURL(_ url: URL) {
+        if let deepLink = ReChordDeepLink.parse(url) {
+            incomingDeepLink = ReChordDeepLinkRequest(link: deepLink)
+            return
+        }
         guard url.isFileURL else { return }
         let ext = url.pathExtension.lowercased()
         let librarySnapshot = library.snapshot.songs
@@ -480,7 +485,9 @@ struct ReChordApp: App {
                 statsStore: statsStore,
                 remoteLibraries: remoteLibraries,
                 jellyfin: jellyfinStore,
-                listenTogether: listenTogether
+                listenTogether: listenTogether,
+                incomingDeepLink: incomingDeepLink,
+                onConsumeDeepLink: { incomingDeepLink = nil }
             )
                 .onOpenURL { url in
                     handleIncomingURL(url)

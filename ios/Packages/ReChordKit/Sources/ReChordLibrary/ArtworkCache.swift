@@ -408,10 +408,14 @@ public actor ArtworkCache {
             self.session = session
         } else {
             let config = URLSessionConfiguration.default
+            let cacheDirectory = FileManager.default
+                .urls(for: .cachesDirectory, in: .userDomainMask)
+                .first?
+                .appendingPathComponent("ReChordArtworkCache", isDirectory: true)
             config.urlCache = URLCache(
                 memoryCapacity: 32 * 1024 * 1024,
                 diskCapacity: 128 * 1024 * 1024,
-                diskPath: "ReChordArtworkCache"
+                directory: cacheDirectory
             )
             config.requestCachePolicy = .returnCacheDataElseLoad
             config.timeoutIntervalForRequest = 15

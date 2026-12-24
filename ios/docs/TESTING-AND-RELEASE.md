@@ -3,15 +3,15 @@
 Standard verification order, review policy, Simulator checks, and distribution workflow for `ios/`. Read alongside [AGENTS.md](../AGENTS.md) and repo-root [../.agents/workflows/neon-review.md](../../.agents/workflows/neon-review.md).
 
 ## Test Stack (`Packages/ReChordKit/Tests/`)
-All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, and free of flaky network dependencies (`258` tests across `5` targets).
+All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, and free of flaky network dependencies (`322` tests across `5` targets).
 
 | Test Target | Test Files & Coverage |
 | --- | --- |
-| `ReChordCoreTests` | `ReChordCoreTests` (`AppSettings`, `QueueEngine`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySortEngine`, `LyricsParser`, `ReChordBackupCodec`), `LandscapeSkinsAndVideoQueueTests`, `LibraryParityTests`, `V131ParityTests`, `LocalizableCatalogTests` (`2,107` keys × `20` locales, non-empty, format-specifier parity), `Wave1CoreHardeningTests`, `Wave2CoreHardeningTests` |
+| `ReChordCoreTests` | `ReChordCoreTests` (`AppSettings`, `QueueEngine`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySortEngine`, `LyricsParser`, `ReChordBackupCodec`), `AudioOutputAndTapePreviewTests`, `LandscapeSkinsAndVideoQueueTests`, `LibraryParityTests`, `TapeDeckAndDownloadsTests`, `V131ParityTests`, `V132ParityTests`, `Priority1ACoreTests`, `Priority2ResponsiveChromeTests`, `Priority3DeepLinkTests`, `LocalizableCatalogTests` (`2,137` keys × `20` locales, non-empty, format-specifier parity), `Wave1CoreHardeningTests`, `Wave2CoreHardeningTests` |
 | `ReChordDSPTests` | `ReChordDSPTests` (`DsdEngine`, `RealtimeDsp`, `AutoMixEngine`, `TrackAnalyzer`), `Phase4Tests`, `Wave1DspHardeningTests` |
-| `ReChordLibraryTests` | `ReChordLibraryTests` (`CueSheetParser`, `PlaylistParser`, `LocalLibraryScanner`, `ArtworkCache`), `TagEditorTests` (`AudioTagEditor`), `DynamicPaletteTests`, `TolerantFlacParserTests`, `Wave2LibraryHardeningTests` |
-| `ReChordAudioTests` | `ReChordAudioTests` (`ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState`, `RemoteStreamPlayer`), `LocalOnlyAndLifecycleTests`, `WebMOpusStreamerTests`, `Wave1AudioHardeningTests`, `Wave3AudioLifecycleTests` |
-| `ReChordNetworkTests` | `ReChordNetworkTests` (`InnerTubeParser`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`), `DownloadsAndMemoryHardeningTests`, `LyricsEngineTests` (`LyricsService`, `LyricsRomanizer`), `OpusAndPartyTests`, `Phase5Tests` (`SocialServices`), `SearchCardArtistTests`, `V131NetworkParityTests`, `WebDAVTests`, `Wave1NetworkHardeningTests`, `Wave2NetworkHardeningTests` |
+| `ReChordLibraryTests` | `ReChordLibraryTests` (`CueSheetParser`, `PlaylistParser`, `LocalLibraryScanner`, `ArtworkCache`), `TagEditorTests` (`AudioTagEditor`), `DynamicPaletteTests`, `TolerantFlacParserTests`, `Priority2LocalActionsTests`, `Priority3ArtworkCacheTests`, `Wave2LibraryHardeningTests` |
+| `ReChordAudioTests` | `ReChordAudioTests` (`ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState`, `RemoteStreamPlayer`), `LocalOnlyAndLifecycleTests`, `WebMOpusStreamerTests`, `Priority1AAudioTests`, `Priority2AudioActionsTests`, `Wave1AudioHardeningTests`, `Wave3AudioLifecycleTests` |
+| `ReChordNetworkTests` | `ReChordNetworkTests` (`InnerTubeParser`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`), `DownloadsAndMemoryHardeningTests`, `JellyfinTests`, `LyricsEngineTests` (`LyricsService`, `LyricsRomanizer`), `OpusAndPartyTests`, `Phase5Tests` (`SocialServices`), `PlaylistLinkImportAndCreationTests`, `Priority1ANetworkTests`, `Priority2WebDAVUploadTests`, `Priority3DeepLinkNetworkTests`, `SearchCardArtistTests`, `SearchCategorizationParityTests`, `V131NetworkParityTests`, `WebDAVTests`, `Wave1NetworkHardeningTests`, `Wave2NetworkHardeningTests` |
 
 *(There is currently no `XCUIAutomation` UI test target; UI behavior is verified via Simulator inspection.)*
 
@@ -31,11 +31,11 @@ Complete all 3 checks before reporting user-facing work done:
 1. **Visual (Settled Screenshots):** Build and launch on an iOS Simulator. Wait until transitions, sheet presentations, artwork fades, spinners, and menus have **fully settled** (never capture mid-animation). Capture real PNGs and inspect critically for:
    - Monochrome palette accuracy (zero invented purple/violet/indigo or unstyled stock blue tints) across Light, Dark, and AMOLED.
    - Exact tab order (`Home · Library · Local · Search`, or `Local · Library · Search` in `Local Only`), no Settings bottom tab.
-   - Alignment, padding, overlap, Dynamic Type, safe-area / Dynamic Island / landscape clearance.
+   - Alignment, padding, overlap, Dynamic Type, safe-area / Dynamic Island / landscape side-by-side chrome clearance.
    - Real local **and** remote album artwork loading across Home, Library, Local, Search, MiniPlayer, Queue, and all 5 Now Playing skins (**Default**, **Vinyl**, **Poster**, **Tape Deck**, **Speaker**).
    - Live **Music Video** frames (portrait/landscape square vs. original toggle) when switching modes on video-capable streams.
-   - Settings hub + submenus (including **Account & Integrations → Discord**, **Appearance → Speaker appearance**, and **Miscellaneous → Secure DNS**) + Equalizer + Audio Pipeline + `SongActionsMenu` ordering.
-2. **Logical:** Verify pure logic invariants via SwiftPM tests, plus live toggles (`Online & Local` ↔ `Local Only`, `reduceDynamicBlur`, `reduceAnimation`, Light/Dark/AMOLED, Repeat vs Autoplay, skin switching across all 5 skins, Secure DNS mode switching, portrait/landscape rotation, offline/reconnect handling, background audio controls).
+   - Settings hub + submenus (including **Account & Integrations → Discord**, **Appearance → Speaker appearance**, and **Miscellaneous → Secure DNS**) + Equalizer + Audio Pipeline + `SongActionsMenu` ordering + multi-select bar + `rechord://` deep-link sheets (`xcrun simctl openurl`).
+2. **Logical:** Verify pure logic invariants via SwiftPM tests, plus live toggles (`Online & Local` ↔ `Local Only`, `reduceDynamicBlur`, `reduceAnimation`, Light/Dark/AMOLED, Repeat vs Autoplay, skin switching across all 5 skins, Secure DNS mode switching, portrait/landscape rotation, `rechord://` deep links, offline/reconnect handling, background audio controls).
 3. **Logs:** Inspect Xcode console output (`GetConsoleOutput`) / Simulator logs for zero crashes, zero Swift concurrency/data-race warnings, zero `-6680` pixel buffer failures, zero uncaught decoding errors, and zero leaked secrets or URLs.
 
 State explicitly in the walkthrough what was **not** tested on physical hardware (e.g., external USB DACs, hardware CoreAudio rate switching, AirPlay speakers, cellular handoff, live Discord OAuth2 browser redirect, live YouTube Music cover upload, live DoH traffic on Wi-Fi/cellular, lock-screen backgrounding over extended sessions).
@@ -60,9 +60,9 @@ Run:
 ./scripts/publish-testflight.sh <APPLE_TEAM_ID> [BUNDLE_ID] [BUILD_NUMBER]
 ```
 Verify before uploading:
-- `MARKETING_VERSION` (`1.31.0`) and `CURRENT_PROJECT_VERSION` are bumped appropriately and match `ReChordVersion`.
+- `MARKETING_VERSION` (`1.32.0`) and `CURRENT_PROJECT_VERSION` are bumped appropriately and match `ReChordVersion`.
 - Intended `IPHONEOS_DEPLOYMENT_TARGET` (`18.0`) is confirmed across project and app targets.
-- `App/PrivacyInfo.xcprivacy`, `App/Info.plist` (including `rechord-auth` URL scheme), and `ITSAppUsesNonExemptEncryption` match the shipped features.
+- `App/PrivacyInfo.xcprivacy`, `App/Info.plist` (including `rechord-auth` and `rechord` URL schemes), and `ITSAppUsesNonExemptEncryption` match the shipped features.
 - Release notes follow the plain-English, customer-first standard in repo-root [../docs/RECHORD-STANDARDS.md](../../docs/RECHORD-STANDARDS.md).
 
 ## Git & Commit Hygiene

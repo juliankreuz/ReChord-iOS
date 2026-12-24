@@ -4,16 +4,16 @@ Canonical rules for all work under `ios/` (Xcode workspace root). Repo-wide rule
 
 ## Architecture Map (`ReChordKit`)
 - **Language & Tools:** Swift 6 (`swift-tools-version: 6.2`, `.swiftLanguageMode(.v6)`), C++17 (`ReChordAnalyzerC`, `ReChordLoopMixC`), SwiftUI + `AVAudioEngine` + CoreAudio.
-- **App Shell:** `App/ReChordApp.swift`, `App/Info.plist`, `App/Localizable.xcstrings` (`2,107` keys × `20` locales), `App/PrivacyInfo.xcprivacy`, `App/Assets.xcassets`.
+- **App Shell:** `App/ReChordApp.swift`, `App/Info.plist` (`rechord-auth://` OAuth2 + `rechord://` deep links), `App/Localizable.xcstrings` (`2,137` keys × `20` locales), `App/PrivacyInfo.xcprivacy`, `App/Assets.xcassets`.
 - **SwiftPM Targets (`Packages/ReChordKit/Package.swift`):**
-  - `ReChordCore`: Domain models (`PlaylistPrivacy`), `AppSettings`, `ReChordVersion`, `ReChordSafeMath`, `SecureDnsConfig`, `StreamFormatProbe`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySort`, `LyricsModels`, `QueueEngine`, `TrackMatcher`, `NowPlayingSkinMath`, `ImportedPlaylistStore`, `ListeningStatsAndBackup` (zero UI/AVFoundation deps).
+  - `ReChordCore`: Domain models (`PlaylistPrivacy`), `AppSettings`, `ReChordVersion` (`1.32.0`), `ReChordSafeMath`, `ReChordDeepLink`, `SecureDnsConfig`, `StreamFormatProbe`, `Equalizer`, `AudioFidelity`, `KeychainStore`, `LibrarySort`, `LyricsModels`, `QueueEngine`, `TrackMatcher`, `NowPlayingSkinMath`, `ImportedPlaylistStore`, `ListeningStatsAndBackup` (zero UI/AVFoundation deps).
   - `ReChordAnalyzerC`: C++17 offline audio analyzer (`rechord_analyzer.h`, IEEE-exact `-fno-fast-math`).
   - `ReChordLoopMixC`: C++17 lock-free real-time DSP, SPSC ring buffer, 15-slot SVF EQ, LoopMix, DSD decimator (`rechord_dsp_rt.h`, `Accelerate`).
   - `ReChordDSP`: Swift 6 wrappers (`RealtimeDsp`, `AutoMixEngine`, `DsdEngine`, `TrackAnalyzer`).
   - `ReChordAudio`: `ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState`, `RemoteStreamPlayer`, `RemoteLosslessStreamer`, `WebMOpusStreamer`.
   - `ReChordLibrary`: `LocalLibraryScanner`, `CueSheetParser`, `PlaylistParser`, `AudioTagEditor`, `ArtworkCache`.
-  - `ReChordNetwork`: `InnerTubeClient`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`, `StreamResolver`, `OnlineMusicCoordinator`, `PlaylistLinkImporter`, `PlaylistMembershipIndex`, `LyricsService`, `LyricsRomanizer`, `DownloadManager`, `RemoteLibraryClient`, `SecureDnsManager`, `DiscordOAuthClient`, `SocialServices`.
-  - `ReChordUI`: SwiftUI views, Liquid Glass chrome, 5 Now Playing skins (`Default`, `Vinyl`, `Poster`, `Tape Deck`, `Speaker`), `SpeakerSkinView`, `SkinAppearanceEditors`, `ReplayCreditCardView`, `PlaylistLinkImportSheet`, `PlaylistPickerSheet`, `SquareCropSheet`, theme, and shared components.
+  - `ReChordNetwork`: `InnerTubeClient`, `JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`, `StreamResolver`, `OnlineMusicCoordinator`, `PlaylistLinkImporter`, `PlaylistMembershipIndex`, `LyricsService`, `LyricsRomanizer`, `DownloadManager`, `RemoteLibraryClient`, `JellyfinClient`, `SecureDnsManager`, `DiscordOAuthClient`, `SocialServices`.
+  - `ReChordUI`: SwiftUI views, Liquid Glass chrome (with side-by-side landscape floating bar + MiniPlayer), 5 Now Playing skins (`Default`, `Vinyl`, `Poster`, `Tape Deck`, `Speaker`), `SpeakerSkinView`, `SkinAppearanceEditors`, `ReplayCreditCardView`, `PlaylistLinkImportSheet`, `PlaylistPickerSheet`, `SquareCropSheet`, `MultiSelectBottomBar`, theme, and shared components.
 - **Tests (`Packages/ReChordKit/Tests/`):** Swift Testing (`import Testing`) across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`.
 
 ## Preferred Build & Verification Commands
@@ -36,26 +36,30 @@ Inside Xcode, prefer `xcode-tools` MCP tools (`XcodeRead`, `XcodeWrite`, `XcodeG
 
 ## Hard Guardrails
 - **Large Files (Read in Targeted Ranges, Never Full Unless Required):**
-  - `Packages/ReChordKit/Sources/ReChordUI/Player/NowPlayingView.swift` (`~2,679` lines)
-  - `Packages/ReChordKit/Sources/ReChordCore/NowPlayingSkinMath.swift` (`~2,609` lines)
-  - `Packages/ReChordKit/Sources/ReChordAudio/ReChordPlayerEngine.swift` (`~2,578` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SettingsView.swift` (`~2,451` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/LocalMusicView.swift` (`~2,202` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/LibraryView.swift` (`~2,069` lines)
-  - `Packages/ReChordKit/Sources/ReChordNetwork/OnlineMusicCoordinator.swift` (`~2,066` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SocialAndBackupView.swift` (`~2,063` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/HomeView.swift` (`~1,889` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SearchView.swift` (`~1,746` lines)
-  - `Packages/ReChordKit/Sources/ReChordAudio/WebMOpusStreamer.swift` (`~1,730` lines)
-  - `Packages/ReChordKit/Sources/ReChordLibrary/LocalLibraryScanner.swift` (`~1,624` lines)
-  - `Packages/ReChordKit/Sources/ReChordNetwork/InnerTubeClient.swift` (`~1,577` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SettingsSubmenus.swift` (`~1,527` lines)
-  - `Packages/ReChordKit/Sources/ReChordCore/ListeningStatsAndBackup.swift` (`~1,442` lines)
-  - `Packages/ReChordKit/Sources/ReChordCore/LyricsModels.swift` (`~1,080` lines)
-  - `Packages/ReChordKit/Sources/ReChordUI/Screens/AddonsAndDownloadsView.swift` (`~1,033` lines)
-  - `Packages/ReChordKit/Sources/ReChordAudio/RemoteLosslessStreamer.swift` (`~966` lines)
-  - `Packages/ReChordKit/Sources/ReChordCore/AppSettings.swift` (`~944` lines)
-  - `Packages/ReChordKit/Sources/ReChordLibrary/AudioTagEditor.swift` (`~924` lines)
+  - `Packages/ReChordKit/Sources/ReChordAudio/ReChordPlayerEngine.swift` (`~3,144` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Player/NowPlayingView.swift` (`~2,920` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SettingsView.swift` (`~2,690` lines)
+  - `Packages/ReChordKit/Sources/ReChordCore/NowPlayingSkinMath.swift` (`~2,617` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/LocalMusicView.swift` (`~2,577` lines)
+  - `Packages/ReChordKit/Sources/ReChordNetwork/OnlineMusicCoordinator.swift` (`~2,245` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/HomeView.swift` (`~2,153` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/LibraryView.swift` (`~2,116` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SocialAndBackupView.swift` (`~2,112` lines)
+  - `Packages/ReChordKit/Sources/ReChordAudio/WebMOpusStreamer.swift` (`~1,811` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Player/VinylSkinView.swift` (`~1,781` lines)
+  - `Packages/ReChordKit/Sources/ReChordLibrary/LocalLibraryScanner.swift` (`~1,771` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SearchView.swift` (`~1,750` lines)
+  - `Packages/ReChordKit/Sources/ReChordNetwork/InnerTubeClient.swift` (`~1,692` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Screens/SettingsSubmenus.swift` (`~1,616` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Player/SpeakerSkinView.swift` (`~1,575` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Player/TapeDeckSkinView.swift` (`~1,566` lines)
+  - `Packages/ReChordKit/Sources/ReChordNetwork/InnerTubeParser.swift` (`~1,457` lines)
+  - `Packages/ReChordKit/Sources/ReChordCore/ListeningStatsAndBackup.swift` (`~1,450` lines)
+  - `Packages/ReChordKit/Sources/ReChordLibrary/AudioTagEditor.swift` (`~1,343` lines)
+  - `Packages/ReChordKit/Sources/ReChordNetwork/JellyfinClient.swift` (`~1,322` lines)
+  - `Packages/ReChordKit/Sources/ReChordUI/Player/PosterExpressiveLyricsView.swift` (`~1,193` lines)
+  - `Packages/ReChordKit/Sources/ReChordNetwork/AddonClient.swift` (`~1,175` lines)
+  - `Packages/ReChordKit/Sources/ReChordNetwork/SocialServices.swift` (`~1,123` lines)
 - **Strict Real-Time Audio Safety:** Zero heap allocations, zero blocking locks, zero disk/network calls inside C++17 `*_process` / `*_read` / `*_write` callbacks or `AVAudioEngine` render blocks.
 - **Strict C++ Math Flags:** Keep `-fno-fast-math` on `ReChordAnalyzerC` (exact IEEE). Do not add `-ffast-math` to analysis or DSD code.
 - **Secrets & User Data:** Never hardcode credentials, tokens, or private base URLs. Store secrets only in `KeychainStore`. Never break `ReChordBackupCodec` v1 compatibility or discard user bookmarks/downloads/settings.

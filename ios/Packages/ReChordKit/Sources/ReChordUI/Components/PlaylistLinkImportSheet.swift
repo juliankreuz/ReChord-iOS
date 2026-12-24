@@ -31,10 +31,12 @@ public struct PlaylistLinkImportSheet: View {
 
     public init(
         online: OnlineMusicStore,
+        initialLinkText: String = "",
         onImported: @escaping (OnlineMusicStore.PlaylistImportSaveResult) -> Void
     ) {
         self.online = online
         self.onImported = onImported
+        self._linkText = State(initialValue: initialLinkText)
     }
 
     private var colors: ReChordColors {

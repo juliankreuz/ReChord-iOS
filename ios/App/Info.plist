@@ -32,6 +32,16 @@
 				<string>rechord-auth</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>com.rechord.ios.deeplink</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>rechord</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
