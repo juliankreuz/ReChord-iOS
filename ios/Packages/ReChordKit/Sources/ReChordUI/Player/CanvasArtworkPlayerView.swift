@@ -361,7 +361,7 @@ public final class CanvasPlayerLayerView: UIView {
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 4.0
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
-        item.isAudioSpatializationAllowed = false
+        item.allowedAudioSpatializationFormats = []
 
         player.replaceCurrentItem(with: item)
 

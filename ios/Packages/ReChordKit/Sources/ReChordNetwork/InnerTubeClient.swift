@@ -925,7 +925,7 @@ public actor InnerTubeClient {
     /// Paginates a playlist shelf (`VLLM` Liked Music) strictly without `"Suggestions"` items.
     private func browsePlaylistSongsPaged(browseId: String, maxPages: Int = 3) async throws -> (songs: [Song], continuation: String?) {
         let firstJson = try await postMusic(endpoint: "browse", bodyExtras: ["browseId": browseId])
-        var page = InnerTubeParser.parsePlaylistShelf(firstJson)
+        let page = InnerTubeParser.parsePlaylistShelf(firstJson)
         var allSongs: [Song] = []
         var seenIds = Set<String>()
         for song in page.songs where seenIds.insert(song.videoId).inserted {

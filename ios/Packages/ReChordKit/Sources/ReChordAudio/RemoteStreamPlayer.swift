@@ -133,11 +133,25 @@ final class RemoteStreamPlayer {
         }
         statusObservation?.invalidate()
         videoStatusObservation?.invalidate()
-        audioPlayer?.currentItem?.audioMix = nil
-        audioPlayer?.pause()
-        audioPlayer?.replaceCurrentItem(with: nil)
-        videoPlayer?.pause()
-        videoPlayer?.replaceCurrentItem(with: nil)
+        let ap = audioPlayer
+        let vp = videoPlayer
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                ap?.currentItem?.audioMix = nil
+                ap?.pause()
+                ap?.replaceCurrentItem(with: nil)
+                vp?.pause()
+                vp?.replaceCurrentItem(with: nil)
+            }
+        } else {
+            Task { @MainActor in
+                ap?.currentItem?.audioMix = nil
+                ap?.pause()
+                ap?.replaceCurrentItem(with: nil)
+                vp?.pause()
+                vp?.replaceCurrentItem(with: nil)
+            }
+        }
     }
 
     func load(source: RemoteAudioSource, autoPlay: Bool, startAtSeconds: Double? = nil) {

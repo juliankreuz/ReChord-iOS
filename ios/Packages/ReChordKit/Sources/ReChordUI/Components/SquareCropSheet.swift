@@ -55,6 +55,7 @@ public struct SquareCropSheet: View {
     }
 
     public var body: some View {
+        let resolvedColors = colors
         NavigationStack {
             GeometryReader { geo in
                 let computedSide = min(300, max(160, min(geo.size.width - 40, geo.size.height - 170)))
@@ -64,7 +65,7 @@ public struct SquareCropSheet: View {
                         if isDecodingImage {
                             Spacer(minLength: 40)
                             ProgressView()
-                                .tint(colors.primary)
+                                .tint(resolvedColors.primary)
                             Spacer(minLength: 40)
                         } else if let image = sourceImage {
                             cropStage(image: image, side: computedSide)
@@ -77,10 +78,10 @@ public struct SquareCropSheet: View {
                                         systemImage: "photo.on.rectangle"
                                     )
                                     .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(colors.onBackground)
+                                    .foregroundStyle(resolvedColors.onBackground)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 10)
-                                    .background(colors.surfaceVariant, in: Capsule())
+                                    .background(resolvedColors.surfaceVariant, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(isUploading)
@@ -96,10 +97,10 @@ public struct SquareCropSheet: View {
                                         systemImage: "arrow.counterclockwise"
                                     )
                                     .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(colors.onBackground)
+                                    .foregroundStyle(resolvedColors.onBackground)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 10)
-                                    .background(colors.surfaceVariant, in: Capsule())
+                                    .background(resolvedColors.surfaceVariant, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(isUploading)
@@ -109,23 +110,23 @@ public struct SquareCropSheet: View {
                             VStack(spacing: 14) {
                                 Image(systemName: "photo.badge.plus")
                                     .font(.system(size: 42, weight: .light))
-                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .foregroundStyle(resolvedColors.onSurfaceVariant)
                                 Text(resolvedTitle)
                                     .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(colors.onBackground)
+                                    .foregroundStyle(resolvedColors.onBackground)
                                 Text("Pick a square image from your Photos library for \"\(playlistTitle)\".")
                                     .font(.system(size: 14))
-                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .foregroundStyle(resolvedColors.onSurfaceVariant)
                                     .multilineTextAlignment(.center)
                                     .padding(.horizontal, 28)
 
                                 PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                                     Text(ReChordL10n.string("choose_photo", fallback: "Choose photo"))
                                         .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(colors.onPrimary)
+                                        .foregroundStyle(resolvedColors.onPrimary)
                                         .padding(.horizontal, 22)
                                         .padding(.vertical, 12)
-                                        .background(colors.primary, in: Capsule())
+                                        .background(resolvedColors.primary, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .padding(.top, 6)
@@ -136,7 +137,7 @@ public struct SquareCropSheet: View {
                         Spacer(minLength: 32)
                         Text("Custom playlist cover upload is available on iOS.")
                             .font(.subheadline)
-                            .foregroundStyle(colors.onSurfaceVariant)
+                            .foregroundStyle(resolvedColors.onSurfaceVariant)
                         Spacer(minLength: 32)
                         #endif
 
@@ -163,7 +164,7 @@ public struct SquareCropSheet: View {
                     baseOffset = CGSize(width: baseOffset.width * ratio, height: baseOffset.height * ratio)
                 }
             }
-            .background(colors.background.ignoresSafeArea())
+            .background(resolvedColors.background.ignoresSafeArea())
             .navigationTitle(resolvedTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -193,7 +194,7 @@ public struct SquareCropSheet: View {
                 #endif
             }
         }
-        .tint(colors.primary)
+        .tint(resolvedColors.primary)
         .interactiveDismissDisabled(isUploading || isDecodingImage)
         #if os(iOS)
         .onChange(of: selectedPhotoItem) { _, newItem in

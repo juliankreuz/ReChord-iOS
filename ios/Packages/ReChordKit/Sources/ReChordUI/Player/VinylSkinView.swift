@@ -893,7 +893,7 @@ public struct VinylSkinView: View {
             isScrubbing: isScrubbing,
             reduceAnimation: effectiveReduceAnimation
         )
-        _ = notifySwapOrCoastSettledIfNeeded(now: now, isSwappingNow: isSwappingNow)
+        notifySwapOrCoastSettledIfNeeded(now: now, isSwappingNow: isSwappingNow)
 
         let dragNorm = isSwappingNow ? 0.0 : interactiveSwipeNorm(stageWidth: stageWidth)
         let activeOffset = swapFrame?.carouselOffset ?? dragNorm
