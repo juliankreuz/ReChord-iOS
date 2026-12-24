@@ -623,12 +623,13 @@ public struct NowPlayingContextMenuOverlay: View {
                 subtitle: ReChordL10n.string("cancel", fallback: "Cancel"),
                 systemImage: "xmark.circle"
             ) {
-                online.downloads.deleteDownload(videoId: song.videoId)
+                online.downloads.cancelDownload(videoId: song.videoId)
                 dismissAnimated()
             }
-        } else if case .failed = state {
+        } else if case .failed(let reason) = state {
             menuRow(
                 title: ReChordL10n.string("retry", fallback: "Retry"),
+                subtitle: reason,
                 systemImage: "arrow.clockwise.circle"
             ) {
                 let target = song
@@ -778,7 +779,8 @@ public struct NowPlayingContextMenuOverlay: View {
                         Text(subtitle)
                             .font(.system(size: 11.5, weight: .regular))
                             .foregroundStyle(.white.opacity(0.55))
-                            .lineLimit(1)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
                     }
                 }
 

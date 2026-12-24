@@ -1635,6 +1635,49 @@ public final class ReChordPlayerEngine {
             clockTask = nil
             isPlaying = false
             remotePlayer.stop()
+            if ProgressiveWebMOpusStream.shouldUseWebMOpusStreamer(
+                codecName: song.codecName ?? "",
+                mimeType: "",
+                url: url
+            ) {
+                decodeTask?.cancel()
+                decodeTask = nil
+                renderState.setPlaying(false)
+                teardownEngine()
+                isBuffering = true
+                clock.reset(duration: song.durationSeconds ?? 0)
+                updateNowPlayingMetadata()
+                let localSource = RemoteAudioSource(
+                    url: url,
+                    headers: [:],
+                    mimeType: "audio/webm",
+                    codecName: song.codecName ?? "OPUS",
+                    bitrateKbps: song.bitrateKbps ?? 0,
+                    sampleRateHz: song.sampleRateHz,
+                    bitDepth: song.bitDepth,
+                    sourceKind: song.sourceKind,
+                    sourceName: song.sourceKind == .download ? "Downloads" : "Local Music"
+                )
+                resolveTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer {
+                        if self.trackLoadGeneration == loadGen {
+                            self.resolveTask = nil
+                        }
+                    }
+                    await self.activateAndPlayProgressiveWebMOpus(
+                        resolved: localSource,
+                        for: song,
+                        startAtSeconds: nil,
+                        notifyStarted: true,
+                        autoPlay: self.wantsPlayback,
+                        loadGeneration: loadGen
+                    )
+                    guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
+                    self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
+                }
+                return
+            }
             startDecoding(url: url, song: song, startOffsetSeconds: 0, autoPlay: true)
             schedulePreloadNextIfEligible(loadGeneration: loadGen)
             return
@@ -1740,11 +1783,27 @@ public final class ReChordPlayerEngine {
                 let effectiveSong = self.backfillMetadataIfNeeded(for: song, from: resolved)
                 let shouldPlay = self.wantsPlayback
                 if resolved.url.isFileURL {
-                    self.usingRemoteTransport = false
-                    self.activeStreamSourceKind = .download
-                    self.activeStreamSourceName = "Downloads"
-                    self.remotePlayer.stop()
-                    self.startDecoding(url: resolved.url, song: effectiveSong, startOffsetSeconds: 0, autoPlay: shouldPlay)
+                    if ProgressiveWebMOpusStream.shouldUseWebMOpusStreamer(
+                        codecName: resolved.codecName,
+                        mimeType: resolved.mimeType,
+                        url: resolved.url
+                    ) {
+                        await self.activateAndPlayProgressiveWebMOpus(
+                            resolved: resolved,
+                            for: effectiveSong,
+                            startAtSeconds: nil,
+                            notifyStarted: true,
+                            autoPlay: shouldPlay,
+                            loadGeneration: loadGen
+                        )
+                    } else {
+                        self.usingRemoteTransport = false
+                        self.activeStreamSourceKind = .download
+                        self.activeStreamSourceName = "Downloads"
+                        self.remotePlayer.stop()
+                        self.startDecoding(url: resolved.url, song: effectiveSong, startOffsetSeconds: 0, autoPlay: shouldPlay)
+                    }
+                    guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
                     return
                 }
@@ -2239,6 +2298,12 @@ public final class ReChordPlayerEngine {
         loadGeneration: UInt64? = nil,
         seamlessUpgrade: Bool = false
     ) async {
+        if resolved.url.isFileURL, activeSecurityScopedURL != resolved.url {
+            releaseSecurityScopedResource()
+            if resolved.url.startAccessingSecurityScopedResource() {
+                activeSecurityScopedURL = resolved.url
+            }
+        }
         let stream = ProgressiveWebMOpusStream(
             url: resolved.url,
             headers: resolved.headers
@@ -2264,6 +2329,9 @@ public final class ReChordPlayerEngine {
                 || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
                 || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
                 stream.cancel()
+                if resolved.url.isFileURL, activeSecurityScopedURL == resolved.url {
+                    releaseSecurityScopedResource()
+                }
                 return
             }
 
@@ -2278,6 +2346,9 @@ public final class ReChordPlayerEngine {
                 || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
                 || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
                 stream.cancel()
+                if resolved.url.isFileURL, activeSecurityScopedURL == resolved.url {
+                    releaseSecurityScopedResource()
+                }
                 return
             }
 
@@ -2393,6 +2464,9 @@ public final class ReChordPlayerEngine {
             updateNowPlayingMetadata()
         } catch {
             stream.cancel()
+            if resolved.url.isFileURL, activeSecurityScopedURL == resolved.url {
+                releaseSecurityScopedResource()
+            }
             if seamlessUpgrade && activeWebMOpusStream !== stream {
                 Self.logger.warning("Seamless Opus upgrade failed before swap: \(error.localizedDescription, privacy: .public)")
                 return
@@ -2405,6 +2479,7 @@ public final class ReChordPlayerEngine {
                 activeWebMOpusStream = nil
             }
             if !hasAttemptedFallbackForCurrentTrack,
+               !isLocalOnlyMode,
                song.sourceKind == .youtube,
                let fallbackResolver = remoteMP4FallbackStreamResolver ?? remoteFallbackStreamResolver {
                 hasAttemptedFallbackForCurrentTrack = true

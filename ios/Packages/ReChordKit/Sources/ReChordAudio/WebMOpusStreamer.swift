@@ -894,6 +894,10 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
     public static func shouldUseWebMOpusStreamer(codecName: String, mimeType: String?, url: URL) -> Bool {
         let lowerMime = (mimeType ?? "").lowercased()
         let lowerCodec = codecName.lowercased()
+        let ext = url.pathExtension.lowercased()
+        if ext == "webm" {
+            return true
+        }
         if lowerMime.contains("audio/mp4") || lowerMime.contains("mp4a") {
             return false
         }
@@ -901,7 +905,6 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
             return true
         }
         if lowerCodec == "opus" {
-            let ext = url.pathExtension.lowercased()
             if ext == "m4a" || ext == "mp4" || ext == "caf" {
                 return false
             }

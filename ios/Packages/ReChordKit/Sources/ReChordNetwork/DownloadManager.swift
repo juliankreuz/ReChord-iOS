@@ -88,6 +88,9 @@ public struct DownloadedTrackRecord: Codable, Sendable, Equatable, Identifiable 
 public final class DownloadStore {
     public private(set) var records: [DownloadedTrackRecord] = []
     public private(set) var activeStates: [String: DownloadState] = [:]
+    /// Lightweight song snapshots keyed by `videoId` for in-progress and failed downloads so the
+    /// Downloads screen can show titles, artists, Retry, and Dismiss actions.
+    public private(set) var trackedSongs: [String: Song] = [:]
 
     private struct ManagedResources: Sendable {
         var tasks: [String: Task<Void, Never>] = [:]
@@ -118,6 +121,7 @@ public final class DownloadStore {
     /// (wired by `App/ReChordApp.swift` using `AudioTagEditor`, guarded by `AudioTagEditor.canWrite`).
     public var postDownloadTagHandler: (@Sendable (URL, Song) async -> Void)?
     private var taskTokens: [String: UUID] = [:]
+    private var preparingTokens: [String: UUID] = [:]
     private static let maxTrackedInactiveStates = 128
     private var hasHydratedFromDisk = false
     private var hydrationTask: Task<Void, Never>?
@@ -254,33 +258,151 @@ public final class DownloadStore {
         records.reduce(0) { $0 + $1.fileSizeBytes }
     }
 
+    /// Marks a download as preparing (resolving stream URL) so UI reflects immediate progress.
+    /// Returns a unique preparation token used to ignore stale or cancelled resolution completions.
+    @discardableResult
+    public func markPreparing(song: Song) -> UUID {
+        let videoId = song.videoId
+        let token = UUID()
+        preparingTokens[videoId] = token
+        trackedSongs[videoId] = song
+        if case .downloading(let existing) = activeStates[videoId], existing > 0.02 {
+            return token
+        }
+        activeStates[videoId] = .downloading(progress: 0.02)
+        return token
+    }
+
+    /// Returns true if `token` is still the active preparation token for `videoId`.
+    public func isPreparingTokenValid(_ token: UUID, for videoId: String) -> Bool {
+        preparingTokens[videoId] == token
+    }
+
+    /// Clears a preparing state if resolution was cancelled before an actual download task started.
+    public func clearPreparing(videoId: String, token: UUID? = nil) {
+        if let token, preparingTokens[videoId] != token {
+            return
+        }
+        preparingTokens.removeValue(forKey: videoId)
+        guard taskTokens[videoId] == nil else { return }
+        if case .downloading(let progress) = activeStates[videoId], progress <= 0.02 {
+            activeStates.removeValue(forKey: videoId)
+            trackedSongs.removeValue(forKey: videoId)
+        }
+    }
+
+    /// Marks a download attempt as failed with a human-readable reason (including pre-enqueue resolution errors).
+    /// When `preparingToken` is provided, stale or cancelled resolution attempts are ignored safely.
+    public func markFailed(song: Song, message: String, preparingToken: UUID? = nil) {
+        let videoId = song.videoId
+        if let preparingToken, preparingTokens[videoId] != preparingToken {
+            return
+        }
+        preparingTokens.removeValue(forKey: videoId)
+        trackedSongs[videoId] = song
+        let cleaned = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeStates[videoId] = .failed(cleaned.isEmpty ? "Download failed" : cleaned)
+        trimInactiveStatesIfNeeded()
+    }
+
+    /// Cancels an in-flight or preparing download without deleting any already-saved offline copy.
+    public func cancelDownload(videoId: String) {
+        let active = managedResources.withLock { $0.tasks.removeValue(forKey: videoId) }
+        active?.cancel()
+        taskTokens[videoId] = nil
+        preparingTokens.removeValue(forKey: videoId)
+        activeStates.removeValue(forKey: videoId)
+        trackedSongs.removeValue(forKey: videoId)
+    }
+
+    /// Dismisses a non-active (failed/completed) status banner for `videoId`.
+    public func dismissState(videoId: String) {
+        if case .downloading = activeStates[videoId] {
+            return
+        }
+        activeStates.removeValue(forKey: videoId)
+        trackedSongs.removeValue(forKey: videoId)
+    }
+
     /// Marks a download attempt as blocked by the user's Wi-Fi-only preference.
     public func markBlockedByWifiOnly(videoId: String) {
         activeStates[videoId] = .failed("Waiting for Wi-Fi (Download over Wi-Fi only is enabled)")
         trimInactiveStatesIfNeeded()
     }
 
+    /// Marks a download attempt as blocked by the user's Wi-Fi-only preference while retaining song metadata for UI.
+    public func markBlockedByWifiOnly(song: Song) {
+        trackedSongs[song.videoId] = song
+        markBlockedByWifiOnly(videoId: song.videoId)
+    }
+
+    /// Returns true when the resolved stream points to an HLS manifest rather than a direct audio file.
+    public nonisolated static func isHLSPlaylist(mimeType: String, url: URL) -> Bool {
+        let lowerMime = mimeType.lowercased()
+        if lowerMime.contains("mpegurl") {
+            return true
+        }
+        return url.pathExtension.lowercased() == "m3u8"
+    }
+
+    /// Returns true when an HTTP response Content-Type clearly indicates an error page or playlist instead of audio.
+    public nonisolated static func isUnsupportedDownloadContentType(_ contentType: String?) -> Bool {
+        guard let raw = contentType?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let mediaType = raw.split(separator: ";", maxSplits: 1).first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        if mediaType.contains("mpegurl") {
+            return true
+        }
+        if mediaType.hasPrefix("text/") || mediaType == "application/json" || mediaType == "application/xml" {
+            return true
+        }
+        return false
+    }
+
     public func enqueueDownload(
         song: Song,
         stream: ResolvedStream,
         options: DownloadRequestOptions = DownloadRequestOptions(),
-        playlistId: String? = nil
+        playlistId: String? = nil,
+        preparingToken: UUID? = nil
     ) {
         let videoId = song.videoId
+        if let preparingToken, preparingTokens[videoId] != preparingToken {
+            return
+        }
+        preparingTokens.removeValue(forKey: videoId)
+
+        // Cancel any previously running task before evaluating guards so a prior task
+        // can never race ahead and overwrite a new failure or retry state.
+        let previousTask = managedResources.withLock { $0.tasks.removeValue(forKey: videoId) }
+        previousTask?.cancel()
+        taskTokens[videoId] = nil
+
+        trackedSongs[videoId] = song
         if options.wifiOnly && options.isCellularOrExpensive {
-            markBlockedByWifiOnly(videoId: videoId)
+            markBlockedByWifiOnly(song: song)
+            return
+        }
+        if Self.isHLSPlaylist(mimeType: stream.mimeType, url: stream.url) {
+            markFailed(song: song, message: "HLS playlist streams cannot be saved directly for offline playback.")
+            return
+        }
+        let scheme = stream.url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" || scheme == "file" else {
+            markFailed(song: song, message: "Unsupported download URL scheme.")
             return
         }
 
-        let previousTask = managedResources.withLock { $0.tasks.removeValue(forKey: videoId) }
-        previousTask?.cancel()
         let token = UUID()
         taskTokens[videoId] = token
         activeStates[videoId] = .downloading(progress: 0.05)
 
         let ext = Self.fileExtension(for: stream.mimeType, fallbackCodec: stream.codecName)
+        let enrichedSong = Self.enrichSongMetadata(song, from: stream)
         let metadata = DownloadPathTemplate.metadataFor(
-            song: song,
+            song: enrichedSong,
             explicitAlbumArtist: options.explicitAlbumArtist,
             playlistTitle: options.playlistTitle,
             trackNumberOverride: options.trackNumber
@@ -311,8 +433,15 @@ public final class DownloadStore {
                 var request = URLRequest(url: stream.url)
                 request.allowsCellularAccess = !options.wifiOnly
                 request.allowsExpensiveNetworkAccess = !options.wifiOnly
+                var hasUserAgent = false
                 for (k, v) in stream.headers {
+                    if k.caseInsensitiveCompare("User-Agent") == .orderedSame {
+                        hasUserAgent = true
+                    }
                     request.setValue(v, forHTTPHeaderField: k)
+                }
+                if !hasUserAgent {
+                    request.setValue(ReChordVersion.userAgent, forHTTPHeaderField: "User-Agent")
                 }
                 let (tempURL, response): (URL, URLResponse)
                 if let customSession {
@@ -336,11 +465,20 @@ public final class DownloadStore {
                 try Task.checkCancellation()
                 guard self.taskTokens[videoId] == token else { return }
 
-                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    if self.taskTokens[videoId] == token {
-                        self.activeStates[videoId] = .failed("HTTP \(http.statusCode)")
+                if let http = response as? HTTPURLResponse {
+                    guard (200...299).contains(http.statusCode) else {
+                        if self.taskTokens[videoId] == token {
+                            self.activeStates[videoId] = .failed("HTTP \(http.statusCode)")
+                        }
+                        return
                     }
-                    return
+                    let contentType = http.value(forHTTPHeaderField: "Content-Type")
+                    if Self.isUnsupportedDownloadContentType(contentType) {
+                        if self.taskTokens[videoId] == token {
+                            self.activeStates[videoId] = .failed("Server returned an unsupported response instead of audio.")
+                        }
+                        return
+                    }
                 }
 
                 let (rootDir, effectiveMode, effectiveBookmark, needsStopScope) = self.resolveRootDirectory(
@@ -356,6 +494,15 @@ public final class DownloadStore {
                 let existingRelativeForSameSong = self.records.first(where: { $0.song.videoId == videoId })?.relativeFileName
                 let staged = try await Task.detached(priority: .utility) { () async throws -> StagedDownloadFile in
                     let fm = FileManager.default
+                    let tempAttrs = try? fm.attributesOfItem(atPath: tempURL.path)
+                    let tempSize = (tempAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    guard tempSize > 0 else {
+                        throw NSError(
+                            domain: "DownloadStore",
+                            code: -2,
+                            userInfo: [NSLocalizedDescriptionKey: "Downloaded audio file was empty."]
+                        )
+                    }
                     try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
 
                     let targetFolder: URL
@@ -406,7 +553,7 @@ public final class DownloadStore {
                         try fm.copyItem(at: tempURL, to: stagedURL)
                     }
                     if let tagHandler {
-                        await tagHandler(stagedURL, song)
+                        await tagHandler(stagedURL, enrichedSong)
                     }
                     stagedReady = true
                     return StagedDownloadFile(
@@ -461,7 +608,7 @@ public final class DownloadStore {
                 let fileSizeBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
 
                 let record = DownloadedTrackRecord(
-                    song: song,
+                    song: enrichedSong,
                     relativeFileName: finalRelativePath,
                     fileSizeBytes: fileSizeBytes,
                     downloadedAt: Date(),
@@ -472,17 +619,21 @@ public final class DownloadStore {
                 self.records.removeAll { $0.song.videoId == videoId }
                 self.records.insert(record, at: 0)
                 self.saveIndex()
+                self.trackedSongs.removeValue(forKey: videoId)
                 self.activeStates[videoId] = .completed(localURL: destination)
             } catch is CancellationError {
                 if self.taskTokens[videoId] == token {
                     self.activeStates.removeValue(forKey: videoId)
+                    self.trackedSongs.removeValue(forKey: videoId)
                 }
             } catch let urlError as URLError where urlError.code == .cancelled {
                 if self.taskTokens[videoId] == token {
                     self.activeStates.removeValue(forKey: videoId)
+                    self.trackedSongs.removeValue(forKey: videoId)
                 }
             } catch {
                 if self.taskTokens[videoId] == token {
+                    Self.logger.error("Download failed for \(videoId, privacy: .private): \(error.localizedDescription, privacy: .public)")
                     self.activeStates[videoId] = .failed(error.localizedDescription)
                 }
             }
@@ -494,6 +645,7 @@ public final class DownloadStore {
         let active = managedResources.withLock { $0.tasks.removeValue(forKey: videoId) }
         active?.cancel()
         taskTokens[videoId] = nil
+        preparingTokens.removeValue(forKey: videoId)
         if let record = records.first(where: { $0.song.videoId == videoId }) {
             let (root, _, _, needsStop) = resolveRootDirectory(
                 saveMode: record.saveMode ?? .appPrivate,
@@ -511,6 +663,7 @@ public final class DownloadStore {
         }
         records.removeAll { $0.song.videoId == videoId }
         activeStates.removeValue(forKey: videoId)
+        trackedSongs.removeValue(forKey: videoId)
         if hasHydratedFromDisk {
             saveIndex()
         } else {
@@ -605,6 +758,7 @@ public final class DownloadStore {
         let overflow = inactiveKeys.count - Self.maxTrackedInactiveStates
         for key in inactiveKeys.prefix(overflow) {
             activeStates.removeValue(forKey: key)
+            trackedSongs.removeValue(forKey: key)
         }
     }
 
@@ -768,5 +922,51 @@ public final class DownloadStore {
         if lower.contains("wav") { return "wav" }
         if lower.contains("webm") || lower.contains("opus") { return "webm" }
         return fallbackCodec.lowercased() == "flac" ? "flac" : "m4a"
+    }
+
+    private nonisolated static func enrichSongMetadata(_ song: Song, from stream: ResolvedStream) -> Song {
+        let resolvedCodec: String? = {
+            let trimmed = stream.codecName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            return song.codecName
+        }()
+        let resolvedBitrate: Int? = stream.bitrateKbps > 0 ? stream.bitrateKbps : song.bitrateKbps
+        let resolvedSampleRate: Int? = stream.sampleRateHz ?? song.sampleRateHz
+        let resolvedBitDepth: Int? = stream.bitDepth ?? song.bitDepth
+        return Song(
+            videoId: song.videoId,
+            title: song.title,
+            artist: song.artist,
+            thumbnailURL: song.thumbnailURL,
+            durationSeconds: song.durationSeconds,
+            artistId: song.artistId,
+            artists: song.artists,
+            albumId: song.albumId,
+            albumName: song.albumName,
+            albumArtist: song.albumArtist,
+            genre: song.genre,
+            trackNumber: song.trackNumber,
+            discNumber: song.discNumber,
+            year: song.year,
+            isVideo: song.isVideo,
+            isVideoOrigin: song.isVideoOrigin,
+            isExplicit: song.isExplicit,
+            setVideoId: song.setVideoId,
+            queueTier: song.queueTier,
+            queueEntryId: song.queueEntryId,
+            radioName: song.radioName,
+            localURL: song.localURL,
+            sourceKind: song.sourceKind,
+            codecName: resolvedCodec,
+            sampleRateHz: resolvedSampleRate,
+            bitDepth: resolvedBitDepth,
+            channelCount: song.channelCount,
+            bitrateKbps: resolvedBitrate,
+            replayGainTrackDb: song.replayGainTrackDb,
+            replayGainAlbumDb: song.replayGainAlbumDb,
+            cueStartSeconds: song.cueStartSeconds,
+            cueEndSeconds: song.cueEndSeconds,
+            dateAdded: song.dateAdded
+        )
     }
 }

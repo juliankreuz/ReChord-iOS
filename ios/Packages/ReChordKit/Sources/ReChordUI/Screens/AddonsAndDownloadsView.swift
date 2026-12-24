@@ -860,6 +860,42 @@ public struct DownloadsLibraryView: View {
         filteredSongs.filter { selectedVideoIds.contains($0.videoId) }
     }
 
+    private struct ActiveDownloadEntry: Identifiable {
+        let id: String
+        let progress: Double
+        let song: Song?
+    }
+
+    private struct FailedDownloadEntry: Identifiable {
+        let id: String
+        let reason: String
+        let song: Song?
+    }
+
+    private var activeDownloadEntries: [ActiveDownloadEntry] {
+        downloads.activeStates.compactMap { videoId, state in
+            guard case .downloading(let progress) = state else { return nil }
+            return ActiveDownloadEntry(
+                id: videoId,
+                progress: progress,
+                song: downloads.trackedSongs[videoId]
+            )
+        }
+        .sorted { ($0.song?.title ?? $0.id, $0.id) < ($1.song?.title ?? $1.id, $1.id) }
+    }
+
+    private var failedDownloadEntries: [FailedDownloadEntry] {
+        downloads.activeStates.compactMap { videoId, state in
+            guard case .failed(let reason) = state else { return nil }
+            return FailedDownloadEntry(
+                id: videoId,
+                reason: reason,
+                song: downloads.trackedSongs[videoId]
+            )
+        }
+        .sorted { ($0.song?.title ?? $0.id, $0.id) < ($1.song?.title ?? $1.id, $1.id) }
+    }
+
     private func recomputeSort() {
         let raw = downloads.allDownloadedSongs()
         let option = player.settings.downloadsSort
@@ -890,21 +926,110 @@ public struct DownloadsLibraryView: View {
                 .listRowBackground(colors.surfaceVariant)
             }
 
-            if sortedSongs.isEmpty {
+            if !activeDownloadEntries.isEmpty {
+                Section(ReChordL10n.string("downloading", fallback: "Downloading")) {
+                    ForEach(activeDownloadEntries) { entry in
+                        let pct = ReChordSafeMath.safeRoundedInt(entry.progress * 100.0, min: 0, max: 100)
+                        HStack(spacing: 12) {
+                            if let song = entry.song {
+                                SongArtworkView(song: song, size: 40, cornerRadius: 8)
+                            } else {
+                                Image(systemName: "arrow.down.circle")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(colors.primary)
+                                    .frame(width: 40, height: 40)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(entry.song?.title ?? entry.id)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(colors.onBackground)
+                                    .lineLimit(1)
+                                ProgressView(value: min(1.0, max(0.0, entry.progress)))
+                                    .tint(colors.primary)
+                                Text("\(pct)%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+                            Spacer(minLength: 8)
+                            Button {
+                                downloads.cancelDownload(videoId: entry.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(ReChordL10n.string("cancel", fallback: "Cancel"))
+                        }
+                    }
+                }
+                .listRowBackground(colors.surfaceVariant)
+            }
+
+            if !failedDownloadEntries.isEmpty {
+                Section(ReChordL10n.string("failed", fallback: "Failed")) {
+                    ForEach(failedDownloadEntries) { entry in
+                        HStack(spacing: 12) {
+                            if let song = entry.song {
+                                SongArtworkView(song: song, size: 40, cornerRadius: 8)
+                            } else {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(ReChordPalette.accentRed)
+                                    .frame(width: 40, height: 40)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.song?.title ?? entry.id)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(colors.onBackground)
+                                    .lineLimit(1)
+                                Text(entry.reason)
+                                    .font(.caption)
+                                    .foregroundStyle(ReChordPalette.accentRed)
+                                    .lineLimit(3)
+                            }
+                            Spacer(minLength: 8)
+                            if let online, let song = entry.song {
+                                Button {
+                                    Task { try? await online.downloadTrack(song, settings: player.settings) }
+                                } label: {
+                                    Image(systemName: "arrow.clockwise.circle.fill")
+                                        .font(.system(size: 20))
+                                        .foregroundStyle(colors.primary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(ReChordL10n.string("retry", fallback: "Retry"))
+                            }
+                            Button {
+                                downloads.dismissState(videoId: entry.id)
+                            } label: {
+                                Image(systemName: "xmark.circle")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(ReChordL10n.string("cancel", fallback: "Cancel"))
+                        }
+                    }
+                }
+                .listRowBackground(colors.surfaceVariant)
+            }
+
+            if sortedSongs.isEmpty && activeDownloadEntries.isEmpty && failedDownloadEntries.isEmpty {
                 ContentUnavailableView(
                     "No Offline Downloads",
                     systemImage: "arrow.down.circle",
                     description: Text("Swipe any track in Home or Search to save it for offline lossless playback.")
                 )
                 .listRowBackground(Color.clear)
-            } else if filteredSongs.isEmpty {
+            } else if !sortedSongs.isEmpty && filteredSongs.isEmpty {
                 ContentUnavailableView(
                     "No Matching Downloads",
                     systemImage: "magnifyingglass",
                     description: Text("Try a different track, artist, or album name.")
                 )
                 .listRowBackground(Color.clear)
-            } else {
+            } else if !filteredSongs.isEmpty {
                 if !isSelecting {
                     Section {
                         HStack(spacing: 12) {

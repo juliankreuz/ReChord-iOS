@@ -1489,13 +1489,39 @@ public final class OnlineMusicStore {
         directSourceStream: Bool = true,
         qualityTier: String = "LOSSLESS",
         inParty: Bool = false,
-        preferAudioOnly: Bool = false
+        preferAudioOnly: Bool = false,
+        ignoreExistingDownload: Bool = false
     ) async throws -> ResolvedStream {
-        // 1. Offline downloaded copy always wins (zero network, CoreAudio AVAudioEngine path)
-        if let downloaded = downloads.localSong(for: song.videoId), let localURL = downloaded.localURL {
+        // 1. Offline downloaded copy always wins for playback (zero network, CoreAudio AVAudioEngine path),
+        //    unless explicitly bypassed by re-download resolution.
+        if !ignoreExistingDownload,
+           let downloaded = downloads.localSong(for: song.videoId),
+           let localURL = downloaded.localURL {
+            let ext = localURL.pathExtension.lowercased()
+            let inferredMimeType: String = {
+                switch ext {
+                case "webm": return "audio/webm"
+                case "flac": return "audio/flac"
+                case "mp3": return "audio/mpeg"
+                case "wav": return "audio/wav"
+                case "m4a", "mp4": return "audio/mp4"
+                default: return ""
+                }
+            }()
+            let inferredCodec: String = {
+                if let existing = downloaded.codecName, !existing.isEmpty { return existing }
+                switch ext {
+                case "webm": return "OPUS"
+                case "flac": return "FLAC"
+                case "mp3": return "MP3"
+                case "wav": return "WAV"
+                default: return "M4A"
+                }
+            }()
             return ResolvedStream(
                 url: localURL,
-                codecName: downloaded.codecName ?? "M4A",
+                mimeType: inferredMimeType,
+                codecName: inferredCodec,
                 bitrateKbps: downloaded.bitrateKbps ?? 320,
                 sampleRateHz: downloaded.sampleRateHz,
                 bitDepth: downloaded.bitDepth,
@@ -1904,34 +1930,81 @@ public final class OnlineMusicStore {
         let wifiOnly = settings?.downloadWifiOnly ?? true
         let onCellularOrExpensive = NetworkPathMonitor.shared.isOnCellularOrExpensive
         if wifiOnly && onCellularOrExpensive {
-            downloads.markBlockedByWifiOnly(videoId: song.videoId)
+            downloads.markBlockedByWifiOnly(song: song)
             throw InnerTubeError.unplayable("Waiting for Wi-Fi (Download over Wi-Fi only is enabled).")
         }
 
+        let prepToken = downloads.markPreparing(song: song)
+
         let quality = settings?.downloadQuality ?? .high
         let stream: ResolvedStream
-        if quality.keepsLossless {
-            stream = try await resolvePlayableStream(
-                for: song,
-                directSourceStream: true,
-                qualityTier: "LOSSLESS",
-                preferAudioOnly: true
-            )
-        } else if song.sourceKind == .jiosaavn || song.sourceKind == .addon {
-            stream = try await resolvePlayableStream(
-                for: song,
-                directSourceStream: false,
-                qualityTier: quality == .standard ? "LOW" : "HIGH",
-                preferAudioOnly: true
-            )
-        } else {
-            stream = try await resolveYouTubeFallback(
-                for: song,
-                includeVideo: false,
-                preferAudioOnly: true,
-                preferOpus: true,
-                maxKbps: quality.maxKbps
-            )
+        do {
+            var resolved: ResolvedStream
+            if quality.keepsLossless {
+                resolved = try await resolvePlayableStream(
+                    for: song,
+                    directSourceStream: true,
+                    qualityTier: "LOSSLESS",
+                    preferAudioOnly: true,
+                    ignoreExistingDownload: true
+                )
+            } else if song.sourceKind == .jiosaavn || song.sourceKind == .addon {
+                resolved = try await resolvePlayableStream(
+                    for: song,
+                    directSourceStream: false,
+                    qualityTier: quality == .standard ? "LOW" : "HIGH",
+                    preferAudioOnly: true,
+                    ignoreExistingDownload: true
+                )
+            } else if quality == .high,
+                      (settings?.directSourceStream ?? true),
+                      addons.contains(where: \.enabled) {
+                resolved = try await resolvePlayableStream(
+                    for: song,
+                    directSourceStream: true,
+                    qualityTier: "HIGH",
+                    preferAudioOnly: true,
+                    ignoreExistingDownload: true
+                )
+            } else {
+                resolved = try await resolveYouTubeFallback(
+                    for: song,
+                    includeVideo: false,
+                    preferAudioOnly: true,
+                    preferOpus: true,
+                    maxKbps: quality.maxKbps
+                )
+            }
+
+            if DownloadStore.isHLSPlaylist(mimeType: resolved.mimeType, url: resolved.url) {
+                if song.sourceKind == .youtube {
+                    resolved = try await resolveYouTubeMP4Fallback(
+                        for: song,
+                        includeVideo: false,
+                        preferAudioOnly: true
+                    )
+                }
+                if DownloadStore.isHLSPlaylist(mimeType: resolved.mimeType, url: resolved.url) {
+                    throw InnerTubeError.unplayable(
+                        "This stream is only available as an HLS playlist and cannot be downloaded directly."
+                    )
+                }
+            }
+            stream = resolved
+        } catch is CancellationError {
+            downloads.clearPreparing(videoId: song.videoId, token: prepToken)
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            downloads.clearPreparing(videoId: song.videoId, token: prepToken)
+            throw CancellationError()
+        } catch {
+            downloads.markFailed(song: song, message: error.localizedDescription, preparingToken: prepToken)
+            throw error
+        }
+
+        // If the user cancelled or started a newer retry while stream resolution was in flight, abort safely.
+        guard downloads.isPreparingTokenValid(prepToken, for: song.videoId) else {
+            return
         }
 
         let isPlaylist = playlistTitle != nil
@@ -1949,7 +2022,13 @@ public final class OnlineMusicStore {
             wifiOnly: wifiOnly,
             isCellularOrExpensive: onCellularOrExpensive
         )
-        downloads.enqueueDownload(song: song, stream: stream, options: options, playlistId: playlistId)
+        downloads.enqueueDownload(
+            song: song,
+            stream: stream,
+            options: options,
+            playlistId: playlistId,
+            preparingToken: prepToken
+        )
     }
 
     /// Downloads any missing tracks from a previously downloaded playlist when `syncDownloadedPlaylists` is ON.
