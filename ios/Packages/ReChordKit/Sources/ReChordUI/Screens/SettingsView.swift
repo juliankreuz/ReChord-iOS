@@ -861,53 +861,61 @@ public struct ReChordSettingsRow: View {
     }
 
     public var body: some View {
-        HStack(spacing: 14) {
-            if let icon {
-                Image(systemName: icon)
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(colors.onBackground)
-                    .frame(width: 22, height: 22, alignment: .center)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(.system(size: 16, weight: .regular))
+        HStack(spacing: 0) {
+            HStack(spacing: 14) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 18, weight: .regular))
                         .foregroundStyle(colors.onBackground)
-                        .lineLimit(1)
+                        .frame(width: 22, height: 22, alignment: .center)
+                }
 
-                    if let badge {
-                        Text(badge.uppercased())
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(colors.primary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(colors.primary.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(title)
+                            .font(.system(size: 16, weight: .regular))
+                            .foregroundStyle(colors.onBackground)
+                            .lineLimit(1)
+
+                        if let badge {
+                            Text(badge.uppercased())
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(colors.primary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(colors.primary.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                    }
+
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
                     }
                 }
+            }
 
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.system(size: 13))
-                        .foregroundStyle(colors.onSurfaceVariant)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
+            if value != nil || showChevron {
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    if let value {
+                        Text(value)
+                            .font(.system(size: 15))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(1)
+                    }
+
+                    if showChevron {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(colors.onSurfaceVariant.opacity(0.7))
+                    }
                 }
-            }
-
-            Spacer(minLength: 8)
-
-            if let value {
-                Text(value)
-                    .font(.system(size: 15))
-                    .foregroundStyle(colors.onSurfaceVariant)
-                    .lineLimit(1)
-            }
-
-            if showChevron {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(colors.onSurfaceVariant.opacity(0.7))
+            } else {
+                Spacer(minLength: 0)
             }
         }
         .padding(.horizontal, 16)
@@ -1777,11 +1785,13 @@ private struct AppearanceSettingsSubmenu: View {
                                 fallback: "Show looping motion artwork inside the curved Poster frame"
                             ),
                             isOn: Binding(
-                                get: { player.settings.posterAnimatedArtwork },
+                                get: { player.settings.animatedCoverArt && player.settings.posterAnimatedArtwork },
                                 set: { player.settings.posterAnimatedArtwork = $0 }
                             ),
                             colors: colors
                         )
+                        .disabled(!player.settings.animatedCoverArt)
+                        .opacity(player.settings.animatedCoverArt ? 1.0 : 0.45)
                     }
                 }
 

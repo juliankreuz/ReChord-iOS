@@ -1773,7 +1773,7 @@ public final class ReChordPlayerEngine {
                    !keepAsMusicVideo,
                    self.manualQualityOverrides[song.videoId] != .original,
                    let upgrader = self.seamlessUpgradeResolver {
-                    self.scheduleSeamlessUpgrade(for: song, loadGeneration: loadGen, upgrader: upgrader)
+                    self.scheduleSeamlessUpgrade(for: effectiveSong, loadGeneration: loadGen, upgrader: upgrader)
                 }
             } catch {
                 if Task.isCancelled || self.trackLoadGeneration != loadGen { return }
@@ -3159,7 +3159,7 @@ public final class ReChordPlayerEngine {
             guard let self, !Task.isCancelled, self.currentSong?.videoId == songSnapshot.videoId else { return }
             if let data {
                 self.nowPlayingBridge.updateNowPlaying(
-                    song: songSnapshot,
+                    song: self.currentSong ?? songSnapshot,
                     elapsedSeconds: self.clock.currentTime,
                     durationSeconds: self.clock.duration,
                     isPlaying: self.isPlaying,

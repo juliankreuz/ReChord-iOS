@@ -33,6 +33,7 @@ public struct CanvasArtworkOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     @State private var artwork: CanvasArtwork?
+    @State private var loadedVideoId: String = ""
     @State private var loadedSongKey: String = ""
     @State private var isVideoReady: Bool = false
 
@@ -64,6 +65,11 @@ public struct CanvasArtworkOverlay: View {
         enabled && isActive && !effectiveReduceMotion
     }
 
+    private var isBlockedByNetwork: Bool {
+        networkMonitor.activeKind == .offline
+            || (networkMonitor.isOnCellularOrExpensive && !allowCellular)
+    }
+
     private var songIdentityKey: String {
         guard let song else { return "" }
         return "\(song.videoId)|\(song.title)|\(song.artist)|\(song.albumName ?? "")"
@@ -92,7 +98,11 @@ public struct CanvasArtworkOverlay: View {
         // always runs even when `artwork` starts as `nil`, and so the layer fills the artwork frame.
         ZStack {
             Color.clear
-            if effectiveEnabled, let artwork {
+            if effectiveEnabled,
+               !isBlockedByNetwork,
+               !loadedVideoId.isEmpty,
+               loadedVideoId == song?.videoId,
+               let artwork {
                 CanvasArtworkPlayerView(
                     artwork: artwork,
                     preferPortrait: preferPortrait,
@@ -110,28 +120,36 @@ public struct CanvasArtworkOverlay: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .task(id: fetchKey) {
-            guard effectiveEnabled, let song else {
+            guard effectiveEnabled, !isBlockedByNetwork, let song else {
                 artwork = nil
+                loadedVideoId = ""
                 loadedSongKey = ""
                 isVideoReady = false
                 return
             }
 
             let targetKey = songIdentityKey
-            if loadedSongKey != targetKey {
-                artwork = nil
-                isVideoReady = false
-            }
-
+            let targetVideoId = song.videoId
+            let playerStayedMounted = !loadedVideoId.isEmpty && loadedVideoId == targetVideoId
             let cached = await CanvasRepository.shared.cachedArtwork(for: song)
             if Task.isCancelled { return }
             if cached.hit {
+                if playerStayedMounted, let cachedArt = cached.artwork, cachedArt == artwork, artwork != nil {
+                    // Metadata backfill on the same active track kept the player mounted; preserve isVideoReady.
+                    loadedSongKey = targetKey
+                    return
+                }
+                isVideoReady = false
+                loadedVideoId = targetVideoId
                 loadedSongKey = targetKey
                 artwork = cached.artwork
-                if cached.artwork == nil {
-                    isVideoReady = false
-                }
                 return
+            }
+
+            if !playerStayedMounted {
+                loadedVideoId = ""
+                artwork = nil
+                isVideoReady = false
             }
 
             let resolved = await CanvasRepository.shared.fetch(
@@ -141,11 +159,12 @@ public struct CanvasArtworkOverlay: View {
                 isOffline: networkMonitor.activeKind == .offline
             )
             if Task.isCancelled { return }
-            loadedSongKey = targetKey
-            artwork = resolved
-            if resolved == nil {
+            if !(playerStayedMounted && resolved == artwork && resolved != nil) {
                 isVideoReady = false
             }
+            loadedVideoId = targetVideoId
+            loadedSongKey = targetKey
+            artwork = resolved
         }
     }
 }
@@ -206,11 +225,14 @@ public final class CanvasPlayerLayerView: UIView {
     private let player: AVPlayer
     private var currentArtwork: CanvasArtwork?
     private var currentPreferPortrait: Bool = false
+    private var preferredTargetURL: URL?
     private var activeURL: URL?
     private var attemptedURLs: Set<URL> = []
     private var shouldPlay: Bool = false
     private var hasPermanentlyFailed: Bool = false
     private var lastReportedReady: Bool = false
+    private var loadGeneration: UInt64 = 0
+    private var readyDispatchTask: Task<Void, Never>?
 
     private var readyObservation: NSKeyValueObservation?
     private var itemStatusObservation: NSKeyValueObservation?
@@ -259,10 +281,11 @@ public final class CanvasPlayerLayerView: UIView {
         self.shouldPlay = shouldPlay
 
         let targetURL = artwork.preferredURL(preferPortrait: preferPortrait)
-        let artworkChanged = currentArtwork != artwork || currentPreferPortrait != preferPortrait
-        if artworkChanged {
-            currentArtwork = artwork
-            currentPreferPortrait = preferPortrait
+        let needsReload = currentArtwork != artwork || preferredTargetURL != targetURL
+        currentArtwork = artwork
+        currentPreferPortrait = preferPortrait
+        if needsReload {
+            preferredTargetURL = targetURL
             attemptedURLs.removeAll(keepingCapacity: true)
             hasPermanentlyFailed = false
             loadURL(targetURL)
@@ -272,17 +295,60 @@ public final class CanvasPlayerLayerView: UIView {
     }
 
     public func teardown() {
+        loadGeneration &+= 1
+        readyDispatchTask?.cancel()
+        readyDispatchTask = nil
+        onReadyChanged = nil
         clearPlaybackObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
         activeURL = nil
+        preferredTargetURL = nil
         currentArtwork = nil
         attemptedURLs.removeAll(keepingCapacity: false)
         hasPermanentlyFailed = false
-        reportReady(false)
+        lastReportedReady = false
+    }
+
+    /// Registers `AVPlayerLayer.isReadyForDisplay` KVO outside `@MainActor` isolation so
+    /// CoreAnimation/AVFoundation background notifications never trip Swift 6 executor assertions.
+    nonisolated private static func observeReadyForDisplay(
+        on layer: AVPlayerLayer,
+        onChange: @escaping @Sendable (Bool) -> Void
+    ) -> NSKeyValueObservation {
+        layer.observe(\.isReadyForDisplay, options: [.new]) { observed, _ in
+            onChange(observed.isReadyForDisplay)
+        }
+    }
+
+    /// Registers `AVPlayerItem.status` KVO outside `@MainActor` isolation so AVFoundation
+    /// background notifications never trip Swift 6 executor assertions.
+    nonisolated private static func observeItemStatus(
+        on item: AVPlayerItem,
+        onChange: @escaping @Sendable (AVPlayerItem.Status, String?) -> Void
+    ) -> NSKeyValueObservation {
+        item.observe(\.status, options: [.initial, .new]) { observed, _ in
+            onChange(observed.status, observed.error?.localizedDescription)
+        }
+    }
+
+    private func evaluateReadiness(for item: AVPlayerItem, generation: UInt64, url: URL) {
+        guard loadGeneration == generation,
+              !hasPermanentlyFailed,
+              activeURL == url,
+              player.currentItem === item else {
+            return
+        }
+        let ready = item.status == .readyToPlay && playerLayer.isReadyForDisplay
+        if ready {
+            canvasPlayerLogger.debug("Canvas frame ready: \(url.lastPathComponent, privacy: .public)")
+        }
+        reportReady(ready)
     }
 
     private func loadURL(_ url: URL) {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         clearPlaybackObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -299,25 +365,27 @@ public final class CanvasPlayerLayerView: UIView {
 
         player.replaceCurrentItem(with: item)
 
-        // Observe first-frame readiness on the player layer to fade in with zero black flash.
-        readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
-            let ready = layer.isReadyForDisplay
+        // Observe first-frame readiness + item status off-MainActor to avoid Swift 6 KVO crashes
+        // and stale `.initial` surface flashes on reused AVPlayerLayers.
+        readyObservation = Self.observeReadyForDisplay(on: playerLayer) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.hasPermanentlyFailed, self.activeURL == url else { return }
-                if ready {
-                    canvasPlayerLogger.debug("Canvas frame ready: \(url.lastPathComponent, privacy: .public)")
-                }
-                self.reportReady(ready)
+                guard let self else { return }
+                self.evaluateReadiness(for: item, generation: generation, url: url)
             }
         }
 
-        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
-            let failed = observedItem.status == .failed
-            let errorMessage = observedItem.error?.localizedDescription
+        itemStatusObservation = Self.observeItemStatus(on: item) { [weak self] status, errorMessage in
             Task { @MainActor [weak self] in
-                guard let self, failed, self.activeURL == url else { return }
-                canvasPlayerLogger.debug("Canvas item failed (\(url.lastPathComponent, privacy: .public)): \(errorMessage ?? "unknown", privacy: .public)")
-                self.handleFailure(for: url)
+                guard let self, self.loadGeneration == generation, self.activeURL == url else { return }
+                switch status {
+                case .failed:
+                    canvasPlayerLogger.debug("Canvas item failed (\(url.lastPathComponent, privacy: .public)): \(errorMessage ?? "unknown", privacy: .public)")
+                    self.handleFailure(for: url)
+                case .readyToPlay:
+                    self.evaluateReadiness(for: item, generation: generation, url: url)
+                default:
+                    break
+                }
             }
         }
 
@@ -327,10 +395,10 @@ public final class CanvasPlayerLayerView: UIView {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.hasPermanentlyFailed, self.activeURL == url else { return }
+                guard let self, self.loadGeneration == generation, !self.hasPermanentlyFailed, self.activeURL == url else { return }
                 self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                     Task { @MainActor [weak self] in
-                        guard let self, !self.hasPermanentlyFailed, self.activeURL == url else { return }
+                        guard let self, self.loadGeneration == generation, !self.hasPermanentlyFailed, self.activeURL == url else { return }
                         self.applyPlaybackState()
                     }
                 }
@@ -343,7 +411,7 @@ public final class CanvasPlayerLayerView: UIView {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.activeURL == url else { return }
+                guard let self, self.loadGeneration == generation, self.activeURL == url else { return }
                 self.handleFailure(for: url)
             }
         }
@@ -397,9 +465,12 @@ public final class CanvasPlayerLayerView: UIView {
     }
 
     private func reportReady(_ ready: Bool) {
-        if lastReportedReady != ready {
-            lastReportedReady = ready
-            onReadyChanged?(ready)
+        guard lastReportedReady != ready else { return }
+        lastReportedReady = ready
+        readyDispatchTask?.cancel()
+        readyDispatchTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            self.onReadyChanged?(ready)
         }
     }
 }

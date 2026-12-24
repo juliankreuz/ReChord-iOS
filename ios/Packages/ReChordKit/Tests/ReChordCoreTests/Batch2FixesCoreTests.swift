@@ -1,6 +1,7 @@
 // ReChordCoreTests — Regression tests for portrait Speaker placement/size
 // and portrait Poster stage sizing + sloped rim geometry (Android parity).
 
+import Foundation
 import Testing
 @testable import ReChordCore
 
@@ -163,5 +164,26 @@ struct Batch2FixesCoreTests {
         #expect(speakerCloseUp.center.x < stage.width * 0.25)
         #expect(abs(speakerWhole.center.x - stage.width * 0.5) < 0.01)
         #expect(speakerWhole.radius >= 175)
+    }
+
+    @Test("CanvasArtwork.nextFallbackURL never self-loops when portraitURL equals url and reaches fallbackURL")
+    func canvasArtworkNextFallbackNoSelfLoop() throws {
+        let tall = try #require(URL(string: "https://mvod.itunes.apple.com/tall.m3u8"))
+        let alt = try #require(URL(string: "https://mvod.itunes.apple.com/alt.m3u8"))
+
+        // Tall-only Canvas (portraitURL == url, no fallbackURL) returns nil instead of self-looping.
+        let tallOnly = CanvasArtwork(url: tall, fallbackURL: nil, portraitURL: tall)
+        #expect(tallOnly.nextFallbackURL(after: tall) == nil)
+
+        // Tall-primary Canvas with distinct fallbackURL advances directly to fallbackURL.
+        let tallWithFallback = CanvasArtwork(url: tall, fallbackURL: alt, portraitURL: tall)
+        #expect(tallWithFallback.nextFallbackURL(after: tall) == alt)
+        #expect(tallWithFallback.nextFallbackURL(after: alt) == nil)
+
+        // Standard Apple Music square + tall Canvas (fallbackURL == portraitURL) must be acyclic (no 2-cycle).
+        let square = try #require(URL(string: "https://mvod.itunes.apple.com/square.m3u8"))
+        let squareAndTall = CanvasArtwork(url: square, fallbackURL: tall, portraitURL: tall)
+        #expect(squareAndTall.nextFallbackURL(after: tall) == square)
+        #expect(squareAndTall.nextFallbackURL(after: square) == nil)
     }
 }

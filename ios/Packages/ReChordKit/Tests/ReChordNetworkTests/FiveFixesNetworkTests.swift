@@ -335,4 +335,153 @@ struct FiveFixesNetworkTests {
         #expect(meta.author == "Daft Punk")
         #expect(meta.title == "Instant Crush")
     }
+
+    @Test("InnerTubeParser preserves linked artist names with &, commas, and numeric words")
+    func parserPreservesLinkedArtistPunctuationAndNumbers() {
+        let row: [String: Any] = [
+            "musicResponsiveListItemRenderer": [
+                "playlistItemData": ["videoId": "sg_track_01"],
+                "flexColumns": [
+                    ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [["text": "The Sound of Silence"]]]]],
+                    ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [
+                        [
+                            "text": "Simon & Garfunkel",
+                            "navigationEndpoint": [
+                                "browseEndpoint": [
+                                    "browseId": "UCsimon",
+                                    "browseEndpointContextSupportedConfigs": [
+                                        "browseEndpointContextMusicConfig": ["pageType": "MUSIC_PAGE_TYPE_ARTIST"]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ["text": " & "],
+                        [
+                            "text": "10 Years",
+                            "navigationEndpoint": [
+                                "browseEndpoint": [
+                                    "browseId": "UC10years",
+                                    "browseEndpointContextSupportedConfigs": [
+                                        "browseEndpointContextMusicConfig": ["pageType": "MUSIC_PAGE_TYPE_ARTIST"]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ["text": " • "],
+                        ["text": "3:05"]
+                    ]]]],
+                ],
+            ]
+        ]
+        let payload: [String: Any] = [
+            "contents": [
+                "singleColumnBrowseResultsRenderer": [
+                    "tabs": [[
+                        "tabRenderer": [
+                            "content": [
+                                "sectionListRenderer": [
+                                    "contents": [[
+                                        "musicShelfRenderer": [
+                                            "title": ["runs": [["text": "Songs"]]],
+                                            "contents": [row],
+                                        ]
+                                    ]]
+                                ]
+                            ]
+                        ]
+                    ]]
+                ]
+            ]
+        ]
+        let page = InnerTubeParser.parseBrowsePage(payload)
+        let songs: [Song] = page.shelves.flatMap(\.items).compactMap { if case .song(let s) = $0 { s } else { nil } }
+        #expect(songs.first?.artist == "Simon & Garfunkel, 10 Years")
+    }
+
+    @Test("InnerTubeParser ignores playlist curator fallback and strips linked album from artist fallback")
+    func parserIgnoresPlaylistCuratorAndAlbumAsArtist() {
+        let playlistPayload: [String: Any] = [
+            "header": [
+                "musicResponsiveHeaderRenderer": [
+                    "title": ["runs": [["text": "My Mix"]]],
+                    "subtitle": ["runs": [["text": "Playlist"], ["text": " • "], ["text": "2026"]]],
+                    "straplineTextOne": ["runs": [["text": "YouTube Music"]]],
+                ]
+            ],
+            "contents": [
+                "singleColumnBrowseResultsRenderer": [
+                    "tabs": [[
+                        "tabRenderer": [
+                            "content": [
+                                "sectionListRenderer": [
+                                    "contents": [[
+                                        "musicPlaylistShelfRenderer": [
+                                            "contents": [[
+                                                "musicResponsiveListItemRenderer": [
+                                                    "playlistItemData": ["videoId": "pl_track_01"],
+                                                    "flexColumns": [
+                                                        ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [["text": "Track A"]]]]],
+                                                        ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [
+                                                            ["text": "12M plays"],
+                                                            ["text": " • "],
+                                                            [
+                                                                "text": "Midnights",
+                                                                "navigationEndpoint": [
+                                                                    "browseEndpoint": [
+                                                                        "browseId": "MPREb_midnights",
+                                                                        "browseEndpointContextSupportedConfigs": [
+                                                                            "browseEndpointContextMusicConfig": ["pageType": "MUSIC_PAGE_TYPE_ALBUM"]
+                                                                        ]
+                                                                    ]
+                                                                ]
+                                                            ]
+                                                        ]]]],
+                                                    ],
+                                                ]
+                                            ]]
+                                        ]
+                                    ]]
+                                ]
+                            ]
+                        ]
+                    ]]
+                ]
+            ]
+        ]
+        let page = InnerTubeParser.parseBrowsePage(playlistPayload)
+        let songs: [Song] = page.shelves.flatMap(\.items).compactMap { if case .song(let s) = $0 { s } else { nil } }
+        #expect(songs.count == 1)
+        // Must NOT stamp playlist curator ("YouTube Music") or linked album ("Midnights") as artist.
+        #expect(songs.first?.artist == "Unknown Artist")
+        #expect(songs.first?.albumName == "Midnights")
+    }
+
+    @Test("CanvasRepository rejects SSRF/LAN/non-HTTPS URLs, malformed Tidal UUIDs, and splits case-insensitive artists")
+    func canvasRepositoryHardeningChecks() throws {
+        // SSRF / plaintext / credentialed URLs rejected in Apple motion extractor
+        let evilVideo: [String: Any] = [
+            "motionDetailSquare": ["video": "http://192.168.1.10/canvas.mp4"],
+            "motionDetailRaw": ["video": "file:///etc/passwd"],
+            "motionDetailTall": ["video": "https://user:pass@127.0.0.1/tall.m3u8"],
+        ]
+        #expect(CanvasRepository.extractAppleMotionURLs(from: evilVideo) == nil)
+
+        // Valid public HTTPS Apple motion URLs pass
+        let goodVideo: [String: Any] = [
+            "motionDetailSquare": ["video": "https://mvod.itunes.apple.com/sq.m3u8"],
+            "motionDetailTall": ["video": "https://mvod.itunes.apple.com/tall.m3u8"],
+        ]
+        let extracted = CanvasRepository.extractAppleMotionURLs(from: goodVideo)
+        #expect(extracted?.primary.absoluteString == "https://mvod.itunes.apple.com/sq.m3u8")
+        #expect(extracted?.tall?.absoluteString == "https://mvod.itunes.apple.com/tall.m3u8")
+
+        // Tidal UUID rejects path traversal & non-hex segments
+        #expect(CanvasRepository.tidalCoverURL(from: "aaaa-bb-cc-dd-../evil") == nil)
+        #expect(CanvasRepository.tidalCoverURL(from: "zzzz-1111-2222-3333-4444") == nil)
+        #expect(CanvasRepository.tidalCoverURL(from: "a1b2c3d4-1111-2222-3333-444455556666") != nil)
+
+        // Case-insensitive artist splitting ("Feat." / "FT.")
+        #expect(CanvasRepository.splitArtists("Drake Feat. Rihanna") == ["drake", "rihanna"])
+        #expect(CanvasRepository.splitArtists("Artist A FT. Artist B") == ["artist a", "artist b"])
+    }
 }

@@ -24,11 +24,19 @@ public actor CanvasRepository {
 
     private static let minAppleScore = 12
     private static let maxCacheEntries = 200
+    private static let maxCommunityEntries = 5_000
+    private static let maxJsonResponseBytes = 2 * 1024 * 1024
+    private static let maxScriptResponseBytes = 8 * 1024 * 1024
     private static let positiveTTLSeconds: TimeInterval = 6 * 60 * 60
     private static let negativeTTLSeconds: TimeInterval = 30 * 60
     private static let tokenRetryBackoffSeconds: TimeInterval = 10 * 60
     private static let tokenTransientBackoffSeconds: TimeInterval = 60
     private static let communityTTLSeconds: TimeInterval = 30 * 60
+
+    private static let bracketedSuffixRegex = try? NSRegularExpression(pattern: #"\s*[\(\[][^\)\]]*[\)\]]"#, options: [])
+    private static let nonAlnumRegex = try? NSRegularExpression(pattern: #"[^\p{L}\p{N}]+"#, options: [])
+    private static let appleScriptPathRegex = try? NSRegularExpression(pattern: #"/assets/index(?:-legacy)?[~-][A-Za-z0-9_-]+\.js"#, options: [])
+    private static let jwtPatternRegex = try? NSRegularExpression(pattern: #"ey[A-Za-z0-9_-]+\.ey[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, options: [])
 
     private struct CacheEntry {
         let artwork: CanvasArtwork?
@@ -39,23 +47,34 @@ public actor CanvasRepository {
         let song: String
         let artist: String
         let album: String
+        let normalizedSong: String
+        let normalizedArtist: String
+        let normalizedAlbum: String
         let url: URL
+    }
+
+    private struct InFlightFetch {
+        let id: UUID
+        let task: Task<CanvasArtwork?, Never>
+        var waiters: Set<UUID>
     }
 
     private let session: URLSession
     private var cache: [String: CacheEntry] = [:]
     private var cacheOrder: [String] = []
-    private var inFlight: [String: Task<CanvasArtwork?, Never>] = [:]
+    private var inFlight: [String: InFlightFetch] = [:]
 
     // Apple Music web-player JWT state
     private var cachedAppleToken: String?
     private var appleTokenExpiresAt: Date = .distantPast
     private var appleTokenRetryAfter: Date = .distantPast
     private var rejectedAppleTokens: Set<String> = []
+    private var inFlightAppleTokenTask: Task<String?, Never>?
 
     // Community manifest cache
     private var communityEntries: [CommunityEntry] = []
     private var communityFetchedAt: Date = .distantPast
+    private var inFlightCommunityTask: Task<(entries: [CommunityEntry], networkSucceeded: Bool), Never>?
 
     public init(session: URLSession? = nil) {
         if let session {
@@ -107,61 +126,94 @@ public actor CanvasRepository {
             return nil
         }
 
+        // Gate network/cellular policy BEFORE checking the URL cache because cached entries hold
+        // remote video stream URLs (not offline video bytes) that AVPlayer would stream immediately.
+        if isOffline || (isCellularOrExpensive && !allowCellular) || Task.isCancelled {
+            return nil
+        }
+
         let key = Self.cacheKey(songId: song.videoId, title: cleanTitle, artist: cleanArtist)
         if let entry = cache[key], Date() < entry.expiresAt {
             touchLRU(key)
             return entry.artwork
         }
-        if isOffline || (isCellularOrExpensive && !allowCellular) {
-            return nil
-        }
-        if let existing = inFlight[key] {
-            return await existing.value
-        }
 
-        let album = song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let task = Task<CanvasArtwork?, Never> {
-            var anyNetworkSuccess = false
+        let waiterId = UUID()
+        let entryId: UUID
+        let task: Task<CanvasArtwork?, Never>
+        if var existing = inFlight[key] {
+            existing.waiters.insert(waiterId)
+            inFlight[key] = existing
+            entryId = existing.id
+            task = existing.task
+        } else {
+            let newId = UUID()
+            let album = song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let newTask = Task<CanvasArtwork?, Never> {
+                defer { self.finishInFlight(forKey: key, entryId: newId) }
+                var anyNetworkSuccess = false
 
-            let apple = await self.searchAppleMusic(title: cleanTitle, artist: cleanArtist, album: album)
-            if apple.networkSucceeded { anyNetworkSuccess = true }
-            if let art = apple.artwork {
-                self.storeCacheEntry(art, forKey: key, ttl: Self.positiveTTLSeconds)
-                return art
-            }
-
-            if !Task.isCancelled {
-                let tidal = await self.searchTidal(title: cleanTitle, artist: cleanArtist, album: album)
-                if tidal.networkSucceeded { anyNetworkSuccess = true }
-                if let art = tidal.artwork {
+                let apple = await self.searchAppleMusic(title: cleanTitle, artist: cleanArtist, album: album)
+                if apple.networkSucceeded { anyNetworkSuccess = true }
+                if let art = apple.artwork {
                     self.storeCacheEntry(art, forKey: key, ttl: Self.positiveTTLSeconds)
                     return art
                 }
-            }
 
-            if !Task.isCancelled {
-                let community = await self.searchCommunity(title: cleanTitle, artist: cleanArtist, album: album)
-                if community.networkSucceeded { anyNetworkSuccess = true }
-                if let art = community.artwork {
-                    self.storeCacheEntry(art, forKey: key, ttl: Self.positiveTTLSeconds)
-                    return art
+                if !Task.isCancelled {
+                    let tidal = await self.searchTidal(title: cleanTitle, artist: cleanArtist, album: album)
+                    if tidal.networkSucceeded { anyNetworkSuccess = true }
+                    if let art = tidal.artwork {
+                        self.storeCacheEntry(art, forKey: key, ttl: Self.positiveTTLSeconds)
+                        return art
+                    }
                 }
-            }
 
-            // Only store a negative-hit entry when at least one upstream responded cleanly
-            // (never cache offline/timeout errors so regaining connectivity immediately works).
-            if !Task.isCancelled && anyNetworkSuccess {
-                self.storeCacheEntry(nil, forKey: key, ttl: Self.negativeTTLSeconds)
+                if !Task.isCancelled {
+                    let community = await self.searchCommunity(title: cleanTitle, artist: cleanArtist, album: album)
+                    if community.networkSucceeded { anyNetworkSuccess = true }
+                    if let art = community.artwork {
+                        self.storeCacheEntry(art, forKey: key, ttl: Self.positiveTTLSeconds)
+                        return art
+                    }
+                }
+
+                // Only store a negative-hit entry when at least one upstream responded cleanly
+                // (never cache offline/timeout errors so regaining connectivity immediately works).
+                if !Task.isCancelled && anyNetworkSuccess {
+                    self.storeCacheEntry(nil, forKey: key, ttl: Self.negativeTTLSeconds)
+                }
+                return nil
             }
-            return nil
+            inFlight[key] = InFlightFetch(id: newId, task: newTask, waiters: [waiterId])
+            entryId = newId
+            task = newTask
         }
-        inFlight[key] = task
-        defer {
-            if inFlight[key] == task {
-                inFlight.removeValue(forKey: key)
-            }
+
+        return await withTaskCancellationHandler {
+            let result = await task.value
+            releaseInFlightWaiter(forKey: key, entryId: entryId, waiterId: waiterId)
+            return Task.isCancelled ? nil : result
+        } onCancel: {
+            Task { await self.releaseInFlightWaiter(forKey: key, entryId: entryId, waiterId: waiterId) }
         }
-        return await task.value
+    }
+
+    private func finishInFlight(forKey key: String, entryId: UUID) {
+        if inFlight[key]?.id == entryId {
+            inFlight.removeValue(forKey: key)
+        }
+    }
+
+    private func releaseInFlightWaiter(forKey key: String, entryId: UUID, waiterId: UUID) {
+        guard var entry = inFlight[key], entry.id == entryId else { return }
+        entry.waiters.remove(waiterId)
+        if entry.waiters.isEmpty {
+            inFlight.removeValue(forKey: key)
+            entry.task.cancel()
+        } else {
+            inFlight[key] = entry
+        }
     }
 
     private func storeCacheEntry(_ artwork: CanvasArtwork?, forKey key: String, ttl: TimeInterval) {
@@ -255,8 +307,9 @@ public actor CanvasRepository {
             return (s, songDict)
         }.sorted { $0.0 > $1.0 }
 
+        var seenAlbumIds = Set<String>()
         for (score, songDict) in ranked {
-            if score < Self.minAppleScore { break }
+            if Task.isCancelled || score < Self.minAppleScore { break }
             guard let attrs = songDict["attributes"] as? [String: Any] else { continue }
             let songName = attrs["name"] as? String
             let songArtist = attrs["artistName"] as? String
@@ -278,7 +331,9 @@ public actor CanvasRepository {
                 )
             }
 
-            if let albumId = Self.extractAppleAlbumId(from: songDict),
+            if !Task.isCancelled,
+               let albumId = Self.extractAppleAlbumId(from: songDict),
+               seenAlbumIds.insert(albumId).inserted,
                let albumArt = await fetchAppleAlbum(albumId: albumId, bearer: bearer, songTitle: songName, songArtist: songArtist) {
                 return ProviderOutcome(artwork: albumArt, networkSucceeded: true)
             }
@@ -329,22 +384,43 @@ public actor CanvasRepository {
         if now < appleTokenRetryAfter {
             return nil
         }
+        if let existing = inFlightAppleTokenTask {
+            return await existing.value
+        }
 
+        let task = Task<String?, Never> {
+            defer { self.inFlightAppleTokenTask = nil }
+            return await self.fetchAppleBearerTokenUncached()
+        }
+        inFlightAppleTokenTask = task
+        return await task.value
+    }
+
+    private func fetchAppleBearerTokenUncached() async -> String? {
+        let now = Date()
         guard let pageURL = URL(string: Self.appleWebPlayerURL),
-              let htmlData = await rawGet(url: pageURL, headers: ["User-Agent": Self.userAgent]),
+              let htmlData = await rawGet(
+                url: pageURL,
+                headers: ["User-Agent": Self.userAgent],
+                maxBytes: Self.maxJsonResponseBytes
+              ),
               let html = String(data: htmlData, encoding: .utf8) else {
             appleTokenRetryAfter = now.addingTimeInterval(Self.tokenTransientBackoffSeconds)
             return nil
         }
 
-        let scriptPaths = Self.matches(pattern: #"/assets/index(?:-legacy)?[~-][A-Za-z0-9_-]+\.js"#, in: html)
+        let scriptPaths = Self.matches(regex: Self.appleScriptPathRegex, in: html)
         for path in scriptPaths {
             guard let scriptURL = URL(string: "https://music.apple.com\(path)"),
-                  let scriptData = await rawGet(url: scriptURL, headers: ["User-Agent": Self.userAgent]),
+                  let scriptData = await rawGet(
+                    url: scriptURL,
+                    headers: ["User-Agent": Self.userAgent],
+                    maxBytes: Self.maxScriptResponseBytes
+                  ),
                   let script = String(data: scriptData, encoding: .utf8) else {
                 continue
             }
-            let rawTokens = Self.matches(pattern: #"ey[A-Za-z0-9_-]+\.ey[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, in: script)
+            let rawTokens = Self.matches(regex: Self.jwtPatternRegex, in: script)
             let validCandidates: [(String, Date)] = rawTokens.compactMap { jwt in
                 guard !rejectedAppleTokens.contains(jwt),
                       let exp = Self.jwtExpiry(jwt),
@@ -374,6 +450,7 @@ public actor CanvasRepository {
             let (data, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse else { return nil }
             if (200..<300).contains(http.statusCode) {
+                guard data.count <= Self.maxJsonResponseBytes else { return nil }
                 return data
             }
             if http.statusCode == 401 {
@@ -451,9 +528,9 @@ public actor CanvasRepository {
         }
 
         for entry in loaded.entries {
-            let song = Self.normalizeForMatch(entry.song)
-            let credited = Self.normalizeForMatch(entry.artist)
-            let listed = Self.normalizeForMatch(entry.album)
+            let song = entry.normalizedSong
+            let credited = entry.normalizedArtist
+            let listed = entry.normalizedAlbum
             let titleOK = !song.isEmpty && (wantTitle.contains(song) || song.contains(wantTitle))
             let artistOK = !credited.isEmpty && (wantArtist.contains(credited) || credited.contains(wantArtist))
             let albumOK = listed.isEmpty || (wantAlbum?.isEmpty ?? true) || listed == wantAlbum
@@ -477,52 +554,93 @@ public actor CanvasRepository {
         if !communityEntries.isEmpty, Date().timeIntervalSince(communityFetchedAt) < Self.communityTTLSeconds {
             return (communityEntries, true)
         }
-        guard let url = URL(string: Self.communityManifestURL),
-              let data = await rawGet(url: url, headers: ["User-Agent": Self.userAgent]),
-              let root = try? JSONSerialization.jsonObject(with: data) else {
-            return (communityEntries, !communityEntries.isEmpty)
+        if let existing = inFlightCommunityTask {
+            return await existing.value
         }
 
-        let rawList: [[String: Any]]
-        if let arr = root as? [[String: Any]] {
-            rawList = arr
-        } else if let dict = root as? [String: Any],
-                  let arr = (dict["entries"] as? [[String: Any]]) ?? (dict["canvases"] as? [[String: Any]]) ?? (dict["data"] as? [[String: Any]]) {
-            rawList = arr
-        } else {
-            rawList = []
-        }
-
-        var parsed: [CommunityEntry] = []
-        parsed.reserveCapacity(rawList.count)
-        for item in rawList {
-            let song = (item["song"] as? String) ?? (item["title"] as? String) ?? ""
-            let artist = (item["artist"] as? String) ?? ""
-            let album = (item["album"] as? String) ?? ""
-            let rawURL = (item["url"] as? String) ?? (item["canvasUrl"] as? String) ?? (item["videoUrl"] as? String) ?? ""
-            guard !song.isEmpty, !artist.isEmpty,
-                  let mediaURL = URL(string: rawURL),
-                  let scheme = mediaURL.scheme?.lowercased(),
-                  scheme == "https" || scheme == "http" else {
-                continue
+        let task = Task<(entries: [CommunityEntry], networkSucceeded: Bool), Never> {
+            defer { self.inFlightCommunityTask = nil }
+            guard let url = URL(string: Self.communityManifestURL),
+                  let data = await self.rawGet(
+                    url: url,
+                    headers: ["User-Agent": Self.userAgent],
+                    maxBytes: Self.maxJsonResponseBytes
+                  ),
+                  let root = try? JSONSerialization.jsonObject(with: data) else {
+                return (self.communityEntries, !self.communityEntries.isEmpty)
             }
-            parsed.append(CommunityEntry(song: song, artist: artist, album: album, url: mediaURL))
+
+            let rawList: [[String: Any]]
+            if let arr = root as? [[String: Any]] {
+                rawList = arr
+            } else if let dict = root as? [String: Any],
+                      let arr = (dict["entries"] as? [[String: Any]]) ?? (dict["canvases"] as? [[String: Any]]) ?? (dict["data"] as? [[String: Any]]) {
+                rawList = arr
+            } else {
+                rawList = []
+            }
+
+            var parsed: [CommunityEntry] = []
+            let cappedCount = min(rawList.count, Self.maxCommunityEntries)
+            parsed.reserveCapacity(cappedCount)
+            for item in rawList.prefix(cappedCount) {
+                let song = (item["song"] as? String) ?? (item["title"] as? String) ?? ""
+                let artist = (item["artist"] as? String) ?? ""
+                let album = (item["album"] as? String) ?? ""
+                let rawURL = (item["url"] as? String) ?? (item["canvasUrl"] as? String) ?? (item["videoUrl"] as? String) ?? ""
+                guard !song.isEmpty, !artist.isEmpty,
+                      let mediaURL = URL(string: rawURL),
+                      Self.isSafeCanvasMediaURL(mediaURL) else {
+                    continue
+                }
+                parsed.append(CommunityEntry(
+                    song: song,
+                    artist: artist,
+                    album: album,
+                    normalizedSong: Self.normalizeForMatch(song),
+                    normalizedArtist: Self.normalizeForMatch(artist),
+                    normalizedAlbum: Self.normalizeForMatch(album),
+                    url: mediaURL
+                ))
+            }
+            self.communityEntries = parsed
+            self.communityFetchedAt = Date()
+            return (parsed, true)
         }
-        communityEntries = parsed
-        communityFetchedAt = Date()
-        return (parsed, true)
+        inFlightCommunityTask = task
+        return await task.value
     }
 
-    private func rawGet(url: URL, headers: [String: String]) async -> Data? {
+    private nonisolated func rawGet(
+        url: URL,
+        headers: [String: String],
+        maxBytes: Int = CanvasRepository.maxJsonResponseBytes
+    ) async -> Data? {
         var req = URLRequest(url: url)
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
         do {
-            let (data, response) = try await session.data(for: req)
+            let (bytes, response) = try await session.bytes(for: req)
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
+                bytes.task.cancel()
                 return nil
+            }
+            if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
+                bytes.task.cancel()
+                return nil
+            }
+            var data = Data()
+            if http.expectedContentLength > 0 {
+                data.reserveCapacity(min(Int(http.expectedContentLength), maxBytes))
+            }
+            for try await byte in bytes {
+                if data.count >= maxBytes {
+                    bytes.task.cancel()
+                    return nil
+                }
+                data.append(byte)
             }
             return data
         } catch {
@@ -532,20 +650,26 @@ public actor CanvasRepository {
 
     // MARK: - Pure Scoring & Matching Helpers (Testable, Android Parity)
 
+    /// Validates that a Canvas media stream URL is HTTPS-only, public, and free of embedded credentials.
+    internal static func isSafeCanvasMediaURL(_ url: URL) -> Bool {
+        ModuleSandboxPolicy.isAllowedURL(url, allowPrivateLAN: false)
+    }
+
     internal static func normalizeForMatch(_ raw: String) -> String {
         var s = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .init(identifier: "en_US_POSIX"))
-        if let regex = try? NSRegularExpression(pattern: #"\s*[\(\[][^\)\]]*[\)\]]"#, options: []) {
+        if let regex = bracketedSuffixRegex {
             s = regex.stringByReplacingMatches(in: s, options: [], range: NSRange(s.startIndex..., in: s), withTemplate: "")
         }
-        if let regex = try? NSRegularExpression(pattern: #"[^\p{L}\p{N}]+"#, options: []) {
+        if let regex = nonAlnumRegex {
             s = regex.stringByReplacingMatches(in: s, options: [], range: NSRange(s.startIndex..., in: s), withTemplate: " ")
         }
         return s.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     internal static func splitArtists(_ raw: String) -> [String] {
+        let folded = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .init(identifier: "en_US_POSIX"))
         let separators = [",", "&", "·", "•", ";", " feat.", " feat ", " ft.", " ft ", " x ", " with "]
-        var chunks = [raw]
+        var chunks = [folded]
         for sep in separators {
             chunks = chunks.flatMap { $0.components(separatedBy: sep) }
         }
@@ -627,7 +751,7 @@ public actor CanvasRepository {
                 ?? (asset["videoUrl"] as? String)
                 ?? (asset["hlsUrl"] as? String)
                 ?? (asset["url"] as? String)
-            guard let raw, !raw.isEmpty, let url = URL(string: raw) else { return nil }
+            guard let raw, !raw.isEmpty, let url = URL(string: raw), isSafeCanvasMediaURL(url) else { return nil }
             return url
         }
 
@@ -672,13 +796,20 @@ public actor CanvasRepository {
     }
 
     internal static func tidalCoverURL(from coverId: String) -> URL? {
-        let parts = coverId.split(separator: "-")
-        guard parts.count == 5 else { return nil }
-        return URL(string: "https://resources.tidal.com/videos/\(parts.joined(separator: "/"))/1280x1280.mp4")
+        let parts = coverId.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 5,
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isASCII && $0.isHexDigit }) }) else {
+            return nil
+        }
+        guard let url = URL(string: "https://resources.tidal.com/videos/\(parts.joined(separator: "/"))/1280x1280.mp4"),
+              isSafeCanvasMediaURL(url) else {
+            return nil
+        }
+        return url
     }
 
-    private static func matches(pattern: String, in text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
+    private static func matches(regex: NSRegularExpression?, in text: String) -> [String] {
+        guard let regex else { return [] }
         let ns = text as NSString
         var seen = Set<String>()
         var out: [String] = []

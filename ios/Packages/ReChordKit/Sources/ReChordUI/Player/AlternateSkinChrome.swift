@@ -401,7 +401,7 @@ public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
     public let onTogglePlayPause: () -> Void
     public let onSkipNext: () -> Void
     public let onRotate: (() -> Void)?
-    public let trailingMenu: () -> TrailingMenu
+    public let trailingMenu: (CGFloat, CGFloat, CGFloat) -> TrailingMenu
 
     @State private var prevNudge: CGFloat = 0
     @State private var nextNudge: CGFloat = 0
@@ -418,7 +418,7 @@ public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
         onTogglePlayPause: @escaping () -> Void,
         onSkipNext: @escaping () -> Void,
         onRotate: (() -> Void)? = nil,
-        @ViewBuilder trailingMenu: @escaping () -> TrailingMenu
+        @ViewBuilder trailingMenu: @escaping (CGFloat, CGFloat, CGFloat) -> TrailingMenu
     ) {
         self.isLiked = isLiked
         self.isPlaying = isPlaying
@@ -523,7 +523,7 @@ public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
                         : ReChordL10n.string("like", fallback: "Like")
                 )
 
-                trailingMenu()
+                trailingMenu(pillW, pillH, iconSz)
                     .frame(width: pillW, height: pillH)
 
                 if let onRotate {

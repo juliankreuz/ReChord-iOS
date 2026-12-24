@@ -52,12 +52,12 @@ public struct CanvasArtwork: Codable, Sendable, Equatable, Hashable {
         return url
     }
 
-    /// Returns the fallback URL if the initial URL fails (falls back from portrait -> square -> explicit fallback).
+    /// Returns the fallback URL if the initial URL fails (acyclic order: portrait -> square -> explicit fallback).
     public func nextFallbackURL(after failedURL: URL) -> URL? {
-        if failedURL == portraitURL {
+        if let portraitURL, failedURL == portraitURL, url != portraitURL {
             return url
         }
-        if failedURL == url, let fallbackURL, fallbackURL != url {
+        if failedURL == url, let fallbackURL, fallbackURL != url, fallbackURL != portraitURL {
             return fallbackURL
         }
         return nil

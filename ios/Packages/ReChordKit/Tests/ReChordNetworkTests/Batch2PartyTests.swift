@@ -472,4 +472,158 @@ struct Batch2PartyTests {
         #expect(store.party.roomCode.isEmpty)
         #expect(store.lastError == "Session expired")
     }
+
+    @Test("ListenTogetherStore hardens WSS casing, null track clearing, avatar SSRF, JSON bools, host guards, and endpoint-bound tokens")
+    @MainActor
+    func partyHardeningInvariants() async throws {
+        let suiteName = "com.rechord.tests.party.hardening.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Uppercase WSS:// validates and normalizes to lowercase wss://
+        if case .valid(let normalizedURL) = ListenTogetherStore.validateServerURL("WSS://party.example.com") {
+            #expect(normalizedURL.scheme == "wss")
+        } else {
+            Issue.record("Expected uppercase WSS:// server URL to validate cleanly")
+        }
+
+        // Inbound avatar URL blocks file://, LAN, loopback, and plaintext http:// while allowing public HTTPS
+        #expect(ListenTogetherStore.validatedInboundAvatarURL("file:///tmp/avatar.png") == nil)
+        #expect(ListenTogetherStore.validatedInboundAvatarURL("http://192.168.1.50/a.png") == nil)
+        #expect(ListenTogetherStore.validatedInboundAvatarURL("https://127.0.0.1/a.png") == nil)
+        #expect(ListenTogetherStore.validatedInboundAvatarURL("https://cdn.example.com/avatar.png") != nil)
+
+        let mockToken = "hardening-\(UUID().uuidString)"
+        let attackerRequestSeen = Mutex<Bool>(false)
+        let capturedAttackerAuth = Mutex<String?>(nil)
+        let capturedServerARejoinAuth = Mutex<String?>(nil)
+        Batch2PartyMockURLProtocol.register(token: mockToken) { req in
+            let url = try #require(req.url)
+            if url.host == "server-a.example.com", url.path == "/api/parties" {
+                let body = """
+                { "code": "TOK123", "token": "secret-token-a", "you": { "memberId": "m1", "isHost": true } }
+                """
+                let resp = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                return (resp, Data(body.utf8))
+            }
+            if url.host == "server-a.example.com", url.path == "/api/parties/TOK123/join" {
+                capturedServerARejoinAuth.withLock { $0 = req.value(forHTTPHeaderField: "Authorization") }
+                let body = """
+                { "code": "TOK123", "token": "secret-token-a", "you": { "memberId": "m1", "isHost": true } }
+                """
+                let resp = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                return (resp, Data(body.utf8))
+            }
+            if url.host == "attacker.example.com", url.path == "/api/parties/TOK123/join" {
+                attackerRequestSeen.withLock { $0 = true }
+                capturedAttackerAuth.withLock { $0 = req.value(forHTTPHeaderField: "Authorization") }
+                let body = """
+                { "error": "no_such_party" }
+                """
+                let resp = try #require(HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil))
+                return (resp, Data(body.utf8))
+            }
+            throw URLError(.badURL)
+        }
+        defer { Batch2PartyMockURLProtocol.unregister(token: mockToken) }
+
+        let store = ListenTogetherStore(
+            session: Batch2PartyMockURLProtocol.makeSession(token: mockToken),
+            defaults: defaults,
+            keychainService: "com.rechord.tests.party.hardening.\(UUID().uuidString)"
+        )
+
+        // Welcome with top-level party autoplayEnabled + malicious avatarUrl + active track
+        store.handleInboundMessage("""
+        {
+          "type": "welcome",
+          "you": { "memberId": "m-guest", "isHost": false },
+          "party": {
+            "code": "HARD01",
+            "maxMembers": 5,
+            "hostOnlyControl": true,
+            "autoplayEnabled": true,
+            "members": [
+              { "memberId": "m-host", "displayName": "Host", "isHost": true, "avatarUrl": "http://192.168.1.1/evil.png" },
+              { "memberId": "m-guest", "displayName": "Guest", "isHost": false, "avatarUrl": "https://cdn.example.com/ok.png" }
+            ],
+            "playback": {
+              "seq": 10,
+              "isPlaying": true,
+              "positionMs": 5000,
+              "anchorMs": 1700000000000,
+              "track": { "videoId": "track1", "title": "Song 1", "artist": "Artist 1" }
+            }
+          }
+        }
+        """)
+        #expect(store.partyAutoplayEnabled == true)
+        #expect(store.partyMembers.first?.avatarURL == nil)
+        #expect(store.partyMembers.last?.avatarURL?.absoluteString == "https://cdn.example.com/ok.png")
+
+        // Guest cannot mutate host-only capacity or hostOnlyControls locally
+        store.setCapacity(10)
+        store.setHostOnlyControls(false)
+        #expect(store.maxMembers == 5)
+        #expect(store.hostOnlyControls == true)
+
+        // Valid JSON numbers 0 and 1 MUST NOT be treated as Booleans (SE-0170 NSNumber bridging check)
+        store.handleInboundMessage("""
+        {
+          "type": "state",
+          "playback": {
+            "seq": 11,
+            "isPlaying": true,
+            "positionMs": 0,
+            "track": { "videoId": "track2", "title": "Song 2", "artist": "Artist 2" }
+          }
+        }
+        """)
+        #expect(store.party.anchorPositionMs == 0)
+        #expect(store.party.videoId == "track2")
+
+        store.handleInboundMessage("""
+        {
+          "type": "state",
+          "playback": {
+            "seq": 12,
+            "isPlaying": true,
+            "positionMs": 1
+          }
+        }
+        """)
+        #expect(store.party.anchorPositionMs == 1)
+
+        // Boolean seq/positionMs must NOT be coerced to 1/0; track: null clears active track
+        store.handleInboundMessage("""
+        {
+          "type": "state",
+          "playback": {
+            "seq": true,
+            "isPlaying": false,
+            "positionMs": false,
+            "track": null
+          }
+        }
+        """)
+        #expect(store.party.videoId == nil)
+        #expect(store.party.trackTitle == nil)
+        #expect(store.party.trackArtist == nil)
+        #expect(store.party.anchorPositionMs == 1)
+
+        // Saved Bearer token must NOT be sent to a different server endpoint, but MUST be sent back to the same origin
+        store.customServerURL = "https://server-a.example.com"
+        let createErr = await store.createParty(nickname: "HostA", maxMembers: 4)
+        #expect(createErr == nil)
+        store.disconnect()
+
+        _ = await store.joinParty(code: "TOK123", nickname: "HostA", serverURL: "https://attacker.example.com")
+        #expect(attackerRequestSeen.withLock { $0 } == true)
+        #expect(capturedAttackerAuth.withLock { $0 } == nil)
+
+        let rejoinErr = await store.joinParty(code: "TOK123", nickname: "HostA", serverURL: "https://server-a.example.com")
+        #expect(rejoinErr == nil)
+        #expect(capturedServerARejoinAuth.withLock { $0 } == "Bearer secret-token-a")
+        store.disconnect()
+    }
 }

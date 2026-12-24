@@ -18,6 +18,7 @@ public struct NowPlayingLayoutPickerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.rechordSystemColorScheme) private var systemColorScheme
 
     @State private var selectedSkin: NowPlayingSkin
     @State private var scrolledSkinID: NowPlayingSkin?
@@ -179,7 +180,7 @@ public struct NowPlayingLayoutPickerView: View {
                 )
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
-            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         .sheet(isPresented: $showTapeEditor) {
             NavigationStack {
@@ -190,7 +191,7 @@ public struct NowPlayingLayoutPickerView: View {
                 )
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
-            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         .sheet(isPresented: $showSpeakerEditor) {
             NavigationStack {
@@ -201,7 +202,7 @@ public struct NowPlayingLayoutPickerView: View {
                 )
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
-            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
     }
 

@@ -242,8 +242,10 @@ public struct ReChordRootView: View {
                     remoteLibraries: remoteLibraries
                 )
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                    .environment(\.rechordSystemColorScheme, systemColorScheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
                     .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
+                    .preferredColorScheme(.dark)
             }
             #else
             .sheet(isPresented: $showNowPlaying) {
@@ -255,6 +257,7 @@ public struct ReChordRootView: View {
                     remoteLibraries: remoteLibraries
                 )
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                    .environment(\.rechordSystemColorScheme, systemColorScheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
                     .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
             }

@@ -42,6 +42,7 @@ public struct NowPlayingView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.rechordReduceDynamicBlur) private var envReduceDynamicBlur
+    @Environment(\.rechordSystemColorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     @State private var showAudioOutput = false
@@ -239,6 +240,7 @@ public struct NowPlayingView: View {
                 }
         )
         .environment(\.colorScheme, .dark)
+        .preferredColorScheme(.dark)
         #if os(iOS)
         .statusBarHidden(player.settings.hideStatusBarInPlayer)
         #endif
@@ -346,7 +348,7 @@ public struct NowPlayingView: View {
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .environment(\.rechordReduceDynamicBlur, reduceBlur)
-            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         .sheet(isPresented: $showListenTogether) {
             if let listenTogether {
@@ -367,40 +369,40 @@ public struct NowPlayingView: View {
                 }
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
             }
         }
         .sheet(isPresented: $showEqualizer) {
             EqualizerSheet(player: player)
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         .sheet(isPresented: $showSleepTimer) {
             SleepTimerSheet(player: player)
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         .sheet(isPresented: $showSongInfo) {
             if let song = infoSongOverride ?? player.currentSong {
                 SongInfoSheet(song: song, activeFormat: player.activeFormat)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                    .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
             }
         }
         .sheet(isPresented: $showLyricsOffsetSheet) {
             LyricsOffsetSheet(store: lyricsStore, settings: player.settings)
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         .sheet(isPresented: $showAutoMixOverview) {
             AutoMixOverviewSheet(player: player)
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         .sheet(item: $editingTagSong) { song in
             if AudioTagEditor.canEditTags(for: song) {
@@ -409,7 +411,7 @@ public struct NowPlayingView: View {
                 }
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
             }
         }
         .sheet(item: $playlistPickerSong) { song in
@@ -417,7 +419,7 @@ public struct NowPlayingView: View {
                 PlaylistPickerSheet(songs: [song], online: online)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                    .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
             }
         }
         .sheet(item: $webdavUploadSong) { song in
@@ -425,7 +427,7 @@ public struct NowPlayingView: View {
                 WebDAVUploadSheet(song: song, library: library, remoteLibraries: remoteLibraries)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                    .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
             }
         }
         .sheet(item: $changeArtworkSong) { song in
@@ -438,7 +440,7 @@ public struct NowPlayingView: View {
                 }
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
             }
         }
         .sheet(item: $openFolderRequest) { request in
@@ -446,7 +448,7 @@ public struct NowPlayingView: View {
                 LocalFolderTracksSheet(folderURL: request.folderURL, library: library, player: player)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceBlur)
-                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                    .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
             }
         }
         .confirmationDialog(
@@ -501,13 +503,13 @@ public struct NowPlayingView: View {
             )
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .environment(\.rechordReduceDynamicBlur, reduceBlur)
-            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+            .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         #if os(iOS)
         .sheet(item: $sharePayload) { payload in
             ActivityShareSheet(text: payload.text)
                 .presentationDetents([.medium, .large])
-                .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         #endif
     }
@@ -1318,8 +1320,10 @@ public struct NowPlayingView: View {
                 }
             }
             .coordinateSpace(name: "AlternatePortraitStage")
-            .onChange(of: skin) { _, _ in
-                alternatePortraitCreditsTopY = nil
+            .onChange(of: skin) { oldSkin, newSkin in
+                if oldSkin == .poster || newSkin == .poster {
+                    alternatePortraitCreditsTopY = nil
+                }
             }
             .onChange(of: isLandscape) { _, _ in
                 alternatePortraitCreditsTopY = nil
@@ -1339,32 +1343,34 @@ public struct NowPlayingView: View {
 
         if skin == .poster {
             VStack(spacing: 0) {
-                Color.clear
-                    .frame(width: size.width, height: visiblePosterLayoutHeight)
-                    .allowsHitTesting(false)
-
                 ZStack(alignment: .bottomTrailing) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
-                            posterLyricsSlot
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    VStack(spacing: 0) {
+                        Color.clear
+                            .frame(width: size.width, height: visiblePosterLayoutHeight)
+                            .allowsHitTesting(false)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            if player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
+                                posterLyricsSlot
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                                    .padding(.leading, 20)
+                                    .padding(.trailing, railTrailingClearance)
+                                    .padding(.top, 2)
+                            } else {
+                                Spacer(minLength: 8)
+                            }
+
+                            alternateCreditsBlock(includeInlineLyric: false)
                                 .padding(.leading, 20)
                                 .padding(.trailing, railTrailingClearance)
-                                .padding(.top, 2)
-                        } else {
-                            Spacer(minLength: 8)
+                                .padding(.bottom, 12)
                         }
-
-                        alternateCreditsBlock(includeInlineLyric: false)
-                            .padding(.leading, 20)
-                            .padding(.trailing, railTrailingClearance)
-                            .padding(.bottom, 6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
 
                     alternatePortraitPillRail(compact: compactRail)
                         .padding(.trailing, 14)
-                        .padding(.bottom, 4)
+                        .padding(.bottom, 12)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -1395,7 +1401,7 @@ public struct NowPlayingView: View {
                 }
                 .padding(.leading, 20)
                 .padding(.trailing, 14)
-                .padding(.bottom, 6)
+                .padding(.bottom, 10)
 
                 alternatePortraitFooter
             }
@@ -1644,12 +1650,18 @@ public struct NowPlayingView: View {
                             onTogglePlayPause: { player.togglePlayPause() },
                             onSkipNext: { player.skipNext(manual: true) },
                             onRotate: rotatePlayerAction(currentlyLandscape: true)
-                        ) {
+                        ) { pillW, pillH, iconSz in
                             Button {
                                 ReChordHaptics.tap(enabled: hapticsEnabled)
                                 showContextMenu = true
                             } label: {
-                                FrostedPlaybackPill(systemImage: "ellipsis", tint: .white)
+                                FrostedPlaybackPill(
+                                    systemImage: "ellipsis",
+                                    tint: .white,
+                                    pillWidth: pillW,
+                                    pillHeight: pillH,
+                                    iconSize: iconSz
+                                )
                             }
                             .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
                             .accessibilityLabel("More Options")
@@ -1733,12 +1745,18 @@ public struct NowPlayingView: View {
                             player.skipNext(manual: true)
                         },
                         onRotate: rotatePlayerAction(currentlyLandscape: true)
-                    ) {
+                    ) { pillW, pillH, iconSz in
                         Button {
                             ReChordHaptics.tap(enabled: hapticsEnabled)
                             showContextMenu = true
                         } label: {
-                            FrostedPlaybackPill(systemImage: "ellipsis", tint: .white)
+                            FrostedPlaybackPill(
+                                systemImage: "ellipsis",
+                                tint: .white,
+                                pillWidth: pillW,
+                                pillHeight: pillH,
+                                iconSize: iconSz
+                            )
                         }
                         .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
                         .accessibilityLabel("More Options")

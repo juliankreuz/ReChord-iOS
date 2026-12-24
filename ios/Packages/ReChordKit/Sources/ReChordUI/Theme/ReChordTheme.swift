@@ -104,6 +104,10 @@ private struct ReChordHideSystemTabBarKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct ReChordSystemColorSchemeKey: EnvironmentKey {
+    static let defaultValue: ColorScheme? = nil
+}
+
 public extension EnvironmentValues {
     var rechordThemePreference: AppThemePreference {
         get { self[ReChordThemePreferenceKey.self] }
@@ -129,6 +133,14 @@ public extension EnvironmentValues {
         get { self[ReChordHideSystemTabBarKey.self] }
         set { self[ReChordHideSystemTabBarKey.self] = newValue }
     }
+
+    /// Captures the host window's live system color scheme before dark-only presentations
+    /// (such as `NowPlayingView`) force `.preferredColorScheme(.dark)`, so child sheets
+    /// presented under `.system` theme still honor System Light Mode.
+    var rechordSystemColorScheme: ColorScheme? {
+        get { self[ReChordSystemColorSchemeKey.self] }
+        set { self[ReChordSystemColorSchemeKey.self] = newValue }
+    }
 }
 
 public extension AppThemePreference {
@@ -138,6 +150,10 @@ public extension AppThemePreference {
         case .light: return .light
         case .dark, .amoled: return .dark
         }
+    }
+
+    func resolvedColorScheme(systemFallback: ColorScheme?) -> ColorScheme? {
+        preferredColorScheme ?? systemFallback
     }
 }
 

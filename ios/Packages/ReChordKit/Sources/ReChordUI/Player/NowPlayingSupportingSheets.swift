@@ -17,6 +17,7 @@ public struct InlineQueuePaneView: View {
     public let online: OnlineMusicStore?
     public let onOpenSongInfo: (Song) -> Void
 
+    @Environment(\.rechordSystemColorScheme) private var systemColorScheme
     @State private var isReordering = false
     @State private var isSelecting = false
     @State private var selectedEntryIds: Set<String> = []
@@ -373,6 +374,10 @@ public struct InlineQueuePaneView: View {
                     bulkPlaylistSongs = nil
                     exitSelection()
                 }
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .preferredColorScheme(
+                    player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme)
+                )
             }
         }
     }

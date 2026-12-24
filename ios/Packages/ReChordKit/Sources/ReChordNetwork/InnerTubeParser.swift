@@ -509,7 +509,13 @@ public enum InnerTubeParser {
             let refs = extractFlexColumnBrowseRefs(from: flexColumns)
             let secondaryRuns = flexColumnRuns(flexColumns, startingAt: 1)
             let runCredits = artistCreditsFromRuns(secondaryRuns)
-            let (partArtist, partAlbum) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
+            let knownAlbum = refs.albumTitle ?? runCredits.albumTitle
+            var partsForArtist = subtitleParts
+            if let knownAlbum, !knownAlbum.isEmpty,
+               let albumIdx = partsForArtist.lastIndex(where: { $0.caseInsensitiveCompare(knownAlbum) == .orderedSame }) {
+                partsForArtist.remove(at: albumIdx)
+            }
+            let (partArtist, partAlbum) = extractArtistAndAlbumFromParts(partsForArtist, fallbackArtist: fallbackArtist)
             let resolvedArtist: String
             if let linked = runCredits.artistDisplay, !linked.isEmpty {
                 resolvedArtist = linked
@@ -520,7 +526,7 @@ public enum InnerTubeParser {
             } else {
                 resolvedArtist = partArtist
             }
-            return (resolvedArtist, refs.albumTitle ?? runCredits.albumTitle ?? partAlbum, refs, duration)
+            return (resolvedArtist, knownAlbum ?? partAlbum, refs, duration)
         }
 
         // 1. Direct track identity (`playlistItemData.videoId` or `navigationEndpoint.watchEndpoint.videoId`)
@@ -1108,7 +1114,15 @@ public enum InnerTubeParser {
                     let raw = (run["text"] as? String) ?? ""
                     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed.isEmpty || trimmed == "," || trimmed == "&" || trimmed == "and" { continue }
-                    if let cls = runPageClassification(run), cls.kind != "artist" { continue }
+                    if let cls = runPageClassification(run) {
+                        guard cls.kind == "artist" else { continue }
+                        // Preserve linked artist names verbatim (e.g. "Simon & Garfunkel", "Earth, Wind & Fire", "10 Years").
+                        let key = trimmed.lowercased()
+                        if seenNames.insert(key).inserted {
+                            artistNames.append(trimmed)
+                        }
+                        continue
+                    }
                     // Split unlinked collaborator runs like ", Collaborator" or " & Collaborator" cleanly.
                     let pieces = trimmed
                         .components(separatedBy: CharacterSet(charactersIn: ",&"))
@@ -1156,14 +1170,20 @@ public enum InnerTubeParser {
             }
         }
 
-        // 2. Album / Single / EP / Playlist detail headers (`straplineTextOne` or `subtitle` runs).
+        // 2. Album / Single / EP detail headers (`straplineTextOne` or `subtitle` runs).
+        // Never treat Playlist / Mix headers as track artist fallbacks (their strapline is the curator/owner).
         let releaseHeaderKeys = [
             "musicResponsiveHeaderRenderer",
             "musicDetailHeaderRenderer",
-            "musicEditablePlaylistDetailHeaderRenderer",
         ]
         for key in releaseHeaderKeys {
             guard let header = findFirstDictionary(forKey: key, in: root) else { continue }
+            let subtitleParts = splitMetadataParts(runsText(header["subtitle"]) ?? "")
+            let isPlaylistOrMixHeader = subtitleParts.contains { part in
+                let lower = part.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return lower == "playlist" || lower.hasSuffix(" playlist") || lower == "mix"
+            }
+            if isPlaylistOrMixHeader { continue }
             let candidateFields = ["straplineTextOne", "subtitle"]
             for field in candidateFields {
                 let runs = extractRuns(from: header[field])

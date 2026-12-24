@@ -1602,7 +1602,9 @@ public final class OnlineMusicStore {
             sourceKind: .youtube,
             sourceName: "YouTube Music",
             videoURL: base.videoURL,
-            videoHeaders: base.videoHeaders
+            videoHeaders: base.videoHeaders,
+            resolvedAuthor: base.resolvedAuthor,
+            resolvedTitle: base.resolvedTitle
         )
     }
 

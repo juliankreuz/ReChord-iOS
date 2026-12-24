@@ -756,7 +756,7 @@ public actor ArtworkCache {
         return url
     }
 
-    /// Downsamples raw image bytes using `ImageIO` into a clean sRGB RGBA8 `CGImage` ready for 120Hz GPU display.
+    /// Downsamples raw image bytes using `ImageIO` into a native sRGB premultiplied BGRA8 `CGImage` ready for 120Hz GPU display.
     public static func downsample(data: Data, maxPixelSize: Int) -> CGImage? {
         guard !data.isEmpty else { return nil }
         let sourceOptions: [CFString: Any] = [
@@ -777,20 +777,20 @@ public actor ArtworkCache {
         return normalizeToSRGB(decoded) ?? decoded
     }
 
-    /// Redraws non-standard pixel formats (e.g. WebP/YUV/indexed) into standard sRGB premultiplied RGBA8.
-    /// Prevents CoreVideo/Metal `-6680` pixel buffer warnings on Simulator and ensures uniform GPU upload.
+    /// Redraws decoded artwork into native sRGB premultiplied BGRA8 (`kCVPixelFormatType_32BGRA`)
+    /// with CoreGraphics-aligned row strides for zero-conversion Metal/IOSurface texture upload.
     private static func normalizeToSRGB(_ image: CGImage) -> CGImage? {
         let width = image.width
         let height = image.height
         guard width > 0, height > 0 else { return nil }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         guard let ctx = CGContext(
             data: nil,
             width: width,
             height: height,
             bitsPerComponent: 8,
-            bytesPerRow: width * 4,
+            bytesPerRow: 0,
             space: colorSpace,
             bitmapInfo: bitmapInfo
         ) else {

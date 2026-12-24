@@ -245,6 +245,7 @@ public final class SystemVolumeController {
     @ObservationIgnored private var resetObserver: NSObjectProtocol?
     @ObservationIgnored private var activeObserver: NSObjectProtocol?
     @ObservationIgnored private var volumeView: MPVolumeView?
+    @ObservationIgnored private var mountedSliderCount: Int = 0
     #endif
 
     private init() {
@@ -327,11 +328,36 @@ public final class SystemVolumeController {
     }
 
     #if os(iOS)
+    /// Registers a visible in-app volume slider so hardware writes work while suppressing duplicate HUDs only while mounted.
+    public func registerVisibleSlider() {
+        mountedSliderCount += 1
+        ensureVolumeViewHosted()
+        volumeView?.isHidden = false
+    }
+
+    /// Unregisters a visible in-app volume slider; hides the offscreen `MPVolumeView` when none are mounted so iOS's native volume HUD works elsewhere.
+    public func unregisterVisibleSlider() {
+        mountedSliderCount = max(0, mountedSliderCount - 1)
+        if mountedSliderCount == 0 {
+            volumeView?.isHidden = true
+        }
+    }
+
+    /// Registers `AVAudioSession.outputVolume` KVO strictly outside `@MainActor` isolation so CoreAudio
+    /// background thread notifications never trigger Swift 6 executor assertions on physical devices.
+    nonisolated private static func observeOutputVolume(
+        on session: AVAudioSession,
+        onChange: @escaping @Sendable (Double) -> Void
+    ) -> NSKeyValueObservation {
+        session.observe(\.outputVolume, options: [.initial, .new]) { audioSession, _ in
+            onChange(Double(audioSession.outputVolume))
+        }
+    }
+
     private func attachSessionObservers() {
         kvoObservation?.invalidate()
         let session = AVAudioSession.sharedInstance()
-        kvoObservation = session.observe(\.outputVolume, options: [.initial, .new]) { [weak self] audioSession, _ in
-            let hw = Double(audioSession.outputVolume)
+        kvoObservation = Self.observeOutputVolume(on: session) { [weak self] hw in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard !self.isUserDragging, Date() >= self.settleDeadline else { return }
@@ -376,8 +402,14 @@ public final class SystemVolumeController {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.ensureVolumeViewHosted()
-                    self?.refreshFromHardware(force: true)
+                    guard let self else { return }
+                    if self.mountedSliderCount > 0 {
+                        self.ensureVolumeViewHosted()
+                        self.volumeView?.isHidden = false
+                    } else {
+                        self.volumeView?.isHidden = true
+                    }
+                    self.refreshFromHardware(force: true)
                 }
             }
         }
@@ -406,6 +438,7 @@ public final class SystemVolumeController {
         } else {
             let created = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 100, height: 40))
             created.alpha = 0.01
+            created.isHidden = (mountedSliderCount == 0)
             created.isUserInteractionEnabled = false
             created.clipsToBounds = true
             volumeView = created
@@ -461,12 +494,18 @@ struct ThinVolumeRow: View {
     let hapticEnabled: Bool
     var showTrailingSpeaker: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
     @State private var controller = SystemVolumeController.shared
     @GestureState private var isDragging = false
 
     private var displayedVolume: Double {
         let v = controller.volume
         return v.isFinite ? min(1, max(0, v)) : 0
+    }
+
+    private func volumeValue(forLocationX x: CGFloat, width: CGFloat) -> Double {
+        let raw = Double(x / max(1, width))
+        return layoutDirection == .rightToLeft ? (1.0 - raw) : raw
     }
 
     var body: some View {
@@ -507,11 +546,11 @@ struct ThinVolumeRow: View {
                             state = true
                         }
                         .onChanged { value in
-                            let next = Double(value.location.x / max(1, geo.size.width))
+                            let next = volumeValue(forLocationX: value.location.x, width: geo.size.width)
                             controller.setVolumeFromUser(next)
                         }
                         .onEnded { value in
-                            let next = Double(value.location.x / max(1, geo.size.width))
+                            let next = volumeValue(forLocationX: value.location.x, width: geo.size.width)
                             controller.endDrag(finalValue: next)
                         }
                 )
@@ -557,7 +596,15 @@ struct ThinVolumeRow: View {
         }
         .padding(.vertical, -8)
         .onAppear {
+            #if os(iOS)
+            controller.registerVisibleSlider()
+            #endif
             controller.refreshFromHardware()
+        }
+        .onDisappear {
+            #if os(iOS)
+            controller.unregisterVisibleSlider()
+            #endif
         }
     }
 }

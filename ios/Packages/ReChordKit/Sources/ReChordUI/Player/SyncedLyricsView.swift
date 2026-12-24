@@ -77,6 +77,7 @@ public struct SyncedLyricsView: View {
     public let store: LyricsStore
     public let accentColor: Color
 
+    @Environment(\.rechordSystemColorScheme) private var systemColorScheme
     @State private var showOffsetControls = false
     @State private var showShareSheet = false
     @State private var userScrollCooldownUntil: Date = .distantPast
@@ -142,7 +143,9 @@ public struct SyncedLyricsView: View {
                 let shareLines = store.resolvedLines(swapped: player.settings.swapTranslatedLyrics).primary
                 LyricsShareCardSheet(song: song, lines: shareLines)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
-                    .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
+                    .preferredColorScheme(
+                        player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme)
+                    )
             }
         }
     }

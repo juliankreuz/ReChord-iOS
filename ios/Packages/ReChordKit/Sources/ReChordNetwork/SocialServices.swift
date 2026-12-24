@@ -459,6 +459,7 @@ public final class ListenTogetherStore {
     private static let customServerDefaultsKey = "rechord.party.customServerURL"
     private static let nicknameDefaultsKey = "rechord.party.nickname"
     private static let tokenCodeDefaultsKey = "rechord.party.tokenCode"
+    private static let tokenEndpointDefaultsKey = "rechord.party.tokenEndpoint"
     private static let pseudonymSecretAccount = "rechord.party.pseudonymSecret"
     private static let installDeviceIdAccount = "rechord.party.deviceId"
     private static let guestUserIdAccount = "rechord.party.guestUserId"
@@ -539,6 +540,7 @@ public final class ListenTogetherStore {
 
     private let transportHandles = Mutex(TransportHandles())
     private let session: URLSession
+    private let webSocketSession: URLSession
     private let defaults: UserDefaults
     private let keychain: KeychainStore
 
@@ -547,6 +549,7 @@ public final class ListenTogetherStore {
     private var youMemberId: String?
     private var lastPlaybackSeq: Int64 = -1
     private var sessionGeneration: UInt64 = 0
+    private var pendingSessionRequestGeneration: UInt64 = 0
     private var reconnectAttempt: Int = 0
 
     // In-memory fallbacks when Keychain is unavailable (e.g., headless macOS SwiftPM test runner).
@@ -554,6 +557,7 @@ public final class ListenTogetherStore {
     private var cachedInstallDeviceId: String?
     private var cachedGuestUserId: String?
     private var cachedBearerToken: String?
+    private var cachedBearerTokenEndpoint: String?
 
     public init(
         session: URLSession? = nil,
@@ -562,6 +566,7 @@ public final class ListenTogetherStore {
     ) {
         if let session {
             self.session = session
+            self.webSocketSession = session
         } else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.httpShouldSetCookies = false
@@ -571,6 +576,16 @@ public final class ListenTogetherStore {
             cfg.timeoutIntervalForRequest = 15
             cfg.timeoutIntervalForResource = 30
             self.session = URLSession(configuration: cfg)
+
+            let wsCfg = URLSessionConfiguration.ephemeral
+            wsCfg.httpShouldSetCookies = false
+            wsCfg.httpCookieStorage = nil
+            wsCfg.httpCookieAcceptPolicy = .never
+            wsCfg.urlCache = nil
+            // Keep long-lived party sockets alive across 25s ping intervals and multi-hour sessions.
+            wsCfg.timeoutIntervalForRequest = 60
+            wsCfg.timeoutIntervalForResource = 604_800
+            self.webSocketSession = URLSession(configuration: wsCfg)
         }
         self.defaults = defaults
         self.keychain = KeychainStore(service: keychainService)
@@ -614,8 +629,7 @@ public final class ListenTogetherStore {
             return .invalid("Use https:// or wss:// for public servers (http:// and ws:// are only allowed on local networks).")
         }
         var normalized = comps
-        if scheme == "https" { normalized.scheme = "wss" }
-        if scheme == "http" { normalized.scheme = "ws" }
+        normalized.scheme = (scheme == "https" || scheme == "wss") ? "wss" : "ws"
         guard let url = normalized.url else {
             return .invalid("Malformed server URL.")
         }
@@ -627,8 +641,9 @@ public final class ListenTogetherStore {
               var comps = URLComponents(url: wsURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
-        if comps.scheme == "wss" { comps.scheme = "https" }
-        if comps.scheme == "ws" { comps.scheme = "http" }
+        let lowerScheme = comps.scheme?.lowercased()
+        if lowerScheme == "wss" { comps.scheme = "https" }
+        if lowerScheme == "ws" { comps.scheme = "http" }
         while comps.path.hasSuffix("/") {
             comps.path.removeLast()
         }
@@ -745,22 +760,46 @@ public final class ListenTogetherStore {
         return body
     }
 
-    private func saveBearerToken(_ token: String, forCode code: String) {
+    private static func normalizedTokenEndpoint(from endpoint: String) -> String? {
+        httpBaseURL(from: endpoint)?.absoluteString.lowercased()
+    }
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+
+    private func saveBearerToken(_ token: String, forCode code: String, endpoint: String) {
+        let normalizedEndpoint = Self.normalizedTokenEndpoint(from: endpoint)
         activeBearerToken = token
         cachedBearerToken = token
+        cachedBearerTokenEndpoint = normalizedEndpoint
         defaults.set(code.uppercased(), forKey: Self.tokenCodeDefaultsKey)
+        if let normalizedEndpoint {
+            defaults.set(normalizedEndpoint, forKey: Self.tokenEndpointDefaultsKey)
+        } else {
+            defaults.removeObject(forKey: Self.tokenEndpointDefaultsKey)
+        }
         try? keychain.setString(token, forAccount: Self.bearerTokenAccount)
     }
 
-    private func savedBearerToken(forCode code: String) -> String? {
-        let expected = code.uppercased()
-        guard defaults.string(forKey: Self.tokenCodeDefaultsKey)?.uppercased() == expected else {
+    private func savedBearerToken(forCode code: String, endpoint: String) -> String? {
+        let expectedCode = code.uppercased()
+        guard defaults.string(forKey: Self.tokenCodeDefaultsKey)?.uppercased() == expectedCode,
+              let expectedEndpoint = Self.normalizedTokenEndpoint(from: endpoint) else {
+            return nil
+        }
+        let storedEndpoint = cachedBearerTokenEndpoint ?? defaults.string(forKey: Self.tokenEndpointDefaultsKey)
+        guard storedEndpoint == expectedEndpoint else {
             return nil
         }
         if let active = activeBearerToken, !active.isEmpty { return active }
         if let cached = cachedBearerToken, !cached.isEmpty { return cached }
         if let stored = try? keychain.string(forAccount: Self.bearerTokenAccount), !stored.isEmpty {
             cachedBearerToken = stored
+            cachedBearerTokenEndpoint = storedEndpoint
             return stored
         }
         return nil
@@ -769,7 +808,9 @@ public final class ListenTogetherStore {
     private func clearBearerToken() {
         activeBearerToken = nil
         cachedBearerToken = nil
+        cachedBearerTokenEndpoint = nil
         defaults.removeObject(forKey: Self.tokenCodeDefaultsKey)
+        defaults.removeObject(forKey: Self.tokenEndpointDefaultsKey)
         try? keychain.remove(account: Self.bearerTokenAccount)
     }
 
@@ -927,8 +968,11 @@ public final class ListenTogetherStore {
         let clampedLimit = max(2, min(10, limit))
         let candidates = candidateEndpoints()
         var lastFailure = "Couldn't create a party. Please try again."
+        pendingSessionRequestGeneration &+= 1
+        let expectedRequestGen = pendingSessionRequestGeneration
 
         for (index, endpoint) in candidates.enumerated() {
+            if Task.isCancelled || pendingSessionRequestGeneration != expectedRequestGen { return nil }
             let isCustom = !Self.isDefaultEndpoint(endpoint)
             guard let httpBase = Self.httpBaseURL(from: endpoint) else {
                 lastFailure = "Invalid party server address."
@@ -954,6 +998,7 @@ public final class ListenTogetherStore {
 
             do {
                 let (data, response) = try await session.data(for: req)
+                if Task.isCancelled || pendingSessionRequestGeneration != expectedRequestGen { return nil }
                 guard let http = response as? HTTPURLResponse else {
                     lastFailure = friendlyNetworkError(URLError(.badServerResponse), isCustomServer: isCustom)
                     continue
@@ -986,6 +1031,9 @@ public final class ListenTogetherStore {
                     break
                 }
             } catch {
+                if Self.isCancellationError(error) || pendingSessionRequestGeneration != expectedRequestGen {
+                    return nil
+                }
                 lastFailure = friendlyNetworkError(error, isCustomServer: isCustom)
                 if index == candidates.count - 1 {
                     break
@@ -993,6 +1041,7 @@ public final class ListenTogetherStore {
             }
         }
 
+        if Task.isCancelled || pendingSessionRequestGeneration != expectedRequestGen { return nil }
         lastError = lastFailure
         return lastFailure
     }
@@ -1025,6 +1074,7 @@ public final class ListenTogetherStore {
         )
 
         for (index, endpoint) in candidates.enumerated() {
+            if Task.isCancelled { return .failure(CancellationError()) }
             let isCustom = !Self.isDefaultEndpoint(endpoint)
             guard let httpBase = Self.httpBaseURL(from: endpoint) else {
                 return .failure(NSError(
@@ -1108,6 +1158,9 @@ public final class ListenTogetherStore {
                     return .failure(lastErrorObj)
                 }
             } catch {
+                if Self.isCancellationError(error) {
+                    return .failure(CancellationError())
+                }
                 lastErrorObj = NSError(
                     domain: "ListenTogether",
                     code: (error as NSError).code,
@@ -1145,8 +1198,11 @@ public final class ListenTogetherStore {
 
         let candidates = candidateEndpoints(explicitServerURL: explicitOverride)
         var lastFailure = "Couldn't join party \(cleanCode)."
+        pendingSessionRequestGeneration &+= 1
+        let expectedRequestGen = pendingSessionRequestGeneration
 
         for (index, endpoint) in candidates.enumerated() {
+            if Task.isCancelled || pendingSessionRequestGeneration != expectedRequestGen { return nil }
             let isCustom = !Self.isDefaultEndpoint(endpoint)
             guard let httpBase = Self.httpBaseURL(from: endpoint) else {
                 lastFailure = "Invalid party server address."
@@ -1167,7 +1223,7 @@ public final class ListenTogetherStore {
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let existingToken = savedBearerToken(forCode: cleanCode) {
+            if let existingToken = savedBearerToken(forCode: cleanCode, endpoint: endpoint) {
                 req.setValue("Bearer \(existingToken)", forHTTPHeaderField: "Authorization")
             }
             req.httpBody = bodyData
@@ -1175,6 +1231,7 @@ public final class ListenTogetherStore {
 
             do {
                 let (data, response) = try await session.data(for: req)
+                if Task.isCancelled || pendingSessionRequestGeneration != expectedRequestGen { return nil }
                 guard let http = response as? HTTPURLResponse else {
                     lastFailure = friendlyNetworkError(URLError(.badServerResponse), isCustomServer: isCustom)
                     continue
@@ -1206,6 +1263,9 @@ public final class ListenTogetherStore {
                     break
                 }
             } catch {
+                if Self.isCancellationError(error) || pendingSessionRequestGeneration != expectedRequestGen {
+                    return nil
+                }
                 lastFailure = friendlyNetworkError(error, isCustomServer: isCustom)
                 if index == candidates.count - 1 {
                     break
@@ -1213,6 +1273,7 @@ public final class ListenTogetherStore {
             }
         }
 
+        if Task.isCancelled || pendingSessionRequestGeneration != expectedRequestGen { return nil }
         lastError = lastFailure
         return lastFailure
     }
@@ -1229,9 +1290,14 @@ public final class ListenTogetherStore {
         fallbackAvatarURL: URL?
     ) {
         disconnect()
+        party = PartySyncState()
+        partyMembers = []
+        hostOnlyControls = false
+        partyAutoplayEnabled = false
+        youMemberId = nil
         activeSessionServerURL = explicitSessionOverride
         activeTransportEndpoint = endpoint
-        saveBearerToken(token, forCode: code)
+        saveBearerToken(token, forCode: code, endpoint: endpoint)
         lastPlaybackSeq = -1
         reconnectAttempt = 0
         clock = ServerClock()
@@ -1262,13 +1328,16 @@ public final class ListenTogetherStore {
     }
 
     public func setCapacity(_ newLimit: Int) {
+        guard !inParty || isHost else { return }
         let clamped = max(max(2, partyMembers.count), min(10, newLimit))
         maxMembers = clamped
+        guard inParty else { return }
         sendControlPayload(["type": "control", "action": "setMaxMembers", "maxMembers": clamped])
         appendActivity("Party size set to \(clamped)")
     }
 
     public func setHostOnlyControls(_ enabled: Bool) {
+        guard isHost else { return }
         hostOnlyControls = enabled
         sendControlPayload(["type": "control", "action": "setHostOnlyControl", "enabled": enabled])
         appendActivity(enabled ? "Host-only controls enabled" : "Everyone can control playback")
@@ -1292,8 +1361,8 @@ public final class ListenTogetherStore {
 
     public func leaveParty() {
         let codeToLeave = party.roomCode
-        let tokenToLeave = activeBearerToken ?? savedBearerToken(forCode: codeToLeave)
         let endpointToLeave = activeTransportEndpoint ?? serverURLString
+        let tokenToLeave = activeBearerToken ?? savedBearerToken(forCode: codeToLeave, endpoint: endpointToLeave)
 
         clearBearerToken()
         disconnect()
@@ -1387,9 +1456,11 @@ public final class ListenTogetherStore {
             if partyMembers.isEmpty {
                 partyMembers = [PartyMember(id: "self", name: effectiveName, isHost: isHost)]
             }
-            if let token = savedBearerToken(forCode: cleanCode) {
+            if let token = savedBearerToken(forCode: cleanCode, endpoint: endpoint) {
+                activeBearerToken = token
                 openPartySocket(code: cleanCode, token: token, endpoint: endpoint)
             } else {
+                activeBearerToken = nil
                 openPartySocket(code: cleanCode, token: nil, endpoint: endpoint)
             }
         }
@@ -1413,7 +1484,7 @@ public final class ListenTogetherStore {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let task = session.webSocketTask(with: req)
+        let task = webSocketSession.webSocketTask(with: req)
         let oldHandles = transportHandles.withLock { handles -> TransportHandles in
             let old = handles
             handles = TransportHandles(socketTask: task)
@@ -1430,6 +1501,7 @@ public final class ListenTogetherStore {
     }
 
     public func sendPlaybackCommand(type: String, positionMs: Double, song: Song? = nil) {
+        guard !hostOnlyControls || isHost else { return }
         guard let activeSocket = transportHandles.withLock({ $0.socketTask }) else { return }
         let safePos = ReChordSafeMath.safeRoundedInt64(positionMs, min: 0, max: 86_400_000 * 7, default: 0)
         var dict: [String: Any]
@@ -1489,6 +1561,7 @@ public final class ListenTogetherStore {
 
     public func disconnect() {
         sessionGeneration &+= 1
+        pendingSessionRequestGeneration &+= 1
         let handles = transportHandles.withLock { state -> TransportHandles in
             let old = state
             state = TransportHandles()
@@ -1510,10 +1583,6 @@ public final class ListenTogetherStore {
                           self.sessionGeneration == generation,
                           self.transportHandles.withLock({ $0.socketTask === task }) else {
                         break
-                    }
-                    if self.state == .connecting {
-                        self.state = .connected
-                        self.reconnectAttempt = 0
                     }
                     if case .string(let text) = message {
                         self.handleInboundMessage(text)
@@ -1597,12 +1666,13 @@ public final class ListenTogetherStore {
                 }
                 let nowMs = ReChordSafeMath.safeRoundedInt64(Date().timeIntervalSince1970 * 1000.0, min: 0, max: Int64.max, default: 0)
                 let ping = "{\"type\":\"ping\",\"clientMs\":\(nowMs)}"
-                if (try? await task.send(.string(ping))) != nil,
-                   self.sessionGeneration == generation,
-                   self.transportHandles.withLock({ $0.socketTask === task }),
-                   self.state == .connecting {
-                    self.state = .connected
-                    self.reconnectAttempt = 0
+                do {
+                    try await task.send(.string(ping))
+                } catch {
+                    if !Task.isCancelled {
+                        task.cancel(with: .goingAway, reason: nil)
+                    }
+                    break
                 }
                 burstCount += 1
                 if burstCount < 4 {
@@ -1645,6 +1715,10 @@ public final class ListenTogetherStore {
             }
 
         case "pong":
+            if state == .connecting {
+                state = .connected
+                reconnectAttempt = 0
+            }
             let clientMs = Self.jsonDouble(json["clientMs"]) ?? Self.jsonDouble(json["t0"])
             if let t0 = clientMs, t0.isFinite,
                let serverMs = Self.jsonDouble(json["serverMs"]), serverMs.isFinite {
@@ -1652,6 +1726,10 @@ public final class ListenTogetherStore {
             }
 
         case "state":
+            if state == .connecting {
+                state = .connected
+                reconnectAttempt = 0
+            }
             if let playback = json["playback"] as? [String: Any] {
                 applyPlaybackSnapshot(playback, nowMs: nowMs)
             } else {
@@ -1738,6 +1816,9 @@ public final class ListenTogetherStore {
         if let hostOnly = (partyJSON["hostOnlyControl"] as? Bool) ?? (partyJSON["hostOnlyControls"] as? Bool) {
             hostOnlyControls = hostOnly
         }
+        if let partyAutoplay = (partyJSON["autoplayEnabled"] as? Bool) ?? (partyJSON["partyAutoplayEnabled"] as? Bool) {
+            partyAutoplayEnabled = partyAutoplay
+        }
         if let memberDicts = partyJSON["members"] as? [[String: Any]] {
             applyMembersList(memberDicts)
         }
@@ -1746,14 +1827,28 @@ public final class ListenTogetherStore {
         }
     }
 
+    private static let maxPartyMembersParsed = 64
+
+    internal static func validatedInboundAvatarURL(_ raw: String?) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 1000,
+              let url = URL(string: trimmed),
+              ModuleSandboxPolicy.isAllowedURL(url, allowPrivateLAN: false) else {
+            return nil
+        }
+        return url
+    }
+
     private func applyMembersList(_ memberDicts: [[String: Any]]) {
+        let cappedCount = min(memberDicts.count, Self.maxPartyMembersParsed)
         var parsed: [PartyMember] = []
-        parsed.reserveCapacity(memberDicts.count)
-        for (idx, dict) in memberDicts.enumerated() {
-            let memberId = (dict["memberId"] as? String) ?? (dict["id"] as? String) ?? "member-\(idx)"
-            let name = (dict["displayName"] as? String) ?? (dict["name"] as? String) ?? "Listener"
+        parsed.reserveCapacity(cappedCount)
+        for (idx, dict) in memberDicts.prefix(cappedCount).enumerated() {
+            let memberId = String(((dict["memberId"] as? String) ?? (dict["id"] as? String) ?? "member-\(idx)").prefix(128))
+            let name = String(((dict["displayName"] as? String) ?? (dict["name"] as? String) ?? "Listener").prefix(80))
             let hostFlag = (dict["isHost"] as? Bool) ?? false
-            let avatarURL = (dict["avatarUrl"] as? String).flatMap { URL(string: $0) }
+            let avatarURL = Self.validatedInboundAvatarURL(dict["avatarUrl"] as? String)
             parsed.append(PartyMember(id: memberId, name: name, isHost: hostFlag, avatarURL: avatarURL))
             if let youMemberId, memberId == youMemberId {
                 isHost = hostFlag
@@ -1770,7 +1865,11 @@ public final class ListenTogetherStore {
             }
             lastPlaybackSeq = seq
         }
-        if let track = playback["track"] as? [String: Any] {
+        if playback["track"] is NSNull {
+            party.videoId = nil
+            party.trackTitle = nil
+            party.trackArtist = nil
+        } else if let track = playback["track"] as? [String: Any] {
             party.videoId = track["videoId"] as? String ?? party.videoId
             party.trackTitle = track["title"] as? String ?? party.trackTitle
             party.trackArtist = track["artist"] as? String ?? party.trackArtist
@@ -1785,7 +1884,7 @@ public final class ListenTogetherStore {
         if let anchor = Self.jsonDouble(playback["anchorMs"]) ?? Self.jsonDouble(playback["serverMs"]), anchor.isFinite {
             party.anchorServerTimeMs = anchor
         } else {
-            party.anchorServerTimeMs = nowMs
+            party.anchorServerTimeMs = clock.estimatedServerTimeMs(clientNowMs: nowMs)
         }
         if let playing = playback["isPlaying"] as? Bool {
             party.isPlaying = playing
@@ -1796,17 +1895,25 @@ public final class ListenTogetherStore {
     }
 
     private static func jsonDouble(_ raw: Any?) -> Double? {
+        guard let raw else { return nil }
+        if let num = raw as? NSNumber {
+            guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+            return num.doubleValue
+        }
         if let d = raw as? Double { return d }
         if let i = raw as? Int { return Double(i) }
         if let i64 = raw as? Int64 { return Double(i64) }
-        if let num = raw as? NSNumber { return num.doubleValue }
         return nil
     }
 
     private static func jsonInt64(_ raw: Any?) -> Int64? {
+        guard let raw else { return nil }
+        if let num = raw as? NSNumber {
+            guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+            return num.int64Value
+        }
         if let i64 = raw as? Int64 { return i64 }
         if let i = raw as? Int { return Int64(i) }
-        if let num = raw as? NSNumber { return num.int64Value }
         return nil
     }
 }
