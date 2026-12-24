@@ -5,7 +5,38 @@
 
 import Foundation
 import OSLog
+import ReChordCore
 import Synchronization
+
+/// Typed transfer failures surfaced by chunked or direct download helpers.
+public enum DownloadTransferError: Error, LocalizedError, Sendable, Equatable {
+    case httpStatus(Int)
+    case unsupportedContentType
+    case missingContentLength
+    case stalled(Int64)
+    case unexpectedFullResponse
+    case contentRangeMismatch
+    case exceedsSizeLimit
+
+    public var errorDescription: String? {
+        switch self {
+        case .httpStatus(let code):
+            return "HTTP \(code)"
+        case .unsupportedContentType:
+            return "Server returned an unsupported response instead of audio."
+        case .missingContentLength:
+            return "Track unavailable: could not determine stream length."
+        case .stalled(let bytes):
+            return "Download stalled at \(bytes)B."
+        case .unexpectedFullResponse:
+            return "Server ignored byte range mid-download."
+        case .contentRangeMismatch:
+            return "Server returned an invalid byte range."
+        case .exceedsSizeLimit:
+            return "Download exceeds maximum supported file size."
+        }
+    }
+}
 
 /// Persisted record for an in-flight background download so app relaunches can audit or clean up pending tasks.
 public struct PendingBackgroundDownload: Codable, Sendable, Equatable {
@@ -254,6 +285,371 @@ public final class BackgroundDownloadSession: NSObject, URLSessionDownloadDelega
                 onProgress: onProgress
             )
         }
+    }
+
+    /// Maximum file size permitted for a single chunked range download (1 GiB safety cap).
+    private static let maxChunkedDownloadBytes: Int64 = 1_073_741_824
+    private static let chunkStreamBufferBytes: Int = 65_536
+    private static let chunkRefusalCodes: Set<Int> = [403, 404, 410]
+
+    internal struct ParsedContentRange: Sendable, Equatable {
+        let start: Int64
+        let end: Int64
+        let total: Int64?
+    }
+
+    /// Strictly parses an HTTP `Content-Range` header of the form `bytes <start>-<end>/<total|*>`.
+    internal static func parseContentRange(_ header: String?) -> ParsedContentRange? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lowerPrefix = raw.prefix(6).lowercased()
+        guard lowerPrefix == "bytes " else { return nil }
+        let spec = raw.dropFirst(6).trimmingCharacters(in: .whitespacesAndNewlines)
+        let slashParts = spec.split(separator: "/", omittingEmptySubsequences: false)
+        guard slashParts.count == 2 else { return nil }
+
+        let rangePart = slashParts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let totalPart = slashParts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        let dashParts = rangePart.split(separator: "-", omittingEmptySubsequences: false)
+        guard dashParts.count == 2,
+              let start = Int64(dashParts[0]),
+              let end = Int64(dashParts[1]),
+              start >= 0,
+              end >= start else {
+            return nil
+        }
+
+        let total: Int64?
+        if totalPart == "*" {
+            total = nil
+        } else {
+            guard let parsedTotal = Int64(totalPart), parsedTotal > end else {
+                return nil
+            }
+            total = parsedTotal
+        }
+        return ParsedContentRange(start: start, end: end, total: total)
+    }
+
+    /// Downloads a stream in bounded sequential HTTP `Range` chunks (required for YouTube `googlevideo.com`,
+    /// which returns HTTP 403 or throttles to ~15 KB/s on unbounded full-file `GET` requests).
+    /// Streams response bodies incrementally via `URLSession.bytes(for:)` so headers and byte caps are
+    /// validated before buffering payload data, and supports a single stream re-resolution on HTTP 403/404/410.
+    public func downloadChunked(
+        request: URLRequest,
+        videoId: String,
+        expectedContentLength: Int64?,
+        maxChunkBytes: Int64,
+        initialMimeType: String = "",
+        session: URLSession? = nil,
+        refreshStream: (@Sendable () async throws -> ResolvedStream?)? = nil,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> (URL, URLResponse, ResolvedStream?) {
+        try Task.checkCancellation()
+        guard let initialURL = request.url else {
+            throw URLError(.badURL)
+        }
+        let activeSession: URLSession = session ?? foregroundSessionStorage
+        let allowsCellular = request.allowsCellularAccess
+        let allowsExpensive = request.allowsExpensiveNetworkAccess
+
+        var activeURL = initialURL
+        var activeHeaders = Self.normalizedChunkHeaders(request.allHTTPHeaderFields ?? [:])
+        var activeMaxChunk = max(1, maxChunkBytes)
+        var refreshedStream: ResolvedStream? = nil
+        var didReresolve = false
+
+        func attemptReresolve(for statusCode: Int, at position: Int64) async throws -> Int64? {
+            guard !didReresolve, let refreshStream else { return nil }
+            didReresolve = true
+            Self.logger.warning(
+                "Chunked download HTTP \(statusCode, privacy: .public) for \(videoId, privacy: .private) at \(position, privacy: .public)B; re-resolving stream"
+            )
+            guard let fresh = try await refreshStream() else { return nil }
+            let scheme = fresh.url.scheme?.lowercased() ?? ""
+            guard (scheme == "http" || scheme == "https"),
+                  !DownloadStore.isHLSPlaylist(mimeType: fresh.mimeType, url: fresh.url) else {
+                return nil
+            }
+            let freshHeaders = Self.normalizedChunkHeaders(fresh.headers)
+            let freshLimit = PlayerClientProfile.rangeBytesFor(fresh.url)
+            let resolvedChunkLimit = freshLimit < Int64.max ? freshLimit : max(1, maxChunkBytes)
+            let freshTotal = try await Self.resolveChunkedTotalLength(
+                url: fresh.url,
+                headers: freshHeaders,
+                expectedContentLength: fresh.contentLength,
+                allowsCellular: allowsCellular,
+                allowsExpensive: allowsExpensive,
+                session: activeSession
+            )
+            activeURL = fresh.url
+            activeHeaders = freshHeaders
+            activeMaxChunk = resolvedChunkLimit
+            refreshedStream = fresh
+            return freshTotal
+        }
+
+        var total: Int64
+        do {
+            total = try await Self.resolveChunkedTotalLength(
+                url: activeURL,
+                headers: activeHeaders,
+                expectedContentLength: expectedContentLength,
+                allowsCellular: allowsCellular,
+                allowsExpensive: allowsExpensive,
+                session: activeSession
+            )
+        } catch DownloadTransferError.httpStatus(let code) where Self.chunkRefusalCodes.contains(code) {
+            guard let refreshedTotal = try await attemptReresolve(for: code, at: 0) else {
+                throw DownloadTransferError.httpStatus(code)
+            }
+            total = refreshedTotal
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        let tempURL = stagingDirectory.appendingPathComponent("chunked-\(UUID().uuidString).tmp")
+        guard fm.createFile(atPath: tempURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+
+        var fileHandle: FileHandle? = nil
+        var completed = false
+        defer {
+            if let handle = fileHandle {
+                try? handle.close()
+            }
+            if !completed {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
+        fileHandle = try FileHandle(forWritingTo: tempURL)
+
+        var position: Int64 = 0
+        var lastResponse: URLResponse? = nil
+        var writeBuffer = Data()
+        writeBuffer.reserveCapacity(Self.chunkStreamBufferBytes)
+
+        while position < total {
+            try Task.checkCancellation()
+            let chunkLen = min(activeMaxChunk, total - position)
+            let endByte = position + chunkLen - 1
+
+            var chunkReq = URLRequest(url: activeURL)
+            chunkReq.httpMethod = "GET"
+            chunkReq.cachePolicy = .reloadIgnoringLocalCacheData
+            chunkReq.allowsCellularAccess = allowsCellular
+            chunkReq.allowsExpensiveNetworkAccess = allowsExpensive
+            for (k, v) in activeHeaders {
+                chunkReq.setValue(v, forHTTPHeaderField: k)
+            }
+            chunkReq.setValue("bytes=\(position)-\(endByte)", forHTTPHeaderField: "Range")
+
+            let (asyncBytes, response) = try await activeSession.bytes(for: chunkReq)
+            try Task.checkCancellation()
+
+            var isFull200Response = false
+            var expected200Length: Int64? = nil
+            var effectiveChunkCap: Int64 = chunkLen
+
+            if let http = response as? HTTPURLResponse {
+                if Self.chunkRefusalCodes.contains(http.statusCode) {
+                    if let refreshedTotal = try await attemptReresolve(for: http.statusCode, at: position) {
+                        // Always restart cleanly from byte 0 on refresh so bytes from two different
+                        // renditions/itags can never be spliced together.
+                        if position > 0 {
+                            try fileHandle?.truncate(atOffset: 0)
+                            try fileHandle?.seek(toOffset: 0)
+                            position = 0
+                        }
+                        total = refreshedTotal
+                        continue
+                    }
+                    throw DownloadTransferError.httpStatus(http.statusCode)
+                }
+                guard http.statusCode == 200 || http.statusCode == 206 else {
+                    throw DownloadTransferError.httpStatus(http.statusCode)
+                }
+                if DownloadStore.isUnsupportedDownloadContentType(http.value(forHTTPHeaderField: "Content-Type")) {
+                    throw DownloadTransferError.unsupportedContentType
+                }
+
+                if http.statusCode == 200 {
+                    guard position == 0 else {
+                        throw DownloadTransferError.unexpectedFullResponse
+                    }
+                    if http.expectedContentLength > 0 {
+                        guard http.expectedContentLength <= Self.maxChunkedDownloadBytes else {
+                            throw DownloadTransferError.exceedsSizeLimit
+                        }
+                        expected200Length = http.expectedContentLength
+                    }
+                    isFull200Response = true
+                } else {
+                    // HTTP 206 Partial Content: strictly validate Content-Range when supplied.
+                    if let rawRange = http.value(forHTTPHeaderField: "Content-Range") {
+                        guard let parsed = Self.parseContentRange(rawRange),
+                              parsed.start == position else {
+                            throw DownloadTransferError.contentRangeMismatch
+                        }
+                        if let serverTotal = parsed.total {
+                            guard serverTotal <= Self.maxChunkedDownloadBytes else {
+                                throw DownloadTransferError.exceedsSizeLimit
+                            }
+                            if position == 0 {
+                                total = serverTotal
+                            } else if serverTotal != total {
+                                throw DownloadTransferError.contentRangeMismatch
+                            }
+                        }
+                        effectiveChunkCap = min(chunkLen, total - position)
+                    }
+                    if http.expectedContentLength > 0,
+                       http.expectedContentLength > Self.maxChunkedDownloadBytes - position {
+                        throw DownloadTransferError.exceedsSizeLimit
+                    }
+                }
+            }
+
+            writeBuffer.removeAll(keepingCapacity: true)
+            var bytesReadForChunk: Int64 = 0
+            let maxBytesForThisResponse: Int64 = isFull200Response
+                ? Self.maxChunkedDownloadBytes
+                : effectiveChunkCap
+
+            for try await byte in asyncBytes {
+                if !isFull200Response && bytesReadForChunk >= maxBytesForThisResponse {
+                    break
+                }
+                if bytesReadForChunk >= Self.maxChunkedDownloadBytes - position {
+                    throw DownloadTransferError.exceedsSizeLimit
+                }
+                writeBuffer.append(byte)
+                bytesReadForChunk += 1
+                if writeBuffer.count >= Self.chunkStreamBufferBytes {
+                    try Task.checkCancellation()
+                    try fileHandle?.write(contentsOf: writeBuffer)
+                    writeBuffer.removeAll(keepingCapacity: true)
+                }
+            }
+            if !writeBuffer.isEmpty {
+                try Task.checkCancellation()
+                try fileHandle?.write(contentsOf: writeBuffer)
+                writeBuffer.removeAll(keepingCapacity: true)
+            }
+
+            guard bytesReadForChunk > 0 else {
+                throw DownloadTransferError.stalled(position)
+            }
+            if isFull200Response {
+                if let expected200Length, bytesReadForChunk != expected200Length {
+                    throw DownloadTransferError.stalled(bytesReadForChunk)
+                }
+                position = bytesReadForChunk
+                lastResponse = response
+                onProgress?(1.0)
+                break
+            }
+
+            position += bytesReadForChunk
+            lastResponse = response
+            if total > 0 {
+                onProgress?(min(1.0, max(0.0, Double(position) / Double(total))))
+            }
+        }
+
+        guard let finalResponse = lastResponse, position > 0 else {
+            throw DownloadTransferError.stalled(position)
+        }
+        try fileHandle?.close()
+        fileHandle = nil
+        completed = true
+        return (tempURL, finalResponse, refreshedStream)
+    }
+
+    private static func normalizedChunkHeaders(_ raw: [String: String]) -> [String: String] {
+        var headers: [String: String] = [:]
+        var hasUserAgent = false
+        for (k, v) in raw {
+            if k.caseInsensitiveCompare("Range") == .orderedSame {
+                continue
+            }
+            if k.caseInsensitiveCompare("User-Agent") == .orderedSame {
+                hasUserAgent = true
+            }
+            headers[k] = v
+        }
+        if !hasUserAgent {
+            headers["User-Agent"] = ReChordVersion.userAgent
+        }
+        return headers
+    }
+
+    private static func extractQueryContentLength(from url: URL) -> Int64? {
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "clen" })?
+            .value
+            .flatMap(Int64.init)
+            .flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    private static func resolveChunkedTotalLength(
+        url: URL,
+        headers: [String: String],
+        expectedContentLength: Int64?,
+        allowsCellular: Bool,
+        allowsExpensive: Bool,
+        session: URLSession
+    ) async throws -> Int64 {
+        if let expected = expectedContentLength, expected > 0 {
+            guard expected <= maxChunkedDownloadBytes else {
+                throw DownloadTransferError.exceedsSizeLimit
+            }
+            return expected
+        }
+        if let clen = extractQueryContentLength(from: url) {
+            guard clen <= maxChunkedDownloadBytes else {
+                throw DownloadTransferError.exceedsSizeLimit
+            }
+            return clen
+        }
+
+        var probeReq = URLRequest(url: url)
+        probeReq.httpMethod = "GET"
+        probeReq.cachePolicy = .reloadIgnoringLocalCacheData
+        probeReq.allowsCellularAccess = allowsCellular
+        probeReq.allowsExpensiveNetworkAccess = allowsExpensive
+        for (k, v) in headers {
+            probeReq.setValue(v, forHTTPHeaderField: k)
+        }
+        probeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+
+        // Use `bytes(for:)` so only response headers are read — never buffers an ignored-Range 200 OK body in RAM.
+        let (_, response) = try await session.bytes(for: probeReq)
+        guard let http = response as? HTTPURLResponse else {
+            throw DownloadTransferError.missingContentLength
+        }
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            throw DownloadTransferError.httpStatus(http.statusCode)
+        }
+        if DownloadStore.isUnsupportedDownloadContentType(http.value(forHTTPHeaderField: "Content-Type")) {
+            throw DownloadTransferError.unsupportedContentType
+        }
+        let total: Int64?
+        if http.statusCode == 206 {
+            total = parseContentRange(http.value(forHTTPHeaderField: "Content-Range"))?.total
+        } else {
+            total = http.expectedContentLength > 0 ? http.expectedContentLength : nil
+        }
+        guard let resolvedTotal = total, resolvedTotal > 0 else {
+            throw DownloadTransferError.missingContentLength
+        }
+        guard resolvedTotal <= maxChunkedDownloadBytes else {
+            throw DownloadTransferError.exceedsSizeLimit
+        }
+        return resolvedTotal
     }
 
     private func performDownload(

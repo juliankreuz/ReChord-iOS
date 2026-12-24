@@ -145,7 +145,12 @@ public struct PlayerClientProfile: Sendable, Equatable {
 
     /// Recommended maximum HTTP Range chunk size for a googlevideo URL.
     public static func rangeBytesFor(_ url: URL) -> Int64 {
-        guard let host = url.host?.lowercased(), host.hasSuffix("googlevideo.com") else {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else {
+            return Int64.max
+        }
+        guard let host = url.host?.lowercased(),
+              host == "googlevideo.com" || host.hasSuffix(".googlevideo.com") else {
             return Int64.max
         }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)

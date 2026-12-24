@@ -1594,7 +1594,8 @@ public final class OnlineMusicStore {
         includeVideo: Bool = false,
         preferAudioOnly: Bool = false,
         preferOpus: Bool = true,
-        maxKbps: Int = Int.max
+        maxKbps: Int = Int.max,
+        bypassCache: Bool = false
     ) async throws -> ResolvedStream {
         if isLocalOnlyMode {
             throw InnerTubeError.unplayable("Online streaming is disabled in Local Only mode.")
@@ -1608,6 +1609,9 @@ public final class OnlineMusicStore {
            pairedAudio.videoId != song.videoId,
            QueueBuilder.isSameRecording(song, pairedAudio) {
             targetVideoId = pairedAudio.videoId
+        }
+        if bypassCache {
+            await streamResolver.invalidate(videoId: targetVideoId)
         }
         let base = try await streamResolver.resolve(
             videoId: targetVideoId,
@@ -1638,13 +1642,15 @@ public final class OnlineMusicStore {
     public func resolveYouTubeMP4Fallback(
         for song: Song,
         includeVideo: Bool = false,
-        preferAudioOnly: Bool = false
+        preferAudioOnly: Bool = false,
+        bypassCache: Bool = false
     ) async throws -> ResolvedStream {
         try await resolveYouTubeFallback(
             for: song,
             includeVideo: includeVideo,
             preferAudioOnly: preferAudioOnly,
-            preferOpus: false
+            preferOpus: false,
+            bypassCache: bypassCache
         )
     }
 
@@ -2022,12 +2028,43 @@ public final class OnlineMusicStore {
             wifiOnly: wifiOnly,
             isCellularOrExpensive: onCellularOrExpensive
         )
+        let refreshStream: (@Sendable () async throws -> ResolvedStream?)?
+        if stream.sourceKind == .youtube {
+            let maxKbps = quality.maxKbps
+            refreshStream = { @MainActor [weak self] in
+                guard let self else { return nil }
+                var fresh = try await self.resolveYouTubeFallback(
+                    for: song,
+                    includeVideo: false,
+                    preferAudioOnly: true,
+                    preferOpus: true,
+                    maxKbps: maxKbps,
+                    bypassCache: true
+                )
+                if DownloadStore.isHLSPlaylist(mimeType: fresh.mimeType, url: fresh.url) {
+                    fresh = try await self.resolveYouTubeMP4Fallback(
+                        for: song,
+                        includeVideo: false,
+                        preferAudioOnly: true,
+                        bypassCache: true
+                    )
+                }
+                guard !DownloadStore.isHLSPlaylist(mimeType: fresh.mimeType, url: fresh.url) else {
+                    return nil
+                }
+                return fresh
+            }
+        } else {
+            refreshStream = nil
+        }
+
         downloads.enqueueDownload(
             song: song,
             stream: stream,
             options: options,
             playlistId: playlistId,
-            preparingToken: prepToken
+            preparingToken: prepToken,
+            refreshStream: refreshStream
         )
     }
 

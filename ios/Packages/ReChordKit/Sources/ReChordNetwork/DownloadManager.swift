@@ -366,7 +366,8 @@ public final class DownloadStore {
         stream: ResolvedStream,
         options: DownloadRequestOptions = DownloadRequestOptions(),
         playlistId: String? = nil,
-        preparingToken: UUID? = nil
+        preparingToken: UUID? = nil,
+        refreshStream: (@Sendable () async throws -> ResolvedStream?)? = nil
     ) {
         let videoId = song.videoId
         if let preparingToken, preparingTokens[videoId] != preparingToken {
@@ -399,20 +400,6 @@ public final class DownloadStore {
         taskTokens[videoId] = token
         activeStates[videoId] = .downloading(progress: 0.05)
 
-        let ext = Self.fileExtension(for: stream.mimeType, fallbackCodec: stream.codecName)
-        let enrichedSong = Self.enrichSongMetadata(song, from: stream)
-        let metadata = DownloadPathTemplate.metadataFor(
-            song: enrichedSong,
-            explicitAlbumArtist: options.explicitAlbumArtist,
-            playlistTitle: options.playlistTitle,
-            trackNumberOverride: options.trackNumber
-        )
-        let rendered = DownloadPathTemplate.render(
-            template: options.template,
-            metadata: metadata,
-            extension: ext,
-            isPlaylist: options.isPlaylist
-        )
         let customSession = self.injectedSession
         let tagHandler = self.postDownloadTagHandler
 
@@ -444,19 +431,38 @@ public final class DownloadStore {
                     request.setValue(ReChordVersion.userAgent, forHTTPHeaderField: "User-Agent")
                 }
                 let (tempURL, response): (URL, URLResponse)
-                if let customSession {
+                var effectiveStream = stream
+                let googleVideoChunkLimit = PlayerClientProfile.rangeBytesFor(stream.url)
+                let progressHandler: @Sendable (Double) -> Void = { [weak self] ratio in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.taskTokens[videoId] == token else { return }
+                        let clamped = max(0.05, min(0.95, ratio))
+                        self.activeStates[videoId] = .downloading(progress: clamped)
+                    }
+                }
+                if googleVideoChunkLimit < Int64.max {
+                    let chunked = try await BackgroundDownloadSession.shared.downloadChunked(
+                        request: request,
+                        videoId: videoId,
+                        expectedContentLength: stream.contentLength,
+                        maxChunkBytes: googleVideoChunkLimit,
+                        initialMimeType: stream.mimeType,
+                        session: customSession,
+                        refreshStream: refreshStream,
+                        onProgress: progressHandler
+                    )
+                    tempURL = chunked.0
+                    response = chunked.1
+                    if let refreshed = chunked.2 {
+                        effectiveStream = refreshed
+                    }
+                } else if let customSession {
                     (tempURL, response) = try await customSession.download(for: request)
                 } else {
                     (tempURL, response) = try await BackgroundDownloadSession.shared.download(
                         request: request,
                         videoId: videoId,
-                        onProgress: { [weak self] ratio in
-                            Task { @MainActor [weak self] in
-                                guard let self, self.taskTokens[videoId] == token else { return }
-                                let clamped = max(0.05, min(0.95, ratio))
-                                self.activeStates[videoId] = .downloading(progress: clamped)
-                            }
-                        }
+                        onProgress: progressHandler
                     )
                 }
                 defer {
@@ -480,6 +486,21 @@ public final class DownloadStore {
                         return
                     }
                 }
+
+                let ext = Self.fileExtension(for: effectiveStream.mimeType, fallbackCodec: effectiveStream.codecName)
+                let enrichedSong = Self.enrichSongMetadata(song, from: effectiveStream)
+                let metadata = DownloadPathTemplate.metadataFor(
+                    song: enrichedSong,
+                    explicitAlbumArtist: options.explicitAlbumArtist,
+                    playlistTitle: options.playlistTitle,
+                    trackNumberOverride: options.trackNumber
+                )
+                let rendered = DownloadPathTemplate.render(
+                    template: options.template,
+                    metadata: metadata,
+                    extension: ext,
+                    isPlaylist: options.isPlaylist
+                )
 
                 let (rootDir, effectiveMode, effectiveBookmark, needsStopScope) = self.resolveRootDirectory(
                     saveMode: options.saveMode,
