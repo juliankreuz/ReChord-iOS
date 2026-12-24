@@ -92,6 +92,10 @@ private struct ReChordReduceDynamicBlurKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct ReChordSquareVideoThumbnailsKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
 public extension EnvironmentValues {
     var rechordThemePreference: AppThemePreference {
         get { self[ReChordThemePreferenceKey.self] }
@@ -101,6 +105,11 @@ public extension EnvironmentValues {
     var rechordReduceDynamicBlur: Bool {
         get { self[ReChordReduceDynamicBlurKey.self] }
         set { self[ReChordReduceDynamicBlurKey.self] = newValue }
+    }
+
+    var rechordSquareVideoThumbnails: Bool {
+        get { self[ReChordSquareVideoThumbnailsKey.self] }
+        set { self[ReChordSquareVideoThumbnailsKey.self] = newValue }
     }
 }
 

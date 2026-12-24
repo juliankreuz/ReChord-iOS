@@ -399,6 +399,7 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
 
         var reachedNormalEOF = false
         var decodeErrorMessage: String? = nil
+        var skipProcessor = SkipSilenceProcessor()
 
         while isStillActive() {
             if renderState.ring.availableWriteFrames < Int(chunkFrames * 2) {
@@ -445,23 +446,38 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
                 break
             }
 
-            let total = Int(ioFrames)
-            var written = 0
-            leftBuf.withUnsafeBufferPointer { lPtr in
-                rightBuf.withUnsafeBufferPointer { rPtr in
+            let rawTotal = Int(ioFrames)
+            var result = SkipSilenceChunkResult(emittedFrames: rawTotal, skippedFrames: 0)
+            leftBuf.withUnsafeMutableBufferPointer { lPtr in
+                rightBuf.withUnsafeMutableBufferPointer { rPtr in
                     guard let lBase = lPtr.baseAddress, let rBase = rPtr.baseAddress else { return }
+                    result = skipProcessor.processInPlace(
+                        left: lBase,
+                        right: rBase,
+                        frameCount: rawTotal,
+                        sampleRate: targetSampleRate,
+                        enabled: renderState.isSkipSilenceEnabled
+                    )
+                    let total = result.emittedFrames
+                    var written = 0
                     while written < total && isStillActive() {
                         let n = renderState.ring.writePlanar(
                             left: lBase.advanced(by: written),
                             right: rBase.advanced(by: written),
                             frameCount: total - written
                         )
-                        written += n
+                        if n > 0 {
+                            renderState.skipTimeline.recordProduced(frames: n, generation: generation)
+                            written += n
+                        }
                         if written < total {
                             Thread.sleep(forTimeInterval: renderState.isPlaying ? 0.012 : 0.15)
                         }
                     }
                 }
+            }
+            if result.skippedFrames > 0 && isStillActive() {
+                renderState.skipTimeline.recordSkipped(frames: result.skippedFrames, generation: generation)
             }
         }
 

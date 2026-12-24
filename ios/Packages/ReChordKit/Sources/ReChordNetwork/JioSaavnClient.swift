@@ -85,6 +85,7 @@ public actor JioSaavnClient {
                 thumbnailURL: URL(string: highResThumb),
                 durationSeconds: Double(raw.moreInfo.duration),
                 albumName: album.isEmpty ? nil : album,
+                isExplicit: raw.isExplicit,
                 sourceKind: .jiosaavn,
                 codecName: "AAC",
                 bitrateKbps: raw.moreInfo.supports320 ? 320 : 160

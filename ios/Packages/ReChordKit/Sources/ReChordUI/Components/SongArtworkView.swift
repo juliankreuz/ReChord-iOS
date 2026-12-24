@@ -20,6 +20,7 @@ public struct SongArtworkView: View {
     public let preferredPixelSize: Int?
     public let onImageLoaded: ((CGImage?) -> Void)?
 
+    @Environment(\.rechordSquareVideoThumbnails) private var squareVideoThumbnails
     @State private var image: CGImage?
     @State private var loadedKey: String = ""
 
@@ -105,20 +106,33 @@ public struct SongArtworkView: View {
         let displayedImage = syncHit ?? (preservePreviousDuringLoad ? image : nil)
         let displayedKey = syncHit != nil ? key : loadedKey
 
+        let useWidescreenVideoFit = (!squareVideoThumbnails && song?.isVideo == true)
         ZStack {
             Rectangle()
-                .fill(placeholderColor ?? Color.secondary.opacity(0.14))
+                .fill(useWidescreenVideoFit ? Color.black.opacity(0.88) : (placeholderColor ?? Color.secondary.opacity(0.14)))
 
             if let displayedImage {
-                Color.clear
-                    .overlay {
-                        Image(decorative: displayedImage, scale: 1.0)
-                            .resizable()
-                            .scaledToFill()
-                    }
-                    .clipped()
-                    .id(displayedKey)
-                    .transition(.opacity)
+                if useWidescreenVideoFit {
+                    Color.clear
+                        .overlay {
+                            Image(decorative: displayedImage, scale: 1.0)
+                                .resizable()
+                                .scaledToFit()
+                        }
+                        .clipped()
+                        .id(displayedKey)
+                        .transition(.opacity)
+                } else {
+                    Color.clear
+                        .overlay {
+                            Image(decorative: displayedImage, scale: 1.0)
+                                .resizable()
+                                .scaledToFill()
+                        }
+                        .clipped()
+                        .id(displayedKey)
+                        .transition(.opacity)
+                }
             } else if showsPlaceholderSymbol {
                 Image(systemName: placeholderSymbol)
                     .font(.system(size: max(14, (size ?? 120) * 0.32), weight: .medium))

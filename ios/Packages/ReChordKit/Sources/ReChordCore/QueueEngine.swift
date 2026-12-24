@@ -290,6 +290,39 @@ public enum QueueEngine {
         }
         return next
     }
+
+    // MARK: - Visible Queue History Index Mapping
+
+    /// Returns the true `QueueState.items` indices visible in Queue views, hiding already-played tracks
+    /// (`index < currentIndex`) when `showHistory == false`.
+    public static func visibleQueueIndices(
+        itemCount: Int,
+        currentIndex: Int?,
+        showHistory: Bool
+    ) -> [Int] {
+        guard itemCount > 0 else { return [] }
+        if showHistory {
+            return Array(0..<itemCount)
+        }
+        let start = max(0, min(itemCount, currentIndex ?? 0))
+        return Array(start..<itemCount)
+    }
+
+    /// Maps a SwiftUI `List` `.onMove(sourceOffset, destinationOffset)` inside a filtered `visibleIndices`
+    /// slice back to the true `(from, to)` indices in `QueueState.items`.
+    public static func mapVisibleMove(
+        visibleIndices: [Int],
+        sourceOffset: Int,
+        destinationOffset: Int
+    ) -> (from: Int, to: Int)? {
+        guard visibleIndices.indices.contains(sourceOffset) else { return nil }
+        let clampedDest = max(0, min(visibleIndices.count, destinationOffset))
+        let targetVisibleOffset = clampedDest > sourceOffset ? clampedDest - 1 : clampedDest
+        guard visibleIndices.indices.contains(targetVisibleOffset) else { return nil }
+        let realFrom = visibleIndices[sourceOffset]
+        let realTo = visibleIndices[targetVisibleOffset]
+        return (realFrom, realTo)
+    }
 }
 
 /// Pure, deterministic radio / autoplay queue filter matching Android `QueueBuilder.kt`.

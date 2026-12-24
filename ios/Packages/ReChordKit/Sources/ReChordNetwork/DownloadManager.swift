@@ -112,8 +112,11 @@ public final class DownloadStore {
     private let baseDirectory: URL
     private let documentsDirectory: URL
     private let indexURL: URL
-    private let session: URLSession
+    private let injectedSession: URLSession?
     private let managedResources = Mutex(ManagedResources())
+    /// Optional off-main-thread tag writer hook invoked on the staged file before atomic commit
+    /// (wired by `App/ReChordApp.swift` using `AudioTagEditor`, guarded by `AudioTagEditor.canWrite`).
+    public var postDownloadTagHandler: (@Sendable (URL, Song) async -> Void)?
     private var taskTokens: [String: UUID] = [:]
     private static let maxTrackedInactiveStates = 128
     private var hasHydratedFromDisk = false
@@ -132,15 +135,6 @@ public final class DownloadStore {
         managedResources.withLock { $0.tasks.count }
     }
 
-    private nonisolated static func makeDefaultSession() -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieStorage = nil
-        cfg.urlCache = nil
-        cfg.waitsForConnectivity = false
-        return URLSession(configuration: cfg)
-    }
-
     public init(
         directory: URL? = nil,
         documentsDirectory: URL? = nil,
@@ -151,7 +145,7 @@ public final class DownloadStore {
         self.baseDirectory = dir
         self.documentsDirectory = documentsDirectory ?? (directory ?? Self.defaultDocumentsDownloadsDirectory())
         self.indexURL = dir.appendingPathComponent("downloads-index.json")
-        self.session = session ?? Self.makeDefaultSession()
+        self.injectedSession = session
         if !deferDiskLoad {
             do {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -297,7 +291,8 @@ public final class DownloadStore {
             extension: ext,
             isPlaylist: options.isPlaylist
         )
-        let downloadSession = self.session
+        let customSession = self.injectedSession
+        let tagHandler = self.postDownloadTagHandler
 
         let downloadTask = Task { [weak self] in
             defer {
@@ -314,10 +309,27 @@ public final class DownloadStore {
                 guard self.taskTokens[videoId] == token else { return }
 
                 var request = URLRequest(url: stream.url)
+                request.allowsCellularAccess = !options.wifiOnly
+                request.allowsExpensiveNetworkAccess = !options.wifiOnly
                 for (k, v) in stream.headers {
                     request.setValue(v, forHTTPHeaderField: k)
                 }
-                let (tempURL, response) = try await downloadSession.download(for: request)
+                let (tempURL, response): (URL, URLResponse)
+                if let customSession {
+                    (tempURL, response) = try await customSession.download(for: request)
+                } else {
+                    (tempURL, response) = try await BackgroundDownloadSession.shared.download(
+                        request: request,
+                        videoId: videoId,
+                        onProgress: { [weak self] ratio in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.taskTokens[videoId] == token else { return }
+                                let clamped = max(0.05, min(0.95, ratio))
+                                self.activeStates[videoId] = .downloading(progress: clamped)
+                            }
+                        }
+                    )
+                }
                 defer {
                     try? FileManager.default.removeItem(at: tempURL)
                 }
@@ -342,7 +354,7 @@ public final class DownloadStore {
                 }
 
                 let existingRelativeForSameSong = self.records.first(where: { $0.song.videoId == videoId })?.relativeFileName
-                let staged = try await Task.detached(priority: .utility) { () throws -> StagedDownloadFile in
+                let staged = try await Task.detached(priority: .utility) { () async throws -> StagedDownloadFile in
                     let fm = FileManager.default
                     try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
 
@@ -379,7 +391,9 @@ public final class DownloadStore {
                         throw URLError(.cannotCreateFile)
                     }
 
-                    let stagedURL = targetFolder.appendingPathComponent(".\(UUID().uuidString).part")
+                    // Preserve real file extension on the hidden staging file so `AudioTagEditor.canWrite(url:)`
+                    // can inspect `.flac`/`.mp3` and write metadata tags before the atomic commit.
+                    let stagedURL = targetFolder.appendingPathComponent(".\(UUID().uuidString).\(ext)")
                     var stagedReady = false
                     defer {
                         if !stagedReady {
@@ -390,6 +404,9 @@ public final class DownloadStore {
                         try fm.moveItem(at: tempURL, to: stagedURL)
                     } catch {
                         try fm.copyItem(at: tempURL, to: stagedURL)
+                    }
+                    if let tagHandler {
+                        await tagHandler(stagedURL, song)
                     }
                     stagedReady = true
                     return StagedDownloadFile(

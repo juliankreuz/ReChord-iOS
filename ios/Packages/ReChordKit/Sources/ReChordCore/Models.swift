@@ -87,6 +87,7 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
     public let year: Int?
     public let isVideo: Bool
     public let isVideoOrigin: Bool
+    public let isExplicit: Bool
     public let setVideoId: String?
     public var queueTier: QueueTier
     public var queueEntryId: String?
@@ -123,6 +124,7 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         year: Int? = nil,
         isVideo: Bool = false,
         isVideoOrigin: Bool? = nil,
+        isExplicit: Bool = false,
         setVideoId: String? = nil,
         queueTier: QueueTier = .context,
         queueEntryId: String? = nil,
@@ -156,6 +158,7 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.year = year
         self.isVideo = isVideo
         self.isVideoOrigin = isVideoOrigin ?? isVideo
+        self.isExplicit = isExplicit
         self.setVideoId = setVideoId
         self.queueTier = queueTier
         self.queueEntryId = queueEntryId
@@ -220,6 +223,7 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.year = try c.decodeIfPresent(Int.self, forKey: .year)
         self.isVideo = isVideo
         self.isVideoOrigin = (try? c.decodeIfPresent(Bool.self, forKey: .isVideoOrigin)) ?? isVideo
+        self.isExplicit = (try? c.decodeIfPresent(Bool.self, forKey: .isExplicit)) ?? false
         self.setVideoId = try c.decodeIfPresent(String.self, forKey: .setVideoId)
         self.queueTier = (try? c.decodeIfPresent(QueueTier.self, forKey: .queueTier)) ?? .context
         self.queueEntryId = try c.decodeIfPresent(String.self, forKey: .queueEntryId)

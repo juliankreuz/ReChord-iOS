@@ -306,9 +306,11 @@ final class RemoteStreamPlayer {
         }
     }
 
-    func play() {
+    func play(resetVolume: Bool = true) {
         desiredPlayIntent = true
-        audioPlayer?.volume = 1.0
+        if resetVolume {
+            audioPlayer?.volume = 1.0
+        }
         audioPlayer?.play()
         if isVideoVisible {
             attachVideoPlayerIfNeeded(autoPlay: true)

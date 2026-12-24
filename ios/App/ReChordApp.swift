@@ -47,7 +47,8 @@ private final class ReChordMetricsSubscriber: NSObject, MXMetricManagerSubscribe
 }
 
 #if os(iOS)
-/// Lets the Now Playing "Rotate player" pill temporarily pin the screen to landscape or portrait.
+/// Lets the Now Playing "Rotate player" pill temporarily pin the screen to landscape or portrait,
+/// and bridges iOS background URLSession completion events into `BackgroundDownloadSession`.
 @MainActor
 final class ReChordAppDelegate: NSObject, UIApplicationDelegate {
     func application(
@@ -55,6 +56,30 @@ final class ReChordAppDelegate: NSObject, UIApplicationDelegate {
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
         PlayerOrientationController.shared.supportedOrientations
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        final class CompletionBox: @unchecked Sendable {
+            private var handler: (() -> Void)?
+            init(_ handler: @escaping () -> Void) { self.handler = handler }
+            @MainActor func invokeOnce() {
+                handler?()
+                handler = nil
+            }
+        }
+        let box = CompletionBox(completionHandler)
+        BackgroundDownloadSession.shared.handleEventsForBackgroundURLSession(
+            identifier: identifier,
+            completionHandler: {
+                Task { @MainActor in
+                    box.invokeOnce()
+                }
+            }
+        )
     }
 }
 #endif
@@ -87,11 +112,30 @@ struct ReChordApp: App {
             importedPlaylists: importedPlaylists,
             deferStartupIO: true
         )
+        let localLibraryStore = LocalLibraryStore()
         let listeningStats = ListeningStatsStore(deferDiskLoad: true)
         let remoteLibraryStore = RemoteLibraryStore()
         let jellyfin = JellyfinStore()
         let listenTogetherStore = ListenTogetherStore()
         onlineStore.isLocalOnlyMode = (appSettings.appMode == .localOnly)
+        onlineStore.hideExplicitContent = appSettings.hideExplicitContent
+
+        // Write FLAC Vorbis / MP3 ID3v2 tags onto newly downloaded tracks before atomic commit,
+        // strictly guarded by `AudioTagEditor.canWrite(url:)` so unsupported formats (.m4a/.webm) skip safely.
+        downloadStore.postDownloadTagHandler = { stagedURL, song in
+            guard AudioTagEditor.canWrite(url: stagedURL) else { return }
+            let payload = AudioTagPayload(
+                title: song.title,
+                artist: song.artist,
+                album: song.albumName ?? ""
+            )
+            do {
+                try await AudioTagEditor.writeTags(payload, to: stagedURL, for: song)
+            } catch {
+                Logger(subsystem: "com.rechord.ios", category: "DownloadTagging")
+                    .warning("Post-download tag write skipped: \(error.localizedDescription, privacy: .public)")
+            }
+        }
 
         // Attach origin-pinned Jellyfin X-Emby-Token headers to artwork fetches without placing tokens in URLs.
         ArtworkCache.shared.setRequestHeadersProvider { url in
@@ -152,8 +196,11 @@ struct ReChordApp: App {
             guard appSettings.appMode != .localOnly else {
                 throw InnerTubeError.unplayable("Online streaming is disabled in Local Only mode.")
             }
+            let activeQuality = NetworkPathMonitor.shared.isOnCellularOrExpensive
+                ? appSettings.mobileAudioQuality
+                : appSettings.wifiAudioQuality
             let tier = OnlineMusicStore.addonQualityTier(
-                for: appSettings.wifiAudioQuality,
+                for: activeQuality,
                 dolbyAtmos: appSettings.dolbyAtmosSpatial
             )
             let inParty = audioEngine?.isInListenTogetherParty ?? false
@@ -194,8 +241,11 @@ struct ReChordApp: App {
                 return nil
             }
             let inParty = audioEngine?.isInListenTogetherParty ?? false
+            let activeQuality = NetworkPathMonitor.shared.isOnCellularOrExpensive
+                ? appSettings.mobileAudioQuality
+                : appSettings.wifiAudioQuality
             let tier = OnlineMusicStore.addonQualityTier(
-                for: appSettings.wifiAudioQuality,
+                for: activeQuality,
                 dolbyAtmos: appSettings.dolbyAtmosSpatial
             )
             guard let resolved = await onlineStore.resolveAddonUpgrade(
@@ -207,6 +257,61 @@ struct ReChordApp: App {
                 return nil
             }
             return Self.makeRemoteSource(from: resolved)
+        }
+        audioEngine.preloadNextSongHandler = { [weak audioEngine] nextSong in
+            guard appSettings.appMode != .localOnly,
+                  appSettings.preloadNextTrack,
+                  nextSong.localURL == nil,
+                  nextSong.sourceKind != .local,
+                  nextSong.sourceKind != .webdav,
+                  nextSong.sourceKind != .jellyfin else {
+                return
+            }
+            let isCellular = NetworkPathMonitor.shared.isOnCellularOrExpensive
+            let activeQuality = isCellular ? appSettings.mobileAudioQuality : appSettings.wifiAudioQuality
+            let tier = OnlineMusicStore.addonQualityTier(
+                for: activeQuality,
+                dolbyAtmos: appSettings.dolbyAtmosSpatial
+            )
+            let inParty = audioEngine?.isInListenTogetherParty ?? false
+            guard let resolved = try? await onlineStore.resolvePlayableStream(
+                for: nextSong,
+                directSourceStream: appSettings.directSourceStream,
+                qualityTier: tier,
+                inParty: inParty,
+                preferAudioOnly: appSettings.preferAudioOnly
+            ) else {
+                return
+            }
+            if appSettings.cacheStreamedAudio && !isCellular && !resolved.url.isFileURL {
+                await StreamAudioCache.shared.updateMaxMegabytes(appSettings.maxStreamAudioCacheMb)
+                _ = await StreamAudioCache.shared.cacheRemoteStreamIfEligible(
+                    source: Self.makeRemoteSource(from: resolved),
+                    videoId: nextSong.videoId
+                )
+            }
+        }
+        audioEngine.nextAlbumProvider = { [weak localLibraryStore] seed in
+            guard let albums = localLibraryStore?.snapshot.albums, albums.count > 1 else {
+                return []
+            }
+            let sorted = albums.sorted {
+                $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+            if let currentIdx = sorted.firstIndex(where: { group in
+                group.songs.contains(where: { $0.videoId == seed.videoId })
+            }) {
+                let nextIdx = currentIdx + 1
+                return sorted.indices.contains(nextIdx) ? sorted[nextIdx].songs : []
+            }
+            if let albumName = seed.albumName, !albumName.isEmpty,
+               let currentIdx = sorted.firstIndex(where: {
+                   $0.title.localizedCaseInsensitiveCompare(albumName) == .orderedSame
+               }) {
+                let nextIdx = currentIdx + 1
+                return sorted.indices.contains(nextIdx) ? sorted[nextIdx].songs : []
+            }
+            return []
         }
         audioEngine.videoStreamResolver = { song in
             guard appSettings.appMode != .localOnly else {
@@ -246,7 +351,7 @@ struct ReChordApp: App {
 
         _settings = State(initialValue: appSettings)
         _player = State(initialValue: audioEngine)
-        _library = State(initialValue: LocalLibraryStore())
+        _library = State(initialValue: localLibraryStore)
         _online = State(initialValue: onlineStore)
         _statsStore = State(initialValue: listeningStats)
         _remoteLibraries = State(initialValue: remoteLibraryStore)
@@ -391,6 +496,12 @@ struct ReChordApp: App {
                     guard !didRunPostLaunchBootstrap else { return }
                     didRunPostLaunchBootstrap = true
                     await ArtworkCache.shared.updateDiskCacheLimit(megabytes: settings.maxArtworkCacheMb)
+                    await StreamAudioCache.shared.updateMaxMegabytes(settings.maxStreamAudioCacheMb)
+                    online.hideExplicitContent = settings.hideExplicitContent
+                    await online.applyContentLocale(
+                        language: settings.contentLanguage,
+                        region: settings.contentRegion
+                    )
                     _ = await SecureDnsManager.shared.applyAsync(
                         mode: settings.secureDnsMode,
                         customUrl: settings.secureDnsCustomUrl

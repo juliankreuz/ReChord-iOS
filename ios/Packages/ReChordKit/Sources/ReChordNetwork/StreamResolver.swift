@@ -19,6 +19,7 @@ public actor StreamResolver {
 
     private let innerTube: InnerTubeClient
     private let probeSession: URLSession
+    private let cipherSolver: YouTubeCipherSolver
     private var cache: [String: ResolvedStream] = [:]
     private var cacheOrder: [String] = []
     private var inFlight: [String: Task<ResolvedStream, Error>] = [:]
@@ -48,8 +49,13 @@ public actor StreamResolver {
         .webRemix,
     ]
 
-    public init(innerTube: InnerTubeClient = .shared, probeSession: URLSession? = nil) {
+    public init(
+        innerTube: InnerTubeClient = .shared,
+        probeSession: URLSession? = nil,
+        cipherSolver: YouTubeCipherSolver = .shared
+    ) {
         self.innerTube = innerTube
+        self.cipherSolver = cipherSolver
         if let probeSession {
             self.probeSession = probeSession
         } else {
@@ -266,7 +272,16 @@ public actor StreamResolver {
                     let mintingClient = PlayerClientProfile.forStreamURL(candidate.url)
                     let headers = mintingClient.mediaHeaders()
                     let effectiveLength = candidate.contentLength ?? Self.extractContentLength(from: candidate.url)
-                    if await probeStreamURL(candidate.url, contentLength: effectiveLength, headers: headers) {
+                    var verifiedURL: URL? = nil
+                    if profile.clientName == "WEB_REMIX",
+                       let transformed = await cipherSolver.transformNIfNeeded(url: candidate.url),
+                       transformed != candidate.url,
+                       await probeStreamURL(transformed, contentLength: effectiveLength, headers: headers) {
+                        verifiedURL = transformed
+                    } else if await probeStreamURL(candidate.url, contentLength: effectiveLength, headers: headers) {
+                        verifiedURL = candidate.url
+                    }
+                    if let resolvedURL = verifiedURL {
                         let verifiedVideo: (url: URL, headers: [String: String])? = includeVideo
                             ? await resolveVerifiedVideo(
                                 hlsURL: hlsURL,
@@ -275,14 +290,14 @@ public actor StreamResolver {
                             )
                             : nil
                         let stream = ResolvedStream(
-                            url: candidate.url,
+                            url: resolvedURL,
                             headers: headers,
                             mimeType: candidate.mimeType,
                             codecName: candidate.codecName,
                             bitrateKbps: candidate.bitrateKbps,
                             sampleRateHz: candidate.sampleRateHz,
                             contentLength: effectiveLength,
-                            expiresAt: extractExpiry(from: candidate.url),
+                            expiresAt: extractExpiry(from: resolvedURL),
                             sourceKind: .youtube,
                             videoURL: verifiedVideo?.url,
                             videoHeaders: verifiedVideo?.headers
@@ -292,6 +307,24 @@ public actor StreamResolver {
                         }
                         deferredFallback = stream
                         break
+                    }
+                }
+
+                // Cipher fallback for formats delivering `signatureCipher` / `cipher` instead of direct `url`.
+                if let cipherStream = await resolveCipherCandidates(
+                    from: allFormats,
+                    hlsURL: hlsURL,
+                    profileHeaders: profileHeaders,
+                    maxKbps: maxKbps,
+                    preferOpus: preferOpus,
+                    includeVideo: includeVideo,
+                    hasDeferredFallback: deferredFallback != nil
+                ) {
+                    if !preferOpus || cipherStream.codecName == "OPUS" {
+                        return cipherStream
+                    }
+                    if deferredFallback == nil {
+                        deferredFallback = cipherStream
                     }
                 }
 
@@ -339,7 +372,113 @@ public actor StreamResolver {
         if let fallback = deferredFallback {
             return fallback
         }
+
+        // Last-resort WEB_REMIX cipher pass with active `signatureTimestamp` (`sts`) from player `base.js`.
+        if let sts = await cipherSolver.signatureTimestamp(),
+           let rawData = try? await innerTube.playerData(
+               videoId: videoId,
+               profile: .webRemix,
+               poToken: poToken,
+               signatureTimestamp: sts
+           ),
+           let json = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any],
+           let streamingData = json["streamingData"] as? [String: Any] {
+            let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
+            let muxed = streamingData["formats"] as? [[String: Any]] ?? []
+            let allFormats = adaptive + muxed
+            let hlsURL = (streamingData["hlsManifestUrl"] as? String).flatMap(URL.init(string:))
+            let profileHeaders = PlayerClientProfile.webRemix.mediaHeaders()
+            if let solved = await resolveCipherCandidates(
+                from: allFormats,
+                hlsURL: hlsURL,
+                profileHeaders: profileHeaders,
+                maxKbps: maxKbps,
+                preferOpus: preferOpus,
+                includeVideo: includeVideo,
+                hasDeferredFallback: false
+            ) {
+                return solved
+            }
+        }
         throw lastError
+    }
+
+    private func resolveCipherCandidates(
+        from formats: [[String: Any]],
+        hlsURL: URL?,
+        profileHeaders: [String: String],
+        maxKbps: Int,
+        preferOpus: Bool,
+        includeVideo: Bool,
+        hasDeferredFallback: Bool
+    ) async -> ResolvedStream? {
+        var cipherFormats: [(rawCipher: String, dict: [String: Any])] = []
+        for fmt in formats {
+            guard fmt["url"] == nil,
+                  let mimeType = fmt["mimeType"] as? String,
+                  mimeType.lowercased().hasPrefix("audio/") else {
+                continue
+            }
+            if let rawCipher = (fmt["signatureCipher"] as? String) ?? (fmt["cipher"] as? String),
+               !rawCipher.isEmpty {
+                cipherFormats.append((rawCipher, fmt))
+            }
+        }
+        guard !cipherFormats.isEmpty else { return nil }
+
+        var unlockedFormats: [[String: Any]] = []
+        for entry in cipherFormats.prefix(Self.maxProbesPerClient * 2) {
+            if Task.isCancelled { return nil }
+            if let solvedURL = await cipherSolver.resolveCipherFormat(entry.rawCipher) {
+                var copy = entry.dict
+                copy["url"] = solvedURL.absoluteString
+                unlockedFormats.append(copy)
+            }
+        }
+        guard !unlockedFormats.isEmpty else { return nil }
+
+        let candidates = Self.selectBestAudioCandidates(
+            from: unlockedFormats,
+            maxKbps: maxKbps,
+            preferOpus: preferOpus
+        )
+        for candidate in candidates.prefix(Self.maxProbesPerClient) {
+            if Task.isCancelled { return nil }
+            if preferOpus && !candidate.isOpus && hasDeferredFallback {
+                continue
+            }
+            let mintingClient = PlayerClientProfile.forStreamURL(candidate.url)
+            let headers = mintingClient.mediaHeaders()
+            let effectiveLength = candidate.contentLength ?? Self.extractContentLength(from: candidate.url)
+            if await probeStreamURL(candidate.url, contentLength: effectiveLength, headers: headers) {
+                let verifiedVideo: (url: URL, headers: [String: String])? = includeVideo
+                    ? await resolveVerifiedVideo(
+                        hlsURL: hlsURL,
+                        hlsHeaders: profileHeaders,
+                        formats: formats
+                    )
+                    : nil
+                return ResolvedStream(
+                    url: candidate.url,
+                    headers: headers,
+                    mimeType: candidate.mimeType,
+                    codecName: candidate.codecName,
+                    bitrateKbps: candidate.bitrateKbps,
+                    sampleRateHz: candidate.sampleRateHz,
+                    contentLength: effectiveLength,
+                    expiresAt: extractExpiry(from: candidate.url),
+                    sourceKind: .youtube,
+                    videoURL: verifiedVideo?.url,
+                    videoHeaders: verifiedVideo?.headers
+                )
+            }
+        }
+        // Solved cipher URLs all failed byte-range verification: invalidate cached base.js so
+        // a rotated YouTube player script is re-fetched cleanly on the next pass.
+        if !candidates.isEmpty {
+            await cipherSolver.invalidateCache()
+        }
+        return nil
     }
 
     internal struct AudioCandidate: Sendable, Equatable {

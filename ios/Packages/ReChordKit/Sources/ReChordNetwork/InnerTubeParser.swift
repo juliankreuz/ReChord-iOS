@@ -480,6 +480,7 @@ public enum InnerTubeParser {
         let subtitleRaw = flexColumnText(flexColumns, index: 1) ?? ""
         let subtitleParts = subtitleRaw.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
         let thumbURL = extractBestThumbnailURL(item["thumbnail"])
+        let isExplicit = hasExplicitBadge(item)
 
         // 1. Direct track identity (`playlistItemData.videoId` or `navigationEndpoint.watchEndpoint.videoId`)
         if let directVideoId = extractDirectVideoId(from: item) {
@@ -498,6 +499,7 @@ public enum InnerTubeParser {
                 albumId: refs.albumId,
                 albumName: refs.albumTitle ?? albumName,
                 isVideo: isVideo,
+                isExplicit: isExplicit,
                 sourceKind: .youtube,
                 codecName: nil
             )
@@ -537,6 +539,7 @@ public enum InnerTubeParser {
                 albumId: refs.albumId,
                 albumName: refs.albumTitle ?? albumName,
                 isVideo: isVideo,
+                isExplicit: isExplicit,
                 sourceKind: .youtube,
                 codecName: nil
             )
@@ -591,6 +594,7 @@ public enum InnerTubeParser {
                 artist: artist,
                 thumbnailURL: thumbURL,
                 isVideo: isVideo,
+                isExplicit: hasExplicitBadge(item),
                 sourceKind: .youtube,
                 codecName: nil
             ))
@@ -617,6 +621,7 @@ public enum InnerTubeParser {
                 durationSeconds: duration,
                 albumName: albumName,
                 isVideo: isVideo,
+                isExplicit: hasExplicitBadge(card),
                 sourceKind: .youtube,
                 codecName: nil
             ))
@@ -1384,9 +1389,34 @@ public enum InnerTubeParser {
             durationSeconds: duration,
             albumName: albumName,
             isVideo: isVideo,
+            isExplicit: hasExplicitBadge(renderer),
             sourceKind: .youtube,
             codecName: nil
         )
+    }
+
+    /// Detects YouTube Music's `MUSIC_EXPLICIT_BADGE` inside `badges` or `subtitleBadges`.
+    public static func hasExplicitBadge(_ item: [String: Any]) -> Bool {
+        let badgeKeys = ["badges", "subtitleBadges"]
+        for key in badgeKeys {
+            guard let badges = item[key] as? [[String: Any]] else { continue }
+            for badge in badges {
+                if let inline = badge["musicInlineBadgeRenderer"] as? [String: Any] {
+                    if let icon = inline["icon"] as? [String: Any],
+                       let iconType = icon["iconType"] as? String,
+                       iconType == "MUSIC_EXPLICIT_BADGE" {
+                        return true
+                    }
+                    if let acc = inline["accessibilityData"] as? [String: Any],
+                       let inner = acc["accessibilityData"] as? [String: Any],
+                       let label = inner["label"] as? String,
+                       label.caseInsensitiveCompare("Explicit") == .orderedSame {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private static func extractWatchQueueContinuation(in node: Any) -> String? {

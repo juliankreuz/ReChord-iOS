@@ -44,8 +44,16 @@ public struct QueueSheet: View {
                     } else {
                         let items = player.queue.items
                         let currentIdx = player.queue.currentIndex ?? -1
+                        let visibleIndices = QueueEngine.visibleQueueIndices(
+                            itemCount: items.count,
+                            currentIndex: player.queue.currentIndex,
+                            showHistory: player.settings.showQueueHistory
+                        )
+                        let visibleRows = visibleIndices.enumerated().map { (pos: $0.offset, realIndex: $0.element, song: items[$0.element]) }
 
-                        ForEach(Array(items.enumerated()), id: \.element.queueEntryId) { index, song in
+                        ForEach(visibleRows, id: \.song.queueEntryId) { row in
+                            let index = row.realIndex
+                            let song = row.song
                             let isCurrent = index == currentIdx
                             let headerTitle = tierSectionHeader(at: index, items: items, currentIdx: currentIdx)
 
@@ -55,7 +63,7 @@ public struct QueueSheet: View {
                                         .font(.system(size: 11, weight: .semibold))
                                         .tracking(0.35)
                                         .foregroundStyle(colors.onSurfaceVariant)
-                                        .padding(.top, index == 0 ? 2 : 10)
+                                        .padding(.top, row.pos == 0 ? 2 : 10)
                                 }
 
                                 HStack(spacing: 10) {
@@ -103,14 +111,21 @@ public struct QueueSheet: View {
                             .listRowBackground(isCurrent ? colors.surfaceContainerHigh : colors.surfaceVariant)
                         }
                         .onDelete { offsets in
-                            for index in offsets.sorted(by: >) {
+                            let realIndices = offsets.compactMap { offset in
+                                visibleIndices.indices.contains(offset) ? visibleIndices[offset] : nil
+                            }
+                            for index in realIndices.sorted(by: >) {
                                 player.removeFromQueue(at: index)
                             }
                         }
                         .onMove { source, destination in
-                            if let first = source.first {
-                                let target = destination > first ? destination - 1 : destination
-                                player.moveQueueItem(from: first, to: target)
+                            if let first = source.first,
+                               let mapped = QueueEngine.mapVisibleMove(
+                                   visibleIndices: visibleIndices,
+                                   sourceOffset: first,
+                                   destinationOffset: destination
+                               ) {
+                                player.moveQueueItem(from: mapped.from, to: mapped.to)
                             }
                         }
                     }

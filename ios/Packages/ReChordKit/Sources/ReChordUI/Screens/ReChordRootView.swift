@@ -104,10 +104,12 @@ public struct ReChordRootView: View {
             .tint(colors.primary)
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
+            .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
             .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             .onAppear {
                 let localOnly = player.settings.appMode == .localOnly
                 online.isLocalOnlyMode = localOnly
+                online.hideExplicitContent = player.settings.hideExplicitContent
                 if localOnly && selectedTab == .home {
                     selectedTab = .local
                 }
@@ -116,6 +118,9 @@ public struct ReChordRootView: View {
                     statsStore.recordPlay(song: song, listenedSeconds: song.durationSeconds ?? 0)
                 }
                 updateIdleTimerPolicy()
+            }
+            .onChange(of: player.settings.hideExplicitContent) { _, hide in
+                online.hideExplicitContent = hide
             }
             .onChange(of: listenTogether.isConnected) { _, inParty in
                 player.isInListenTogetherParty = inParty
@@ -152,6 +157,7 @@ public struct ReChordRootView: View {
                 )
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
                 .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
+                .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
                 .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             }
             .sheet(isPresented: $showAddAccountSheet) {
@@ -165,12 +171,14 @@ public struct ReChordRootView: View {
                 NowPlayingView(player: player, online: online, listenTogether: listenTogether, library: library)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
+                    .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
             }
             #else
             .sheet(isPresented: $showNowPlaying) {
                 NowPlayingView(player: player, online: online, listenTogether: listenTogether, library: library)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
+                    .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
             }
             #endif
     }

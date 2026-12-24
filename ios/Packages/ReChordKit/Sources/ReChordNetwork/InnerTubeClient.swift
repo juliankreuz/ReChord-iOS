@@ -104,6 +104,8 @@ public actor InnerTubeClient {
 
     private let injectedSession: URLSession?
     private var lazySession: URLSession?
+    private var overrideLanguageCode: String?
+    private var overrideRegionCode: String?
     private var session: URLSession {
         if let injectedSession {
             return injectedSession
@@ -455,7 +457,7 @@ public actor InnerTubeClient {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue(PlayerClientProfile.webUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(Self.acceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
+        request.setValue(effectiveAcceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
         request.setValue(expectedCookie, forHTTPHeaderField: "Cookie")
         request.setValue(authUser, forHTTPHeaderField: "X-Goog-AuthUser")
         if preserveSelectedBrandChannel, let activePageId = pageId, !activePageId.isEmpty {
@@ -658,7 +660,7 @@ public actor InnerTubeClient {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue(PlayerClientProfile.webUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(Self.acceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
+        request.setValue(effectiveAcceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
         request.setValue(PlayerClientProfile.youtubeOrigin, forHTTPHeaderField: "X-Origin")
         request.setValue("\(PlayerClientProfile.youtubeOrigin)/", forHTTPHeaderField: "Referer")
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
@@ -1279,11 +1281,104 @@ public actor InnerTubeClient {
         return InnerTubeParser.parseSearchTypeahead(json)
     }
 
+    /// Updates the InnerTube content language (`hl`) and region (`gl`) override.
+    /// Accepts both ISO codes (`"en"`, `"US"`) and Settings display labels (`"English"`, `"United States"`).
+    /// Pass `"System"`, `"Auto"`, or an empty string to fall back to the device's system `Locale`.
+    public func setContentLocale(language: String, region: String) {
+        overrideLanguageCode = Self.normalizeLanguageCode(language)
+        overrideRegionCode = Self.normalizeRegionCode(region)
+    }
+
+    /// Maps Settings language display names or ISO codes to InnerTube `hl` codes (`nil` = system locale).
+    public static func normalizeLanguageCode(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        switch trimmed.lowercased() {
+        case "system", "auto", "default":
+            return nil
+        case "english":
+            return "en"
+        case "español", "espanol", "spanish":
+            return "es"
+        case "français", "francais", "french":
+            return "fr"
+        case "deutsch", "german":
+            return "de"
+        case "日本語", "japanese":
+            return "ja"
+        case "한국어", "korean":
+            return "ko"
+        case "português", "portugues", "portuguese":
+            return "pt"
+        case "中文", "chinese":
+            return "zh"
+        default:
+            // Accept valid BCP-47 short codes like "en", "pt-BR", "zh-TW", "zh-Hans"; reject arbitrary text.
+            let parts = trimmed.replacingOccurrences(of: "_", with: "-").split(separator: "-")
+            guard !parts.isEmpty, parts.count <= 3,
+                  parts[0].count >= 2, parts[0].count <= 3,
+                  parts[0].allSatisfy({ $0.isASCII && $0.isLetter }) else {
+                return nil
+            }
+            var normalized = [parts[0].lowercased()]
+            for sub in parts.dropFirst() {
+                guard sub.count >= 2, sub.count <= 4,
+                      sub.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+                    return nil
+                }
+                normalized.append(sub.count == 2 ? sub.uppercased() : sub.capitalized)
+            }
+            return normalized.joined(separator: "-")
+        }
+    }
+
+    /// Maps Settings region display names or ISO codes to InnerTube `gl` region codes (`nil` = system locale).
+    public static func normalizeRegionCode(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        switch trimmed.lowercased() {
+        case "system", "auto", "default":
+            return nil
+        case "united states", "usa":
+            return "US"
+        case "united kingdom", "uk":
+            return "GB"
+        case "canada":
+            return "CA"
+        case "japan":
+            return "JP"
+        case "south korea", "korea":
+            return "KR"
+        case "germany":
+            return "DE"
+        case "france":
+            return "FR"
+        case "philippines":
+            return "PH"
+        case "india":
+            return "IN"
+        case "brazil":
+            return "BR"
+        default:
+            let upper = trimmed.uppercased()
+            guard upper.count == 2, upper.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+                return nil
+            }
+            return upper
+        }
+    }
+
+    /// Returns the active InnerTube `(language, region)` pair after applying any user override.
+    public func activeContentLocale() -> (language: String, region: String) {
+        (effectiveLanguageCode(), effectiveRegionCode())
+    }
+
     /// Fetches `/youtubei/v1/player` raw JSON `Data` (strictly `Sendable`) using a specific `PlayerClientProfile`.
     public func playerData(
         videoId: String,
         profile: PlayerClientProfile,
-        poToken: String? = nil
+        poToken: String? = nil,
+        signatureTimestamp: Int? = nil
     ) async throws -> Data {
         ensureKeychainSessionLoaded()
         if cookie != nil, profile.clientName == "WEB_REMIX" || profile.clientName == "WEB" {
@@ -1300,8 +1395,8 @@ public actor InnerTubeClient {
         var clientObj: [String: Any] = [
             "clientName": profile.clientName,
             "clientVersion": profile.clientName == "WEB_REMIX" ? webRemixVersion : profile.clientVersion,
-            "hl": Self.currentLanguageCode(),
-            "gl": Self.currentRegionCode(),
+            "hl": effectiveLanguageCode(),
+            "gl": effectiveRegionCode(),
         ]
         if let osName = profile.osName { clientObj["osName"] = osName }
         if let osVersion = profile.osVersion { clientObj["osVersion"] = osVersion }
@@ -1321,11 +1416,19 @@ public actor InnerTubeClient {
         if let poToken, !poToken.isEmpty {
             payload["serviceIntegrityDimensions"] = ["poToken": poToken]
         }
+        if let signatureTimestamp, signatureTimestamp > 0 {
+            payload["playbackContext"] = [
+                "contentPlaybackContext": [
+                    "signatureTimestamp": signatureTimestamp
+                ]
+            ]
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(profile.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(effectiveAcceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
         request.setValue(profile.clientId, forHTTPHeaderField: "X-YouTube-Client-Name")
         request.setValue(
             profile.clientName == "WEB_REMIX" ? webRemixVersion : profile.clientVersion,
@@ -1436,7 +1539,7 @@ public actor InnerTubeClient {
         guard var components = URLComponents(string: "\(Self.musicBase)/\(endpoint)") else {
             throw InnerTubeError.invalidURL
         }
-        let hl = Self.currentLanguageCode()
+        let hl = effectiveLanguageCode()
         var mergedQuery = [
             URLQueryItem(name: "prettyPrint", value: "false"),
             URLQueryItem(name: "hl", value: hl),
@@ -1449,7 +1552,7 @@ public actor InnerTubeClient {
             "clientName": "WEB_REMIX",
             "clientVersion": webRemixVersion,
             "hl": hl,
-            "gl": Self.currentRegionCode(),
+            "gl": effectiveRegionCode(),
         ]
         if let visitor { clientObj["visitorData"] = visitor }
 
@@ -1473,7 +1576,7 @@ public actor InnerTubeClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(PlayerClientProfile.webUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(Self.acceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
+        request.setValue(effectiveAcceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
         request.setValue(PlayerClientProfile.musicOrigin, forHTTPHeaderField: "Origin")
         request.setValue(PlayerClientProfile.musicOrigin, forHTTPHeaderField: "X-Origin")
         request.setValue("\(PlayerClientProfile.musicOrigin)/", forHTTPHeaderField: "Referer")
@@ -1561,17 +1664,29 @@ public actor InnerTubeClient {
         return String(text[range])
     }
 
+    private func effectiveLanguageCode() -> String {
+        overrideLanguageCode ?? Self.currentLanguageCode()
+    }
+
+    private func effectiveRegionCode() -> String {
+        overrideRegionCode ?? Self.currentRegionCode()
+    }
+
+    private func effectiveAcceptLanguageHeader() -> String {
+        let lang = effectiveLanguageCode()
+        if lang.contains("-") || lang.contains("_") {
+            let base = lang.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? lang
+            return "\(lang),\(base);q=0.9"
+        }
+        let region = effectiveRegionCode()
+        return "\(lang)-\(region),\(lang);q=0.9"
+    }
+
     private static func currentLanguageCode() -> String {
         Locale.current.language.languageCode?.identifier ?? "en"
     }
 
     private static func currentRegionCode() -> String {
         Locale.current.region?.identifier ?? "US"
-    }
-
-    private static func acceptLanguageHeader() -> String {
-        let lang = currentLanguageCode()
-        let region = currentRegionCode()
-        return "\(lang)-\(region),\(lang);q=0.9"
     }
 }

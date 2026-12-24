@@ -967,6 +967,29 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
     }
 
     private func beginStreamOrCacheHit() throws -> Bool {
+        if sourceURL.isFileURL {
+            let path = sourceURL.path
+            guard FileManager.default.fileExists(atPath: path),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                  let fileSize = attrs[.size] as? Int64,
+                  fileSize > 1024 else {
+                throw RemoteLosslessStreamError.fileIOFailed("Cached WebM Opus file unavailable.")
+            }
+            let fd = open(path, O_RDONLY)
+            guard fd >= 0 else {
+                throw RemoteLosslessStreamError.fileIOFailed("open local WebM failed errno=\(errno)")
+            }
+            condition.lock()
+            self.readFd = fd
+            self.receivedBytes = fileSize
+            self.expectedTotalBytes = fileSize
+            self.isFinished = true
+            // Mark final so cancel()/deinit never deletes an externally managed cache file.
+            self.didMoveToFinalCache = true
+            condition.unlock()
+            return true
+        }
+
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
 
         if FileManager.default.fileExists(atPath: finalCacheURL.path),
@@ -1108,6 +1131,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         var filePos = max(0, header.firstClusterOffset)
         var leftBuf = [Float](repeating: 0, count: 4096)
         var rightBuf = [Float](repeating: 0, count: 4096)
+        var skipProcessor = SkipSilenceProcessor()
         let scaleMs = Double(header.timestampScaleNs) / 1_000_000.0
         let maxBlockPayloadBytes: UInt64 = 4 * 1024 * 1024
 
@@ -1202,6 +1226,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                             remainingPreSkipFrames: &remainingPreSkipFrames,
                             leftBuf: &leftBuf,
                             rightBuf: &rightBuf,
+                            skipProcessor: &skipProcessor,
                             generation: generation,
                             renderState: renderState,
                             cancellationToken: cancellationToken
@@ -1233,6 +1258,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                                     remainingPreSkipFrames: &remainingPreSkipFrames,
                                     leftBuf: &leftBuf,
                                     rightBuf: &rightBuf,
+                                    skipProcessor: &skipProcessor,
                                     generation: generation,
                                     renderState: renderState,
                                     cancellationToken: cancellationToken
@@ -1279,6 +1305,7 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
         remainingPreSkipFrames: inout Int,
         leftBuf: inout [Float],
         rightBuf: inout [Float],
+        skipProcessor: inout SkipSilenceProcessor,
         generation: UInt64,
         renderState: PlaybackRenderState,
         cancellationToken: DecodeCancellationToken
@@ -1317,39 +1344,62 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
                 remainingPreSkipFrames -= drop
                 startOffset = drop
             }
-            let framesToWrite = decodedFrames - startOffset
-            guard framesToWrite > 0 else { continue }
+            let rawFramesToWrite = decodedFrames - startOffset
+            guard rawFramesToWrite > 0 else { continue }
 
-            // Backpressure on SPSC ring buffer (capped threshold prevents deadlock if framesToWrite > ring capacity).
-            let waitThreshold = min(framesToWrite, 4096)
-            while renderState.ring.availableWriteFrames < waitThreshold {
-                if cancellationToken.isCancelled || renderState.currentGeneration() != generation || checkCancelled() {
-                    return
-                }
-                let sleepSec = AudioTrackDecoder.idleSleepInterval(
-                    isPlaying: renderState.isPlaying,
-                    bufferedFrames: renderState.ring.availableReadFrames,
-                    sampleRate: targetSampleRate
-                )
-                Thread.sleep(forTimeInterval: sleepSec)
-            }
-
-            var written = 0
-            leftBuf.withUnsafeBufferPointer { lPtr in
-                rightBuf.withUnsafeBufferPointer { rPtr in
+            var skipResult = SkipSilenceChunkResult(emittedFrames: rawFramesToWrite, skippedFrames: 0)
+            leftBuf.withUnsafeMutableBufferPointer { lPtr in
+                rightBuf.withUnsafeMutableBufferPointer { rPtr in
                     guard let lBase = lPtr.baseAddress, let rBase = rPtr.baseAddress else { return }
-                    while written < framesToWrite && !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
-                        let n = renderState.ring.writePlanar(
-                            left: lBase.advanced(by: startOffset + written),
-                            right: rBase.advanced(by: startOffset + written),
-                            frameCount: framesToWrite - written
-                        )
-                        written += n
-                        if written < framesToWrite {
-                            Thread.sleep(forTimeInterval: renderState.isPlaying ? 0.01 : 0.12)
+                    skipResult = skipProcessor.processInPlace(
+                        left: lBase.advanced(by: startOffset),
+                        right: rBase.advanced(by: startOffset),
+                        frameCount: rawFramesToWrite,
+                        sampleRate: targetSampleRate,
+                        enabled: renderState.isSkipSilenceEnabled
+                    )
+                }
+            }
+            let framesToWrite = skipResult.emittedFrames
+
+            if framesToWrite > 0 {
+                // Backpressure on SPSC ring buffer (capped threshold prevents deadlock if framesToWrite > ring capacity).
+                let waitThreshold = min(framesToWrite, 4096)
+                while renderState.ring.availableWriteFrames < waitThreshold {
+                    if cancellationToken.isCancelled || renderState.currentGeneration() != generation || checkCancelled() {
+                        return
+                    }
+                    let sleepSec = AudioTrackDecoder.idleSleepInterval(
+                        isPlaying: renderState.isPlaying,
+                        bufferedFrames: renderState.ring.availableReadFrames,
+                        sampleRate: targetSampleRate
+                    )
+                    Thread.sleep(forTimeInterval: sleepSec)
+                }
+
+                var written = 0
+                leftBuf.withUnsafeBufferPointer { lPtr in
+                    rightBuf.withUnsafeBufferPointer { rPtr in
+                        guard let lBase = lPtr.baseAddress, let rBase = rPtr.baseAddress else { return }
+                        while written < framesToWrite && !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
+                            let n = renderState.ring.writePlanar(
+                                left: lBase.advanced(by: startOffset + written),
+                                right: rBase.advanced(by: startOffset + written),
+                                frameCount: framesToWrite - written
+                            )
+                            if n > 0 {
+                                renderState.skipTimeline.recordProduced(frames: n, generation: generation)
+                                written += n
+                            }
+                            if written < framesToWrite {
+                                Thread.sleep(forTimeInterval: renderState.isPlaying ? 0.01 : 0.12)
+                            }
                         }
                     }
                 }
+            }
+            if skipResult.skippedFrames > 0 && !cancellationToken.isCancelled && renderState.currentGeneration() == generation && !checkCancelled() {
+                renderState.skipTimeline.recordSkipped(frames: skipResult.skippedFrames, generation: generation)
             }
         }
     }

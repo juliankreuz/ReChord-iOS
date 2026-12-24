@@ -696,6 +696,7 @@ private struct DownloadTemplateEditorView: View {
 
 struct ContentPreferencesSettingsSubmenu: View {
     let settings: AppSettings
+    let online: OnlineMusicStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
 
@@ -713,7 +714,17 @@ struct ContentPreferencesSettingsSubmenu: View {
                             options: languages,
                             selection: Binding(
                                 get: { settings.contentLanguage },
-                                set: { settings.contentLanguage = $0 }
+                                set: { newValue in
+                                    settings.contentLanguage = newValue
+                                    Task {
+                                        await online.applyContentLocale(
+                                            language: newValue,
+                                            region: settings.contentRegion
+                                        )
+                                        await online.refreshHome(force: true)
+                                        await online.refreshExplore(force: true)
+                                    }
+                                }
                             )
                         )
                     } label: {
@@ -735,7 +746,17 @@ struct ContentPreferencesSettingsSubmenu: View {
                             options: regions,
                             selection: Binding(
                                 get: { settings.contentRegion },
-                                set: { settings.contentRegion = $0 }
+                                set: { newValue in
+                                    settings.contentRegion = newValue
+                                    Task {
+                                        await online.applyContentLocale(
+                                            language: settings.contentLanguage,
+                                            region: newValue
+                                        )
+                                        await online.refreshHome(force: true)
+                                        await online.refreshExplore(force: true)
+                                    }
+                                }
                             )
                         )
                     } label: {
@@ -757,7 +778,14 @@ struct ContentPreferencesSettingsSubmenu: View {
                         subtitle: "Filter explicit tracks when metadata is provided",
                         isOn: Binding(
                             get: { settings.hideExplicitContent },
-                            set: { settings.hideExplicitContent = $0 }
+                            set: { newValue in
+                                settings.hideExplicitContent = newValue
+                                online.hideExplicitContent = newValue
+                                Task {
+                                    await online.refreshHome(force: true)
+                                    await online.refreshExplore(force: true)
+                                }
+                            }
                         ),
                         colors: colors
                     )
@@ -906,9 +934,12 @@ struct StorageSettingsSubmenu: View {
     @Environment(\.rechordThemePreference) private var themePreference
 
     @State private var artworkCacheBytes: Int64 = 0
+    @State private var streamCacheBytes: Int64 = 0
     @State private var clearedBanner = false
+    @State private var streamClearedBanner = false
 
     private let cacheLimitsMb = [64, 128, 256, 512]
+    private let streamCacheLimitsMb = [256, 512, 1024, 2048, 4096]
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
@@ -920,6 +951,14 @@ struct StorageSettingsSubmenu: View {
                         title: "Artwork Cache",
                         subtitle: clearedBanner ? "Cache cleared" : "Downsampled local & remote album covers",
                         value: formatBytes(artworkCacheBytes),
+                        colors: colors
+                    )
+                    ReChordRowDivider(colors: colors)
+                    ReChordSettingsRow(
+                        icon: "waveform.and.magnifyingglass",
+                        title: "Stream Audio Cache",
+                        subtitle: streamClearedBanner ? "Stream cache cleared" : "Recently streamed online audio kept for instant replay",
+                        value: formatBytes(streamCacheBytes),
                         colors: colors
                     )
                     ReChordRowDivider(colors: colors)
@@ -938,6 +977,22 @@ struct StorageSettingsSubmenu: View {
                         }
                     } label: {
                         Text("Clear Artwork Cache")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(ReChordPalette.accentRed)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    ReChordRowDivider(colors: colors)
+                    Button {
+                        Task {
+                            await StreamAudioCache.shared.clearAll()
+                            streamCacheBytes = await StreamAudioCache.shared.diskUsageBytes()
+                            streamClearedBanner = true
+                        }
+                    } label: {
+                        Text("Clear Stream Cache")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(ReChordPalette.accentRed)
                             .frame(maxWidth: .infinity)
@@ -988,6 +1043,32 @@ struct StorageSettingsSubmenu: View {
                         ),
                         colors: colors
                     )
+                    ForEach(Array(streamCacheLimitsMb.enumerated()), id: \.element) { _, mb in
+                        ReChordRowDivider(startInset: 16, colors: colors)
+                        Button {
+                            settings.maxStreamAudioCacheMb = mb
+                            Task {
+                                await StreamAudioCache.shared.updateMaxMegabytes(mb)
+                                streamCacheBytes = await StreamAudioCache.shared.diskUsageBytes()
+                            }
+                        } label: {
+                            HStack {
+                                Text("Max Stream Cache: \(formatLimitMb(mb))")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(colors.onBackground)
+                                Spacer()
+                                if settings.maxStreamAudioCacheMb == mb {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(colors.primary)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
             .padding(.bottom, 24)
@@ -996,11 +1077,19 @@ struct StorageSettingsSubmenu: View {
         .navigationTitle("Storage")
         .task {
             artworkCacheBytes = await ArtworkCache.shared.diskUsageBytes()
+            streamCacheBytes = await StreamAudioCache.shared.diskUsageBytes()
         }
     }
 
     private func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+
+    private func formatLimitMb(_ mb: Int) -> String {
+        if mb >= 1024 && mb % 1024 == 0 {
+            return "\(mb / 1024) GB"
+        }
+        return "\(mb) MB"
     }
 }
 

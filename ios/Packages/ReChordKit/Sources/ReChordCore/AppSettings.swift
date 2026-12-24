@@ -419,6 +419,20 @@ public final class AppSettings {
     public var cacheStreamedAudio: Bool {
         didSet { defaults.set(cacheStreamedAudio, forKey: Keys.cacheStreamedAudio) }
     }
+    public var maxStreamAudioCacheMb: Int {
+        didSet {
+            let clamped = Self.clampStreamAudioCacheMb(maxStreamAudioCacheMb)
+            if maxStreamAudioCacheMb != clamped {
+                maxStreamAudioCacheMb = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.maxStreamAudioCacheMb)
+        }
+    }
+
+    public nonisolated static func clampStreamAudioCacheMb(_ value: Int) -> Int {
+        max(128, min(10_240, value))
+    }
 
     // MARK: - Miscellaneous & Language
     public var keepScreenOnMode: KeepScreenOnMode {
@@ -624,6 +638,9 @@ public final class AppSettings {
 
         self.maxArtworkCacheMb = defaults.object(forKey: Keys.maxArtworkCacheMb) as? Int ?? 128
         self.cacheStreamedAudio = defaults.object(forKey: Keys.cacheStreamedAudio) as? Bool ?? false
+        self.maxStreamAudioCacheMb = Self.clampStreamAudioCacheMb(
+            defaults.object(forKey: Keys.maxStreamAudioCacheMb) as? Int ?? 512
+        )
 
         self.keepScreenOnMode = defaults.string(forKey: Keys.keepScreenOnMode).flatMap(KeepScreenOnMode.init) ?? .off
         self.playNextOnSwipe = defaults.object(forKey: Keys.playNextOnSwipe) as? Bool ?? true
@@ -949,6 +966,7 @@ public final class AppSettings {
 
         static let maxArtworkCacheMb = "rechord.storage.maxArtworkCacheMb"
         static let cacheStreamedAudio = "rechord.storage.cacheStreamedAudio"
+        static let maxStreamAudioCacheMb = "rechord.storage.maxStreamAudioCacheMb"
 
         static let keepScreenOnMode = "rechord.misc.keepScreenOnMode"
         static let playNextOnSwipe = "rechord.misc.playNextOnSwipe"

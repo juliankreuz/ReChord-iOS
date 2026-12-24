@@ -77,7 +77,9 @@ final class PlaybackRenderState: Sendable {
     let eq: RealtimeEqualizer
     let spectrum: SpectrumAnalyzer
     let heardBass: HeardBassAnalyzer
+    let skipTimeline: SkipSilenceTimelineSync
     private let counters: AtomicTransportCounters
+    private let skipSilenceFlag = Atomic<Bool>(false)
 
     init(sampleRate: Double) {
         MachHostClock.warmUp()
@@ -85,11 +87,20 @@ final class PlaybackRenderState: Sendable {
         self.eq = RealtimeEqualizer(sampleRate: sampleRate)
         self.spectrum = SpectrumAnalyzer(fftSize: 1024, bandCount: 32)
         self.heardBass = HeardBassAnalyzer()
+        self.skipTimeline = SkipSilenceTimelineSync()
         self.counters = AtomicTransportCounters(sampleRate: sampleRate)
     }
 
     var isPlaying: Bool {
         counters.isPlaying
+    }
+
+    var isSkipSilenceEnabled: Bool {
+        skipSilenceFlag.load(ordering: .acquiring)
+    }
+
+    func setSkipSilenceEnabled(_ enabled: Bool) {
+        skipSilenceFlag.store(enabled, ordering: .releasing)
     }
 
     func setSpectrumEnabled(_ enabled: Bool) {
@@ -104,8 +115,11 @@ final class PlaybackRenderState: Sendable {
     }
 
     func configureTrack(sampleRate: Double, startFrame: Int64, totalFrames: Int64) -> UInt64 {
-        let nextGen = counters.configure(sampleRate: sampleRate, startFrame: startFrame, totalFrames: totalFrames)
+        // Flush ring BEFORE publishing the new generation so old-generation frames cannot credit
+        // the new generation's SkipSilenceTimelineSync consumed cursor.
         ring.reset()
+        let nextGen = counters.configure(sampleRate: sampleRate, startFrame: startFrame, totalFrames: totalFrames)
+        skipTimeline.reset(generation: nextGen)
         eq.setSampleRate(sampleRate)
         heardBass.clear()
         return nextGen
@@ -160,6 +174,8 @@ final class PlaybackRenderState: Sendable {
             memset(rightOut.advanced(by: read), 0, remaining * MemoryLayout<Float>.size)
         }
 
+        let dueSkipped = skipTimeline.consumeAndDrainSkipped(renderedFrames: read, generation: renderGen)
+
         if read > 0 {
             eq.processPlanar(left: leftOut, right: rightOut, frameCount: read)
             if counters.isSpectrumEnabled {
@@ -176,8 +192,11 @@ final class PlaybackRenderState: Sendable {
                     firstFrameTimeUs: audibleTimeUs
                 )
             }
-            counters.advanceRendered(frames: Int64(read), generation: renderGen)
+            counters.advanceRendered(frames: Int64(read) + dueSkipped, generation: renderGen)
         } else {
+            if dueSkipped > 0 {
+                counters.advanceRendered(frames: dueSkipped, generation: renderGen)
+            }
             counters.checkEOFEnd(generation: renderGen)
         }
     }
@@ -218,10 +237,12 @@ enum AudioTrackDecoder {
 
     private static let logger = Logger(subsystem: "com.rechord.app", category: "AudioTrackDecoder")
 
-    /// Writes a decoded stereo float PCM buffer into `renderState.ring`, aborting cleanly on cancellation
-    /// or generation change.
+    /// Writes a decoded stereo float PCM buffer into `renderState.ring`, applying optional Skip Silence
+    /// compaction on the decoder thread and aborting cleanly on cancellation or generation change.
     private static func pushBufferToRing(
         _ bufferToPush: AVAudioPCMBuffer,
+        sampleRate: Double,
+        skipProcessor: inout SkipSilenceProcessor,
         generation: UInt64,
         renderState: PlaybackRenderState,
         cancellationToken: DecodeCancellationToken
@@ -229,18 +250,32 @@ enum AudioTrackDecoder {
         guard let channels = bufferToPush.floatChannelData else { return }
         let leftPtr = channels[0]
         let rightPtr = bufferToPush.format.channelCount >= 2 ? channels[1] : channels[0]
+        let rawTotal = Int(bufferToPush.frameLength)
+        let result = skipProcessor.processInPlace(
+            left: leftPtr,
+            right: rightPtr,
+            frameCount: rawTotal,
+            sampleRate: sampleRate,
+            enabled: renderState.isSkipSilenceEnabled
+        )
+        let total = result.emittedFrames
         var written = 0
-        let total = Int(bufferToPush.frameLength)
         while written < total && !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
             let n = renderState.ring.writePlanar(
                 left: leftPtr.advanced(by: written),
                 right: rightPtr.advanced(by: written),
                 frameCount: total - written
             )
-            written += n
+            if n > 0 {
+                renderState.skipTimeline.recordProduced(frames: n, generation: generation)
+                written += n
+            }
             if written < total {
                 Thread.sleep(forTimeInterval: renderState.isPlaying ? 0.012 : 0.15)
             }
+        }
+        if result.skippedFrames > 0 && !cancellationToken.isCancelled && renderState.currentGeneration() == generation {
+            renderState.skipTimeline.recordSkipped(frames: result.skippedFrames, generation: generation)
         }
     }
 
@@ -315,6 +350,7 @@ enum AudioTrackDecoder {
 
         var reachedNormalEOF = false
         var decodeErrorMessage: String? = nil
+        var skipProcessor = SkipSilenceProcessor()
 
         while isStillActive() {
             let remainingFileFrames = endFrame - file.framePosition
@@ -370,6 +406,8 @@ enum AudioTrackDecoder {
                     if outBuffer.frameLength > 0 {
                         pushBufferToRing(
                             outBuffer,
+                            sampleRate: targetSampleRate,
+                            skipProcessor: &skipProcessor,
                             generation: generation,
                             renderState: renderState,
                             cancellationToken: cancellationToken
@@ -385,6 +423,8 @@ enum AudioTrackDecoder {
             } else {
                 pushBufferToRing(
                     readBuffer,
+                    sampleRate: targetSampleRate,
+                    skipProcessor: &skipProcessor,
                     generation: generation,
                     renderState: renderState,
                     cancellationToken: cancellationToken
@@ -407,6 +447,8 @@ enum AudioTrackDecoder {
                 if outBuffer.frameLength > 0 {
                     pushBufferToRing(
                         outBuffer,
+                        sampleRate: targetSampleRate,
+                        skipProcessor: &skipProcessor,
                         generation: generation,
                         renderState: renderState,
                         cancellationToken: cancellationToken

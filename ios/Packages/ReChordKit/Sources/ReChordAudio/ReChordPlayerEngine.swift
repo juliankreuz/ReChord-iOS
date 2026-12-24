@@ -63,6 +63,10 @@ public final class ReChordPlayerEngine {
     public var videoStreamResolver: (@MainActor (Song) async -> (url: URL, headers: [String: String])?)?
     /// Optional music-only Autoplay refill provider invoked when reaching the end of the queue.
     public var autoplayRefillProvider: (@MainActor (Song, [Song]) async -> [Song])?
+    /// Optional provider invoked at the end of a non-repeating album when `continueNextAlbum` is enabled.
+    public var nextAlbumProvider: (@MainActor (Song) async -> [Song])?
+    /// Optional preloader invoked after the current track starts when `preloadNextTrack` is enabled.
+    public var preloadNextSongHandler: (@MainActor (Song) async -> Void)?
     /// Optional hook invoked whenever a track starts playing (used for Listening History & Replay stats).
     public var onTrackStarted: (@MainActor (Song) -> Void)?
     /// Optional async artwork data provider used to populate iOS Lock Screen & Control Center artwork.
@@ -130,6 +134,8 @@ public final class ReChordPlayerEngine {
     public var idleHardwareReleaseDelay: Duration = .seconds(8)
     /// Duration of the gentle volume fade-out before pausing when Sleep Timer Fade Out is enabled.
     public var sleepTimerFadeDuration: Duration = .seconds(3)
+    /// Duration of the smooth volume ramp on user pause/resume when `settings.playbackFade` is enabled.
+    public var playbackFadeDuration: Duration = .milliseconds(160)
 
     private static let logger = Logger(subsystem: "com.rechord.app", category: "PlayerEngine")
     /// Dedicated non-cooperative serial queue for blocking PCM/Opus/FLAC decode loops so `Thread.sleep`
@@ -163,6 +169,10 @@ public final class ReChordPlayerEngine {
         var sessionActivationTask: Task<Void, Never>?
         var sleepTimerTask: Task<Void, Never>?
         var autoplayRefillTask: Task<Void, Never>?
+        var nextAlbumTask: Task<Void, Never>?
+        var preloadNextTask: Task<Void, Never>?
+        var streamCacheTask: Task<Void, Never>?
+        var playbackFadeTask: Task<Void, Never>?
         var videoResolveTask: Task<Void, Never>?
         var nowPlayingArtworkTask: Task<Void, Never>?
         var decodeTask: DecodeCancellationToken?
@@ -223,6 +233,22 @@ public final class ReChordPlayerEngine {
         get { managedHandles.withLock { $0.autoplayRefillTask } }
         set { managedHandles.withLock { $0.autoplayRefillTask = newValue } }
     }
+    private var nextAlbumTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.nextAlbumTask } }
+        set { managedHandles.withLock { $0.nextAlbumTask = newValue } }
+    }
+    private var preloadNextTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.preloadNextTask } }
+        set { managedHandles.withLock { $0.preloadNextTask = newValue } }
+    }
+    private var streamCacheTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.streamCacheTask } }
+        set { managedHandles.withLock { $0.streamCacheTask = newValue } }
+    }
+    private var playbackFadeTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.playbackFadeTask } }
+        set { managedHandles.withLock { $0.playbackFadeTask = newValue } }
+    }
     private var videoResolveTask: Task<Void, Never>? {
         get { managedHandles.withLock { $0.videoResolveTask } }
         set { managedHandles.withLock { $0.videoResolveTask = newValue } }
@@ -254,7 +280,7 @@ public final class ReChordPlayerEngine {
         self.fidelityAssessment = AudioFidelity.assess(AudioFidelity.Inputs(routeKind: .speaker))
 
         remotePlayer.onTrackEnded = { [weak self] in
-            guard let self, !self.isBuffering, self.resolveTask == nil else { return }
+            guard let self, self.wantsPlayback, self.isPlaying, !self.isBuffering, self.resolveTask == nil else { return }
             self.skipNext(manual: false)
         }
         remotePlayer.onVideoStateChanged = { [weak self] hasVideo, activePlayer in
@@ -391,6 +417,10 @@ public final class ReChordPlayerEngine {
         handles.sessionActivationTask?.cancel()
         handles.sleepTimerTask?.cancel()
         handles.autoplayRefillTask?.cancel()
+        handles.nextAlbumTask?.cancel()
+        handles.preloadNextTask?.cancel()
+        handles.streamCacheTask?.cancel()
+        handles.playbackFadeTask?.cancel()
         handles.videoResolveTask?.cancel()
         handles.nowPlayingArtworkTask?.cancel()
         handles.decodeTask?.cancel()
@@ -425,6 +455,12 @@ public final class ReChordPlayerEngine {
     public func purgeOnlineTracksForLocalOnlyMode() {
         autoplayRefillTask?.cancel()
         autoplayRefillTask = nil
+        nextAlbumTask?.cancel()
+        nextAlbumTask = nil
+        preloadNextTask?.cancel()
+        preloadNextTask = nil
+        streamCacheTask?.cancel()
+        streamCacheTask = nil
         resolveTask?.cancel()
         resolveTask = nil
         seamlessUpgradeTask?.cancel()
@@ -501,10 +537,11 @@ public final class ReChordPlayerEngine {
             effectiveSongs = songs
             effectiveStartIndex = startIndex
         }
+        let effectiveShuffle = shuffle || (!settings.playResetsShuffle && queue.isShuffled)
         queue = QueueEngine.startContext(
             songs: effectiveSongs,
             startIndex: effectiveStartIndex,
-            shuffle: shuffle,
+            shuffle: effectiveShuffle,
             repeatMode: queue.repeatMode
         )
         loadAndPlayCurrent()
@@ -633,7 +670,7 @@ public final class ReChordPlayerEngine {
                 }
             }
         }
-        pause()
+        pauseInternal(fromInterruption: false, skipFade: true)
         restoreUnityOutputVolume()
     }
 
@@ -760,15 +797,20 @@ public final class ReChordPlayerEngine {
         pauseInternal(fromInterruption: false)
     }
 
-    private func pauseInternal(fromInterruption: Bool) {
+    private func pauseInternal(fromInterruption: Bool, skipFade: Bool = false) {
         if !fromInterruption {
             wasPlayingBeforeInterruption = false
         }
+        let wasAudiblyPlaying = isPlaying
         wantsPlayback = false
+        playbackFadeTask?.cancel()
+        playbackFadeTask = nil
         sessionActivationTask?.cancel()
         sessionActivationTask = nil
         autoplayRefillTask?.cancel()
         autoplayRefillTask = nil
+        nextAlbumTask?.cancel()
+        nextAlbumTask = nil
         if resolveTask != nil {
             resolveTask?.cancel()
             resolveTask = nil
@@ -780,6 +822,45 @@ public final class ReChordPlayerEngine {
         isPlaying = false
         clockTask?.cancel()
         clockTask = nil
+
+        if !fromInterruption && !skipFade && wasAudiblyPlaying && settings.playbackFade && !settings.purePathBitPerfect {
+            let fadeDuration = playbackFadeDuration
+            let fadeLoadGen = trackLoadGeneration
+            playbackFadeTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let steps = 8
+                let stepDuration = fadeDuration / steps
+                for step in 1...steps {
+                    if Task.isCancelled || self.wantsPlayback || self.trackLoadGeneration != fadeLoadGen {
+                        return
+                    }
+                    let gain = Float(steps - step) / Float(steps)
+                    self.applyPlaybackOutputVolume(gain)
+                    do {
+                        try await Task.sleep(for: stepDuration)
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled, !self.wantsPlayback, self.trackLoadGeneration == fadeLoadGen else { return }
+                self.haltActiveTransportForPause()
+                self.restoreUnityOutputVolume()
+                self.playbackFadeTask = nil
+                self.scheduleIdleHardwareRelease(delay: self.isAppForeground ? self.idleHardwareReleaseDelay : .milliseconds(500))
+            }
+            updateNowPlayingMetadata()
+            return
+        }
+
+        haltActiveTransportForPause()
+        restoreUnityOutputVolume()
+        updateNowPlayingMetadata()
+        // Keep USB DAC / AVAudioEngine warm briefly in foreground for pop-free quick resume,
+        // then pause engine & deactivate AVAudioSession so iOS and DAC enter low-power sleep.
+        scheduleIdleHardwareRelease(delay: isAppForeground ? idleHardwareReleaseDelay : .milliseconds(500))
+    }
+
+    private func haltActiveTransportForPause() {
         if usingRemoteTransport {
             remotePlayer.pause()
         } else {
@@ -788,10 +869,38 @@ public final class ReChordPlayerEngine {
             activeWebMOpusStream?.suspendDownload()
             remotePlayer.syncVideoToExternalClock(seconds: clock.currentTime, playing: false)
         }
-        updateNowPlayingMetadata()
-        // Keep USB DAC / AVAudioEngine warm briefly in foreground for pop-free quick resume,
-        // then pause engine & deactivate AVAudioSession so iOS and DAC enter low-power sleep.
-        scheduleIdleHardwareRelease(delay: isAppForeground ? idleHardwareReleaseDelay : .milliseconds(500))
+    }
+
+    private func beginPlaybackFadeInIfEnabled() {
+        playbackFadeTask?.cancel()
+        playbackFadeTask = nil
+        guard settings.playbackFade && !settings.purePathBitPerfect else {
+            restoreUnityOutputVolume()
+            return
+        }
+        let fadeDuration = playbackFadeDuration
+        let fadeLoadGen = trackLoadGeneration
+        applyPlaybackOutputVolume(0.0)
+        playbackFadeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let steps = 8
+            let stepDuration = fadeDuration / steps
+            for step in 1...steps {
+                if Task.isCancelled || !self.isPlaying || self.trackLoadGeneration != fadeLoadGen {
+                    return
+                }
+                let gain = Float(step) / Float(steps)
+                self.applyPlaybackOutputVolume(gain)
+                do {
+                    try await Task.sleep(for: stepDuration)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, self.isPlaying, self.trackLoadGeneration == fadeLoadGen else { return }
+            self.restoreUnityOutputVolume()
+            self.playbackFadeTask = nil
+        }
     }
 
     public func resume() {
@@ -802,6 +911,8 @@ public final class ReChordPlayerEngine {
         }
         wasPlayingBeforeInterruption = false
         wantsPlayback = true
+        playbackFadeTask?.cancel()
+        playbackFadeTask = nil
         cancelIdleHardwareRelease()
         sessionActivationTask?.cancel()
         sessionActivationTask = nil
@@ -823,13 +934,17 @@ public final class ReChordPlayerEngine {
                     guard !Task.isCancelled, self.isPlaying, self.usingRemoteTransport else { return }
                     self.isAudioHardwareSuspendedForIdle = false
                     self.needsEngineReconfigureOnResume = false
-                    self.remotePlayer.play()
+                    let willFade = self.settings.playbackFade && !self.settings.purePathBitPerfect
+                    self.beginPlaybackFadeInIfEnabled()
+                    self.remotePlayer.play(resetVolume: !willFade)
                     self.startClockLoop()
                     self.updateNowPlayingMetadata()
                 }
                 return
             }
-            remotePlayer.play()
+            let willFade = settings.playbackFade && !settings.purePathBitPerfect
+            beginPlaybackFadeInIfEnabled()
+            remotePlayer.play(resetVolume: !willFade)
             startClockLoop()
             updateNowPlayingMetadata()
             return
@@ -911,6 +1026,7 @@ public final class ReChordPlayerEngine {
                     self.updateNowPlayingMetadata()
                     return
                 }
+                self.beginPlaybackFadeInIfEnabled()
                 self.renderState.setPlaying(true)
                 self.remotePlayer.syncVideoToExternalClock(seconds: self.clock.currentTime, playing: true, forceSeek: true)
                 self.startClockLoop()
@@ -928,6 +1044,7 @@ public final class ReChordPlayerEngine {
             updateNowPlayingMetadata()
             return
         }
+        beginPlaybackFadeInIfEnabled()
         renderState.setPlaying(true)
         remotePlayer.syncVideoToExternalClock(seconds: clock.currentTime, playing: true, forceSeek: true)
         startClockLoop()
@@ -949,6 +1066,14 @@ public final class ReChordPlayerEngine {
         seamlessUpgradeTask = nil
         autoplayRefillTask?.cancel()
         autoplayRefillTask = nil
+        nextAlbumTask?.cancel()
+        nextAlbumTask = nil
+        preloadNextTask?.cancel()
+        preloadNextTask = nil
+        streamCacheTask?.cancel()
+        streamCacheTask = nil
+        playbackFadeTask?.cancel()
+        playbackFadeTask = nil
         videoResolveTask?.cancel()
         videoResolveTask = nil
         nowPlayingArtworkTask?.cancel()
@@ -995,10 +1120,53 @@ public final class ReChordPlayerEngine {
             loadAndPlayCurrent()
             return
         }
+        // End of album / queue: if Continue Next Album is enabled on natural track end, advance to the next album.
+        if !manual,
+           settings.continueNextAlbum,
+           queue.repeatMode == .off,
+           let seed = currentSong,
+           let provider = nextAlbumProvider {
+            nextAlbumTask?.cancel()
+            let seedId = seed.videoId
+            let loadGen = trackLoadGeneration
+            isBuffering = true
+            isPlaying = false
+            wantsPlayback = true
+            decodeTask?.cancel()
+            decodeTask = nil
+            renderState.setPlaying(false)
+            activeProgressiveStream?.suspendDownload()
+            activeWebMOpusStream?.suspendDownload()
+            remotePlayer.stop()
+            clockTask?.cancel()
+            clockTask = nil
+            nextAlbumTask = Task { @MainActor [weak self] in
+                let nextSongs = await provider(seed)
+                guard let self, !Task.isCancelled else { return }
+                self.nextAlbumTask = nil
+                guard self.trackLoadGeneration == loadGen, self.currentSong?.videoId == seedId else { return }
+                let allowedNext = self.isLocalOnlyMode
+                    ? nextSongs.filter { Self.isLocallyPlayable($0) }
+                    : nextSongs
+                if !allowedNext.isEmpty {
+                    self.playCollection(allowedNext, startIndex: 0, shuffle: false)
+                    return
+                }
+                self.attemptAutoplayOrPauseAfterEnd(seed: seed)
+            }
+            return
+        }
+        if let seed = currentSong {
+            attemptAutoplayOrPauseAfterEnd(seed: seed)
+            return
+        }
+        pause()
+    }
+
+    private func attemptAutoplayOrPauseAfterEnd(seed: Song) {
         // End of queue: if Autoplay is enabled (`!dontRepeatSongs`), extend with music-only RDAMVM tracks.
         if !isLocalOnlyMode,
            !settings.dontRepeatSongs,
-           let seed = currentSong,
            seed.isYouTubeTrack || seed.sourceKind == .jiosaavn || seed.sourceKind == .addon,
            let refill = autoplayRefillProvider {
             autoplayRefillTask?.cancel()
@@ -1039,6 +1207,8 @@ public final class ReChordPlayerEngine {
             }
             return
         }
+        isBuffering = false
+        wantsPlayback = false
         pause()
     }
 
@@ -1057,6 +1227,8 @@ public final class ReChordPlayerEngine {
 
     public func seek(to seconds: Double) {
         guard let song = currentSong, seconds.isFinite else { return }
+        nextAlbumTask?.cancel()
+        nextAlbumTask = nil
         let safeDuration = ReChordSafeMath.clampedFinite(clock.duration, min: 0, max: 86_400.0 * 7, default: 0)
         let upper = safeDuration > 0 ? safeDuration : min(max(0, seconds), 86_400.0 * 7)
         let clamped = ReChordSafeMath.clampedFinite(seconds, min: 0, max: upper, default: 0)
@@ -1100,35 +1272,59 @@ public final class ReChordPlayerEngine {
         updateNowPlayingMetadata()
     }
 
-    /// Syncs EQ, Pure Path, and ReplayGain settings atomically to the real-time audio thread.
+    /// Syncs EQ, Pure Path, Skip Silence, ReplayGain, and Loudness Normalization settings atomically.
     public func syncDspSettings() {
         let bypass = settings.purePathBitPerfect
+        if bypass && playbackFadeTask != nil {
+            playbackFadeTask?.cancel()
+            playbackFadeTask = nil
+            restoreUnityOutputVolume()
+        }
+        renderState.setSkipSilenceEnabled(settings.skipSilence && !bypass)
         let rgEnabled = settings.replayGainEnabled && settings.replayGainMode != .off
-        let eqOn = !bypass && (settings.eqEnabled || rgEnabled)
         let curve = settings.eqEnabled && !bypass ? settings.activeEqCurve : .flat
         let rgInfo: (db: Float, source: String?) = {
-            guard !bypass && rgEnabled else { return (0, nil) }
-            switch settings.replayGainMode {
-            case .off:
-                return (0, nil)
-            case .track:
-                if let trackDb = currentSong?.replayGainTrackDb {
-                    return (trackDb, "ReplayGain Track")
+            guard !bypass else { return (0, nil) }
+            if rgEnabled {
+                let baseGain: (db: Float, label: String)?
+                switch settings.replayGainMode {
+                case .off:
+                    baseGain = nil
+                case .track:
+                    if let trackDb = currentSong?.replayGainTrackDb {
+                        baseGain = (trackDb, "ReplayGain Track")
+                    } else if let albumDb = currentSong?.replayGainAlbumDb {
+                        baseGain = (albumDb, "ReplayGain Album")
+                    } else {
+                        baseGain = nil
+                    }
+                case .album:
+                    if let albumDb = currentSong?.replayGainAlbumDb {
+                        baseGain = (albumDb, "ReplayGain Album")
+                    } else if let trackDb = currentSong?.replayGainTrackDb {
+                        baseGain = (trackDb, "ReplayGain Track")
+                    } else {
+                        baseGain = nil
+                    }
                 }
-                if let albumDb = currentSong?.replayGainAlbumDb {
-                    return (albumDb, "ReplayGain Album")
-                }
-                return (0, nil)
-            case .album:
-                if let albumDb = currentSong?.replayGainAlbumDb {
-                    return (albumDb, "ReplayGain Album")
-                }
-                if let trackDb = currentSong?.replayGainTrackDb {
-                    return (trackDb, "ReplayGain Track")
+                if let baseGain {
+                    var adjusted = baseGain.db + Float(settings.replayGainPreampDb)
+                    if settings.replayGainPreventClipping {
+                        adjusted = min(adjusted, 0.0)
+                    }
+                    adjusted = max(-24.0, min(12.0, adjusted))
+                    return (adjusted, baseGain.label)
                 }
                 return (0, nil)
             }
+            if settings.audioNormalization,
+               let normDb = currentSong?.replayGainTrackDb ?? currentSong?.replayGainAlbumDb {
+                let clamped = max(-15.0, min(3.0, normDb))
+                return (clamped, "Loudness Normalization")
+            }
+            return (0, nil)
         }()
+        let eqOn = !bypass && (settings.eqEnabled || rgInfo.source != nil)
         let rgDb = rgInfo.db
         activeLoudnessGainDb = rgInfo.source != nil ? Double(rgDb) : nil
         activeLoudnessSource = rgInfo.source
@@ -1156,6 +1352,14 @@ public final class ReChordPlayerEngine {
         seamlessUpgradeTask = nil
         autoplayRefillTask?.cancel()
         autoplayRefillTask = nil
+        nextAlbumTask?.cancel()
+        nextAlbumTask = nil
+        preloadNextTask?.cancel()
+        preloadNextTask = nil
+        streamCacheTask?.cancel()
+        streamCacheTask = nil
+        playbackFadeTask?.cancel()
+        playbackFadeTask = nil
         videoResolveTask?.cancel()
         videoResolveTask = nil
         hasAttemptedFallbackForCurrentTrack = false
@@ -1187,6 +1391,7 @@ public final class ReChordPlayerEngine {
             isPlaying = false
             remotePlayer.stop()
             startDecoding(url: url, song: song, startOffsetSeconds: 0, autoPlay: true)
+            schedulePreloadNextIfEligible(loadGeneration: loadGen)
             return
         }
         if isLocalOnlyMode && !Self.isLocallyPlayable(song) {
@@ -1231,6 +1436,57 @@ public final class ReChordPlayerEngine {
                 }
             }
             do {
+                let keepAsMusicVideo = song.isVideo && !self.settings.preferAudioOnly
+                let canUseStreamCache = self.settings.cacheStreamedAudio
+                    && !self.videoDisplayRequested
+                    && !keepAsMusicVideo
+                if canUseStreamCache,
+                   let (cached, cachedURL) = await StreamAudioCache.shared.cachedEntry(for: song.videoId) {
+                    if Task.isCancelled || self.trackLoadGeneration != loadGen || self.currentSong?.videoId != song.videoId {
+                        return
+                    }
+                    let shouldPlay = self.wantsPlayback
+                    let cachedSource = RemoteAudioSource(
+                        url: cachedURL,
+                        headers: [:],
+                        mimeType: cached.mimeType,
+                        codecName: cached.codecName,
+                        bitrateKbps: cached.bitrateKbps,
+                        sampleRateHz: cached.sampleRateHz,
+                        bitDepth: cached.bitDepth,
+                        sourceKind: cached.sourceKind,
+                        sourceName: cached.sourceName ?? "Stream Cache"
+                    )
+                    if cached.requiresWebMOpusStreamer {
+                        await self.activateAndPlayProgressiveWebMOpus(
+                            resolved: cachedSource,
+                            for: song,
+                            startAtSeconds: nil,
+                            notifyStarted: true,
+                            autoPlay: shouldPlay,
+                            loadGeneration: loadGen
+                        )
+                    } else {
+                        self.usingRemoteTransport = false
+                        self.activeStreamSourceKind = cached.sourceKind
+                        self.activeStreamSourceName = cached.sourceName ?? "Stream Cache"
+                        self.remotePlayer.stop()
+                        self.startDecoding(url: cachedURL, song: song, startOffsetSeconds: 0, autoPlay: shouldPlay)
+                    }
+                    guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
+                    self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
+                    if !cached.isLossless,
+                       cached.sourceKind == .youtube,
+                       self.settings.seamlessQualityUpgrade,
+                       !self.settings.directSourceStream,
+                       !self.isInListenTogetherParty,
+                       !keepAsMusicVideo,
+                       let upgrader = self.seamlessUpgradeResolver {
+                        self.scheduleSeamlessUpgrade(for: song, loadGeneration: loadGen, upgrader: upgrader)
+                    }
+                    return
+                }
+
                 let resolved = try await resolver(song)
                 if Task.isCancelled || self.trackLoadGeneration != loadGen || self.currentSong?.videoId != song.videoId {
                     return
@@ -1242,6 +1498,7 @@ public final class ReChordPlayerEngine {
                     self.activeStreamSourceName = "Downloads"
                     self.remotePlayer.stop()
                     self.startDecoding(url: resolved.url, song: song, startOffsetSeconds: 0, autoPlay: shouldPlay)
+                    self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
                     return
                 }
                 await self.activateAndPlayRemote(
@@ -1253,43 +1510,22 @@ public final class ReChordPlayerEngine {
                     loadGeneration: loadGen
                 )
                 guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
+                if canUseStreamCache {
+                    self.scheduleStreamAudioCachingIfEligible(source: resolved, videoId: song.videoId, loadGeneration: loadGen)
+                }
+                self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
                 if self.videoDisplayRequested,
                    self.isAppForeground,
                    !self.remotePlayer.hasPendingVideoSource {
                     self.setVideoDisplayActive(true)
                 }
-                let keepAsMusicVideo = song.isVideo && !self.settings.preferAudioOnly
                 if resolved.sourceKind == .youtube,
                    self.settings.seamlessQualityUpgrade,
                    !self.settings.directSourceStream,
                    !self.isInListenTogetherParty,
                    !keepAsMusicVideo,
                    let upgrader = self.seamlessUpgradeResolver {
-                    self.isUpgradingQuality = true
-                    self.seamlessUpgradeTask = Task { @MainActor [weak self] in
-                        defer {
-                            if let self, self.trackLoadGeneration == loadGen {
-                                self.isUpgradingQuality = false
-                            }
-                        }
-                        guard let self else { return }
-                        guard let upgraded = await upgrader(song) else { return }
-                        guard !Task.isCancelled,
-                              self.trackLoadGeneration == loadGen,
-                              self.currentSong?.videoId == song.videoId,
-                              self.activeStreamSourceKind != .addon else { return }
-                        let resumePos = self.clock.currentTime
-                        let wasPlaying = self.isPlaying && self.wantsPlayback
-                        await self.activateAndPlayRemote(
-                            resolved: upgraded,
-                            for: song,
-                            startAtSeconds: resumePos > 0.5 ? resumePos : nil,
-                            notifyStarted: false,
-                            autoPlay: wasPlaying,
-                            loadGeneration: loadGen,
-                            seamlessUpgrade: true
-                        )
-                    }
+                    self.scheduleSeamlessUpgrade(for: song, loadGeneration: loadGen, upgrader: upgrader)
                 }
             } catch {
                 if Task.isCancelled || self.trackLoadGeneration != loadGen { return }
@@ -1299,6 +1535,87 @@ public final class ReChordPlayerEngine {
                 self.isUpgradingQuality = false
                 self.lastError = error.localizedDescription
                 self.updateNowPlayingMetadata()
+            }
+        }
+    }
+
+    private func scheduleSeamlessUpgrade(
+        for song: Song,
+        loadGeneration loadGen: UInt64,
+        upgrader: @escaping @MainActor (Song) async -> RemoteAudioSource?
+    ) {
+        isUpgradingQuality = true
+        seamlessUpgradeTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.trackLoadGeneration == loadGen {
+                    self.isUpgradingQuality = false
+                }
+            }
+            guard let self else { return }
+            guard let upgraded = await upgrader(song) else { return }
+            guard !Task.isCancelled,
+                  self.trackLoadGeneration == loadGen,
+                  self.currentSong?.videoId == song.videoId,
+                  self.activeStreamSourceKind != .addon else { return }
+            let resumePos = self.clock.currentTime
+            let wasPlaying = self.isPlaying && self.wantsPlayback
+            await self.activateAndPlayRemote(
+                resolved: upgraded,
+                for: song,
+                startAtSeconds: resumePos > 0.5 ? resumePos : nil,
+                notifyStarted: false,
+                autoPlay: wasPlaying,
+                loadGeneration: loadGen,
+                seamlessUpgrade: true
+            )
+            if self.settings.cacheStreamedAudio && !self.videoDisplayRequested {
+                self.scheduleStreamAudioCachingIfEligible(source: upgraded, videoId: song.videoId, loadGeneration: loadGen)
+            }
+        }
+    }
+
+    private func scheduleStreamAudioCachingIfEligible(
+        source: RemoteAudioSource,
+        videoId: String,
+        loadGeneration loadGen: UInt64
+    ) {
+        guard settings.cacheStreamedAudio, !source.url.isFileURL else { return }
+        streamCacheTask?.cancel()
+        let maxMb = settings.maxStreamAudioCacheMb
+        streamCacheTask = Task(priority: .utility) { [weak self] in
+            await StreamAudioCache.shared.updateMaxMegabytes(maxMb)
+            guard !Task.isCancelled else { return }
+            _ = await StreamAudioCache.shared.cacheRemoteStreamIfEligible(source: source, videoId: videoId)
+            await MainActor.run { [weak self] in
+                if let self, self.trackLoadGeneration == loadGen {
+                    self.streamCacheTask = nil
+                }
+            }
+        }
+    }
+
+    private func schedulePreloadNextIfEligible(loadGeneration loadGen: UInt64) {
+        preloadNextTask?.cancel()
+        preloadNextTask = nil
+        guard settings.preloadNextTrack,
+              !isLocalOnlyMode,
+              let handler = preloadNextSongHandler,
+              let nextIdx = queue.nextIndex(manual: false),
+              queue.items.indices.contains(nextIdx) else {
+            return
+        }
+        let nextSong = queue.items[nextIdx]
+        guard nextSong.localURL == nil else { return }
+        preloadNextTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(750))
+            guard let self,
+                  !Task.isCancelled,
+                  !self.isLocalOnlyMode,
+                  self.trackLoadGeneration == loadGen,
+                  self.settings.preloadNextTrack else { return }
+            await handler(nextSong)
+            if self.trackLoadGeneration == loadGen {
+                self.preloadNextTask = nil
             }
         }
     }
@@ -2087,6 +2404,9 @@ public final class ReChordPlayerEngine {
     }
 
     private func handleDecodeError(_ message: String) {
+        playbackFadeTask?.cancel()
+        playbackFadeTask = nil
+        restoreUnityOutputVolume()
         isBuffering = false
         isPlaying = false
         wantsPlayback = false
@@ -2356,7 +2676,7 @@ public final class ReChordPlayerEngine {
         switch event {
         case .routeChanged(_, let shouldPause):
             if shouldPause {
-                pause()
+                pauseInternal(fromInterruption: false, skipFade: true)
             }
             updateActiveRouteSnapshot()
         case .interruptionBegan:
@@ -2380,7 +2700,7 @@ public final class ReChordPlayerEngine {
             decodeTask = nil
             teardownEngine()
             remotePlayer.stop()
-            pauseInternal(fromInterruption: false)
+            pauseInternal(fromInterruption: false, skipFade: true)
         case .volumeChanged:
             updateActiveRouteSnapshot()
         }
@@ -2411,8 +2731,7 @@ public final class ReChordPlayerEngine {
         // AVPlayer bypasses our AVAudioEngine DSP graph, so only count DSP penalties on the local/CoreAudio path.
         let bypass = settings.purePathBitPerfect || usingRemoteTransport
         let rgActive = !bypass
-            && settings.replayGainEnabled
-            && settings.replayGainMode != .off
+            && activeLoudnessSource != nil
             && abs(activeLoudnessGainDb ?? 0) > 0.001
         let inputs = AudioFidelity.Inputs(
             routeKind: activeFormat.routeKind,

@@ -65,6 +65,8 @@ public final class OnlineMusicStore {
     public private(set) var playlistMembership = PlaylistMembershipIndex()
     /// Mirrored from `AppSettings.appMode == .localOnly` as defense-in-depth against online streaming.
     public var isLocalOnlyMode: Bool = false
+    /// Mirrored from `AppSettings.hideExplicitContent` to filter explicit tracks across feeds, search, browse, and radio.
+    public var hideExplicitContent: Bool = false
 
     /// Active profile avatar URL for the top-right account button (prefers live `account_menu`, falls back to cached saved profile).
     public var activeAvatarURL: URL? {
@@ -792,17 +794,18 @@ public final class OnlineMusicStore {
             }
             guard generation == homeLoadGeneration else { return }
 
-            if !recents.isEmpty {
+            let filteredRecents = filterSongsIfNeeded(recents)
+            if !filteredRecents.isEmpty {
                 recentsShelf = BrowseShelf(
                     id: "recents",
                     title: "Recents",
-                    items: recents.map { .song($0) },
+                    items: filteredRecents.map { .song($0) },
                     layout: .list
                 )
             } else {
                 recentsShelf = nil
             }
-            homeShelves = shelves
+            homeShelves = filterShelvesIfNeeded(shelves)
             homeContinuationToken = nextToken
             rebuildTopPicks()
 
@@ -828,7 +831,10 @@ public final class OnlineMusicStore {
         do {
             let nextPage = try await innerTube.browseContinuation(token: token)
             guard generation == homeLoadGeneration else { return }
-            homeShelves = Self.mergeUniqueShelves(existing: homeShelves, incoming: nextPage.shelves)
+            homeShelves = Self.mergeUniqueShelves(
+                existing: homeShelves,
+                incoming: filterShelvesIfNeeded(nextPage.shelves)
+            )
             homeContinuationToken = nextPage.continuationToken
             rebuildTopPicks()
         } catch {
@@ -859,7 +865,7 @@ public final class OnlineMusicStore {
         guard generation == exploreLoadGeneration else { return }
 
         if let page {
-            exploreShelves = page.shelves
+            exploreShelves = filterShelvesIfNeeded(page.shelves)
         }
         if let moodSections, !moodSections.isEmpty {
             moodGenreSections = moodSections
@@ -867,22 +873,29 @@ public final class OnlineMusicStore {
         rebuildTopPicks()
     }
 
+    /// Applies content language/region overrides to `InnerTubeClient` and clears cached mood shelves.
+    public func applyContentLocale(language: String, region: String) async {
+        await innerTube.setContentLocale(language: language, region: region)
+        moodCategoryCache.removeAll()
+    }
+
     /// Fetches playlist shelves for a specific Mood or Genre category, caching results in memory.
     public func browseMoodCategory(browseId: String = TopPickMood.categoryBrowseId, params: String?) async throws -> [BrowseShelf] {
         let cacheKey = "\(browseId):\(params ?? "")"
         if let cached = moodCategoryCache[cacheKey] {
-            return cached
+            return filterShelvesIfNeeded(cached)
         }
         let page = try await innerTube.browse(browseId: browseId, params: params)
         if moodCategoryCache.count >= 48 {
             moodCategoryCache.removeAll()
         }
         moodCategoryCache[cacheKey] = page.shelves
-        return page.shelves
+        return filterShelvesIfNeeded(page.shelves)
     }
 
     public func browseCollection(browseId: String, params: String? = nil) async throws -> BrowsePage {
-        try await innerTube.browse(browseId: browseId, params: params)
+        let page = try await innerTube.browse(browseId: browseId, params: params)
+        return filterPageIfNeeded(page)
     }
 
     /// Loads YouTube Music's signed-in Library feeds (`VLLM` Liked Music, `FEmusic_liked_videos` Songs,
@@ -1334,9 +1347,9 @@ public final class OnlineMusicStore {
             if songs.isEmpty, let allPage = try? await innerTube.search(query: trimmed) {
                 songs = Self.extractUniqueSongs(from: allPage)
             }
-            return songs
+            return filterSongsIfNeeded(songs)
         case .jiosaavn:
-            return await jioSaavn.searchSongs(query: trimmed, limit: 20)
+            return filterSongsIfNeeded(await jioSaavn.searchSongs(query: trimmed, limit: 20))
         case .addons:
             var results: [Song] = []
             for config in addons where config.enabled {
@@ -1345,7 +1358,7 @@ public final class OnlineMusicStore {
                     results.append(contentsOf: tracks)
                 }
             }
-            return results
+            return filterSongsIfNeeded(results)
         case .local:
             return []
         }
@@ -1356,7 +1369,13 @@ public final class OnlineMusicStore {
     }
 
     public func searchTypeahead(for query: String) async -> SearchTypeaheadResult {
-        await innerTube.searchTypeahead(query: query)
+        let raw = await innerTube.searchTypeahead(query: query)
+        guard hideExplicitContent else { return raw }
+        let filteredItems = raw.items.filter { item in
+            if case .song(let song) = item { return !song.isExplicit }
+            return true
+        }
+        return SearchTypeaheadResult(queries: raw.queries, items: filteredItems)
     }
 
     public func searchRich(query: String, filter: InnerTubeSearchFilter = .all) async -> OnlineSearchResults {
@@ -1364,7 +1383,8 @@ public final class OnlineMusicStore {
     }
 
     public func searchRichContinuation(token: String) async throws -> OnlineSearchResults {
-        try await innerTube.searchRichContinuation(token: token)
+        let results = try await innerTube.searchRichContinuation(token: token)
+        return filterSearchResultsIfNeeded(results)
     }
 
     /// Checked non-YouTube search that throws if every enabled add-on fails, rather than silently returning empty.
@@ -1373,7 +1393,7 @@ public final class OnlineMusicStore {
         guard !trimmed.isEmpty else { return [] }
         switch scope {
         case .jiosaavn:
-            return await jioSaavn.searchSongs(query: trimmed, limit: 20)
+            return filterSongsIfNeeded(await jioSaavn.searchSongs(query: trimmed, limit: 20))
         case .addons:
             let enabled = addons.filter(\.enabled)
             guard !enabled.isEmpty else { return [] }
@@ -1394,7 +1414,7 @@ public final class OnlineMusicStore {
             if !succeededAny, let firstError {
                 throw firstError
             }
-            return results
+            return filterSongsIfNeeded(results)
         case .youtube, .local:
             return await search(query: trimmed, scope: scope)
         }
@@ -1406,11 +1426,11 @@ public final class OnlineMusicStore {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return OnlineSearchResults() }
         do {
-            return try await innerTube.searchRich(query: trimmed, filter: filter)
+            return filterSearchResultsIfNeeded(try await innerTube.searchRich(query: trimmed, filter: filter))
         } catch {
             if Self.isRetryableSearchError(error) {
                 try await Task.sleep(for: .milliseconds(600))
-                return try await innerTube.searchRich(query: trimmed, filter: filter)
+                return filterSearchResultsIfNeeded(try await innerTube.searchRich(query: trimmed, filter: filter))
             }
             throw error
         }
@@ -1632,7 +1652,7 @@ public final class OnlineMusicStore {
            !page.songs.isEmpty {
             let extended = QueueBuilder.extend(
                 existing: baseline,
-                candidates: page.songs,
+                candidates: filterSongsIfNeeded(page.songs),
                 limit: limit,
                 preferVideos: wantVideos
             )
@@ -1647,7 +1667,7 @@ public final class OnlineMusicStore {
         let searchHits = await search(query: query, scope: .youtube)
         return QueueBuilder.extend(
             existing: baseline,
-            candidates: searchHits,
+            candidates: filterSongsIfNeeded(searchHits),
             limit: limit,
             preferVideos: wantVideos
         )
@@ -1659,7 +1679,83 @@ public final class OnlineMusicStore {
         guard let page = try? await innerTube.watchPlaylistAsAudio(playlistId: playlistId) else {
             return []
         }
-        return page.songs
+        return filterSongsIfNeeded(page.songs)
+    }
+
+    // MARK: - Explicit Content Filtering
+
+    private func filterSongsIfNeeded(_ songs: [Song]) -> [Song] {
+        Self.filterExplicitSongs(songs, hideExplicit: hideExplicitContent)
+    }
+
+    private func filterShelvesIfNeeded(_ shelves: [BrowseShelf]) -> [BrowseShelf] {
+        Self.filterExplicitShelves(shelves, hideExplicit: hideExplicitContent)
+    }
+
+    private func filterPageIfNeeded(_ page: BrowsePage) -> BrowsePage {
+        Self.filterExplicitPage(page, hideExplicit: hideExplicitContent)
+    }
+
+    private func filterSearchResultsIfNeeded(_ results: OnlineSearchResults) -> OnlineSearchResults {
+        Self.filterExplicitSearchResults(results, hideExplicit: hideExplicitContent)
+    }
+
+    public nonisolated static func filterExplicitSongs(_ songs: [Song], hideExplicit: Bool) -> [Song] {
+        guard hideExplicit else { return songs }
+        return songs.filter { !$0.isExplicit }
+    }
+
+    public nonisolated static func filterExplicitShelves(_ shelves: [BrowseShelf], hideExplicit: Bool) -> [BrowseShelf] {
+        guard hideExplicit else { return shelves }
+        return shelves.compactMap { shelf in
+            let kept = shelf.items.filter { item in
+                if case .song(let s) = item { return !s.isExplicit }
+                return true
+            }
+            guard !kept.isEmpty else { return nil }
+            return BrowseShelf(
+                id: shelf.id,
+                title: shelf.title,
+                subtitle: shelf.subtitle,
+                items: kept,
+                layout: shelf.layout,
+                subjectBrowseId: shelf.subjectBrowseId,
+                moreBrowseId: shelf.moreBrowseId,
+                moreParams: shelf.moreParams,
+                isTopCard: shelf.isTopCard
+            )
+        }
+    }
+
+    public nonisolated static func filterExplicitPage(_ page: BrowsePage, hideExplicit: Bool) -> BrowsePage {
+        guard hideExplicit else { return page }
+        return BrowsePage(
+            title: page.title,
+            shelves: filterExplicitShelves(page.shelves, hideExplicit: true),
+            continuationToken: page.continuationToken
+        )
+    }
+
+    public nonisolated static func filterExplicitSearchResults(
+        _ results: OnlineSearchResults,
+        hideExplicit: Bool
+    ) -> OnlineSearchResults {
+        guard hideExplicit else { return results }
+        let filteredTop: BrowseItem?
+        if case .song(let s) = results.topResult, s.isExplicit {
+            filteredTop = nil
+        } else {
+            filteredTop = results.topResult
+        }
+        return OnlineSearchResults(
+            topResult: filteredTop,
+            songs: results.songs.filter { !$0.isExplicit },
+            artists: results.artists,
+            albums: results.albums,
+            playlists: results.playlists,
+            more: results.more,
+            continuationToken: results.continuationToken
+        )
     }
 
     /// Background addon lookup used by Seamless Quality Upgrade mode while YouTube Opus audio is already playing.

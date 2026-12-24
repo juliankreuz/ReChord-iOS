@@ -528,7 +528,7 @@ public struct SettingsView: View {
         if !isLocalOnly && matches(contentTitle, "Content Preferences", "Content", "Region", "Explicit", "Audio Only", "Videos", "Thumbnails") {
             list.append(CategoryRowEntry(id: "content", view: AnyView(
                 NavigationLink {
-                    ContentPreferencesSettingsSubmenu(settings: player.settings)
+                    ContentPreferencesSettingsSubmenu(settings: player.settings, online: online)
                 } label: {
                     ReChordSettingsRow(
                         icon: "film",
@@ -1292,7 +1292,10 @@ private struct UsbDacAudioSettingsSubmenu: View {
                         subtitle: "Encapsulate DSD streams for compatible USB DACs",
                         isOn: Binding(
                             get: { player.settings.enableDoP },
-                            set: { player.settings.enableDoP = $0 }
+                            set: {
+                                player.settings.enableDoP = $0
+                                player.syncDspSettings()
+                            }
                         ),
                         colors: colors
                     )
@@ -1402,7 +1405,10 @@ private struct PlaybackSettingsSubmenu: View {
                         subtitle: "Keep perceived volume steady across mixed playlists",
                         isOn: Binding(
                             get: { player.settings.audioNormalization },
-                            set: { player.settings.audioNormalization = $0 }
+                            set: {
+                                player.settings.audioNormalization = $0
+                                player.syncDspSettings()
+                            }
                         ),
                         disabled: player.settings.purePathBitPerfect,
                         colors: colors
@@ -1446,7 +1452,10 @@ private struct PlaybackSettingsSubmenu: View {
                         subtitle: "Trim extended silent intros and outros",
                         isOn: Binding(
                             get: { player.settings.skipSilence },
-                            set: { player.settings.skipSilence = $0 }
+                            set: {
+                                player.settings.skipSilence = $0
+                                player.syncDspSettings()
+                            }
                         ),
                         disabled: player.settings.purePathBitPerfect,
                         colors: colors

@@ -1283,6 +1283,7 @@ public enum ReChordBackupCodec {
         map["autoScanLocalOnLaunch"] = .bool(settings.autoScanLocalOnLaunch)
         map["maxArtworkCacheMb"] = .int(settings.maxArtworkCacheMb)
         map["cacheStreamedAudio"] = .bool(settings.cacheStreamedAudio)
+        map["maxStreamAudioCacheMb"] = .int(settings.maxStreamAudioCacheMb)
         map["keepScreenOnMode"] = .string(settings.keepScreenOnMode.rawValue)
         map["showNerdStats"] = .bool(settings.showNerdStats)
         map["hapticFeedback"] = .bool(settings.hapticFeedback)
@@ -1423,6 +1424,9 @@ public enum ReChordBackupCodec {
             settings.maxArtworkCacheMb = max(32, min(2048, v))
         }
         if let v = s["cacheStreamedAudio"]?.boolValue { settings.cacheStreamedAudio = v }
+        if let v = s["maxStreamAudioCacheMb"]?.intValue {
+            settings.maxStreamAudioCacheMb = AppSettings.clampStreamAudioCacheMb(v)
+        }
         if let v = s["keepScreenOnMode"]?.stringValue.flatMap(KeepScreenOnMode.init) { settings.keepScreenOnMode = v }
         if let v = s["showNerdStats"]?.boolValue { settings.showNerdStats = v }
         if let v = s["hapticFeedback"]?.boolValue { settings.hapticFeedback = v }

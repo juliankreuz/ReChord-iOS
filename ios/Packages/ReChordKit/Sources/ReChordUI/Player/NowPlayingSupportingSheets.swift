@@ -32,6 +32,12 @@ public struct InlineQueuePaneView: View {
     public var body: some View {
         let items = player.queue.items
         let currentIdx = player.queue.currentIndex ?? -1
+        let visibleIndices = QueueEngine.visibleQueueIndices(
+            itemCount: items.count,
+            currentIndex: player.queue.currentIndex,
+            showHistory: player.settings.showQueueHistory
+        )
+        let visibleRows = visibleIndices.enumerated().map { (pos: $0.offset, realIndex: $0.element, song: items[$0.element]) }
 
         Group {
             if items.isEmpty {
@@ -46,7 +52,7 @@ public struct InlineQueuePaneView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 6) {
-                    if items.count > 1 {
+                    if visibleRows.count > 1 {
                         HStack {
                             Spacer()
                             Button {
@@ -75,7 +81,9 @@ public struct InlineQueuePaneView: View {
                     }
 
                     List {
-                        ForEach(Array(items.enumerated()), id: \.element.queueEntryId) { index, song in
+                        ForEach(visibleRows, id: \.song.queueEntryId) { row in
+                            let index = row.realIndex
+                            let song = row.song
                             let isCurrent = index == currentIdx
                             VStack(alignment: .leading, spacing: 4) {
                                 if let header = tierHeader(at: index, items: items, currentIdx: currentIdx) {
@@ -83,7 +91,7 @@ public struct InlineQueuePaneView: View {
                                         .font(.system(size: 11, weight: .semibold))
                                         .tracking(0.4)
                                         .foregroundStyle(.white.opacity(0.52))
-                                        .padding(.top, index == 0 ? 4 : 10)
+                                        .padding(.top, row.pos == 0 ? 4 : 10)
                                         .padding(.bottom, 2)
                                         .padding(.horizontal, 4)
                                 }
@@ -143,9 +151,13 @@ public struct InlineQueuePaneView: View {
                             .listRowInsets(EdgeInsets(top: 3, leading: 0, bottom: 3, trailing: 0))
                         }
                         .onMove { sourceOffsets, destination in
-                            guard let fromIndex = sourceOffsets.first else { return }
-                            let target = destination > fromIndex ? destination - 1 : destination
-                            player.moveQueueItem(from: fromIndex, to: target)
+                            guard let fromOffset = sourceOffsets.first,
+                                  let mapped = QueueEngine.mapVisibleMove(
+                                      visibleIndices: visibleIndices,
+                                      sourceOffset: fromOffset,
+                                      destinationOffset: destination
+                                  ) else { return }
+                            player.moveQueueItem(from: mapped.from, to: mapped.to)
                         }
                     }
                     .listStyle(.plain)
