@@ -16,6 +16,7 @@ public struct LibraryView: View {
     public let online: OnlineMusicStore
     public let stats: ListeningStatsStore
     public let remoteLibraries: RemoteLibraryStore
+    public let jellyfin: JellyfinStore
     public let onOpenSettings: () -> Void
     public let onOpenAccountMenu: (() -> Void)?
     public let onSwipeProfile: ((Bool) -> Bool)?
@@ -43,6 +44,7 @@ public struct LibraryView: View {
         online: OnlineMusicStore,
         stats: ListeningStatsStore,
         remoteLibraries: RemoteLibraryStore,
+        jellyfin: JellyfinStore,
         onOpenSettings: @escaping () -> Void,
         onOpenAccountMenu: (() -> Void)? = nil,
         onSwipeProfile: ((Bool) -> Bool)? = nil,
@@ -53,6 +55,7 @@ public struct LibraryView: View {
         self.online = online
         self.stats = stats
         self.remoteLibraries = remoteLibraries
+        self.jellyfin = jellyfin
         self.onOpenSettings = onOpenSettings
         self.onOpenAccountMenu = onOpenAccountMenu
         self.onSwipeProfile = onSwipeProfile
@@ -73,6 +76,10 @@ public struct LibraryView: View {
 
     private var hasSMB: Bool {
         remoteLibraries.servers.contains { $0.kind == .smb && $0.enabled }
+    }
+
+    private var hasJellyfin: Bool {
+        jellyfin.isConfigured
     }
 
     /// Downloaded tracks grouped into album/collection cards plus locally saved imported playlists
@@ -371,6 +378,7 @@ public struct LibraryView: View {
 
     private enum LibraryLinkDestination: Identifiable {
         case downloads
+        case jellyfin
         case webdav
         case smb
         case spotify
@@ -378,6 +386,7 @@ public struct LibraryView: View {
         var id: String {
             switch self {
             case .downloads: return "downloads"
+            case .jellyfin: return "jellyfin"
             case .webdav: return "webdav"
             case .smb: return "smb"
             case .spotify: return "spotify"
@@ -387,6 +396,7 @@ public struct LibraryView: View {
 
     private var activeLibraryLinks: [LibraryLinkDestination] {
         var list: [LibraryLinkDestination] = [.downloads]
+        if hasJellyfin { list.append(.jellyfin) }
         if hasWebDAV { list.append(.webdav) }
         if hasSMB { list.append(.smb) }
         if !isLocalOnly && isSpotifyConnected { list.append(.spotify) }
@@ -408,6 +418,18 @@ public struct LibraryView: View {
                         libraryLinkRow(
                             icon: "arrow.down.circle",
                             title: ReChordL10n.string("downloads", fallback: "Downloads"),
+                            useSpotifyLogo: false
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                case .jellyfin:
+                    NavigationLink {
+                        JellyfinLibraryView(store: jellyfin, player: player, online: online)
+                    } label: {
+                        libraryLinkRow(
+                            icon: "server.rack",
+                            title: ReChordL10n.string("jellyfin", fallback: "Jellyfin"),
                             useSpotifyLogo: false
                         )
                     }

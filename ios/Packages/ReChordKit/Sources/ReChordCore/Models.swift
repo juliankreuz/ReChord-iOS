@@ -63,6 +63,7 @@ public enum TrackSourceKind: String, Codable, Sendable, Hashable {
     case addon
     case smb
     case webdav
+    case jellyfin
     case download
 }
 
@@ -177,6 +178,18 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
     /// Tag writers and file deleters must never mutate the shared backing image from a CUE-split track.
     public var isCueSplitTrack: Bool {
         cueStartSeconds != nil || cueEndSeconds != nil || videoId.hasPrefix("cue::")
+    }
+
+    /// True when this track originates from YouTube (not local, SMB, WebDAV, Jellyfin, JioSaavn, or addon).
+    public var isYouTubeTrack: Bool {
+        guard sourceKind == .youtube else { return false }
+        let id = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if id.isEmpty || id.contains("/") { return false }
+        let nonYouTubePrefixes = [
+            "local:", "file://", "smb:", "webdav:", "jellyfin:",
+            "source:", "spotify:", "jiosaavn:", "addon:", "cue::"
+        ]
+        return !nonYouTubePrefixes.contains { id.hasPrefix($0) }
     }
 
     public init(from decoder: Decoder) throws {

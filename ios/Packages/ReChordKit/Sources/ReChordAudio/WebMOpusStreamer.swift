@@ -1519,6 +1519,37 @@ public final class ProgressiveWebMOpusStream: NSObject, URLSessionDataDelegate, 
 
     public func urlSession(
         _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let fromURL = task.currentRequest?.url ?? task.originalRequest?.url,
+              let toURL = request.url,
+              let fromScheme = fromURL.scheme?.lowercased(),
+              let toScheme = toURL.scheme?.lowercased(),
+              let fromHost = fromURL.host?.lowercased(),
+              let toHost = toURL.host?.lowercased() else {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "X-Emby-Token")
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            completionHandler(sanitized)
+            return
+        }
+        let fromPort = fromURL.port ?? (fromScheme == "https" ? 443 : 80)
+        let toPort = toURL.port ?? (toScheme == "https" ? 443 : 80)
+        if fromScheme != toScheme || fromHost != toHost || fromPort != toPort {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "X-Emby-Token")
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            completionHandler(sanitized)
+            return
+        }
+        completionHandler(request)
+    }
+
+    public func urlSession(
+        _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void

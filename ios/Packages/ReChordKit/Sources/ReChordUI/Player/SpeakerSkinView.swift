@@ -322,6 +322,8 @@ private final class SpeakerMotionDriver {
     private var spring = SpeakerSpringPhysics()
     private var follower = SpeakerFollowerPhysics()
     private var beatDetector = SpeakerBeatDetector()
+    private var shownConePos: Double = 0
+    private var shownCapPos: Double = 0
     private var lastTickTime: TimeInterval = 0
     private var elapsedPlaySeconds: Double = 0
     private var unheardDuration: Double = 0
@@ -337,6 +339,7 @@ private final class SpeakerMotionDriver {
 
     var isSettled: Bool {
         spring.isSettled && follower.isSettled && swapStartTime == nil && joltStartTime == nil
+            && shownConePos == 0 && shownCapPos == 0
     }
 
     func resetClock() {
@@ -389,12 +392,16 @@ private final class SpeakerMotionDriver {
         reduceAnimation: Bool,
         previewOnly: Bool,
         landscapeEffects: Bool,
+        coneRadius: Double = 0,
+        capRadius: Double = 0,
         sampleBassEnergy: (() -> Float)?
     ) -> Frame {
         guard !previewOnly, !reduceAnimation, moveWithMusic else {
             lastTickTime = 0
             swapStartTime = nil
             joltStartTime = nil
+            shownConePos = 0
+            shownCapPos = 0
             return Frame(
                 coneScale: 1.0,
                 capScale: 1.0,
@@ -408,8 +415,25 @@ private final class SpeakerMotionDriver {
         }
 
         if lastTickTime == 0 {
-            lastTickTime = now
-            return currentFrame(now: now, landscapeEffects: landscapeEffects)
+            if !isPlaying
+                && spring.isSettled
+                && follower.isSettled
+                && swapStartTime == nil
+                && joltStartTime == nil
+                && !hasActiveRipples(at: now) {
+                spring.reset()
+                follower.reset()
+                shownConePos = 0
+                shownCapPos = 0
+            } else {
+                lastTickTime = now
+            }
+            return currentFrame(
+                now: now,
+                landscapeEffects: landscapeEffects,
+                coneRadius: coneRadius,
+                capRadius: capRadius
+            )
         }
 
         let dt = min(0.05, max(0.001, now - lastTickTime))
@@ -468,14 +492,25 @@ private final class SpeakerMotionDriver {
         } else {
             spring.step(dt: dt, rest: swapAnticipation)
             follower.step(dt: dt, target: spring.position)
-            if isSettled && !hasActiveRipples(at: now) {
+            if spring.isSettled
+                && follower.isSettled
+                && swapStartTime == nil
+                && joltStartTime == nil
+                && !hasActiveRipples(at: now) {
                 spring.reset()
                 follower.reset()
+                shownConePos = 0
+                shownCapPos = 0
                 lastTickTime = 0
             }
         }
 
-        return currentFrame(now: now, landscapeEffects: landscapeEffects)
+        return currentFrame(
+            now: now,
+            landscapeEffects: landscapeEffects,
+            coneRadius: coneRadius,
+            capRadius: capRadius
+        )
     }
 
     private func hasActiveRipples(at now: TimeInterval) -> Bool {
@@ -484,10 +519,29 @@ private final class SpeakerMotionDriver {
         }
     }
 
-    private func currentFrame(now: TimeInterval, landscapeEffects: Bool) -> Frame {
-        let coneScale = CGFloat(1.0 + spring.position * SpeakerDriverGeometry.coneTravel)
+    private func currentFrame(
+        now: TimeInterval,
+        landscapeEffects: Bool,
+        coneRadius: Double,
+        capRadius: Double
+    ) -> Frame {
+        if SpeakerDriverGeometry.coneMoved(
+            shown: shownConePos,
+            next: spring.position,
+            travelPx: coneRadius * SpeakerDriverGeometry.coneTravel
+        ) {
+            shownConePos = spring.position
+        }
+        if SpeakerDriverGeometry.coneMoved(
+            shown: shownCapPos,
+            next: follower.position,
+            travelPx: capRadius * (SpeakerDriverGeometry.coneTravel + SpeakerDriverGeometry.screenTravel)
+        ) {
+            shownCapPos = follower.position
+        }
+        let coneScale = CGFloat(1.0 + shownConePos * SpeakerDriverGeometry.coneTravel)
         let capScale = CGFloat(
-            1.0 + follower.position * (SpeakerDriverGeometry.coneTravel + SpeakerDriverGeometry.screenTravel)
+            1.0 + shownCapPos * (SpeakerDriverGeometry.coneTravel + SpeakerDriverGeometry.screenTravel)
         )
 
         var swapGlow = 1.0
@@ -699,6 +753,7 @@ public struct SpeakerSkinView: View {
                     coneBitmap: cachedCone,
                     coneCanvasSide: coneSide,
                     coneRadius: coneRadius,
+                    displayScale: displayScale,
                     center: center,
                     capDiameter: capDiameter,
                     bezelDiameter: bezelDiameter,
@@ -887,6 +942,7 @@ private struct SpeakerAnimatedDriverLayer: View {
     let coneBitmap: SpeakerTextureCache.CachedBitmap?
     let coneCanvasSide: CGFloat
     let coneRadius: CGFloat
+    let displayScale: CGFloat
     let center: CGPoint
     let capDiameter: CGFloat
     let bezelDiameter: CGFloat
@@ -911,6 +967,7 @@ private struct SpeakerAnimatedDriverLayer: View {
 
     var body: some View {
         TimelineView(.animation(paused: pauseTimeline)) { timeline in
+            let pixelScale = max(1.0, Double(displayScale))
             let motion = motionDriver.advance(
                 now: timeline.date.timeIntervalSinceReferenceDate,
                 isPlaying: isPlaying,
@@ -918,6 +975,8 @@ private struct SpeakerAnimatedDriverLayer: View {
                 reduceAnimation: reduceAnimation,
                 previewOnly: previewOnly,
                 landscapeEffects: landscapeStyle,
+                coneRadius: Double(coneRadius) * pixelScale,
+                capRadius: Double(capDiameter * 0.5) * pixelScale,
                 sampleBassEnergy: sampleBassEnergy
             )
             let _ = notifyIfSettled(motion)

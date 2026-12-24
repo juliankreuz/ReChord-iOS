@@ -128,7 +128,27 @@ public enum QueueEngine {
         )
     }
 
-    /// Inserts a track into the `USER_QUEUE` tier immediately after existing `USER_QUEUE` items following `currentIndex`.
+    /// Finds the insertion index for user-queued tracks matching upstream `QueueTimeline.findUserQueueInsertionIndex`.
+    /// - "Play Next" (`isNext: true`) inserts at the head of `.userQueue` (immediately after `currentIndex`).
+    /// - "Add to Queue" (`isNext: false`) inserts at the tail of `.userQueue` (FIFO order, ahead of
+    ///   `.context`, legacy `.appendQueue`, and `.autoplay`).
+    public static func findUserQueueInsertionIndex(
+        timeline: [Song],
+        currentIndex: Int,
+        isNext: Bool
+    ) -> Int {
+        if timeline.isEmpty { return 0 }
+        let start = max(0, min(timeline.count, currentIndex + 1))
+        if isNext { return start }
+        for i in stride(from: timeline.count - 1, through: start, by: -1) {
+            if timeline[i].queueTier == .userQueue {
+                return i + 1
+            }
+        }
+        return start
+    }
+
+    /// Inserts a track at the head of the `USER_QUEUE` tier (immediately after `currentIndex`).
     public static func playNext(_ song: Song, in state: QueueState) -> QueueState {
         var next = state
         let entry = stamped(song, tier: .userQueue)
@@ -137,25 +157,26 @@ public enum QueueEngine {
             next.currentIndex = 0
             return next
         }
-        var insertAt = current + 1
-        while insertAt < next.items.count && next.items[insertAt].queueTier == .userQueue {
-            insertAt += 1
-        }
+        let insertAt = findUserQueueInsertionIndex(timeline: next.items, currentIndex: current, isNext: true)
         next.items.insert(entry, at: insertAt)
         return next
     }
 
-    /// Appends a track into `APPEND_QUEUE` right before any `AUTOPLAY` items.
+    /// Appends a track to the tail of `USER_QUEUE` (FIFO order, ahead of `.context`, legacy `.appendQueue`, and `.autoplay`).
     public static func addToQueue(_ song: Song, in state: QueueState) -> QueueState {
         var next = state
-        let entry = stamped(song, tier: .appendQueue)
+        let entry = stamped(song, tier: .userQueue)
         guard !next.items.isEmpty else {
             next.items = [entry]
             next.currentIndex = 0
             return next
         }
-        let autoplayStart = next.items.firstIndex(where: { $0.queueTier == .autoplay }) ?? next.items.count
-        next.items.insert(entry, at: autoplayStart)
+        let current = next.currentIndex ?? -1
+        let insertAt = findUserQueueInsertionIndex(timeline: next.items, currentIndex: current, isNext: false)
+        next.items.insert(entry, at: insertAt)
+        if next.currentIndex == nil {
+            next.currentIndex = 0
+        }
         return next
     }
 

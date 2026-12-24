@@ -12,12 +12,12 @@ struct V131ParityTests {
 
     // MARK: - ReChordVersion
 
-    @Test("ReChordVersion exposes 1.31.0 fallback and formatted identifiers")
+    @Test("ReChordVersion exposes current fallback and formatted identifiers")
     func versionConstants() {
-        #expect(ReChordVersion.marketingVersion == "1.31.0")
-        #expect(ReChordVersion.userAgent == "ReChord/v1.31.0")
-        #expect(ReChordVersion.displayLabel.contains("1.31.0"))
-        #expect(ReChordVersion.backupVersionName == "1.31.0-ios")
+        #expect(ReChordVersion.marketingVersion == ReChordVersion.fallbackMarketingVersion)
+        #expect(ReChordVersion.userAgent == "ReChord/v\(ReChordVersion.marketingVersion)")
+        #expect(ReChordVersion.displayLabel.contains(ReChordVersion.marketingVersion))
+        #expect(ReChordVersion.backupVersionName == "\(ReChordVersion.marketingVersion)-ios")
     }
 
     // MARK: - Speaker Skin Geometry & Physics

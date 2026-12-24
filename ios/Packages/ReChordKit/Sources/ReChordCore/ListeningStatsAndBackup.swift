@@ -1268,6 +1268,7 @@ public enum ReChordBackupCodec {
         map["posterInteractiveLyrics"] = .bool(settings.posterInteractiveLyrics)
         map["autoRomanizeLyrics"] = .bool(settings.autoRomanizeLyrics)
         map["swapTranslatedLyrics"] = .bool(settings.swapTranslatedLyrics)
+        map["globalLyricsOffsetMs"] = .int(settings.globalLyricsOffsetMs)
         map["tapeDeckWholeReels"] = .bool(settings.tapeDeckWholeReels)
         map["tapeDeckReelsLevel"] = .bool(settings.tapeDeckReelsLevel)
         map["dynamicArtworkTint"] = .bool(settings.dynamicArtworkTint)
@@ -1401,6 +1402,9 @@ public enum ReChordBackupCodec {
         if let v = s["posterInteractiveLyrics"]?.boolValue { settings.posterInteractiveLyrics = v }
         if let v = s["autoRomanizeLyrics"]?.boolValue { settings.autoRomanizeLyrics = v }
         if let v = s["swapTranslatedLyrics"]?.boolValue { settings.swapTranslatedLyrics = v }
+        if let v = (s["globalLyricsOffsetMs"] ?? s["lyrics_offset_ms"])?.intValue {
+            settings.globalLyricsOffsetMs = AppSettings.clampLyricsOffsetMs(v)
+        }
         if let v = s["tapeDeckWholeReels"]?.boolValue { settings.tapeDeckWholeReels = v }
         if let v = s["tapeDeckReelsLevel"]?.boolValue { settings.tapeDeckReelsLevel = v }
         if let v = s["dynamicArtworkTint"]?.boolValue { settings.dynamicArtworkTint = v }

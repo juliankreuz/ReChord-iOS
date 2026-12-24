@@ -166,7 +166,9 @@ public struct SyncedLyricsView: View {
                         .font(.caption2)
                     Text(store.result?.provider.displayName ?? store.preferredProvider.displayName)
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -188,6 +190,8 @@ public struct SyncedLyricsView: View {
             } label: {
                 Text(player.settings.lyricsStyle.displayName)
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -195,7 +199,7 @@ public struct SyncedLyricsView: View {
             }
             .buttonStyle(.plain)
 
-            Spacer()
+            Spacer(minLength: 4)
 
             LyricsRomanizationButton(store: store, hapticEnabled: player.settings.hapticFeedback)
 
@@ -210,10 +214,18 @@ public struct SyncedLyricsView: View {
                     Image(systemName: "timer")
                         .font(.caption2)
                     if store.offsetMs != 0 {
-                        Text("\(store.offsetMs > 0 ? "+" : "")\(store.offsetMs)ms")
+                        let compactOffset: String = {
+                            if abs(store.offsetMs) >= 1_000 || store.offsetMs % 100 == 0 {
+                                return String(format: "%+.1fs", Double(store.offsetMs) / 1_000.0)
+                            }
+                            return "\(store.offsetMs > 0 ? "+" : "")\(store.offsetMs)ms"
+                        }()
+                        Text(compactOffset)
                             .font(.caption2.monospacedDigit())
+                            .lineLimit(1)
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(showOffsetControls ? .black : .white)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)

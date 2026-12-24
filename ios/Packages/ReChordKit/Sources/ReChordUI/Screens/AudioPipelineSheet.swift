@@ -201,6 +201,7 @@ private struct AudioPipelineCardContent: View {
         case .jiosaavn: return "JioSaavn"
         case .addon: return "Open Add-on"
         case .webdav: return "WebDAV"
+        case .jellyfin: return "Jellyfin"
         case .smb: return "SMB"
         }
     }

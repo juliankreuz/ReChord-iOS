@@ -24,6 +24,7 @@ public struct SettingsView: View {
     @State private var showEqualizer = false
     @State private var showSignIn = false
     @State private var remoteLibraries: RemoteLibraryStore
+    @State private var jellyfin: JellyfinStore
     @State private var statsStore: ListeningStatsStore
     @State private var listenTogether: ListenTogetherStore
 
@@ -33,6 +34,7 @@ public struct SettingsView: View {
         library: LocalLibraryStore? = nil,
         stats: ListeningStatsStore? = nil,
         remoteLibraries: RemoteLibraryStore? = nil,
+        jellyfin: JellyfinStore? = nil,
         listenTogether: ListenTogetherStore? = nil,
         showDoneButton: Bool = false
     ) {
@@ -42,6 +44,7 @@ public struct SettingsView: View {
         self.showDoneButton = showDoneButton
         _statsStore = State(initialValue: stats ?? ListeningStatsStore())
         _remoteLibraries = State(initialValue: remoteLibraries ?? RemoteLibraryStore())
+        _jellyfin = State(initialValue: jellyfin ?? JellyfinStore())
         _listenTogether = State(initialValue: listenTogether ?? ListenTogetherStore())
     }
 
@@ -290,7 +293,7 @@ public struct SettingsView: View {
     @ViewBuilder
     private var audioQualityAndSourcesGroup: some View {
         let groupHeader = isLocalOnly ? "Source" : "Audio quality"
-        let showSources = matches(groupHeader, "Sources", "Source", "Add-ons", "Addons", "Bulk", "Import", "WebDAV", "SMB", "Lossless")
+        let showSources = matches(groupHeader, "Sources", "Source", "Add-ons", "Addons", "Bulk", "Import", "WebDAV", "SMB", "Jellyfin", "Lossless")
         let showDirect = !isLocalOnly && matches(groupHeader, "Direct Source Stream", "Addon", "Direct", "Prefetch", "Read-ahead")
         let showUpgrade = !isLocalOnly && matches(groupHeader, "Seamless Quality Upgrade", "Quality", "Upgrade", "Crossfade", "Gapless")
         let showWifi = !isLocalOnly && matches(groupHeader, "On Wi-Fi", "Wi-Fi", "Streaming quality")
@@ -307,6 +310,7 @@ public struct SettingsView: View {
                         SourcesSettingsView(
                             online: online,
                             remoteLibraries: remoteLibraries,
+                            jellyfin: jellyfin,
                             player: player
                         )
                     } label: {
@@ -314,7 +318,7 @@ public struct SettingsView: View {
                             icon: "puzzlepiece.extension",
                             title: "Sources",
                             subtitle: isLocalOnly
-                                ? "WebDAV · SMB"
+                                ? "Jellyfin · WebDAV · SMB"
                                 : "Where audio comes from and the order used",
                             showChevron: true,
                             colors: colors
@@ -1099,11 +1103,147 @@ private struct ReChordSettingsSearchField: View {
     }
 }
 
-// MARK: - Category 2: Playback (Android SettingsAudioSections.kt Parity)
+// MARK: - Pinned Live Audio Fidelity Card (Upstream v1.32.0 SettingsAudioSections.kt Parity)
 
-private struct PlaybackSettingsSubmenu: View {
+private struct LiveAudioFidelityCard: View {
     let player: ReChordPlayerEngine
-    @Binding var showEqualizer: Bool
+    let colors: ReChordColors
+    let onTapPipeline: () -> Void
+
+    private var hasActiveTrack: Bool {
+        player.currentSong != nil
+    }
+
+    private var assessment: AudioFidelity.Assessment {
+        player.fidelityAssessment
+    }
+
+    private var routeLabel: String {
+        switch player.activeFormat.routeKind {
+        case .usbDAC: return "USB DAC"
+        case .wiredHeadphones: return "Wired"
+        case .bluetooth: return "Bluetooth"
+        case .airPlay: return "AirPlay"
+        case .hdmi: return "HDMI"
+        case .carAudio: return "Car Audio"
+        case .speaker:
+            return ReChordAudioOutputLabels.currentFormFactor == .pad ? "iPad Speaker" : "iPhone Speaker"
+        case .unknown: return "Audio Output"
+        }
+    }
+
+    private var accentColor: Color {
+        guard hasActiveTrack else { return colors.onSurfaceVariant }
+        if assessment.isBitPerfectCandidate || assessment.score >= 95 {
+            return ReChordPalette.verifiedGreen
+        }
+        if assessment.score >= 80 {
+            return colors.primary
+        }
+        return Color.orange
+    }
+
+    private var summarySubtitle: String {
+        guard hasActiveTrack else {
+            return ReChordL10n.string(
+                "live_audio_fidelity_idle",
+                fallback: "Play a track to see live score"
+            )
+        }
+        if let topDeduction = assessment.deductions.first {
+            return "\(topDeduction.label) (-\(topDeduction.points))"
+        }
+        return assessment.verificationDetail
+    }
+
+    var body: some View {
+        Button(action: onTapPipeline) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .stroke(colors.outline, lineWidth: 3)
+                            .frame(width: 46, height: 46)
+                        if hasActiveTrack {
+                            Circle()
+                                .trim(from: 0, to: CGFloat(max(0, min(100, assessment.score))) / 100.0)
+                                .stroke(accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .frame(width: 46, height: 46)
+                        }
+                        Text(hasActiveTrack ? "\(assessment.score)" : "—")
+                            .font(.system(size: 15, weight: .bold).monospacedDigit())
+                            .foregroundStyle(colors.onBackground)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(ReChordL10n.string("live_audio_fidelity_title", fallback: "Audio Fidelity"))
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(colors.onBackground)
+                            if hasActiveTrack {
+                                Text(assessment.grade)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(accentColor)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(accentColor.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        Text(summarySubtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(colors.onSurfaceVariant.opacity(0.75))
+                }
+
+                HStack(spacing: 8) {
+                    Label(routeLabel, systemImage: player.activeFormat.routeKind == .usbDAC ? "cable.connector" : "speaker.wave.2")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(colors.surfaceVariant, in: Capsule())
+
+                    if player.settings.purePathBitPerfect {
+                        Label("Pure Path", systemImage: "waveform")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(ReChordPalette.verifiedGreen)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(ReChordPalette.verifiedGreen.opacity(0.14), in: Capsule())
+                    }
+
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(14)
+            .background(colors.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(colors.outline, lineWidth: 0.75)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(
+            ReChordL10n.string("live_audio_fidelity_tap_details", fallback: "Tap to inspect full audio pipeline")
+        )
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+    }
+}
+
+// MARK: - Dedicated USB & DAC Audio Subpage (Upstream v1.32.0 SettingsAudioSections.kt Parity)
+
+private struct UsbDacAudioSettingsSubmenu: View {
+    let player: ReChordPlayerEngine
     @Binding var showPipeline: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -1112,8 +1252,12 @@ private struct PlaybackSettingsSubmenu: View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
         ScrollView {
             VStack(spacing: 0) {
+                LiveAudioFidelityCard(player: player, colors: colors) {
+                    showPipeline = true
+                }
+
                 ReChordSettingsGroup(
-                    header: "CoreAudio & USB DAC",
+                    header: ReChordL10n.string("usb_dac_audio", fallback: "USB & DAC Audio"),
                     footer: "Pure Path bypasses software EQ and ReplayGain so iOS CoreAudio delivers uncolored PCM to external USB-C / Lightning DACs.",
                     colors: colors
                 ) {
@@ -1153,8 +1297,85 @@ private struct PlaybackSettingsSubmenu: View {
                         colors: colors
                     )
                 }
+            }
+            .padding(.bottom, 24)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle(ReChordL10n.string("usb_dac_audio", fallback: "USB & DAC Audio"))
+    }
+}
 
-                ReChordSettingsGroup(header: "Sound Processing", colors: colors) {
+// MARK: - Category 2: Playback (Android SettingsAudioSections.kt v1.32.0 Parity)
+
+private struct PlaybackSettingsSubmenu: View {
+    let player: ReChordPlayerEngine
+    @Binding var showEqualizer: Bool
+    @Binding var showPipeline: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    private var usbDacStatusValue: String {
+        if player.settings.purePathBitPerfect {
+            return "Pure Path"
+        }
+        if player.settings.nativeSampleRateMatching {
+            return "Native Rate"
+        }
+        return "Standard"
+    }
+
+    var body: some View {
+        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+        ScrollView {
+            VStack(spacing: 0) {
+                // Pinned live Audio Fidelity card at top of Playback
+                LiveAudioFidelityCard(player: player, colors: colors) {
+                    showPipeline = true
+                }
+
+                // Group 1: Audio Output
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("playback_group_audio_output", fallback: "Audio Output"),
+                    colors: colors
+                ) {
+                    NavigationLink {
+                        UsbDacAudioSettingsSubmenu(player: player, showPipeline: $showPipeline)
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "cable.connector",
+                            title: ReChordL10n.string("usb_dac_audio", fallback: "USB & DAC Audio"),
+                            subtitle: ReChordL10n.string(
+                                "usb_dac_audio_subtitle",
+                                fallback: "Pure Path, native sample-rate matching, and DSD over PCM"
+                            ),
+                            value: usbDacStatusValue,
+                            showChevron: true,
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    ReChordRowDivider(colors: colors)
+
+                    Button {
+                        showPipeline = true
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "waveform.path.ecg",
+                            title: "Audio Pipeline Diagnostics",
+                            value: player.currentSong != nil ? "\(player.fidelityAssessment.score)/100" : "Idle",
+                            showChevron: true,
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Group 2: Sound & Effects
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("playback_group_sound_effects", fallback: "Sound & Effects"),
+                    colors: colors
+                ) {
                     NavigationLink {
                         ReplayGainModePickerView(player: player)
                     } label: {
@@ -1201,24 +1422,13 @@ private struct PlaybackSettingsSubmenu: View {
                         )
                     }
                     .buttonStyle(.plain)
-
-                    ReChordRowDivider(colors: colors)
-
-                    Button {
-                        showPipeline = true
-                    } label: {
-                        ReChordSettingsRow(
-                            icon: "waveform.path.ecg",
-                            title: "Audio Pipeline Diagnostics",
-                            value: "\(player.fidelityAssessment.score)/100",
-                            showChevron: true,
-                            colors: colors
-                        )
-                    }
-                    .buttonStyle(.plain)
                 }
 
-                ReChordSettingsGroup(header: "Transitions", colors: colors) {
+                // Group 3: Transitions
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("playback_group_transitions", fallback: "Transitions"),
+                    colors: colors
+                ) {
                     ReChordSettingsToggleRow(
                         icon: "link",
                         title: "Gapless Playback",
@@ -1283,7 +1493,11 @@ private struct PlaybackSettingsSubmenu: View {
                     .opacity(player.settings.purePathBitPerfect ? 0.45 : 1.0)
                 }
 
-                ReChordSettingsGroup(header: "Queue & Behavior", colors: colors) {
+                // Group 4: Queue & Behavior
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("playback_group_queue_behavior", fallback: "Queue & Behavior"),
+                    colors: colors
+                ) {
                     ReChordSettingsToggleRow(
                         icon: "shuffle",
                         title: "Play Resets Shuffle",
@@ -1321,7 +1535,7 @@ private struct PlaybackSettingsSubmenu: View {
             .padding(.bottom, 24)
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Playback")
+        .navigationTitle(ReChordL10n.string("playback", fallback: "Playback"))
     }
 }
 

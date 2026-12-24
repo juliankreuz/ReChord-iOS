@@ -406,9 +406,12 @@ public final class ReChordPlayerEngine {
 
     // MARK: - Local Only Mode Policy (Android QueueAutoplay.kt Parity)
 
-    /// Returns true if `song` can be played strictly on-device without online network streaming
-    /// (local library files or already-downloaded offline copies with a `file://` URL).
+    /// Returns true if `song` can be played in Local Only mode without online streaming catalogs
+    /// (local library files, downloaded offline copies, or user-configured personal LAN/self-hosted servers).
     public static func isLocallyPlayable(_ song: Song) -> Bool {
+        if song.sourceKind == .jellyfin || song.sourceKind == .webdav || song.sourceKind == .smb {
+            return true
+        }
         guard let url = song.localURL else { return false }
         return url.isFileURL
     }
@@ -697,7 +700,7 @@ public final class ReChordPlayerEngine {
         if shouldShow,
            !remotePlayer.hasPendingVideoSource,
            let song = currentSong,
-           song.sourceKind != .local,
+           song.isYouTubeTrack,
            let resolver = videoStreamResolver {
             let expectedVideoId = song.videoId
             let loadGen = trackLoadGeneration
@@ -996,7 +999,7 @@ public final class ReChordPlayerEngine {
         if !isLocalOnlyMode,
            !settings.dontRepeatSongs,
            let seed = currentSong,
-           seed.sourceKind != .local,
+           seed.isYouTubeTrack || seed.sourceKind == .jiosaavn || seed.sourceKind == .addon,
            let refill = autoplayRefillProvider {
             autoplayRefillTask?.cancel()
             let existing = queue.items
@@ -1186,7 +1189,7 @@ public final class ReChordPlayerEngine {
             startDecoding(url: url, song: song, startOffsetSeconds: 0, autoPlay: true)
             return
         }
-        if isLocalOnlyMode {
+        if isLocalOnlyMode && !Self.isLocallyPlayable(song) {
             wantsPlayback = false
             isPlaying = false
             isBuffering = false
@@ -1309,7 +1312,7 @@ public final class ReChordPlayerEngine {
         loadGeneration: UInt64? = nil,
         seamlessUpgrade: Bool = false
     ) async {
-        guard settings.appMode != .localOnly else { return }
+        guard !isLocalOnlyMode || Self.isLocallyPlayable(song) else { return }
         // Route verified remote lossless streams (FLAC / ALAC / WAV / AIFF) through CoreAudio AVAudioEngine
         // so raw HTTP FLAC plays natively with full bit-perfect / DSP / ReplayGain / Spectrum support.
         if ProgressiveLosslessStream.supportsCoreAudioStreaming(codecName: resolved.codecName) {

@@ -1508,6 +1508,9 @@ public final class OnlineMusicStore {
             }
             throw AddonError.invalidBaseURL
 
+        case .webdav, .jellyfin, .smb, .local, .download:
+            throw InnerTubeError.unplayable("Track source '\(song.sourceKind.rawValue)' is resolved directly outside YouTube Music.")
+
         default:
             // User-selected music video (when Prefer Music-Only is OFF) stays on its exact video upload
             // instead of being swapped to an audio-only add-on or catalog ATV track (Android parity).
@@ -1614,7 +1617,10 @@ public final class OnlineMusicStore {
         preferAudioOnly: Bool = false,
         inParty: Bool = false
     ) async -> [Song] {
-        guard !isLocalOnlyMode, seed.sourceKind != .local else { return [] }
+        guard !isLocalOnlyMode,
+              seed.isYouTubeTrack || seed.sourceKind == .jiosaavn || seed.sourceKind == .addon else {
+            return []
+        }
         let baseline = existingQueue.isEmpty ? [seed] : existingQueue
         let wantVideos = QueueBuilder.takesVideos(
             seed: seed,
@@ -1716,6 +1722,16 @@ public final class OnlineMusicStore {
     ) async throws {
         if isLocalOnlyMode || settings?.appMode == .localOnly {
             throw InnerTubeError.unplayable("Online downloads are disabled in Local Only mode.")
+        }
+        switch song.sourceKind {
+        case .local, .download, .jellyfin, .webdav, .smb:
+            throw InnerTubeError.unplayable("This track source cannot be downloaded from online catalogs.")
+        case .youtube:
+            guard song.isYouTubeTrack else {
+                throw InnerTubeError.unplayable("This track source cannot be downloaded from online catalogs.")
+            }
+        case .jiosaavn, .addon:
+            break
         }
 
         let wifiOnly = settings?.downloadWifiOnly ?? true

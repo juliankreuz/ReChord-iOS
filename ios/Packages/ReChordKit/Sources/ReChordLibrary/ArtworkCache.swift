@@ -335,11 +335,62 @@ private final class SendableImageRAMCache: @unchecked Sendable {
     }
 }
 
+/// Strips auth headers (`X-Emby-Token`, `Authorization`) when an artwork request redirects across origins.
+private final class ArtworkRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let fromURL = task.currentRequest?.url ?? task.originalRequest?.url,
+              let toURL = request.url else {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "X-Emby-Token")
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            completionHandler(sanitized)
+            return
+        }
+        let fromScheme = fromURL.scheme?.lowercased()
+        let toScheme = toURL.scheme?.lowercased()
+        let fromHost = fromURL.host?.lowercased()
+        let toHost = toURL.host?.lowercased()
+        let fromPort = fromURL.port ?? (fromScheme == "https" ? 443 : 80)
+        let toPort = toURL.port ?? (toScheme == "https" ? 443 : 80)
+        if fromScheme != toScheme || fromHost != toHost || fromPort != toPort {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "X-Emby-Token")
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            completionHandler(sanitized)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
+private final class ArtworkHeaderProviderBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var provider: (@Sendable (URL) -> [String: String])?
+
+    func set(_ next: (@Sendable (URL) -> [String: String])?) {
+        lock.withLock { provider = next }
+    }
+
+    func headers(for url: URL) -> [String: String] {
+        let fn = lock.withLock { provider }
+        return fn?(url) ?? [:]
+    }
+}
+
 /// Bounded LRU memory + disk-backed cache of downsampled `CGImage` thumbnails for embedded local & remote covers.
 public actor ArtworkCache {
+    public typealias RequestHeadersProvider = @Sendable (URL) -> [String: String]
     public static let shared = ArtworkCache()
 
     private nonisolated let ramCache: SendableImageRAMCache
+    private nonisolated let headerProviderBox = ArtworkHeaderProviderBox()
+    private let redirectGuard: ArtworkRedirectGuard
     private let session: URLSession
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
     private var tintCache: [String: ArtworkTintSample] = [:]
@@ -350,6 +401,8 @@ public actor ArtworkCache {
 
     public init(maxBytes: Int = 64 * 1024 * 1024, maxCount: Int = 320, session: URLSession? = nil) {
         self.ramCache = SendableImageRAMCache(maxBytes: maxBytes, maxCount: maxCount)
+        let guardDelegate = ArtworkRedirectGuard()
+        self.redirectGuard = guardDelegate
 
         if let session {
             self.session = session
@@ -363,8 +416,13 @@ public actor ArtworkCache {
             config.requestCachePolicy = .returnCacheDataElseLoad
             config.timeoutIntervalForRequest = 15
             config.httpMaximumConnectionsPerHost = 6
-            self.session = URLSession(configuration: config)
+            self.session = URLSession(configuration: config, delegate: guardDelegate, delegateQueue: nil)
         }
+    }
+
+    /// Registers an optional per-URL auth header provider (e.g. origin-pinned Jellyfin `X-Emby-Token`).
+    public nonisolated func setRequestHeadersProvider(_ provider: RequestHeadersProvider?) {
+        headerProviderBox.set(provider)
     }
 
     /// Quantizes arbitrary view point sizes into 3 stable pixel buckets (`256`, `512`, `1024`) so
@@ -563,6 +621,7 @@ public actor ArtworkCache {
 
         let generation = purgeGeneration
         let urlSession = self.session
+        let headerBox = self.headerProviderBox
         let task = Task.detached(priority: .utility) { () -> CGImage? in
             var request = URLRequest(url: effectiveURL)
             request.cachePolicy = .returnCacheDataElseLoad
@@ -570,6 +629,9 @@ public actor ArtworkCache {
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
                 forHTTPHeaderField: "User-Agent"
             )
+            for (headerKey, headerValue) in headerBox.headers(for: effectiveURL) {
+                request.setValue(headerValue, forHTTPHeaderField: headerKey)
+            }
             do {
                 let (data, response) = try await Self.fetchBoundedImageData(session: urlSession, request: request)
                 let primaryOK = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? true
@@ -583,6 +645,9 @@ public actor ArtworkCache {
                 if effectiveURL != url {
                     var fallbackReq = URLRequest(url: url)
                     fallbackReq.cachePolicy = .returnCacheDataElseLoad
+                    for (headerKey, headerValue) in headerBox.headers(for: url) {
+                        fallbackReq.setValue(headerValue, forHTTPHeaderField: headerKey)
+                    }
                     let (fallbackData, fallbackResp) = try await Self.fetchBoundedImageData(session: urlSession, request: fallbackReq)
                     if let http = fallbackResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                         return nil

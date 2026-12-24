@@ -1795,6 +1795,14 @@ public struct SpeakerDriverGeometry: Sendable, Equatable {
     public static let screenTravel: Double = 0.045
     public static let fallbackBpm: Double = 118.0
 
+    /// Whether moving from `shown` to `next` shifts an edge traveling `travelPx` at full excursion
+    /// far enough (>= 0.25 px) to warrant a redraw (upstream `SpeakerDriver.kt` v1.32.0 parity).
+    public static func coneMoved(shown: Double, next: Double, travelPx: Double) -> Bool {
+        guard next.isFinite else { return false }
+        guard shown.isFinite, travelPx.isFinite, travelPx > 0.0 else { return true }
+        return abs(next - shown) * travelPx >= 0.25
+    }
+
     private static let handleReach: Double = 0.105
     private static let handleDepth: Double = 0.09
     private static let handleTouch: Double = 0.05

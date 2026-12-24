@@ -317,8 +317,35 @@ public final class AppSettings {
     public var autoRomanizeLyrics: Bool {
         didSet { defaults.set(autoRomanizeLyrics, forKey: Keys.autoRomanizeLyrics) }
     }
+    public nonisolated static let minLyricsOffsetMs: Int = -5_000
+    public nonisolated static let maxLyricsOffsetMs: Int = 5_000
+
     public var swapTranslatedLyrics: Bool {
         didSet { defaults.set(swapTranslatedLyrics, forKey: Keys.swapTranslatedLyrics) }
+    }
+    public var globalLyricsOffsetMs: Int {
+        didSet {
+            let clamped = Self.clampLyricsOffsetMs(globalLyricsOffsetMs)
+            if globalLyricsOffsetMs != clamped {
+                globalLyricsOffsetMs = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.globalLyricsOffsetMs)
+        }
+    }
+
+    public nonisolated static func clampLyricsOffsetMs(_ ms: Int) -> Int {
+        max(minLyricsOffsetMs, min(maxLyricsOffsetMs, ms))
+    }
+
+    public nonisolated static func clampLyricsOffsetMs(_ ms: Int64) -> Int64 {
+        max(Int64(minLyricsOffsetMs), min(Int64(maxLyricsOffsetMs), ms))
+    }
+
+    /// Combines the global lyrics timing offset with a per-song offset, clamped to ±5,000 ms.
+    public func effectiveLyricsOffsetMs(perSongMs: Int64) -> Int64 {
+        let clampedSong = Self.clampLyricsOffsetMs(perSongMs)
+        return Self.clampLyricsOffsetMs(Int64(globalLyricsOffsetMs) + clampedSong)
     }
     public var preferredTheme: AppThemePreference {
         didSet { defaults.set(preferredTheme.rawValue, forKey: Keys.preferredTheme) }
@@ -563,6 +590,9 @@ public final class AppSettings {
         self.posterInteractiveLyrics = defaults.object(forKey: Keys.posterInteractiveLyrics) as? Bool ?? true
         self.autoRomanizeLyrics = defaults.object(forKey: Keys.autoRomanizeLyrics) as? Bool ?? true
         self.swapTranslatedLyrics = defaults.object(forKey: Keys.swapTranslatedLyrics) as? Bool ?? false
+        self.globalLyricsOffsetMs = Self.clampLyricsOffsetMs(
+            defaults.object(forKey: Keys.globalLyricsOffsetMs) as? Int ?? 0
+        )
         self.preferredTheme = defaults.string(forKey: Keys.preferredTheme).flatMap(AppThemePreference.init) ?? .system
         self.hideVolumeBar = defaults.object(forKey: Keys.hideVolumeBar) as? Bool ?? false
         self.showTotalDuration = defaults.object(forKey: Keys.showTotalDuration) as? Bool ?? false
@@ -893,6 +923,7 @@ public final class AppSettings {
         static let posterInteractiveLyrics = "rechord.ui.posterInteractiveLyrics"
         static let autoRomanizeLyrics = "rechord.ui.autoRomanizeLyrics"
         static let swapTranslatedLyrics = "rechord.ui.swapTranslatedLyrics"
+        static let globalLyricsOffsetMs = "rechord.lyrics.globalOffsetMs"
         static let preferredTheme = "rechord.ui.preferredTheme"
         static let hideVolumeBar = "rechord.ui.hideVolumeBar"
         static let showTotalDuration = "rechord.ui.showTotalDuration"

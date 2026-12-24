@@ -157,14 +157,33 @@ public struct LocalMusicView: View {
     }
 
     private var genreGroups: [LocalNamedGroup] {
-        let grouped = Dictionary(grouping: allSongs) { song -> String in
-            let raw = song.genre?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return raw.isEmpty ? "Unknown Genre" : raw
+        var displayByLower: [String: String] = [:]
+        var songsByLower: [String: [Song]] = [:]
+
+        for song in allSongs {
+            let genres = LocalGenreSplitter.split(song.genre)
+            if genres.isEmpty {
+                let key = "__unknown__"
+                if displayByLower[key] == nil {
+                    displayByLower[key] = "Unknown Genre"
+                }
+                songsByLower[key, default: []].append(song)
+            } else {
+                for genre in genres {
+                    let key = genre.lowercased()
+                    if displayByLower[key] == nil {
+                        displayByLower[key] = genre
+                    }
+                    songsByLower[key, default: []].append(song)
+                }
+            }
         }
-        return grouped.map { key, songs in
-            LocalNamedGroup(
+
+        return songsByLower.compactMap { key, songs in
+            guard let title = displayByLower[key] else { return nil }
+            return LocalNamedGroup(
                 id: "genre::\(key)",
-                title: key,
+                title: title,
                 subtitle: Self.pluralize(songs.count, singular: "song", plural: "songs"),
                 songs: songs,
                 isCircularArtwork: false,
@@ -1041,6 +1060,7 @@ public struct LocalMusicView: View {
                 || ($0.albumName?.localizedCaseInsensitiveContains(query) ?? false)
                 || ($0.albumArtist?.localizedCaseInsensitiveContains(query) ?? false)
                 || ($0.genre?.localizedCaseInsensitiveContains(query) ?? false)
+                || LocalGenreSplitter.split($0.genre).contains { $0.localizedCaseInsensitiveContains(query) }
         }
         let isEmpty = matchedArtists.isEmpty && matchedAlbums.isEmpty && matchedPlaylists.isEmpty
             && matchedFolders.isEmpty && matchedSongs.isEmpty

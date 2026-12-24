@@ -161,8 +161,12 @@ public struct SongActionsMenuItems: View {
         self.onCopyDiagnosticLog = onCopyDiagnosticLog
     }
 
+    private var isOnlineCatalogTrack: Bool {
+        song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon
+    }
+
     private var shareText: String {
-        if song.sourceKind == .youtube && !song.videoId.isEmpty && !song.videoId.hasPrefix("file:") {
+        if song.isYouTubeTrack {
             return "https://music.youtube.com/watch?v=\(song.videoId)"
         }
         return "\(song.title) — \(song.artist)"
@@ -228,7 +232,7 @@ public struct SongActionsMenuItems: View {
             Label(liked ? "Remove Like" : "Like", systemImage: liked ? "heart.fill" : "heart")
         }
 
-        if song.sourceKind != .local {
+        if isOnlineCatalogTrack {
             let disliked = player.settings.isDisliked(song)
             Button {
                 player.settings.toggleDislike(song)
@@ -245,7 +249,7 @@ public struct SongActionsMenuItems: View {
 
         // Group 3: Queue & Library Actions (Start Radio, Play Next, Add to Queue, Download, History, Tags — L385-454)
         let isLocalOnly = player.settings.appMode == .localOnly
-        if !isLocalOnly {
+        if !isLocalOnly && isOnlineCatalogTrack {
             Button {
                 startRadio(for: song)
             } label: {
@@ -267,7 +271,7 @@ public struct SongActionsMenuItems: View {
             }
         }
 
-        if !isLocalOnly, let onAddToPlaylist, online != nil, song.sourceKind != .local {
+        if !isLocalOnly, let onAddToPlaylist, online != nil, isOnlineCatalogTrack {
             Button(action: onAddToPlaylist) {
                 Label(
                     ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
@@ -276,7 +280,7 @@ public struct SongActionsMenuItems: View {
             }
         }
 
-        if let online, song.sourceKind != .local {
+        if let online, isOnlineCatalogTrack || song.sourceKind == .download {
             let downloaded = online.downloads.localSong(for: song.videoId) != nil
             if downloaded {
                 Button(role: .destructive) {
@@ -284,7 +288,7 @@ public struct SongActionsMenuItems: View {
                 } label: {
                     Label("Remove Download", systemImage: "trash")
                 }
-            } else if !isLocalOnly {
+            } else if !isLocalOnly && isOnlineCatalogTrack {
                 Button {
                     Task { try? await online.downloadTrack(song, settings: player.settings) }
                 } label: {

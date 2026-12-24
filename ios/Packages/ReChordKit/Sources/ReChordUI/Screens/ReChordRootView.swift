@@ -25,6 +25,7 @@ public struct ReChordRootView: View {
     public let online: OnlineMusicStore
     public let statsStore: ListeningStatsStore
     public let remoteLibraries: RemoteLibraryStore
+    public let jellyfin: JellyfinStore
     public let listenTogether: ListenTogetherStore
 
     @Environment(\.colorScheme) private var systemColorScheme
@@ -40,6 +41,7 @@ public struct ReChordRootView: View {
         online: OnlineMusicStore,
         statsStore: ListeningStatsStore,
         remoteLibraries: RemoteLibraryStore,
+        jellyfin: JellyfinStore,
         listenTogether: ListenTogetherStore
     ) {
         self.player = player
@@ -47,6 +49,7 @@ public struct ReChordRootView: View {
         self.online = online
         self.statsStore = statsStore
         self.remoteLibraries = remoteLibraries
+        self.jellyfin = jellyfin
         self.listenTogether = listenTogether
     }
 
@@ -143,6 +146,7 @@ public struct ReChordRootView: View {
                     library: library,
                     stats: statsStore,
                     remoteLibraries: remoteLibraries,
+                    jellyfin: jellyfin,
                     listenTogether: listenTogether,
                     showDoneButton: true
                 )
@@ -207,6 +211,7 @@ public struct ReChordRootView: View {
                             online: online,
                             stats: statsStore,
                             remoteLibraries: remoteLibraries,
+                            jellyfin: jellyfin,
                             onOpenSettings: { showSettings = true },
                             onOpenAccountMenu: handleTopBarAccountTap,
                             onSwipeProfile: handleTopBarProfileSwipe,
@@ -246,6 +251,7 @@ public struct ReChordRootView: View {
                             online: online,
                             stats: statsStore,
                             remoteLibraries: remoteLibraries,
+                            jellyfin: jellyfin,
                             onOpenSettings: { showSettings = true },
                             onOpenAccountMenu: handleTopBarAccountTap,
                             onSwipeProfile: handleTopBarProfileSwipe,
@@ -299,6 +305,7 @@ public struct ReChordRootView: View {
                                 online: online,
                                 stats: statsStore,
                                 remoteLibraries: remoteLibraries,
+                                jellyfin: jellyfin,
                                 onOpenSettings: { showSettings = true },
                                 onOpenAccountMenu: handleTopBarAccountTap,
                                 onSwipeProfile: handleTopBarProfileSwipe,
@@ -343,6 +350,7 @@ public struct ReChordRootView: View {
                                 online: online,
                                 stats: statsStore,
                                 remoteLibraries: remoteLibraries,
+                                jellyfin: jellyfin,
                                 onOpenSettings: { showSettings = true },
                                 onOpenAccountMenu: handleTopBarAccountTap,
                                 onSwipeProfile: handleTopBarProfileSwipe,

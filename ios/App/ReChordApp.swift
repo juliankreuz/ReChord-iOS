@@ -71,6 +71,7 @@ struct ReChordApp: App {
     @State private var online: OnlineMusicStore
     @State private var statsStore: ListeningStatsStore
     @State private var remoteLibraries: RemoteLibraryStore
+    @State private var jellyfinStore: JellyfinStore
     @State private var listenTogether: ListenTogetherStore
     @State private var hasActivatedScene = false
     @State private var didRunPostLaunchBootstrap = false
@@ -88,8 +89,15 @@ struct ReChordApp: App {
         )
         let listeningStats = ListeningStatsStore(deferDiskLoad: true)
         let remoteLibraryStore = RemoteLibraryStore()
+        let jellyfin = JellyfinStore()
         let listenTogetherStore = ListenTogetherStore()
         onlineStore.isLocalOnlyMode = (appSettings.appMode == .localOnly)
+
+        // Attach origin-pinned Jellyfin X-Emby-Token headers to artwork fetches without placing tokens in URLs.
+        ArtworkCache.shared.setRequestHeadersProvider { url in
+            JellyfinAuth.shared.headers(for: url)
+        }
+
         appSettings.onSongLiked = { [weak appSettings, weak onlineStore] song in
             guard let settings = appSettings,
                   let online = onlineStore,
@@ -97,6 +105,9 @@ struct ReChordApp: App {
                   settings.appMode != .localOnly,
                   !online.isLocalOnlyMode,
                   song.sourceKind != .local,
+                  song.sourceKind != .jellyfin,
+                  song.sourceKind != .webdav,
+                  song.sourceKind != .smb,
                   song.localURL == nil,
                   online.downloads.localSong(for: song.videoId) == nil else {
                 return
@@ -108,7 +119,7 @@ struct ReChordApp: App {
 
         // Bridge ReChordNetwork stream resolution (including Add-on lossless priority, YouTube Opus, and fallbacks)
         // into ReChordAudio without creating circular module dependencies.
-        audioEngine.remoteStreamResolver = { [weak audioEngine, weak remoteLibraryStore] song in
+        audioEngine.remoteStreamResolver = { [weak audioEngine, weak remoteLibraryStore, weak jellyfin] song in
             if song.sourceKind == .webdav {
                 guard let resolved = remoteLibraryStore?.resolveWebDAVPlayback(for: song) else {
                     throw WebDAVError.invalidURL
@@ -120,6 +131,21 @@ struct ReChordApp: App {
                     codecName: ext.isEmpty ? "AAC" : ext,
                     bitrateKbps: 0,
                     sourceKind: .webdav,
+                    sourceName: resolved.serverName
+                )
+            }
+            if song.sourceKind == .jellyfin {
+                guard let resolved = await MainActor.run(body: { jellyfin?.resolvePlayback(for: song) }) else {
+                    throw JellyfinError.sessionExpired
+                }
+                return RemoteAudioSource(
+                    url: resolved.url,
+                    headers: resolved.headers,
+                    codecName: song.codecName ?? "AAC",
+                    bitrateKbps: song.bitrateKbps ?? 0,
+                    sampleRateHz: song.sampleRateHz,
+                    bitDepth: song.bitDepth,
+                    sourceKind: .jellyfin,
                     sourceName: resolved.serverName
                 )
             }
@@ -224,6 +250,7 @@ struct ReChordApp: App {
         _online = State(initialValue: onlineStore)
         _statsStore = State(initialValue: listeningStats)
         _remoteLibraries = State(initialValue: remoteLibraryStore)
+        _jellyfinStore = State(initialValue: jellyfin)
         _listenTogether = State(initialValue: listenTogetherStore)
     }
 
@@ -336,6 +363,7 @@ struct ReChordApp: App {
                 online: online,
                 statsStore: statsStore,
                 remoteLibraries: remoteLibraries,
+                jellyfin: jellyfinStore,
                 listenTogether: listenTogether
             )
                 .onOpenURL { url in

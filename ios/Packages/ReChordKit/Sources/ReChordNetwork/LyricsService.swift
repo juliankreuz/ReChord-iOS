@@ -68,7 +68,7 @@ public actor LyricsService {
     // MARK: - Per-Song Timing Offset Persistence
 
     public nonisolated static func savedOffsetMs(forSongId songId: String) -> Int64 {
-        Int64(UserDefaults.standard.integer(forKey: offsetDefaultsPrefix + songId))
+        AppSettings.clampLyricsOffsetMs(Int64(UserDefaults.standard.integer(forKey: offsetDefaultsPrefix + songId)))
     }
 
     public nonisolated static func saveOffsetMs(_ offsetMs: Int64, forSongId songId: String) {
@@ -609,7 +609,14 @@ public final class LyricsStore {
     public private(set) var currentSongId: String?
     public private(set) var result: LyricsResult?
     public private(set) var isLoading: Bool = false
-    public private(set) var offsetMs: Int64 = 0
+    /// Per-song timing offset in milliseconds (`-5_000...5_000`).
+    public private(set) var songOffsetMs: Int64 = 0
+    /// Global timing offset applied to every song (`-5_000...5_000`, synced with `AppSettings.globalLyricsOffsetMs`).
+    public private(set) var globalOffsetMs: Int64 = 0
+    /// Effective timing offset applied to lyrics highlighting, auto-scroll, and line-tap seeking.
+    public var offsetMs: Int64 {
+        AppSettings.clampLyricsOffsetMs(globalOffsetMs + songOffsetMs)
+    }
     public var preferredProvider: LyricsProviderKind = .auto
     public var translatedLines: [Int: String] = [:]
     public var displayMode: LyricsDisplayMode = .original
@@ -755,7 +762,7 @@ public final class LyricsStore {
             translatedLines = [:]
             displayMode = .original
             romanizationState = .idle
-            offsetMs = 0
+            songOffsetMs = 0
             isLoading = false
             return
         }
@@ -778,7 +785,7 @@ public final class LyricsStore {
         romanizationTask?.cancel()
         let stableKey = LyricsService.stableSongKey(for: song)
         currentSongId = stableKey
-        offsetMs = LyricsService.savedOffsetMs(forSongId: stableKey)
+        songOffsetMs = LyricsService.savedOffsetMs(forSongId: stableKey)
         result = nil
         translatedLines = [:]
         displayMode = .original
@@ -913,15 +920,30 @@ public final class LyricsStore {
         }
     }
 
+    public func syncGlobalOffset(ms: Int) {
+        globalOffsetMs = AppSettings.clampLyricsOffsetMs(Int64(ms))
+    }
+
     public func nudgeOffset(by deltaMs: Int64) {
         guard let songId = currentSongId else { return }
-        offsetMs = max(-5_000, min(5_000, offsetMs + deltaMs))
-        LyricsService.saveOffsetMs(offsetMs, forSongId: songId)
+        songOffsetMs = AppSettings.clampLyricsOffsetMs(songOffsetMs + deltaMs)
+        LyricsService.saveOffsetMs(songOffsetMs, forSongId: songId)
     }
 
     public func resetOffset() {
         guard let songId = currentSongId else { return }
-        offsetMs = 0
+        songOffsetMs = 0
         LyricsService.saveOffsetMs(0, forSongId: songId)
+    }
+
+    public func nudgeGlobalOffset(by deltaMs: Int64, settings: AppSettings) {
+        let next = AppSettings.clampLyricsOffsetMs(globalOffsetMs + deltaMs)
+        globalOffsetMs = next
+        settings.globalLyricsOffsetMs = Int(next)
+    }
+
+    public func resetGlobalOffset(settings: AppSettings) {
+        globalOffsetMs = 0
+        settings.globalLyricsOffsetMs = 0
     }
 }

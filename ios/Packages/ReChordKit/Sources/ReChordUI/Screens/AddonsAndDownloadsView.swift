@@ -31,6 +31,7 @@ private enum AddonEditorPresentation: Identifiable {
 public struct SourcesSettingsView: View {
     public let online: OnlineMusicStore
     public let remoteLibraries: RemoteLibraryStore
+    public let jellyfin: JellyfinStore
     public let player: ReChordPlayerEngine
 
     @Environment(\.colorScheme) private var colorScheme
@@ -38,14 +39,17 @@ public struct SourcesSettingsView: View {
 
     @State private var editorPresentation: AddonEditorPresentation?
     @State private var showBulkImportSheet = false
+    @State private var showJellyfinConnectSheet = false
 
     public init(
         online: OnlineMusicStore,
         remoteLibraries: RemoteLibraryStore,
+        jellyfin: JellyfinStore,
         player: ReChordPlayerEngine
     ) {
         self.online = online
         self.remoteLibraries = remoteLibraries
+        self.jellyfin = jellyfin
         self.player = player
     }
 
@@ -154,6 +158,50 @@ public struct SourcesSettingsView: View {
                     }
                 }
 
+                // Inline Jellyfin section (v1.32.0 parity)
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("jellyfin", fallback: "Jellyfin"),
+                    footer: ReChordL10n.string(
+                        "jellyfin_description",
+                        fallback: "Connect ReChord to your Jellyfin server to browse and stream your original audio files directly."
+                    ),
+                    colors: colors
+                ) {
+                    Button {
+                        showJellyfinConnectSheet = true
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "server.rack",
+                            title: jellyfin.isConfigured
+                                ? jellyfin.displayServerName
+                                : ReChordL10n.string("sign_in", fallback: "Sign in"),
+                            subtitle: jellyfin.isConfigured
+                                ? "\(jellyfin.username) · \(jellyfin.serverURL)"
+                                : ReChordL10n.string("not_connected", fallback: "Not connected"),
+                            value: jellyfin.isConfigured ? ReChordL10n.string("connected", fallback: "Connected") : nil,
+                            showChevron: true,
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    if jellyfin.isConfigured {
+                        ReChordRowDivider(colors: colors)
+                        NavigationLink {
+                            JellyfinLibraryView(store: jellyfin, player: player, online: online)
+                        } label: {
+                            ReChordSettingsRow(
+                                icon: "music.note.list",
+                                title: ReChordL10n.string("jellyfin_subtitle", fallback: "Music on your Jellyfin server"),
+                                value: jellyfin.songs.isEmpty ? nil : "\(jellyfin.songs.count)",
+                                showChevron: true,
+                                colors: colors
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
                 // Inline WebDAV section
                 ReChordSettingsGroup(
                     header: "WebDAV",
@@ -209,6 +257,10 @@ public struct SourcesSettingsView: View {
         }
         .sheet(isPresented: $showBulkImportSheet) {
             BulkSourceImportSheet(online: online)
+        }
+        .sheet(isPresented: $showJellyfinConnectSheet) {
+            JellyfinConnectSheet(store: jellyfin)
+                .environment(\.rechordThemePreference, themePreference)
         }
     }
 

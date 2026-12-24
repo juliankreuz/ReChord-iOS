@@ -137,7 +137,7 @@ struct ReChordCoreTests {
 
     // MARK: - 4-Tier Queue Engine Tests
 
-    @Test("4-tier queue preserves Play Next before Context and Add to Queue before Autoplay")
+    @Test("4-tier queue places Play Next at head and Add to Queue FIFO in .userQueue before Context")
     func fourTierQueueOrdering() {
         let songs = (1...3).map { sampleSong("ctx-\($0)") }
         var state = QueueEngine.startContext(songs: songs, startIndex: 0)
@@ -146,10 +146,11 @@ struct ReChordCoreTests {
         state = QueueEngine.addToQueue(sampleSong("append-1"), in: state)
 
         let ids = state.items.map(\.videoId)
-        #expect(ids == ["ctx-1", "next-1", "next-2", "ctx-2", "ctx-3", "append-1"])
+        #expect(ids == ["ctx-1", "next-2", "next-1", "append-1", "ctx-2", "ctx-3"])
         #expect(state.items[1].queueTier == .userQueue)
         #expect(state.items[2].queueTier == .userQueue)
-        #expect(state.items[5].queueTier == .appendQueue)
+        #expect(state.items[3].queueTier == .userQueue)
+        #expect(state.items[4].queueTier == .context)
     }
 
     @Test("Toggle shuffle off restores original unshuffled context order while keeping current track")

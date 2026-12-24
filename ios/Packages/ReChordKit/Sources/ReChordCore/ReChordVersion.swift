@@ -6,9 +6,9 @@ import Foundation
 /// Single source of truth for ReChord's version string across all targets.
 public enum ReChordVersion {
     /// Fallback marketing version when running inside SwiftPM unit tests without an app bundle.
-    public static let fallbackMarketingVersion = "1.31.0"
+    public static let fallbackMarketingVersion = "1.32.0"
 
-    /// Active marketing version (`CFBundleShortVersionString` from `Bundle.main`, or `1.31.0` in tests).
+    /// Active marketing version (`CFBundleShortVersionString` from `Bundle.main`, or `1.32.0` in tests).
     public static var marketingVersion: String {
         if let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

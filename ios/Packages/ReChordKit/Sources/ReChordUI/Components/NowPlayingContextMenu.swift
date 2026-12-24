@@ -126,9 +126,13 @@ public struct NowPlayingContextMenuOverlay: View {
         self.onDismiss = onDismiss
     }
 
+    private func isOnlineCatalogTrack(_ song: Song) -> Bool {
+        song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon
+    }
+
     private var shareText: String {
         guard let song else { return "ReChord" }
-        if song.sourceKind == .youtube && !song.videoId.isEmpty && !song.videoId.hasPrefix("file:") {
+        if song.isYouTubeTrack {
             return "https://music.youtube.com/watch?v=\(song.videoId)"
         }
         return "\(song.title) — \(song.artist)"
@@ -283,10 +287,13 @@ public struct NowPlayingContextMenuOverlay: View {
             menuSeparator
 
             let isLocalOnly = player.settings.appMode == .localOnly
+            let isCatalogTrack = isOnlineCatalogTrack(song)
 
             // 3. Playlist group (when wired)
-            if !isLocalOnly && (callbacks.onAddToPlaylist != nil || callbacks.onRemoveFromPlaylist != nil) {
-                if let onAdd = callbacks.onAddToPlaylist {
+            let showAddToPlaylist = !isLocalOnly && isCatalogTrack && callbacks.onAddToPlaylist != nil
+            let showRemoveFromPlaylist = !isLocalOnly && callbacks.onRemoveFromPlaylist != nil
+            if showAddToPlaylist || showRemoveFromPlaylist {
+                if showAddToPlaylist, let onAdd = callbacks.onAddToPlaylist {
                     menuRow(
                         title: ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"),
                         systemImage: "text.badge.plus"
@@ -294,7 +301,7 @@ public struct NowPlayingContextMenuOverlay: View {
                         dismissAnimated(onAdd)
                     }
                 }
-                if let onRemove = callbacks.onRemoveFromPlaylist {
+                if showRemoveFromPlaylist, let onRemove = callbacks.onRemoveFromPlaylist {
                     menuRow(
                         title: ReChordL10n.string("remove_from_playlist", fallback: "Remove from playlist"),
                         systemImage: "text.badge.minus"
@@ -306,7 +313,7 @@ public struct NowPlayingContextMenuOverlay: View {
             }
 
             // 4. Queue & File group
-            if !isLocalOnly {
+            if !isLocalOnly && isCatalogTrack {
                 menuRow(
                     title: ReChordL10n.string("start_radio", fallback: "Start radio"),
                     systemImage: "dot.radiowaves.left.and.right"
@@ -332,7 +339,7 @@ public struct NowPlayingContextMenuOverlay: View {
                 dismissAnimated()
             }
 
-            if let online, song.sourceKind != .local {
+            if let online, isCatalogTrack || song.sourceKind == .download {
                 let isDownloaded = online.downloads.localSong(for: song.videoId) != nil
                 if !isLocalOnly || isDownloaded {
                     downloadRow(for: song, online: online)
@@ -465,7 +472,7 @@ public struct NowPlayingContextMenuOverlay: View {
     private func quickActionsRow(for song: Song) -> some View {
         let liked = player.settings.isLiked(song)
         let disliked = player.settings.isDisliked(song)
-        let isOnline = song.sourceKind != .local
+        let showDislike = isOnlineCatalogTrack(song)
 
         return HStack(spacing: 6) {
             // Like stays open on tap (matches Android SongActionsMenu.kt)
@@ -478,7 +485,7 @@ public struct NowPlayingContextMenuOverlay: View {
                 player.settings.toggleLike(song)
             }
 
-            if isOnline {
+            if showDislike {
                 quickActionTile(
                     title: ReChordL10n.string("dislike", fallback: "Dislike"),
                     systemImage: disliked ? "hand.thumbsdown.fill" : "hand.thumbsdown",
@@ -487,7 +494,9 @@ public struct NowPlayingContextMenuOverlay: View {
                     ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
                     player.settings.toggleDislike(song)
                 }
+            }
 
+            if song.sourceKind != .local {
                 quickActionTile(
                     title: ReChordL10n.string("share", fallback: "Share"),
                     systemImage: "square.and.arrow.up",
@@ -740,18 +749,15 @@ public struct NowPlayingContextMenuOverlay: View {
     }
 
     private func startRadio(for seed: Song) {
-        if let online, seed.sourceKind != .local {
-            Task {
-                let related = await online.fetchRadioQueue(
-                    for: seed,
-                    limit: 25,
-                    preferAudioOnly: player.settings.preferAudioOnly,
-                    inParty: player.isInListenTogetherParty
-                )
-                player.playCollection([seed] + related, startIndex: 0, shuffle: false)
-            }
-        } else {
-            player.playCollection([seed], startIndex: 0, shuffle: false)
+        guard let online, isOnlineCatalogTrack(seed) else { return }
+        Task {
+            let related = await online.fetchRadioQueue(
+                for: seed,
+                limit: 25,
+                preferAudioOnly: player.settings.preferAudioOnly,
+                inParty: player.isInListenTogetherParty
+            )
+            player.playCollection([seed] + related, startIndex: 0, shuffle: false)
         }
     }
 }
