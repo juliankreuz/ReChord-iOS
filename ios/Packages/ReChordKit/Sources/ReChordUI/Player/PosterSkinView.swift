@@ -20,12 +20,15 @@ public struct PosterSkinView: View {
     public let reduceAnimation: Bool
     public let sideways: Bool
     public let leftBleed: CGFloat
+    public let referenceCurveHeight: Double?
     public let tintSample: ArtworkTintSample?
     public let showTotalDuration: Bool
     public let clock: PlaybackClock?
     public let spectrumAnalyzer: SpectrumAnalyzer?
     public let hapticEnabled: Bool
     public let previewOnly: Bool
+    public let animatedArtworkEnabled: Bool
+    public let allowCanvasOverCellular: Bool
     public let onSeek: ((Double) -> Void)?
     public let onSkipNext: (() -> Void)?
     public let onSkipPrevious: (() -> Void)?
@@ -53,12 +56,15 @@ public struct PosterSkinView: View {
         reduceAnimation: Bool,
         sideways: Bool = false,
         leftBleed: CGFloat = 0,
+        referenceCurveHeight: Double? = nil,
         tintSample: ArtworkTintSample? = nil,
         showTotalDuration: Bool = false,
         clock: PlaybackClock? = nil,
         spectrumAnalyzer: SpectrumAnalyzer? = nil,
         hapticEnabled: Bool = true,
         previewOnly: Bool = false,
+        animatedArtworkEnabled: Bool = false,
+        allowCanvasOverCellular: Bool = false,
         onSeek: ((Double) -> Void)? = nil,
         onSkipNext: (() -> Void)? = nil,
         onSkipPrevious: (() -> Void)? = nil
@@ -71,12 +77,15 @@ public struct PosterSkinView: View {
         self.reduceAnimation = reduceAnimation
         self.sideways = sideways
         self.leftBleed = max(0, leftBleed)
+        self.referenceCurveHeight = referenceCurveHeight
         self.tintSample = tintSample
         self.showTotalDuration = showTotalDuration
         self.clock = clock
         self.spectrumAnalyzer = spectrumAnalyzer
         self.hapticEnabled = hapticEnabled
         self.previewOnly = previewOnly
+        self.animatedArtworkEnabled = animatedArtworkEnabled
+        self.allowCanvasOverCellular = allowCanvasOverCellular
         self.onSeek = onSeek
         self.onSkipNext = onSkipNext
         self.onSkipPrevious = onSkipPrevious
@@ -113,7 +122,8 @@ public struct PosterSkinView: View {
             let size = geo.size
             let rim = PosterRimGeometry(
                 size: SkinSize(width: Double(size.width), height: Double(size.height)),
-                sideways: sideways
+                sideways: sideways,
+                referenceCurveHeight: sideways ? nil : referenceCurveHeight
             )
             let effectiveLeftBleed: CGFloat = sideways ? leftBleed : 0
             // Frame artwork strictly to the visible cover bounds (excluding the 42pt seek gutter)
@@ -152,6 +162,17 @@ public struct PosterSkinView: View {
                         showBorder: false,
                         preservePreviousDuringLoad: true
                     )
+                    if animatedArtworkEnabled && !previewOnly {
+                        CanvasArtworkOverlay(
+                            song: song,
+                            isPlaying: isPlaying,
+                            isActive: true,
+                            enabled: animatedArtworkEnabled,
+                            allowCellular: allowCanvasOverCellular,
+                            preferPortrait: !sideways,
+                            reduceAnimation: effectiveReduceAnimation
+                        )
+                    }
                 }
                 .frame(width: coverWidth, height: coverHeight)
                 .clipShape(clipShape)

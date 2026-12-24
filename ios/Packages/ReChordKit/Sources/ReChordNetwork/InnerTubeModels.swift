@@ -172,6 +172,10 @@ public struct ResolvedStream: Sendable, Equatable {
     public let sourceName: String?
     public let videoURL: URL?
     public let videoHeaders: [String: String]?
+    /// Author/artist extracted from player `videoDetails.author` (with `" - Topic"` stripped) for metadata backfill.
+    public let resolvedAuthor: String?
+    /// Title extracted from player `videoDetails.title` for metadata backfill.
+    public let resolvedTitle: String?
 
     public init(
         url: URL,
@@ -186,7 +190,9 @@ public struct ResolvedStream: Sendable, Equatable {
         sourceKind: TrackSourceKind = .youtube,
         sourceName: String? = nil,
         videoURL: URL? = nil,
-        videoHeaders: [String: String]? = nil
+        videoHeaders: [String: String]? = nil,
+        resolvedAuthor: String? = nil,
+        resolvedTitle: String? = nil
     ) {
         self.url = url
         self.headers = headers
@@ -201,6 +207,8 @@ public struct ResolvedStream: Sendable, Equatable {
         self.sourceName = sourceName
         self.videoURL = videoURL
         self.videoHeaders = videoHeaders
+        self.resolvedAuthor = resolvedAuthor
+        self.resolvedTitle = resolvedTitle
     }
 
     public var isExpired: Bool {

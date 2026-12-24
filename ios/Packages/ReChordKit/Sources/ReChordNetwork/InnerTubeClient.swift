@@ -1253,12 +1253,12 @@ public actor InnerTubeClient {
         var extras: [String: Any] = ["query": query]
         if let params = filter.params, !params.isEmpty { extras["params"] = params }
         let json = try await postMusic(endpoint: "search", bodyExtras: extras)
-        return InnerTubeParser.parseSearchResults(json)
+        return InnerTubeParser.parseSearchResults(json, includeVideos: filter == .videos)
     }
 
-    public func searchRichContinuation(token: String) async throws -> OnlineSearchResults {
+    public func searchRichContinuation(token: String, includeVideos: Bool = false) async throws -> OnlineSearchResults {
         let json = try await postMusic(endpoint: "search", bodyExtras: ["continuation": token])
-        return InnerTubeParser.parseSearchResults(json)
+        return InnerTubeParser.parseSearchResults(json, includeVideos: includeVideos)
     }
 
     /// Anonymous search typeahead suggestions (deliberately omits cookies so intermediate keystrokes are not logged).

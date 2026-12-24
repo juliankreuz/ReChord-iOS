@@ -1,6 +1,7 @@
 // ReChordNetwork — ListenBrainz Scrobbling Outbox & Listen Together WebSocket + ServerClock sync.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
+import CryptoKit
 import Foundation
 import Observation
 import ReChordCore
@@ -378,6 +379,7 @@ public struct PartyPreview: Sendable, Equatable {
     public let hostName: String
     public let memberCount: Int
     public let maxMembers: Int
+    public let isFull: Bool
     public let currentTrackTitle: String?
     public let currentTrackArtist: String?
 
@@ -386,6 +388,7 @@ public struct PartyPreview: Sendable, Equatable {
         hostName: String,
         memberCount: Int,
         maxMembers: Int,
+        isFull: Bool = false,
         currentTrackTitle: String? = nil,
         currentTrackArtist: String? = nil
     ) {
@@ -393,6 +396,7 @@ public struct PartyPreview: Sendable, Equatable {
         self.hostName = hostName
         self.memberCount = memberCount
         self.maxMembers = maxMembers
+        self.isFull = isFull
         self.currentTrackTitle = currentTrackTitle
         self.currentTrackArtist = currentTrackArtist
     }
@@ -450,10 +454,26 @@ public struct PartySyncState: Sendable, Equatable {
 @Observable
 public final class ListenTogetherStore {
     public static let codeLength: Int = 6
-    private static let defaultServerEndpoint = "wss://party.rechord.app"
+    private static let fallbackDefaultServerEndpoint = "https://bitchord-listen-together.onrender.com"
+    private static let infoPlistServerKey = "RECHORD_LISTEN_TOGETHER_SERVER"
     private static let customServerDefaultsKey = "rechord.party.customServerURL"
     private static let nicknameDefaultsKey = "rechord.party.nickname"
+    private static let tokenCodeDefaultsKey = "rechord.party.tokenCode"
+    private static let pseudonymSecretAccount = "rechord.party.pseudonymSecret"
+    private static let installDeviceIdAccount = "rechord.party.deviceId"
+    private static let guestUserIdAccount = "rechord.party.guestUserId"
+    private static let bearerTokenAccount = "rechord.party.token"
     private static let codeAlphabet = Array("ABCDEFGHJKMNPQRSTUVWXYZ23456789")
+
+    private static var defaultServerEndpoint: String {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: infoPlistServerKey) as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, case .valid = validateServerURL(trimmed) {
+                return trimmed
+            }
+        }
+        return fallbackDefaultServerEndpoint
+    }
 
     public private(set) var state: ListenTogetherConnectionState = .disconnected
     public private(set) var party = PartySyncState()
@@ -498,12 +518,12 @@ public final class ListenTogetherStore {
         }
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            customServerURL = (trimmed == Self.defaultServerEndpoint) ? "" : trimmed
+            customServerURL = Self.isDefaultEndpoint(trimmed) ? "" : trimmed
         }
     }
 
     public var inParty: Bool {
-        state == .connected && !party.roomCode.isEmpty
+        (state == .connected || state == .connecting) && !party.roomCode.isEmpty
     }
 
     public var isConnected: Bool {
@@ -514,13 +534,32 @@ public final class ListenTogetherStore {
         var socketTask: URLSessionWebSocketTask?
         var receiveTask: Task<Void, Never>?
         var pingTask: Task<Void, Never>?
+        var reconnectTask: Task<Void, Never>?
     }
 
     private let transportHandles = Mutex(TransportHandles())
     private let session: URLSession
     private let defaults: UserDefaults
+    private let keychain: KeychainStore
 
-    public init(session: URLSession? = nil, defaults: UserDefaults = .standard) {
+    private var activeTransportEndpoint: String?
+    private var activeBearerToken: String?
+    private var youMemberId: String?
+    private var lastPlaybackSeq: Int64 = -1
+    private var sessionGeneration: UInt64 = 0
+    private var reconnectAttempt: Int = 0
+
+    // In-memory fallbacks when Keychain is unavailable (e.g., headless macOS SwiftPM test runner).
+    private var cachedPseudonymSecret: Data?
+    private var cachedInstallDeviceId: String?
+    private var cachedGuestUserId: String?
+    private var cachedBearerToken: String?
+
+    public init(
+        session: URLSession? = nil,
+        defaults: UserDefaults = .standard,
+        keychainService: String = "com.music.rechord.ios.secrets"
+    ) {
         if let session {
             self.session = session
         } else {
@@ -529,11 +568,12 @@ public final class ListenTogetherStore {
             cfg.httpCookieStorage = nil
             cfg.httpCookieAcceptPolicy = .never
             cfg.urlCache = nil
-            cfg.timeoutIntervalForRequest = 12
+            cfg.timeoutIntervalForRequest = 15
             cfg.timeoutIntervalForResource = 30
             self.session = URLSession(configuration: cfg)
         }
         self.defaults = defaults
+        self.keychain = KeychainStore(service: keychainService)
         self.customServerURL = defaults.string(forKey: Self.customServerDefaultsKey) ?? ""
         self.nickname = defaults.string(forKey: Self.nicknameDefaultsKey) ?? ""
     }
@@ -544,6 +584,7 @@ public final class ListenTogetherStore {
             state = TransportHandles()
             return old
         }
+        handles.reconnectTask?.cancel()
         handles.receiveTask?.cancel()
         handles.pingTask?.cancel()
         handles.socketTask?.cancel(with: .normalClosure, reason: nil)
@@ -581,6 +622,41 @@ public final class ListenTogetherStore {
         return .valid(url)
     }
 
+    private static func httpBaseURL(from raw: String) -> URL? {
+        guard case .valid(let wsURL) = validateServerURL(raw),
+              var comps = URLComponents(url: wsURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        if comps.scheme == "wss" { comps.scheme = "https" }
+        if comps.scheme == "ws" { comps.scheme = "http" }
+        while comps.path.hasSuffix("/") {
+            comps.path.removeLast()
+        }
+        return comps.url
+    }
+
+    private static func wsBaseURL(from raw: String) -> URL? {
+        guard case .valid(let wsURL) = validateServerURL(raw),
+              var comps = URLComponents(url: wsURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        while comps.path.hasSuffix("/") {
+            comps.path.removeLast()
+        }
+        return comps.url
+    }
+
+    private static func isDefaultEndpoint(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if trimmed == defaultServerEndpoint { return true }
+        guard let a = httpBaseURL(from: trimmed)?.absoluteString.lowercased(),
+              let b = httpBaseURL(from: defaultServerEndpoint)?.absoluteString.lowercased() else {
+            return false
+        }
+        return a == b
+    }
+
     /// Generates an unambiguous 6-character party room code (omitting O/0/I/1/L).
     public static func generateRoomCode() -> String {
         String((0..<codeLength).map { _ in codeAlphabet.randomElement() ?? "R" })
@@ -589,31 +665,187 @@ public final class ListenTogetherStore {
     /// Builds a shareable invite link for the active party (appending custom server only if user set one).
     public func inviteLink(for code: String) -> String {
         let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let activeOverride = activeSessionServerURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let custom = !activeOverride.isEmpty
-            ? activeOverride
-            : customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !custom.isEmpty, custom != Self.defaultServerEndpoint else {
+        let activeEndpoint: String
+        if let transport = activeTransportEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !transport.isEmpty {
+            activeEndpoint = transport
+        } else if let override = activeSessionServerURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !override.isEmpty {
+            activeEndpoint = override
+        } else {
+            activeEndpoint = customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !activeEndpoint.isEmpty, !Self.isDefaultEndpoint(activeEndpoint) else {
             return "rechord://party/\(clean)"
         }
         var comps = URLComponents()
         comps.scheme = "rechord"
         comps.host = "party"
         comps.path = "/\(clean)"
-        comps.queryItems = [URLQueryItem(name: "server", value: custom)]
+        comps.queryItems = [URLQueryItem(name: "server", value: activeEndpoint)]
         return comps.url?.absoluteString ?? "rechord://party/\(clean)"
     }
 
-    /// Probes `/health` on the supplied server URL and returns `(isOnline, latencyMs)`.
-    public func probeHealthWithLatency(urlString: String, timeoutSeconds: TimeInterval = 5.0) async -> (isOnline: Bool, latencyMs: Int) {
-        guard case .valid(let wsURL) = Self.validateServerURL(urlString) else {
+    // MARK: - Pseudonymous Identity & Token Persistence
+
+    private func loadOrCreatePseudonymSecret() -> Data {
+        if let cached = cachedPseudonymSecret, cached.count >= 32 {
+            return cached
+        }
+        if let stored = try? keychain.data(forAccount: Self.pseudonymSecretAccount), stored.count >= 32 {
+            cachedPseudonymSecret = stored
+            return stored
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        for idx in bytes.indices {
+            bytes[idx] = UInt8.random(in: 0...255)
+        }
+        let secret = Data(bytes)
+        cachedPseudonymSecret = secret
+        try? keychain.setData(secret, forAccount: Self.pseudonymSecretAccount)
+        return secret
+    }
+
+    private func loadOrCreateKeychainUUID(account: String, cache: ReferenceWritableKeyPath<ListenTogetherStore, String?>) -> String {
+        if let cached = self[keyPath: cache], !cached.isEmpty {
+            return cached
+        }
+        if let stored = try? keychain.string(forAccount: account), !stored.isEmpty {
+            self[keyPath: cache] = stored
+            return stored
+        }
+        let fresh = UUID().uuidString.lowercased()
+        self[keyPath: cache] = fresh
+        try? keychain.setString(fresh, forAccount: account)
+        return fresh
+    }
+
+    private func pseudonym(namespace: String, raw: String, serverBase: String) -> String {
+        let key = SymmetricKey(data: loadOrCreatePseudonymSecret())
+        let payload = Data("\(serverBase.lowercased())|\(namespace)|\(raw)".utf8)
+        let digest = HMAC<SHA256>.authenticationCode(for: payload, using: key)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func buildIdentityPayload(serverBase: URL, displayName: String, avatarURL: URL?) -> [String: Any] {
+        let baseKey = serverBase.absoluteString
+        let guestId = loadOrCreateKeychainUUID(account: Self.guestUserIdAccount, cache: \.cachedGuestUserId)
+        let deviceId = loadOrCreateKeychainUUID(account: Self.installDeviceIdAccount, cache: \.cachedInstallDeviceId)
+        var body: [String: Any] = [
+            "userId": pseudonym(namespace: "user", raw: guestId, serverBase: baseKey),
+            "deviceId": pseudonym(namespace: "device", raw: deviceId, serverBase: baseKey),
+            "displayName": String(displayName.prefix(80)),
+        ]
+        if let avatarURL,
+           let scheme = avatarURL.scheme?.lowercased(),
+           (scheme == "https" || scheme == "http"),
+           avatarURL.absoluteString.count <= 1000 {
+            body["avatarUrl"] = avatarURL.absoluteString
+        }
+        return body
+    }
+
+    private func saveBearerToken(_ token: String, forCode code: String) {
+        activeBearerToken = token
+        cachedBearerToken = token
+        defaults.set(code.uppercased(), forKey: Self.tokenCodeDefaultsKey)
+        try? keychain.setString(token, forAccount: Self.bearerTokenAccount)
+    }
+
+    private func savedBearerToken(forCode code: String) -> String? {
+        let expected = code.uppercased()
+        guard defaults.string(forKey: Self.tokenCodeDefaultsKey)?.uppercased() == expected else {
+            return nil
+        }
+        if let active = activeBearerToken, !active.isEmpty { return active }
+        if let cached = cachedBearerToken, !cached.isEmpty { return cached }
+        if let stored = try? keychain.string(forAccount: Self.bearerTokenAccount), !stored.isEmpty {
+            cachedBearerToken = stored
+            return stored
+        }
+        return nil
+    }
+
+    private func clearBearerToken() {
+        activeBearerToken = nil
+        cachedBearerToken = nil
+        defaults.removeObject(forKey: Self.tokenCodeDefaultsKey)
+        try? keychain.remove(account: Self.bearerTokenAccount)
+    }
+
+    private func candidateEndpoints(explicitServerURL: String? = nil) -> [String] {
+        if let explicit = explicitServerURL?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return [explicit]
+        }
+        let custom = customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty && !Self.isDefaultEndpoint(custom) {
+            return [custom, Self.defaultServerEndpoint]
+        }
+        return [Self.defaultServerEndpoint]
+    }
+
+    private func parseServerError(statusCode: Int, data: Data) -> (code: String?, message: String) {
+        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            let errCode = json["error"] as? String
+            if let msg = json["message"] as? String, !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (errCode, msg)
+            }
+            if let errCode {
+                return (errCode, friendlyMessage(forErrorCode: errCode, statusCode: statusCode))
+            }
+        }
+        return (nil, friendlyMessage(forErrorCode: nil, statusCode: statusCode))
+    }
+
+    private func friendlyMessage(forErrorCode code: String?, statusCode: Int) -> String {
+        switch code {
+        case "no_such_party": return "No party with that code."
+        case "party_full": return "This party is full."
+        case "bad_token": return "Your party session expired. Please rejoin."
+        case "not_host": return "Only the host can do that."
+        case "host_only": return "Only the host can control playback."
+        case "rate_limited": return "Too many requests. Try again in a moment."
+        default: break
+        }
+        switch statusCode {
+        case 404: return "No party with that code."
+        case 409: return "This party is full."
+        case 401, 403: return "Your party session expired. Please rejoin."
+        case 429: return "Too many requests. Try again in a moment."
+        default: return "Party server error (HTTP \(statusCode))."
+        }
+    }
+
+    private func friendlyNetworkError(_ error: Error, isCustomServer: Bool) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "You appear to be offline. Check your internet connection and try again."
+            case .timedOut:
+                return isCustomServer
+                    ? "The custom party server timed out. Try again in a moment."
+                    : "The party server is waking up or timed out. Try again in a moment."
+            case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost:
+                return isCustomServer
+                    ? "Couldn't reach the custom party server. Check its address and try again."
+                    : "Couldn't reach the party server. Check your internet connection and try again."
+            default:
+                break
+            }
+        }
+        return isCustomServer
+            ? "Couldn't connect to the custom party server."
+            : "Couldn't connect to the party server. Please try again."
+    }
+
+    // MARK: - Health Probe
+
+    /// Probes `/healthz` on the supplied server URL and returns `(isOnline, latencyMs)`.
+    public func probeHealthWithLatency(urlString: String, timeoutSeconds: TimeInterval = 6.0) async -> (isOnline: Bool, latencyMs: Int) {
+        guard let httpBase = Self.httpBaseURL(from: urlString) else {
             return (false, 0)
         }
-        var comps = URLComponents(url: wsURL, resolvingAgainstBaseURL: false)
-        if comps?.scheme == "wss" { comps?.scheme = "https" }
-        if comps?.scheme == "ws" { comps?.scheme = "http" }
-        guard let httpBase = comps?.url else { return (false, 0) }
-        let healthURL = httpBase.appendingPathComponent("health")
+        let healthURL = httpBase.appendingPathComponent("healthz")
 
         var req = URLRequest(url: healthURL)
         req.httpMethod = "GET"
@@ -623,7 +855,7 @@ public final class ListenTogetherStore {
         do {
             let (_, response) = try await session.data(for: req)
             let elapsedMs = ReChordSafeMath.safeRoundedInt(Date().timeIntervalSince(started) * 1000.0, min: 1, max: 600_000, default: 1)
-            if let http = response as? HTTPURLResponse, (200...499).contains(http.statusCode) {
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                 return (true, elapsedMs)
             }
             return (false, elapsedMs)
@@ -634,11 +866,11 @@ public final class ListenTogetherStore {
 
     /// Refreshes top-of-screen server health and custom-server fallback status.
     @discardableResult
-    public func refreshServerStatus(timeoutSeconds: TimeInterval = 4.0) async -> PartyServerConnectionState {
+    public func refreshServerStatus(timeoutSeconds: TimeInterval = 6.0) async -> PartyServerConnectionState {
         serverHealth = .checking
         serverConnectionState = .checking
         let custom = customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !custom.isEmpty {
+        if !custom.isEmpty && !Self.isDefaultEndpoint(custom) {
             let customProbe = await probeHealthWithLatency(urlString: custom, timeoutSeconds: timeoutSeconds)
             if customProbe.isOnline {
                 serverHealth = .online(latencyMs: customProbe.latencyMs, isFallback: false)
@@ -671,8 +903,9 @@ public final class ListenTogetherStore {
     @discardableResult
     public func setCustomServerURL(_ raw: String) async -> PartyServerConnectionState {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+        if trimmed.isEmpty || Self.isDefaultEndpoint(trimmed) {
             customServerURL = ""
+            lastError = nil
             return await refreshServerStatus()
         }
         if case .invalid(let reason) = Self.validateServerURL(trimmed) {
@@ -684,23 +917,84 @@ public final class ListenTogetherStore {
         return await refreshServerStatus(timeoutSeconds: 6.0)
     }
 
-    /// Creates a new Listen Together party room as Host.
+    // MARK: - REST Party Lifecycle (Create / Preview / Join / Leave)
+
+    /// Creates a new Listen Together party room on the backend as Host and opens its WebSocket session.
     public func createParty(nickname rawName: String, maxMembers limit: Int = 5, avatarURL: URL? = nil) async -> String? {
         let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = cleanName.isEmpty ? "Host" : String(cleanName.prefix(80))
         self.nickname = cleanName
         let clampedLimit = max(2, min(10, limit))
-        let generatedCode = Self.generateRoomCode()
+        let candidates = candidateEndpoints()
+        var lastFailure = "Couldn't create a party. Please try again."
 
-        activeSessionServerURL = nil
-        isHost = true
-        maxMembers = clampedLimit
-        hostOnlyControls = false
-        partyMembers = [PartyMember(id: "self", name: resolvedName, isHost: true, avatarURL: avatarURL)]
-        recentActivity = [PartyActivityItem(message: "\(resolvedName) created the party")]
+        for (index, endpoint) in candidates.enumerated() {
+            let isCustom = !Self.isDefaultEndpoint(endpoint)
+            guard let httpBase = Self.httpBaseURL(from: endpoint) else {
+                lastFailure = "Invalid party server address."
+                continue
+            }
+            let url = httpBase
+                .appendingPathComponent("api")
+                .appendingPathComponent("parties")
+            var payload = buildIdentityPayload(serverBase: httpBase, displayName: resolvedName, avatarURL: avatarURL)
+            payload["maxMembers"] = clampedLimit
+            payload["autoplayEnabled"] = partyAutoplayEnabled
 
-        joinRoom(code: generatedCode, displayName: resolvedName)
-        return state == .error ? lastError : nil
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+                lastFailure = "Failed to encode party request."
+                break
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.httpBody = bodyData
+            req.timeoutInterval = 15.0
+
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    lastFailure = friendlyNetworkError(URLError(.badServerResponse), isCustomServer: isCustom)
+                    continue
+                }
+                if (200...299).contains(http.statusCode) {
+                    guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          let code = (json["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                          !code.isEmpty,
+                          let token = json["token"] as? String,
+                          !token.isEmpty else {
+                        lastFailure = "Party server returned an unexpected response."
+                        break
+                    }
+                    activatePartySession(
+                        code: code,
+                        token: token,
+                        endpoint: endpoint,
+                        explicitSessionOverride: nil,
+                        responseJSON: json,
+                        fallbackDisplayName: resolvedName,
+                        fallbackIsHost: true,
+                        fallbackMaxMembers: clampedLimit,
+                        fallbackAvatarURL: avatarURL
+                    )
+                    return nil
+                }
+                let parsed = parseServerError(statusCode: http.statusCode, data: data)
+                lastFailure = parsed.message
+                if (400...499).contains(http.statusCode) || index == candidates.count - 1 {
+                    break
+                }
+            } catch {
+                lastFailure = friendlyNetworkError(error, isCustomServer: isCustom)
+                if index == candidates.count - 1 {
+                    break
+                }
+            }
+        }
+
+        lastError = lastFailure
+        return lastFailure
     }
 
     /// Looks up a party preview by 6-character code before committing to join.
@@ -713,57 +1007,128 @@ public final class ListenTogetherStore {
                 userInfo: [NSLocalizedDescriptionKey: "Enter a 6-character party code."]
             ))
         }
-        let endpoint = (serverURL?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? serverURLString
-        guard case .valid(let wsURL) = Self.validateServerURL(endpoint) else {
-            return .failure(NSError(
-                domain: "ListenTogether",
-                code: 400,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid party server address."]
-            ))
-        }
-        // Try fetching live room preview over HTTPS/HTTP; fall back cleanly to code-confirmed preview if server uses WS-only.
-        var comps = URLComponents(url: wsURL, resolvingAgainstBaseURL: false)
-        if comps?.scheme == "wss" { comps?.scheme = "https" }
-        if comps?.scheme == "ws" { comps?.scheme = "http" }
-        if let httpBase = comps?.url {
-            let previewURL = httpBase.appendingPathComponent("rooms").appendingPathComponent(cleanCode)
-            var req = URLRequest(url: previewURL)
-            req.timeoutInterval = 4.0
-            if let (data, resp) = try? await session.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200...299).contains(http.statusCode),
-               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                let host = (json["hostName"] as? String) ?? (json["host"] as? String) ?? "Party Host"
-                let count = (json["memberCount"] as? Int) ?? max(1, (json["members"] as? [Any])?.count ?? 1)
-                let cap = max(2, min(10, (json["maxMembers"] as? Int) ?? 5))
-                return .success(PartyPreview(
-                    code: cleanCode,
-                    hostName: host,
-                    memberCount: count,
-                    maxMembers: cap,
-                    currentTrackTitle: json["title"] as? String,
-                    currentTrackArtist: json["artist"] as? String
+        if let explicit = serverURL?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            if case .invalid(let reason) = Self.validateServerURL(explicit) {
+                return .failure(NSError(
+                    domain: "ListenTogether",
+                    code: 400,
+                    userInfo: [NSLocalizedDescriptionKey: reason]
                 ))
             }
         }
-        return .success(PartyPreview(
-            code: cleanCode,
-            hostName: "Party \(cleanCode)",
-            memberCount: 1,
-            maxMembers: 5,
-            currentTrackTitle: nil,
-            currentTrackArtist: nil
-        ))
+
+        let candidates = candidateEndpoints(explicitServerURL: serverURL)
+        var lastErrorObj: Error = NSError(
+            domain: "ListenTogether",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "Couldn't reach the party server."]
+        )
+
+        for (index, endpoint) in candidates.enumerated() {
+            let isCustom = !Self.isDefaultEndpoint(endpoint)
+            guard let httpBase = Self.httpBaseURL(from: endpoint) else {
+                return .failure(NSError(
+                    domain: "ListenTogether",
+                    code: 400,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid party server address."]
+                ))
+            }
+            let previewURL = httpBase
+                .appendingPathComponent("api")
+                .appendingPathComponent("parties")
+                .appendingPathComponent(cleanCode)
+                .appendingPathComponent("preview")
+            var req = URLRequest(url: previewURL)
+            req.httpMethod = "GET"
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.timeoutInterval = 12.0
+
+            do {
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else {
+                    lastErrorObj = NSError(
+                        domain: "ListenTogether",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: friendlyNetworkError(URLError(.badServerResponse), isCustomServer: isCustom)]
+                    )
+                    continue
+                }
+                if (200...299).contains(http.statusCode),
+                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                    let resolvedCode = ((json["code"] as? String) ?? cleanCode).uppercased()
+                    let rawHost = (json["hostName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let fallbackHost = (json["host"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let memberHost = ((json["members"] as? [[String: Any]])?
+                        .first(where: { ($0["isHost"] as? Bool) == true })?["displayName"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let host = [rawHost, fallbackHost, memberHost]
+                        .compactMap { candidate -> String? in
+                            guard let candidate, !candidate.isEmpty else { return nil }
+                            return candidate
+                        }
+                        .first ?? "Party Host"
+                    let count = (json["memberCount"] as? Int) ?? max(1, (json["members"] as? [Any])?.count ?? 1)
+                    let cap = max(2, min(10, (json["maxMembers"] as? Int) ?? 5))
+                    let isFull = (json["isFull"] as? Bool) ?? (count >= cap)
+                    let playbackTrack = (json["playback"] as? [String: Any])?["track"] as? [String: Any]
+                    let rawTitle = ((json["title"] as? String) ?? (playbackTrack?["title"] as? String))?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawArtist = ((json["artist"] as? String) ?? (playbackTrack?["artist"] as? String))?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = (rawTitle?.isEmpty == false) ? rawTitle : nil
+                    let artist = (rawArtist?.isEmpty == false) ? rawArtist : nil
+                    return .success(PartyPreview(
+                        code: resolvedCode,
+                        hostName: host,
+                        memberCount: count,
+                        maxMembers: cap,
+                        isFull: isFull,
+                        currentTrackTitle: title,
+                        currentTrackArtist: artist
+                    ))
+                }
+                // Legacy server without `/preview` returns plain-text 404 (not JSON `{"error":"no_such_party"}`).
+                if http.statusCode == 404,
+                   ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) == nil {
+                    return .success(PartyPreview(
+                        code: cleanCode,
+                        hostName: "Party \(cleanCode)",
+                        memberCount: 1,
+                        maxMembers: 5,
+                        isFull: false
+                    ))
+                }
+                let parsed = parseServerError(statusCode: http.statusCode, data: data)
+                lastErrorObj = NSError(
+                    domain: "ListenTogether",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: parsed.message]
+                )
+                if (400...499).contains(http.statusCode) || index == candidates.count - 1 {
+                    return .failure(lastErrorObj)
+                }
+            } catch {
+                lastErrorObj = NSError(
+                    domain: "ListenTogether",
+                    code: (error as NSError).code,
+                    userInfo: [NSLocalizedDescriptionKey: friendlyNetworkError(error, isCustomServer: isCustom)]
+                )
+                if index == candidates.count - 1 {
+                    return .failure(lastErrorObj)
+                }
+            }
+        }
+        return .failure(lastErrorObj)
     }
 
-    /// Joins an existing party room using the confirmed code and listener nickname.
+    /// Joins an existing party room on the backend using the confirmed code and listener nickname.
     public func joinParty(code rawCode: String, nickname rawName: String, serverURL: String? = nil, avatarURL: URL? = nil) async -> String? {
         let cleanCode = rawCode.filter { $0.isLetter || $0.isNumber }.uppercased()
         guard cleanCode.count == Self.codeLength else {
             lastError = "Enter a 6-character party code."
             return lastError
         }
+        var explicitOverride: String?
         if let rawServer = serverURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawServer.isEmpty {
             switch Self.validateServerURL(rawServer) {
             case .invalid(let reason):
@@ -771,33 +1136,141 @@ public final class ListenTogetherStore {
                 state = .error
                 return reason
             case .valid:
-                activeSessionServerURL = rawServer
+                explicitOverride = rawServer
             }
-        } else {
-            activeSessionServerURL = nil
         }
         let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = cleanName.isEmpty ? "Listener" : String(cleanName.prefix(80))
         self.nickname = cleanName
 
-        isHost = false
-        partyMembers = [PartyMember(id: "self", name: resolvedName, isHost: false, avatarURL: avatarURL)]
-        recentActivity = [PartyActivityItem(message: "\(resolvedName) joined party \(cleanCode)")]
+        let candidates = candidateEndpoints(explicitServerURL: explicitOverride)
+        var lastFailure = "Couldn't join party \(cleanCode)."
 
-        joinRoom(code: cleanCode, displayName: resolvedName)
-        return state == .error ? lastError : nil
+        for (index, endpoint) in candidates.enumerated() {
+            let isCustom = !Self.isDefaultEndpoint(endpoint)
+            guard let httpBase = Self.httpBaseURL(from: endpoint) else {
+                lastFailure = "Invalid party server address."
+                continue
+            }
+            let url = httpBase
+                .appendingPathComponent("api")
+                .appendingPathComponent("parties")
+                .appendingPathComponent(cleanCode)
+                .appendingPathComponent("join")
+            let payload = buildIdentityPayload(serverBase: httpBase, displayName: resolvedName, avatarURL: avatarURL)
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+                lastFailure = "Failed to encode join request."
+                break
+            }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let existingToken = savedBearerToken(forCode: cleanCode) {
+                req.setValue("Bearer \(existingToken)", forHTTPHeaderField: "Authorization")
+            }
+            req.httpBody = bodyData
+            req.timeoutInterval = 15.0
+
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    lastFailure = friendlyNetworkError(URLError(.badServerResponse), isCustomServer: isCustom)
+                    continue
+                }
+                if (200...299).contains(http.statusCode) {
+                    guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          let token = json["token"] as? String,
+                          !token.isEmpty else {
+                        lastFailure = "Party server returned an unexpected response."
+                        break
+                    }
+                    let resolvedCode = ((json["code"] as? String) ?? cleanCode).uppercased()
+                    activatePartySession(
+                        code: resolvedCode,
+                        token: token,
+                        endpoint: endpoint,
+                        explicitSessionOverride: explicitOverride,
+                        responseJSON: json,
+                        fallbackDisplayName: resolvedName,
+                        fallbackIsHost: false,
+                        fallbackMaxMembers: maxMembers,
+                        fallbackAvatarURL: avatarURL
+                    )
+                    return nil
+                }
+                let parsed = parseServerError(statusCode: http.statusCode, data: data)
+                lastFailure = parsed.message
+                if (400...499).contains(http.statusCode) || index == candidates.count - 1 {
+                    break
+                }
+            } catch {
+                lastFailure = friendlyNetworkError(error, isCustomServer: isCustom)
+                if index == candidates.count - 1 {
+                    break
+                }
+            }
+        }
+
+        lastError = lastFailure
+        return lastFailure
+    }
+
+    private func activatePartySession(
+        code: String,
+        token: String,
+        endpoint: String,
+        explicitSessionOverride: String?,
+        responseJSON: [String: Any],
+        fallbackDisplayName: String,
+        fallbackIsHost: Bool,
+        fallbackMaxMembers: Int,
+        fallbackAvatarURL: URL?
+    ) {
+        disconnect()
+        activeSessionServerURL = explicitSessionOverride
+        activeTransportEndpoint = endpoint
+        saveBearerToken(token, forCode: code)
+        lastPlaybackSeq = -1
+        reconnectAttempt = 0
+        clock = ServerClock()
+        lastError = nil
+
+        if let you = responseJSON["you"] as? [String: Any] {
+            youMemberId = you["memberId"] as? String
+            isHost = (you["isHost"] as? Bool) ?? fallbackIsHost
+        } else {
+            youMemberId = nil
+            isHost = fallbackIsHost
+        }
+
+        if let partyJSON = responseJSON["party"] as? [String: Any] {
+            applyPartySnapshot(partyJSON, fallbackCode: code)
+        } else {
+            maxMembers = max(2, min(10, fallbackMaxMembers))
+            hostOnlyControls = false
+            party = PartySyncState(roomCode: code, members: [fallbackDisplayName])
+            partyMembers = [PartyMember(id: youMemberId ?? "self", name: fallbackDisplayName, isHost: isHost, avatarURL: fallbackAvatarURL)]
+        }
+
+        recentActivity = [PartyActivityItem(
+            message: isHost ? "\(fallbackDisplayName) created the party" : "\(fallbackDisplayName) joined party \(code)"
+        )]
+        state = .connecting
+        openPartySocket(code: code, token: token, endpoint: endpoint)
     }
 
     public func setCapacity(_ newLimit: Int) {
         let clamped = max(max(2, partyMembers.count), min(10, newLimit))
         maxMembers = clamped
-        sendControlPayload(["type": "capacity", "maxMembers": clamped])
+        sendControlPayload(["type": "control", "action": "setMaxMembers", "maxMembers": clamped])
         appendActivity("Party size set to \(clamped)")
     }
 
     public func setHostOnlyControls(_ enabled: Bool) {
         hostOnlyControls = enabled
-        sendControlPayload(["type": "host_only", "enabled": enabled])
+        sendControlPayload(["type": "control", "action": "setHostOnlyControl", "enabled": enabled])
         appendActivity(enabled ? "Host-only controls enabled" : "Everyone can control playback")
     }
 
@@ -805,7 +1278,7 @@ public final class ListenTogetherStore {
     public func setPartyAutoplayEnabled(_ enabled: Bool) {
         guard isHost else { return }
         partyAutoplayEnabled = enabled
-        sendControlPayload(["type": "party_autoplay", "enabled": enabled])
+        sendControlPayload(["type": "control", "action": "setAutoplay", "enabled": enabled])
         appendActivity(enabled ? "Party AutoPlay enabled" : "Party AutoPlay disabled")
     }
 
@@ -813,20 +1286,64 @@ public final class ListenTogetherStore {
         guard isHost, !member.isHost else { return }
         partyMembers.removeAll { $0.id == member.id }
         party.members = partyMembers.map(\.name)
-        sendControlPayload(["type": "kick", "memberId": member.id, "name": member.name])
+        sendControlPayload(["type": "control", "action": "kick", "memberId": member.id])
         appendActivity("Removed \(member.name)")
     }
 
     public func leaveParty() {
+        let codeToLeave = party.roomCode
+        let tokenToLeave = activeBearerToken ?? savedBearerToken(forCode: codeToLeave)
+        let endpointToLeave = activeTransportEndpoint ?? serverURLString
+
+        clearBearerToken()
         disconnect()
+        resetLocalPartyState(clearError: true)
+
+        if !codeToLeave.isEmpty,
+           let tokenToLeave,
+           !tokenToLeave.isEmpty,
+           let httpBase = Self.httpBaseURL(from: endpointToLeave) {
+            let leaveURL = httpBase
+                .appendingPathComponent("api")
+                .appendingPathComponent("parties")
+                .appendingPathComponent(codeToLeave)
+                .appendingPathComponent("leave")
+            var req = URLRequest(url: leaveURL)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(tokenToLeave)", forHTTPHeaderField: "Authorization")
+            req.timeoutInterval = 6.0
+            let urlSession = self.session
+            Task.detached {
+                _ = try? await urlSession.data(for: req)
+            }
+        }
+    }
+
+    private func resetLocalPartyState(clearError: Bool) {
         activeSessionServerURL = nil
+        activeTransportEndpoint = nil
+        youMemberId = nil
+        lastPlaybackSeq = -1
+        reconnectAttempt = 0
         isHost = false
         hostOnlyControls = false
         partyAutoplayEnabled = false
         party = PartySyncState()
         partyMembers = []
         recentActivity = []
-        lastError = nil
+        clock = ServerClock()
+        if clearError {
+            lastError = nil
+        }
+    }
+
+    private func handleTerminalServerDisconnect(message: String?) {
+        clearBearerToken()
+        disconnect()
+        resetLocalPartyState(clearError: false)
+        if let message, !message.isEmpty {
+            lastError = message
+        }
     }
 
     private func appendActivity(_ message: String) {
@@ -847,27 +1364,22 @@ public final class ListenTogetherStore {
         }
     }
 
+    /// Opens a direct WebSocket room connection (kept for backwards compatibility with legacy direct callers).
     public func joinRoom(code: String, displayName: String) {
         let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !cleanCode.isEmpty else {
             lastError = "Enter a room code."
             return
         }
-        switch Self.validateServerURL(serverURLString) {
+        let endpoint = serverURLString
+        switch Self.validateServerURL(endpoint) {
         case .invalid(let msg):
             lastError = msg
             state = .error
             return
-        case .valid(let baseURL):
+        case .valid:
             disconnect()
-            var wsURL = baseURL.appendingPathComponent("ws")
-            if var comps = URLComponents(url: wsURL, resolvingAgainstBaseURL: false) {
-                comps.queryItems = [
-                    URLQueryItem(name: "room", value: cleanCode),
-                    URLQueryItem(name: "name", value: displayName.isEmpty ? "iOS Listener" : displayName),
-                ]
-                wsURL = comps.url ?? wsURL
-            }
+            activeTransportEndpoint = endpoint
             lastError = nil
             state = .connecting
             let effectiveName = displayName.isEmpty ? "You" : displayName
@@ -875,31 +1387,86 @@ public final class ListenTogetherStore {
             if partyMembers.isEmpty {
                 partyMembers = [PartyMember(id: "self", name: effectiveName, isHost: isHost)]
             }
-
-            let task = session.webSocketTask(with: wsURL)
-            transportHandles.withLock { $0.socketTask = task }
-            task.resume()
-            startReceiveLoop(task: task)
-            startPingLoop(task: task)
+            if let token = savedBearerToken(forCode: cleanCode) {
+                openPartySocket(code: cleanCode, token: token, endpoint: endpoint)
+            } else {
+                openPartySocket(code: cleanCode, token: nil, endpoint: endpoint)
+            }
         }
+    }
+
+    private func openPartySocket(code: String, token: String?, endpoint: String) {
+        guard let wsBase = Self.wsBaseURL(from: endpoint) else {
+            lastError = "Invalid party server address."
+            state = .error
+            return
+        }
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
+
+        let wsURL = wsBase
+            .appendingPathComponent("ws")
+            .appendingPathComponent("parties")
+            .appendingPathComponent(code)
+        var req = URLRequest(url: wsURL)
+        if let token, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        let task = session.webSocketTask(with: req)
+        let oldHandles = transportHandles.withLock { handles -> TransportHandles in
+            let old = handles
+            handles = TransportHandles(socketTask: task)
+            return old
+        }
+        oldHandles.reconnectTask?.cancel()
+        oldHandles.receiveTask?.cancel()
+        oldHandles.pingTask?.cancel()
+        oldHandles.socketTask?.cancel(with: .normalClosure, reason: nil)
+
+        task.resume()
+        startReceiveLoop(task: task, generation: generation)
+        startPingLoop(task: task, generation: generation)
     }
 
     public func sendPlaybackCommand(type: String, positionMs: Double, song: Song? = nil) {
         guard let activeSocket = transportHandles.withLock({ $0.socketTask }) else { return }
-        var dict: [String: Any] = [
-            "type": type,
-            "positionMs": ReChordSafeMath.safeRoundedInt64(positionMs, min: 0, max: 86_400_000 * 7, default: 0),
-            "clientMs": ReChordSafeMath.safeRoundedInt64(Date().timeIntervalSince1970 * 1000.0, min: 0, max: Int64.max, default: 0),
-        ]
+        let safePos = ReChordSafeMath.safeRoundedInt64(positionMs, min: 0, max: 86_400_000 * 7, default: 0)
+        var dict: [String: Any]
         if let song {
-            dict["videoId"] = song.videoId
-            dict["title"] = song.title
-            dict["artist"] = song.artist
+            let durationMs = ReChordSafeMath.safeRoundedInt64(
+                (song.durationSeconds ?? 0) * 1000.0,
+                min: 0,
+                max: 86_400_000 * 7,
+                default: 0
+            )
+            var trackDict: [String: Any] = [
+                "videoId": song.videoId,
+                "title": song.title,
+                "artist": song.artist,
+                "durationMs": durationMs,
+            ]
+            if let thumb = song.thumbnailURL?.absoluteString, !thumb.isEmpty {
+                trackDict["thumbnailUrl"] = thumb
+            }
+            dict = [
+                "type": "control",
+                "action": "setTrack",
+                "track": trackDict,
+                "positionMs": safePos,
+                "isPlaying": (type == "play"),
+            ]
             party.videoId = song.videoId
             party.trackTitle = song.title
             party.trackArtist = song.artist
             party.isPlaying = (type == "play")
             appendActivity("Synced \(song.title)")
+        } else {
+            dict = [
+                "type": "control",
+                "action": type,
+                "positionMs": safePos,
+            ]
         }
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else {
@@ -910,28 +1477,43 @@ public final class ListenTogetherStore {
         }
     }
 
+    /// Sends a lightweight playback heartbeat report to keep server drift/presence updated.
+    public func sendPlaybackReport(positionMs: Double, isPlaying: Bool) {
+        let safePos = ReChordSafeMath.safeRoundedInt64(positionMs, min: 0, max: 86_400_000 * 7, default: 0)
+        sendControlPayload([
+            "type": "report",
+            "positionMs": safePos,
+            "isPlaying": isPlaying,
+        ])
+    }
+
     public func disconnect() {
+        sessionGeneration &+= 1
         let handles = transportHandles.withLock { state -> TransportHandles in
             let old = state
             state = TransportHandles()
             return old
         }
+        handles.reconnectTask?.cancel()
         handles.receiveTask?.cancel()
         handles.pingTask?.cancel()
         handles.socketTask?.cancel(with: .normalClosure, reason: nil)
         state = .disconnected
     }
 
-    private func startReceiveLoop(task: URLSessionWebSocketTask) {
+    private func startReceiveLoop(task: URLSessionWebSocketTask, generation: UInt64) {
         let receiveTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
                     let message = try await task.receive()
-                    guard let self, self.transportHandles.withLock({ $0.socketTask === task }) else {
+                    guard let self,
+                          self.sessionGeneration == generation,
+                          self.transportHandles.withLock({ $0.socketTask === task }) else {
                         break
                     }
                     if self.state == .connecting {
                         self.state = .connected
+                        self.reconnectAttempt = 0
                     }
                     if case .string(let text) = message {
                         self.handleInboundMessage(text)
@@ -939,16 +1521,24 @@ public final class ListenTogetherStore {
                 } catch {
                     if !Task.isCancelled,
                        let self,
+                       self.sessionGeneration == generation,
                        self.transportHandles.withLock({ $0.socketTask === task }) {
                         let pingToCancel = self.transportHandles.withLock { state -> Task<Void, Never>? in
                             guard state.socketTask === task else { return nil }
                             let ping = state.pingTask
                             state.pingTask = nil
+                            state.socketTask = nil
                             return ping
                         }
                         pingToCancel?.cancel()
-                        self.lastError = error.localizedDescription
-                        self.state = .error
+                        if let httpStatus = (task.response as? HTTPURLResponse)?.statusCode,
+                           (httpStatus == 401 || httpStatus == 403 || httpStatus == 404) {
+                            self.handleTerminalServerDisconnect(
+                                message: self.friendlyMessage(forErrorCode: nil, statusCode: httpStatus)
+                            )
+                        } else {
+                            self.scheduleReconnectIfActive(generation: generation)
+                        }
                     }
                     break
                 }
@@ -962,22 +1552,64 @@ public final class ListenTogetherStore {
         previous?.cancel()
     }
 
-    private func startPingLoop(task: URLSessionWebSocketTask) {
+    private func scheduleReconnectIfActive(generation: UInt64) {
+        guard sessionGeneration == generation,
+              !party.roomCode.isEmpty,
+              let token = activeBearerToken,
+              !token.isEmpty,
+              let endpoint = activeTransportEndpoint else {
+            state = .disconnected
+            return
+        }
+        state = .connecting
+        reconnectAttempt += 1
+        let baseDelay = min(30.0, pow(2.0, Double(min(reconnectAttempt - 1, 5))))
+        let jitter = Double.random(in: 0.0...0.6)
+        let delaySeconds = baseDelay + jitter
+        let code = party.roomCode
+
+        let reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionGeneration == generation,
+                  !self.party.roomCode.isEmpty else {
+                return
+            }
+            self.openPartySocket(code: code, token: token, endpoint: endpoint)
+        }
+        let previous = transportHandles.withLock { state -> Task<Void, Never>? in
+            let old = state.reconnectTask
+            state.reconnectTask = reconnectTask
+            return old
+        }
+        previous?.cancel()
+    }
+
+    private func startPingLoop(task: URLSessionWebSocketTask, generation: UInt64) {
         let pingTask = Task { [weak self] in
+            var burstCount = 0
             while !Task.isCancelled {
-                guard let self, self.transportHandles.withLock({ $0.socketTask === task }) else {
+                guard let self,
+                      self.sessionGeneration == generation,
+                      self.transportHandles.withLock({ $0.socketTask === task }) else {
                     break
                 }
                 let nowMs = ReChordSafeMath.safeRoundedInt64(Date().timeIntervalSince1970 * 1000.0, min: 0, max: Int64.max, default: 0)
-                let ping = "{\"type\":\"ping\",\"t0\":\(nowMs)}"
+                let ping = "{\"type\":\"ping\",\"clientMs\":\(nowMs)}"
                 if (try? await task.send(.string(ping))) != nil,
+                   self.sessionGeneration == generation,
                    self.transportHandles.withLock({ $0.socketTask === task }),
                    self.state == .connecting {
                     self.state = .connected
+                    self.reconnectAttempt = 0
                 }
-                // Once clock offset is locked (>= 4 RTT samples), double ping interval to reduce radio wakeups.
-                let intervalSeconds: Int = self.clock.sampleCount >= 4 ? 30 : 15
-                try? await Task.sleep(for: .seconds(intervalSeconds))
+                burstCount += 1
+                if burstCount < 4 {
+                    try? await Task.sleep(for: .milliseconds(300))
+                } else {
+                    try? await Task.sleep(for: .seconds(25))
+                }
             }
         }
         let previous = transportHandles.withLock { state -> Task<Void, Never>? in
@@ -988,7 +1620,7 @@ public final class ListenTogetherStore {
         previous?.cancel()
     }
 
-    private func handleInboundMessage(_ text: String) {
+    internal func handleInboundMessage(_ text: String) {
         guard let data = text.data(using: .utf8),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let type = json["type"] as? String else {
@@ -996,42 +1628,186 @@ public final class ListenTogetherStore {
         }
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         switch type {
+        case "welcome":
+            state = .connected
+            lastError = nil
+            reconnectAttempt = 0
+            if let you = json["you"] as? [String: Any] {
+                if let memberId = you["memberId"] as? String, !memberId.isEmpty {
+                    youMemberId = memberId
+                }
+                if let hostFlag = you["isHost"] as? Bool {
+                    isHost = hostFlag
+                }
+            }
+            if let partyJSON = json["party"] as? [String: Any] {
+                applyPartySnapshot(partyJSON, fallbackCode: party.roomCode)
+            }
+
         case "pong":
-            if let t0 = json["t0"] as? Double, t0.isFinite,
-               let serverMs = json["serverMs"] as? Double, serverMs.isFinite {
+            let clientMs = Self.jsonDouble(json["clientMs"]) ?? Self.jsonDouble(json["t0"])
+            if let t0 = clientMs, t0.isFinite,
+               let serverMs = Self.jsonDouble(json["serverMs"]), serverMs.isFinite {
                 clock.recordSample(clientSendMs: t0, serverTimeMs: serverMs, clientReceiveMs: nowMs)
             }
+
         case "state":
-            party.videoId = json["videoId"] as? String ?? party.videoId
-            party.trackTitle = json["title"] as? String ?? party.trackTitle
-            party.trackArtist = json["artist"] as? String ?? party.trackArtist
-            if let pos = json["positionMs"] as? Double, pos.isFinite {
-                party.anchorPositionMs = ReChordSafeMath.clampedFinite(pos, min: 0, max: 86_400_000 * 7, default: party.anchorPositionMs)
-            }
-            if let srv = json["serverMs"] as? Double, srv.isFinite {
-                party.anchorServerTimeMs = srv
+            if let playback = json["playback"] as? [String: Any] {
+                applyPlaybackSnapshot(playback, nowMs: nowMs)
             } else {
-                party.anchorServerTimeMs = nowMs
+                applyPlaybackSnapshot(json, nowMs: nowMs)
             }
-            party.isPlaying = json["isPlaying"] as? Bool ?? party.isPlaying
             if let cap = json["maxMembers"] as? Int {
                 maxMembers = max(2, min(10, cap))
             }
-            if let hostOnly = json["hostOnlyControls"] as? Bool {
+            if let hostOnly = (json["hostOnlyControl"] as? Bool) ?? (json["hostOnlyControls"] as? Bool) {
                 hostOnlyControls = hostOnly
             }
-            if let partyAutoplay = json["partyAutoplayEnabled"] as? Bool {
+            if let partyAutoplay = (json["autoplayEnabled"] as? Bool) ?? (json["partyAutoplayEnabled"] as? Bool) {
                 partyAutoplayEnabled = partyAutoplay
             }
-            if let members = json["members"] as? [String] {
+            if let memberDicts = json["members"] as? [[String: Any]] {
+                applyMembersList(memberDicts)
+            } else if let members = json["members"] as? [String] {
                 party.members = members
                 partyMembers = members.enumerated().map { idx, name in
                     PartyMember(id: "member-\(idx)-\(name)", name: name, isHost: idx == 0)
                 }
             }
+
+        case "members":
+            if let cap = json["maxMembers"] as? Int {
+                maxMembers = max(2, min(10, cap))
+            }
+            if let hostOnly = (json["hostOnlyControl"] as? Bool) ?? (json["hostOnlyControls"] as? Bool) {
+                hostOnlyControls = hostOnly
+            }
+            if let memberDicts = json["members"] as? [[String: Any]] {
+                applyMembersList(memberDicts)
+            }
+
+        case "activity":
+            if let message = json["message"] as? String, !message.isEmpty {
+                appendActivity(message)
+            } else {
+                let by = (json["by"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Someone"
+                let action = (json["action"] as? String) ?? ""
+                let detail = (json["detail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let formatted: String
+                switch action {
+                case "joined": formatted = "\(by) joined the party"
+                case "left": formatted = "\(by) left the party"
+                case "kicked": formatted = detail.isEmpty ? "\(by) removed a listener" : "\(by) removed \(detail)"
+                case "promoted": formatted = detail.isEmpty ? "\(by) became the host" : "\(detail) is now the host"
+                case "setTrack": formatted = detail.isEmpty ? "\(by) changed the track" : "\(by) played \(detail)"
+                case "play": formatted = "\(by) resumed playback"
+                case "pause": formatted = "\(by) paused playback"
+                case "seek": formatted = "\(by) seeked"
+                default:
+                    formatted = detail.isEmpty ? "\(by) updated the party" : "\(by): \(detail)"
+                }
+                appendActivity(formatted)
+            }
+
+        case "error":
+            let errCode = json["error"] as? String
+            let msg = (json["message"] as? String) ?? friendlyMessage(forErrorCode: errCode, statusCode: 400)
+            if errCode == "bad_token" || errCode == "no_such_party" || errCode == "kicked" {
+                handleTerminalServerDisconnect(message: msg)
+            } else {
+                lastError = msg
+            }
+
+        case "bye":
+            let msg = (json["message"] as? String) ?? "You were disconnected from the party."
+            handleTerminalServerDisconnect(message: msg)
+
         default:
             break
         }
+    }
+
+    private func applyPartySnapshot(_ partyJSON: [String: Any], fallbackCode: String) {
+        let code = ((partyJSON["code"] as? String) ?? fallbackCode).uppercased()
+        if !code.isEmpty {
+            party.roomCode = code
+        }
+        if let cap = partyJSON["maxMembers"] as? Int {
+            maxMembers = max(2, min(10, cap))
+        }
+        if let hostOnly = (partyJSON["hostOnlyControl"] as? Bool) ?? (partyJSON["hostOnlyControls"] as? Bool) {
+            hostOnlyControls = hostOnly
+        }
+        if let memberDicts = partyJSON["members"] as? [[String: Any]] {
+            applyMembersList(memberDicts)
+        }
+        if let playback = partyJSON["playback"] as? [String: Any] {
+            applyPlaybackSnapshot(playback, nowMs: Date().timeIntervalSince1970 * 1000.0)
+        }
+    }
+
+    private func applyMembersList(_ memberDicts: [[String: Any]]) {
+        var parsed: [PartyMember] = []
+        parsed.reserveCapacity(memberDicts.count)
+        for (idx, dict) in memberDicts.enumerated() {
+            let memberId = (dict["memberId"] as? String) ?? (dict["id"] as? String) ?? "member-\(idx)"
+            let name = (dict["displayName"] as? String) ?? (dict["name"] as? String) ?? "Listener"
+            let hostFlag = (dict["isHost"] as? Bool) ?? false
+            let avatarURL = (dict["avatarUrl"] as? String).flatMap { URL(string: $0) }
+            parsed.append(PartyMember(id: memberId, name: name, isHost: hostFlag, avatarURL: avatarURL))
+            if let youMemberId, memberId == youMemberId {
+                isHost = hostFlag
+            }
+        }
+        partyMembers = parsed
+        party.members = parsed.map(\.name)
+    }
+
+    private func applyPlaybackSnapshot(_ playback: [String: Any], nowMs: Double) {
+        if let seq = Self.jsonInt64(playback["seq"]) {
+            if seq < lastPlaybackSeq {
+                return
+            }
+            lastPlaybackSeq = seq
+        }
+        if let track = playback["track"] as? [String: Any] {
+            party.videoId = track["videoId"] as? String ?? party.videoId
+            party.trackTitle = track["title"] as? String ?? party.trackTitle
+            party.trackArtist = track["artist"] as? String ?? party.trackArtist
+        } else {
+            party.videoId = playback["videoId"] as? String ?? party.videoId
+            party.trackTitle = playback["title"] as? String ?? party.trackTitle
+            party.trackArtist = playback["artist"] as? String ?? party.trackArtist
+        }
+        if let pos = Self.jsonDouble(playback["positionMs"]), pos.isFinite {
+            party.anchorPositionMs = ReChordSafeMath.clampedFinite(pos, min: 0, max: 86_400_000 * 7, default: party.anchorPositionMs)
+        }
+        if let anchor = Self.jsonDouble(playback["anchorMs"]) ?? Self.jsonDouble(playback["serverMs"]), anchor.isFinite {
+            party.anchorServerTimeMs = anchor
+        } else {
+            party.anchorServerTimeMs = nowMs
+        }
+        if let playing = playback["isPlaying"] as? Bool {
+            party.isPlaying = playing
+        }
+        if let autoplay = playback["autoplayEnabled"] as? Bool {
+            partyAutoplayEnabled = autoplay
+        }
+    }
+
+    private static func jsonDouble(_ raw: Any?) -> Double? {
+        if let d = raw as? Double { return d }
+        if let i = raw as? Int { return Double(i) }
+        if let i64 = raw as? Int64 { return Double(i64) }
+        if let num = raw as? NSNumber { return num.doubleValue }
+        return nil
+    }
+
+    private static func jsonInt64(_ raw: Any?) -> Int64? {
+        if let i64 = raw as? Int64 { return i64 }
+        if let i = raw as? Int { return Int64(i) }
+        if let num = raw as? NSNumber { return num.int64Value }
+        return nil
     }
 }
 

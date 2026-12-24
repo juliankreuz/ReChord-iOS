@@ -232,7 +232,7 @@ public struct ListenTogetherView: View {
     @State private var showServerEditor = false
     @State private var copiedRoomCode = false
     @State private var showLeavePartyConfirm = false
-    @State private var inviteFollowupTask: Task<Void, Never>?
+    @State private var pendingShowInvite = false
     @State private var copyCodeResetTask: Task<Void, Never>?
     @State private var didHandleInitialInvite = false
     @State private var inviteLookupError: String?
@@ -342,7 +342,14 @@ public struct ListenTogetherView: View {
         } message: {
             Text(inviteLookupError ?? "")
         }
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: {
+            if pendingShowInvite {
+                pendingShowInvite = false
+                if store.inParty {
+                    activeSheet = .invite
+                }
+            }
+        }) { sheet in
             switch sheet {
             case .create:
                 CreatePartySheet(
@@ -351,15 +358,8 @@ public struct ListenTogetherView: View {
                     initialNickname: preferredNickname,
                     colors: colors
                 ) {
+                    pendingShowInvite = true
                     activeSheet = nil
-                    inviteFollowupTask?.cancel()
-                    inviteFollowupTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(380))
-                        guard !Task.isCancelled else { return }
-                        if store.inParty {
-                            activeSheet = .invite
-                        }
-                    }
                 }
             case .joinCode:
                 JoinPartySheet(
@@ -404,8 +404,7 @@ public struct ListenTogetherView: View {
                 : ReChordL10n.string("leave_party_guest_message", fallback: "You will disconnect from the current Listen Together room."))
         }
         .onDisappear {
-            inviteFollowupTask?.cancel()
-            inviteFollowupTask = nil
+            pendingShowInvite = false
             copyCodeResetTask?.cancel()
             copyCodeResetTask = nil
         }
@@ -1126,7 +1125,34 @@ private struct PartyCodeField: View {
     }
 }
 
-// MARK: - Create Party Sheet
+// MARK: - Create Party Sheet (Android ListenTogetherSheets.kt Parity)
+
+private struct PartySheetAvatar: View {
+    let avatarURL: URL?
+    let colors: ReChordColors
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(colors.surfaceVariant)
+            Image(systemName: "person.fill")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(colors.onSurfaceVariant)
+            if let avatarURL {
+                SongArtworkView(
+                    remoteURL: avatarURL,
+                    size: 40,
+                    cornerRadius: 20,
+                    showsPlaceholderSymbol: false,
+                    placeholderColor: .clear,
+                    showBorder: false
+                )
+            }
+        }
+        .frame(width: 40, height: 40)
+        .clipShape(Circle())
+    }
+}
 
 private struct CreatePartySheet: View {
     let store: ListenTogetherStore
@@ -1135,145 +1161,162 @@ private struct CreatePartySheet: View {
     let colors: ReChordColors
     let onCreated: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @State private var nickname = ""
     @State private var maxMembers = 5
     @State private var isCreating = false
     @State private var errorMessage: String?
+    @State private var sheetHeight: CGFloat = 350
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 20) {
-                    PartyMemberAvatar(
-                        name: nickname.isEmpty ? "H" : nickname,
-                        avatarURL: avatarURL,
-                        colors: colors
-                    )
-                    .scaleEffect(1.8)
-                    .frame(width: 64, height: 64)
-                    .padding(.top, 12)
+        VStack(spacing: 0) {
+            Text(ReChordL10n.string("listen_together_create", fallback: "Create a party"))
+                .font(.system(size: 22, weight: .bold))
+                .foregroundStyle(colors.onBackground)
+                .multilineTextAlignment(.center)
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("DISPLAY NAME")
-                            .font(.system(size: 11, weight: .semibold))
-                            .tracking(0.35)
-                            .foregroundStyle(colors.onSurfaceVariant)
-                            .padding(.leading, 4)
+            Text(ReChordL10n.string(
+                "listen_together_create_sheet_subtitle",
+                fallback: "Pick how you’ll show up, and how many can join."
+            ))
+            .font(.system(size: 14))
+            .foregroundStyle(colors.onSurfaceVariant)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 6)
 
-                        TextField("Your name in the party", text: $nickname)
-                            .autocorrectionDisabled()
-                            .font(.system(size: 16))
-                            .foregroundStyle(colors.onBackground)
-                            .padding(.horizontal, 16)
-                            .frame(height: 48)
-                            .background(
-                                Capsule()
-                                    .fill(colors.surfaceVariant)
-                            )
-                            .overlay(
-                                Capsule()
-                                    .stroke(colors.outline, lineWidth: 0.75)
-                            )
+            HStack(spacing: 14) {
+                PartySheetAvatar(avatarURL: avatarURL, colors: colors)
+
+                TextField(
+                    ReChordL10n.string("listen_together_nickname_hint", fallback: "Nickname for this party"),
+                    text: $nickname
+                )
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .font(.system(size: 16))
+                .foregroundStyle(colors.onBackground)
+                .padding(.horizontal, 18)
+                .frame(height: 48)
+                .background(
+                    Capsule()
+                        .fill(colors.surfaceVariant)
+                )
+                .onChange(of: nickname) { _, newValue in
+                    if newValue.count > 80 {
+                        nickname = String(newValue.prefix(80))
                     }
+                    errorMessage = nil
+                }
+            }
+            .padding(.top, 22)
 
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Party size")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(colors.onBackground)
-                            Text("2 to 10 listeners")
-                                .font(.system(size: 13))
-                                .foregroundStyle(colors.onSurfaceVariant)
-                        }
-                        Spacer()
-                        HStack(spacing: 14) {
-                            Button {
-                                maxMembers = max(2, maxMembers - 1)
-                            } label: {
-                                Image(systemName: "minus.circle.fill")
-                                    .font(.system(size: 24))
-                                    .foregroundStyle(maxMembers > 2 ? colors.onBackground : colors.onSurfaceVariant.opacity(0.35))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(maxMembers <= 2)
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ReChordL10n.string("listen_together_party_size", fallback: "Party size"))
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(colors.onBackground)
+                    Text(ReChordL10n.string("listen_together_party_size_subtitle", fallback: "Choose 2–10 listeners"))
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                }
 
-                            Text("\(maxMembers)")
-                                .font(.system(size: 17, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(colors.onBackground)
-                                .frame(minWidth: 24)
+                Spacer(minLength: 12)
 
-                            Button {
-                                maxMembers = min(10, maxMembers + 1)
-                            } label: {
-                                Image(systemName: "plus.circle.fill")
-                                    .font(.system(size: 24))
-                                    .foregroundStyle(maxMembers < 10 ? colors.onBackground : colors.onSurfaceVariant.opacity(0.35))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(maxMembers >= 10)
-                        }
-                    }
-                    .padding(16)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(colors.surfaceVariant)
-                    )
-
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .font(.system(size: 13))
-                            .foregroundStyle(ReChordPalette.accentRed)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
+                HStack(spacing: 4) {
                     Button {
-                        isCreating = true
-                        errorMessage = nil
-                        Task {
-                            let err = await store.createParty(
-                                nickname: nickname,
-                                maxMembers: maxMembers,
-                                avatarURL: avatarURL
-                            )
-                            isCreating = false
-                            if let err {
-                                errorMessage = err
-                            } else {
-                                onCreated()
-                            }
-                        }
+                        maxMembers = max(2, maxMembers - 1)
                     } label: {
-                        HStack(spacing: 8) {
-                            if isCreating {
-                                ProgressView()
-                                    .tint(colors.onPrimary)
-                            }
-                            Text("Create party")
-                                .font(.system(size: 16, weight: .semibold))
-                        }
-                        .foregroundStyle(colors.onPrimary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 50)
-                        .background(Capsule().fill(colors.primary))
+                        Image(systemName: "minus")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(maxMembers > 2 ? colors.onBackground : colors.onSurfaceVariant.opacity(0.35))
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(isCreating)
+                    .disabled(maxMembers <= 2)
+                    .accessibilityLabel("Decrease party size")
+
+                    Text("\(maxMembers)")
+                        .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(colors.onBackground)
+                        .frame(minWidth: 28)
+
+                    Button {
+                        maxMembers = min(10, maxMembers + 1)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(maxMembers < 10 ? colors.onBackground : colors.onSurfaceVariant.opacity(0.35))
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(maxMembers >= 10)
+                    .accessibilityLabel("Increase party size")
                 }
-                .padding(20)
             }
-            .background(colors.background.ignoresSafeArea())
-            .navigationTitle("Create party")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+            .padding(.top, 18)
+
+            Button {
+                isCreating = true
+                errorMessage = nil
+                Task {
+                    let err = await store.createParty(
+                        nickname: nickname,
+                        maxMembers: maxMembers,
+                        avatarURL: avatarURL
+                    )
+                    isCreating = false
+                    if let err {
+                        errorMessage = err
+                    } else {
+                        onCreated()
+                    }
                 }
+            } label: {
+                ZStack {
+                    if isCreating {
+                        ProgressView()
+                            .tint(colors.onPrimary)
+                    } else {
+                        Text(ReChordL10n.string("listen_together_create", fallback: "Create a party"))
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(colors.onPrimary)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .background(Capsule().fill(colors.primary))
+            }
+            .buttonStyle(.plain)
+            .disabled(isCreating)
+            .padding(.top, 22)
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.system(size: 13))
+                    .foregroundStyle(ReChordPalette.accentRed)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 14)
             }
         }
-        .presentationDetents([.medium, .large])
+        .padding(.horizontal, 24)
+        .padding(.top, 28)
+        .padding(.bottom, 24)
+        .frame(maxWidth: .infinity, alignment: .top)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            let measured = ceil(newHeight)
+            if measured > 0, abs(measured - sheetHeight) > 1 {
+                sheetHeight = measured
+            }
+        }
+        .presentationDetents([.height(max(300, sheetHeight))])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(colors.background)
         .onAppear {
             if nickname.isEmpty {
                 nickname = initialNickname
@@ -1451,7 +1494,12 @@ private struct JoinConfirmSheet: View {
                         .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
                 }
 
-                if let errorMessage {
+                if preview.isFull {
+                    Text("This party is full.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(ReChordPalette.accentRed)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let errorMessage {
                     Text(errorMessage)
                         .font(.system(size: 13))
                         .foregroundStyle(ReChordPalette.accentRed)
@@ -1490,7 +1538,8 @@ private struct JoinConfirmSheet: View {
                     .background(Capsule().fill(colors.primary))
                 }
                 .buttonStyle(.plain)
-                .disabled(isJoining)
+                .disabled(isJoining || preview.isFull)
+                .opacity(preview.isFull ? 0.45 : 1.0)
 
                 Spacer()
             }

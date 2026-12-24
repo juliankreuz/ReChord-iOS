@@ -527,6 +527,18 @@ public final class ReChordPlayerEngine {
 
     // MARK: - Queue & Transport Controls
 
+    /// Plays a single tapped track (e.g. from Search) without dumping unrelated search results into the queue.
+    /// Mirrors Android `AppPlaybackActions.playRadio` -> `QueueTimeline.buildOneOffQueue`:
+    /// keeps `[tappedSong] + upcoming user-queued tracks`, then relies on autoplay radio (`preferAudio = !song.isVideo`).
+    public func playOneOff(_ song: Song) {
+        if isLocalOnlyMode && !Self.isLocallyPlayable(song) {
+            lastError = "Online streaming is disabled in Local Only mode."
+            return
+        }
+        queue = QueueEngine.buildOneOffQueue(from: queue, tappedSong: song)
+        loadAndPlayCurrent()
+    }
+
     public func playCollection(_ songs: [Song], startIndex: Int = 0, shuffle: Bool = false) {
         let effectiveSongs: [Song]
         let effectiveStartIndex: Int
@@ -1725,19 +1737,20 @@ public final class ReChordPlayerEngine {
                 if Task.isCancelled || self.trackLoadGeneration != loadGen || self.currentSong?.videoId != song.videoId {
                     return
                 }
+                let effectiveSong = self.backfillMetadataIfNeeded(for: song, from: resolved)
                 let shouldPlay = self.wantsPlayback
                 if resolved.url.isFileURL {
                     self.usingRemoteTransport = false
                     self.activeStreamSourceKind = .download
                     self.activeStreamSourceName = "Downloads"
                     self.remotePlayer.stop()
-                    self.startDecoding(url: resolved.url, song: song, startOffsetSeconds: 0, autoPlay: shouldPlay)
+                    self.startDecoding(url: resolved.url, song: effectiveSong, startOffsetSeconds: 0, autoPlay: shouldPlay)
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
                     return
                 }
                 await self.activateAndPlayRemote(
                     resolved: resolved,
-                    for: song,
+                    for: effectiveSong,
                     startAtSeconds: nil,
                     notifyStarted: true,
                     autoPlay: shouldPlay,
@@ -1772,6 +1785,32 @@ public final class ReChordPlayerEngine {
                 self.updateNowPlayingMetadata()
             }
         }
+    }
+
+    /// Backfills missing or `"Unknown Artist"` track metadata using `videoDetails` returned during stream resolution.
+    @discardableResult
+    internal func backfillMetadataIfNeeded(for song: Song, from resolved: RemoteAudioSource) -> Song {
+        let needsArtist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || song.artist.caseInsensitiveCompare("Unknown Artist") == .orderedSame
+        let needsTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmedAuthor = resolved.resolvedAuthor?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validAuthor: String? = (trimmedAuthor.map { !$0.isEmpty && $0.caseInsensitiveCompare("Unknown Artist") != .orderedSame } == true) ? trimmedAuthor : nil
+        let trimmedTitle = resolved.resolvedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validTitle: String? = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+        let nextArtist: String? = needsArtist ? validAuthor : nil
+        let nextTitle: String? = needsTitle ? validTitle : nil
+        guard nextArtist != nil || nextTitle != nil else { return song }
+
+        let updated = song.withMetadata(title: nextTitle, artist: nextArtist)
+        if let idx = queue.currentIndex,
+           queue.items.indices.contains(idx),
+           queue.items[idx].videoId == song.videoId {
+            var nextQueue = queue
+            nextQueue.items[idx] = updated
+            queue = nextQueue
+            updateNowPlayingMetadata()
+        }
+        return updated
     }
 
     private func scheduleSeamlessUpgrade(

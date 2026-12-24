@@ -1273,6 +1273,9 @@ public enum ReChordBackupCodec {
         map["tapeDeckReelsLevel"] = .bool(settings.tapeDeckReelsLevel)
         map["dynamicArtworkTint"] = .bool(settings.dynamicArtworkTint)
         map["fullBleedArtwork"] = .bool(settings.fullBleedArtwork)
+        map["animatedCoverArt"] = .bool(settings.animatedCoverArt)
+        map["posterAnimatedArtwork"] = .bool(settings.posterAnimatedArtwork)
+        map["canvasOverCellular"] = .bool(settings.canvasOverCellular)
         map["highPerformanceMode"] = .bool(settings.highPerformanceMode)
         map["reduceDynamicBlur"] = .bool(settings.reduceDynamicBlur)
         map["reduceAnimation"] = .bool(settings.reduceAnimation)
@@ -1410,6 +1413,9 @@ public enum ReChordBackupCodec {
         if let v = s["tapeDeckReelsLevel"]?.boolValue { settings.tapeDeckReelsLevel = v }
         if let v = s["dynamicArtworkTint"]?.boolValue { settings.dynamicArtworkTint = v }
         if let v = s["fullBleedArtwork"]?.boolValue { settings.fullBleedArtwork = v }
+        if let v = (s["animatedCoverArt"] ?? s["animated_canvas"])?.boolValue { settings.animatedCoverArt = v }
+        if let v = (s["posterAnimatedArtwork"] ?? s["poster_animated_artwork"])?.boolValue { settings.posterAnimatedArtwork = v }
+        if let v = (s["canvasOverCellular"] ?? s["canvas_over_cellular"])?.boolValue { settings.canvasOverCellular = v }
         if let v = s["highPerformanceMode"]?.boolValue { settings.highPerformanceMode = v }
         if let v = s["reduceDynamicBlur"]?.boolValue { settings.reduceDynamicBlur = v }
         if let v = s["reduceAnimation"]?.boolValue { settings.reduceAnimation = v }

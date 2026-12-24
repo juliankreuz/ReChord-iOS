@@ -432,7 +432,32 @@ struct Wave2NetworkHardeningTests {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let token = UUID().uuidString
-        Wave2MockURLProtocol.register(token: token) { _ in
+        Wave2MockURLProtocol.register(token: token) { req in
+            guard let url = req.url else { throw URLError(.badURL) }
+            if req.httpMethod == "POST", url.path.hasSuffix("/api/parties/ABCDEF/join") {
+                let body = """
+                {
+                  "code": "ABCDEF",
+                  "token": "ephemeral-invite-token",
+                  "you": { "memberId": "m-guest", "displayName": "Tester", "isHost": false },
+                  "party": {
+                    "code": "ABCDEF",
+                    "maxMembers": 5,
+                    "hostOnlyControl": false,
+                    "members": [
+                      { "memberId": "m-host", "displayName": "Host", "isHost": true, "connected": true },
+                      { "memberId": "m-guest", "displayName": "Tester", "isHost": false, "connected": true }
+                    ]
+                  }
+                }
+                """
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(body.utf8))
+            }
+            if req.httpMethod == "POST", url.path.hasSuffix("/leave") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
             throw URLError(.cannotConnectToHost)
         }
         defer { Wave2MockURLProtocol.unregister(token: token) }

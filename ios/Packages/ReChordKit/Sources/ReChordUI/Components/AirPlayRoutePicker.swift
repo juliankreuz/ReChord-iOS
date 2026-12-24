@@ -5,6 +5,7 @@
 import AVFAudio
 import AVKit
 import MediaPlayer
+import Observation
 import ReChordCore
 import SwiftUI
 #if os(iOS)
@@ -209,60 +210,272 @@ public struct AirPlayRouteHitOverlay: View {
 }
 #endif
 
-// MARK: - Shared Interactive System Volume Slider (Now Playing & Audio Output Flyout)
+// MARK: - Shared Interactive System Volume Controller & Slider (Android PlayerVolume + VolumeFollowsRoute Parity)
+
+/// Single-source-of-truth bidirectional hardware ↔ software volume controller.
+/// Mirrors Android `PlayerVolume` + `VolumeFollowsRoute`:
+/// - Single global `AVAudioSession.outputVolume` KVO observer (survives sheets & rotations)
+/// - Single offscreen window-hosted `MPVolumeView` (`alpha = 0.01`, never reparented per `ThinVolumeRow`)
+/// - Route-change re-reads at `0ms`, `300ms`, and `1200ms` (Bluetooth/AirPlay gain settle)
+/// - Foreground & media-services-reset recovery
+/// - `350ms` post-drag settle window (`settleGraceSeconds`) preventing KVO echo snap-back
+@MainActor
+@Observable
+public final class SystemVolumeController {
+    public static let shared = SystemVolumeController()
+
+    /// Post-drag settle grace period matching Android `VOLUME_SETTLE_MS`.
+    public static let settleGraceSeconds: TimeInterval = 0.35
+
+    /// Displayed normalized volume `[0, 1]` bound by every `ThinVolumeRow`.
+    public private(set) var volume: Double = SystemVolumeController.readHardwareVolume()
+    /// True when the most recent `volume` update came from hardware buttons / external route change
+    /// (allowing smooth 220ms animation while keeping direct finger drags instantaneous).
+    public private(set) var lastChangeWasExternal: Bool = false
+
+    @ObservationIgnored private var isUserDragging: Bool = false
+    @ObservationIgnored private var settleDeadline: Date = .distantPast
+    @ObservationIgnored private var settleTask: Task<Void, Never>?
+    @ObservationIgnored private var routeReReadTask: Task<Void, Never>?
+    @ObservationIgnored private var lastWrittenVolume: Float = -1
+
+    #if os(iOS)
+    @ObservationIgnored private var kvoObservation: NSKeyValueObservation?
+    @ObservationIgnored private var routeObserver: NSObjectProtocol?
+    @ObservationIgnored private var resetObserver: NSObjectProtocol?
+    @ObservationIgnored private var activeObserver: NSObjectProtocol?
+    @ObservationIgnored private var volumeView: MPVolumeView?
+    #endif
+
+    private init() {
+        #if os(iOS)
+        attachSessionObservers()
+        #endif
+    }
+
+    private static func readHardwareVolume() -> Double {
+        #if os(iOS)
+        let raw = Double(AVAudioSession.sharedInstance().outputVolume)
+        return raw.isFinite ? min(1, max(0, raw)) : 0.5
+        #else
+        return 0.75
+        #endif
+    }
+
+    /// Refreshes volume from `AVAudioSession.outputVolume` (honoring active drag / settle window unless forced).
+    public func refreshFromHardware(force: Bool = false) {
+        let hw = Self.readHardwareVolume()
+        if !force && (isUserDragging || Date() < settleDeadline) {
+            return
+        }
+        lastWrittenVolume = Float(hw)
+        if abs(volume - hw) > 0.0005 {
+            lastChangeWasExternal = true
+            volume = hw
+        }
+    }
+
+    /// Marks the beginning of a user finger drag on a software volume slider.
+    public func beginDrag() {
+        isUserDragging = true
+        lastWrittenVolume = -1
+        settleTask?.cancel()
+        settleTask = nil
+    }
+
+    /// Clears drag state safely if a SwiftUI DragGesture is cancelled without invoking `.onEnded`.
+    public func cancelDragIfActive() {
+        guard isUserDragging else { return }
+        isUserDragging = false
+        settleDeadline = Date().addingTimeInterval(Self.settleGraceSeconds)
+        schedulePostSettleReconcile()
+    }
+
+    /// Applies a software slider drag or step-button write immediately to UI and hardware volume.
+    public func setVolumeFromUser(_ next: Double, isStepAction: Bool = false) {
+        let clamped = next.isFinite ? min(1, max(0, next)) : 0
+        lastChangeWasExternal = isStepAction
+        volume = clamped
+        settleDeadline = Date().addingTimeInterval(Self.settleGraceSeconds)
+        if isStepAction {
+            lastWrittenVolume = -1
+        }
+        writeHardwareVolume(Float(clamped))
+        if isStepAction {
+            schedulePostSettleReconcile()
+        }
+    }
+
+    /// Ends a user drag gesture and schedules post-settle reconciliation with hardware volume.
+    public func endDrag(finalValue: Double) {
+        let clamped = finalValue.isFinite ? min(1, max(0, finalValue)) : 0
+        lastChangeWasExternal = false
+        volume = clamped
+        isUserDragging = false
+        settleDeadline = Date().addingTimeInterval(Self.settleGraceSeconds)
+        writeHardwareVolume(Float(clamped))
+        schedulePostSettleReconcile()
+    }
+
+    private func schedulePostSettleReconcile() {
+        settleTask?.cancel()
+        settleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(Self.settleGraceSeconds * 1000) + 20))
+            guard let self, !Task.isCancelled, !self.isUserDragging else { return }
+            self.refreshFromHardware(force: true)
+        }
+    }
+
+    #if os(iOS)
+    private func attachSessionObservers() {
+        kvoObservation?.invalidate()
+        let session = AVAudioSession.sharedInstance()
+        kvoObservation = session.observe(\.outputVolume, options: [.initial, .new]) { [weak self] audioSession, _ in
+            let hw = Double(audioSession.outputVolume)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard !self.isUserDragging, Date() >= self.settleDeadline else { return }
+                let clamped = hw.isFinite ? min(1, max(0, hw)) : 0
+                self.lastWrittenVolume = Float(clamped)
+                if abs(self.volume - clamped) > 0.0005 {
+                    self.lastChangeWasExternal = true
+                    self.volume = clamped
+                }
+            }
+        }
+
+        let center = NotificationCenter.default
+        if routeObserver == nil {
+            routeObserver = center.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleRouteChangeReReads()
+                }
+            }
+        }
+        if resetObserver == nil {
+            resetObserver = center.addObserver(
+                forName: AVAudioSession.mediaServicesWereResetNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.attachSessionObservers()
+                    self.refreshFromHardware(force: true)
+                }
+            }
+        }
+        if activeObserver == nil {
+            activeObserver = center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.ensureVolumeViewHosted()
+                    self?.refreshFromHardware(force: true)
+                }
+            }
+        }
+    }
+
+    /// Mirrors Android `VolumeFollowsRoute`: re-reads volume at 0ms, 300ms, and 1200ms after route changes.
+    private func scheduleRouteChangeReReads() {
+        routeReReadTask?.cancel()
+        refreshFromHardware(force: true)
+        routeReReadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled else { return }
+            self.refreshFromHardware(force: true)
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            self.refreshFromHardware(force: true)
+        }
+    }
+
+    /// Attaches a single offscreen `MPVolumeView` once to the active window so its internal `UISlider`
+    /// stays laid out (`alpha = 0.01`) and is never detached/reparented across SwiftUI view transitions.
+    private func ensureVolumeViewHosted() {
+        let view: MPVolumeView
+        if let existing = volumeView {
+            view = existing
+        } else {
+            let created = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 100, height: 40))
+            created.alpha = 0.01
+            created.isUserInteractionEnabled = false
+            created.clipsToBounds = true
+            volumeView = created
+            view = created
+        }
+
+        guard view.window == nil else { return }
+        let keyWindow = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap(\.windows)
+                .first
+        if let window = keyWindow {
+            window.addSubview(view)
+            view.layoutIfNeeded()
+        }
+    }
+
+    private static func findSlider(in root: UIView) -> UISlider? {
+        if let slider = root as? UISlider {
+            return slider
+        }
+        for subview in root.subviews {
+            if let found = findSlider(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+    #endif
+
+    private func writeHardwareVolume(_ value: Float) {
+        #if os(iOS)
+        let clamped = value.isFinite ? min(1, max(0, value)) : 0
+        if abs(clamped - lastWrittenVolume) < 0.002 && clamped > 0.001 && clamped < 0.999 {
+            return
+        }
+        lastWrittenVolume = clamped
+        ensureVolumeViewHosted()
+        guard let view = volumeView else { return }
+        if let slider = Self.findSlider(in: view) {
+            slider.setValue(clamped, animated: false)
+            slider.sendActions(for: .valueChanged)
+        }
+        #endif
+    }
+}
 
 struct ThinVolumeRow: View {
     let hapticEnabled: Bool
     var showTrailingSpeaker: Bool = true
-    @State private var volume: Double = Self.readSystemVolume()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var controller = SystemVolumeController.shared
     @GestureState private var isDragging = false
 
-    private static func readSystemVolume() -> Double {
-        #if os(iOS)
-        Double(AVAudioSession.sharedInstance().outputVolume)
-        #else
-        0.75
-        #endif
-    }
-
-    #if os(iOS)
-    private final class VolumeObservationBox: @unchecked Sendable {
-        let token: NSKeyValueObservation
-        init(_ token: NSKeyValueObservation) {
-            self.token = token
-        }
-        func invalidate() {
-            token.invalidate()
-        }
-    }
-
-    private static func systemVolumeStream() -> AsyncStream<Double> {
-        AsyncStream { continuation in
-            let session = AVAudioSession.sharedInstance()
-            let token = session.observe(\.outputVolume, options: [.initial, .new]) { audioSession, _ in
-                continuation.yield(Double(audioSession.outputVolume))
-            }
-            let box = VolumeObservationBox(token)
-            continuation.onTermination = { _ in
-                box.invalidate()
-            }
-        }
-    }
-    #endif
-
-    private func applyVolume(_ next: Double) {
-        let clamped = next.isFinite ? min(1, max(0, next)) : 0
-        volume = clamped
-        SystemVolumeBridge.shared.setVolume(Float(clamped))
+    private var displayedVolume: Double {
+        let v = controller.volume
+        return v.isFinite ? min(1, max(0, v)) : 0
     }
 
     var body: some View {
         HStack(spacing: 4) {
             Button {
                 ReChordHaptics.tap(enabled: hapticEnabled)
-                applyVolume(volume - 0.10)
+                controller.setVolumeFromUser(displayedVolume - 0.10, isStepAction: true)
             } label: {
-                Image(systemName: volume <= 0.01 ? "speaker.slash.fill" : (showTrailingSpeaker ? "speaker.fill" : "speaker.wave.2.fill"))
+                Image(systemName: displayedVolume <= 0.01 ? "speaker.slash.fill" : (showTrailingSpeaker ? "speaker.fill" : "speaker.wave.2.fill"))
                     .font(.system(size: showTrailingSpeaker ? 13 : 16))
                     .foregroundStyle(.white.opacity(0.60))
                     .frame(minWidth: 44, minHeight: 44)
@@ -273,7 +486,10 @@ struct ThinVolumeRow: View {
 
             GeometryReader { geo in
                 let trackHeight: CGFloat = isDragging ? 10 : 6
-                let clampedVolume = volume.isFinite ? min(1, max(0, volume)) : 0
+                let clampedVolume = displayedVolume
+                let fillAnimation: Animation? = (!isDragging && controller.lastChangeWasExternal && !reduceMotion)
+                    ? .easeOut(duration: 0.22)
+                    : nil
                 ZStack(alignment: .leading) {
                     Capsule(style: .continuous)
                         .fill(.white.opacity(0.20))
@@ -281,38 +497,44 @@ struct ThinVolumeRow: View {
                     Capsule(style: .continuous)
                         .fill(.white.opacity(isDragging ? 0.96 : 0.82))
                         .frame(width: max(trackHeight, geo.size.width * clampedVolume), height: trackHeight)
+                        .animation(fillAnimation, value: clampedVolume)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .updating($isDragging) { _, state, _ in
-                            if !state {
-                                ReChordHaptics.tap(enabled: hapticEnabled)
-                            }
                             state = true
                         }
                         .onChanged { value in
                             let next = Double(value.location.x / max(1, geo.size.width))
-                            applyVolume(next)
+                            controller.setVolumeFromUser(next)
                         }
                         .onEnded { value in
                             let next = Double(value.location.x / max(1, geo.size.width))
-                            applyVolume(next)
+                            controller.endDrag(finalValue: next)
                         }
                 )
+                .onChange(of: isDragging) { wasDragging, nowDragging in
+                    if !wasDragging && nowDragging {
+                        ReChordHaptics.tap(enabled: hapticEnabled)
+                        controller.beginDrag()
+                    } else if wasDragging && !nowDragging {
+                        controller.cancelDragIfActive()
+                    }
+                }
                 .animation(.easeOut(duration: 0.14), value: isDragging)
             }
             .frame(height: 44)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(ReChordL10n.string("volume", fallback: "Volume"))
-            .accessibilityValue("\(Int(((volume.isFinite ? min(1, max(0, volume)) : 0) * 100).rounded()))%")
+            .accessibilityValue("\(Int((displayedVolume * 100).rounded()))%")
             .accessibilityAdjustableAction { direction in
                 switch direction {
                 case .increment:
-                    applyVolume(volume + 0.05)
+                    controller.setVolumeFromUser(displayedVolume + 0.05, isStepAction: true)
                 case .decrement:
-                    applyVolume(volume - 0.05)
+                    controller.setVolumeFromUser(displayedVolume - 0.05, isStepAction: true)
                 @unknown default:
                     break
                 }
@@ -321,7 +543,7 @@ struct ThinVolumeRow: View {
             if showTrailingSpeaker {
                 Button {
                     ReChordHaptics.tap(enabled: hapticEnabled)
-                    applyVolume(volume + 0.10)
+                    controller.setVolumeFromUser(displayedVolume + 0.10, isStepAction: true)
                 } label: {
                     Image(systemName: "speaker.wave.3.fill")
                         .font(.system(size: 13))
@@ -334,59 +556,8 @@ struct ThinVolumeRow: View {
             }
         }
         .padding(.vertical, -8)
-        .background {
-            #if os(iOS)
-            HiddenSystemVolumeHost()
-                .frame(width: 1, height: 1)
-                .opacity(0.001)
-                .allowsHitTesting(false)
-            #endif
-        }
-        #if os(iOS)
-        .task {
-            for await nextVolume in Self.systemVolumeStream() {
-                if !isDragging {
-                    volume = nextVolume
-                }
-            }
-        }
-        #else
         .onAppear {
-            volume = Self.readSystemVolume()
+            controller.refreshFromHardware()
         }
-        #endif
-    }
-}
-
-#if os(iOS)
-private struct HiddenSystemVolumeHost: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView {
-        SystemVolumeBridge.shared.volumeView
-    }
-
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
-}
-#endif
-
-@MainActor
-final class SystemVolumeBridge {
-    static let shared = SystemVolumeBridge()
-
-    #if os(iOS)
-    fileprivate lazy var volumeView: MPVolumeView = {
-        let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-        view.alpha = 0.001
-        return view
-    }()
-    #endif
-
-    func setVolume(_ value: Float) {
-        #if os(iOS)
-        let clamped = value.isFinite ? min(1, max(0, value)) : 0
-        if let slider = volumeView.subviews.first(where: { $0 is UISlider }) as? UISlider {
-            slider.value = clamped
-            slider.sendActions(for: .valueChanged)
-        }
-        #endif
     }
 }

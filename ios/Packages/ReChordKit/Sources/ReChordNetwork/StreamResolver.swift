@@ -250,6 +250,7 @@ public actor StreamResolver {
                 guard let streamingData = json["streamingData"] as? [String: Any] else {
                     continue
                 }
+                let videoDetailsMeta = Self.extractVideoDetailsMetadata(from: json)
                 let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
                 let muxed = streamingData["formats"] as? [[String: Any]] ?? []
                 let allFormats = adaptive + muxed
@@ -300,7 +301,9 @@ public actor StreamResolver {
                             expiresAt: extractExpiry(from: resolvedURL),
                             sourceKind: .youtube,
                             videoURL: verifiedVideo?.url,
-                            videoHeaders: verifiedVideo?.headers
+                            videoHeaders: verifiedVideo?.headers,
+                            resolvedAuthor: videoDetailsMeta.author,
+                            resolvedTitle: videoDetailsMeta.title
                         )
                         if !preferOpus || candidate.isOpus {
                             return stream
@@ -318,7 +321,9 @@ public actor StreamResolver {
                     maxKbps: maxKbps,
                     preferOpus: preferOpus,
                     includeVideo: includeVideo,
-                    hasDeferredFallback: deferredFallback != nil
+                    hasDeferredFallback: deferredFallback != nil,
+                    resolvedAuthor: videoDetailsMeta.author,
+                    resolvedTitle: videoDetailsMeta.title
                 ) {
                     if !preferOpus || cipherStream.codecName == "OPUS" {
                         return cipherStream
@@ -353,7 +358,9 @@ public actor StreamResolver {
                             expiresAt: extractExpiry(from: hlsURL),
                             sourceKind: .youtube,
                             videoURL: videoChoice?.url,
-                            videoHeaders: videoChoice?.headers
+                            videoHeaders: videoChoice?.headers,
+                            resolvedAuthor: videoDetailsMeta.author,
+                            resolvedTitle: videoDetailsMeta.title
                         )
                         if !preferOpus {
                             return hlsStream
@@ -383,6 +390,7 @@ public actor StreamResolver {
            ),
            let json = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any],
            let streamingData = json["streamingData"] as? [String: Any] {
+            let stsMeta = Self.extractVideoDetailsMetadata(from: json)
             let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
             let muxed = streamingData["formats"] as? [[String: Any]] ?? []
             let allFormats = adaptive + muxed
@@ -395,12 +403,35 @@ public actor StreamResolver {
                 maxKbps: maxKbps,
                 preferOpus: preferOpus,
                 includeVideo: includeVideo,
-                hasDeferredFallback: false
+                hasDeferredFallback: false,
+                resolvedAuthor: stsMeta.author,
+                resolvedTitle: stsMeta.title
             ) {
                 return solved
             }
         }
         throw lastError
+    }
+
+    internal static func extractVideoDetailsMetadata(from json: [String: Any]) -> (author: String?, title: String?) {
+        guard let details = json["videoDetails"] as? [String: Any] else {
+            return (nil, nil)
+        }
+        var author = (details["author"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw = author, !raw.isEmpty {
+            if raw.lowercased().hasSuffix(" - topic") {
+                let stripped = String(raw.dropLast(" - topic".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                author = stripped.isEmpty ? raw : stripped
+            }
+            if author?.caseInsensitiveCompare("Unknown Artist") == .orderedSame {
+                author = nil
+            }
+        } else {
+            author = nil
+        }
+        let rawTitle = (details["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (rawTitle?.isEmpty == false) ? rawTitle : nil
+        return (author, title)
     }
 
     private func resolveCipherCandidates(
@@ -410,7 +441,9 @@ public actor StreamResolver {
         maxKbps: Int,
         preferOpus: Bool,
         includeVideo: Bool,
-        hasDeferredFallback: Bool
+        hasDeferredFallback: Bool,
+        resolvedAuthor: String? = nil,
+        resolvedTitle: String? = nil
     ) async -> ResolvedStream? {
         var cipherFormats: [(rawCipher: String, dict: [String: Any])] = []
         for fmt in formats {
@@ -469,7 +502,9 @@ public actor StreamResolver {
                     expiresAt: extractExpiry(from: candidate.url),
                     sourceKind: .youtube,
                     videoURL: verifiedVideo?.url,
-                    videoHeaders: verifiedVideo?.headers
+                    videoHeaders: verifiedVideo?.headers,
+                    resolvedAuthor: resolvedAuthor,
+                    resolvedTitle: resolvedTitle
                 )
             }
         }

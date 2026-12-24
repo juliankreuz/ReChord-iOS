@@ -429,7 +429,12 @@ public struct SearchView: View {
     @ViewBuilder
     private var youtubeTypeaheadBody: some View {
         let topQueries = Array(typeahead.queries.prefix(3))
-        let mediaItems = typeahead.items
+        let mediaItems = typeahead.items.filter { item in
+            if case .song(let song) = item, song.isVideo {
+                return false
+            }
+            return true
+        }
 
         if isLoadingTypeahead && topQueries.isEmpty && mediaItems.isEmpty {
             loadingSkeletonBody
@@ -526,7 +531,7 @@ public struct SearchView: View {
                 ForEach(mediaItems) { item in
                     switch item {
                     case .song(let song):
-                        songResultRow(song, collection: [song], index: 0, recordHistory: true)
+                        songResultRow(song, recordHistory: true)
                             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 8))
                             .listRowBackground(colors.background)
                             .listRowSeparatorTint(colors.outline.opacity(0.6))
@@ -563,8 +568,8 @@ public struct SearchView: View {
 
             if !richResults.songs.isEmpty {
                 Section {
-                    ForEach(Array(richResults.songs.enumerated()), id: \.offset) { index, song in
-                        songResultRow(song, collection: richResults.songs, index: index, recordHistory: true)
+                    ForEach(Array(richResults.songs.enumerated()), id: \.offset) { _, song in
+                        songResultRow(song, recordHistory: true)
                             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 8))
                             .listRowBackground(colors.background)
                             .listRowSeparatorTint(colors.outline.opacity(0.6))
@@ -664,8 +669,8 @@ public struct SearchView: View {
     @ViewBuilder
     private var flatSongsResultsBody: some View {
         List {
-            ForEach(Array(flatSongs.enumerated()), id: \.offset) { index, song in
-                songResultRow(song, collection: flatSongs, index: index, recordHistory: scope != .local)
+            ForEach(Array(flatSongs.enumerated()), id: \.offset) { _, song in
+                songResultRow(song, recordHistory: scope != .local)
                     .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 8))
                     .listRowBackground(colors.background)
                     .listRowSeparatorTint(colors.outline.opacity(0.6))
@@ -841,8 +846,6 @@ public struct SearchView: View {
     @ViewBuilder
     private func songResultRow(
         _ song: Song,
-        collection: [Song],
-        index: Int,
         recordHistory: Bool
     ) -> some View {
         let isCurrent = player.currentSong?.videoId == song.videoId
@@ -862,7 +865,7 @@ public struct SearchView: View {
                 if recordHistory {
                     history.recordSong(song)
                 }
-                player.playCollection(collection, startIndex: index)
+                player.playOneOff(song)
             } label: {
                 HStack(spacing: 12) {
                     ZStack {
@@ -1251,7 +1254,7 @@ public struct SearchView: View {
         case .song:
             if let song = entry.song {
                 history.recordSong(song)
-                player.playCollection([song], startIndex: 0)
+                player.playOneOff(song)
             } else {
                 query = entry.title
                 submitSearch(for: entry.title)
@@ -1286,7 +1289,7 @@ public struct SearchView: View {
         switch item {
         case .song(let song):
             history.recordSong(song)
-            player.playCollection([song] + richResults.songs, startIndex: 0)
+            player.playOneOff(song)
         case .collection(let col):
             history.recordBrowse(
                 type: historyType(for: col.kind),
@@ -1304,7 +1307,7 @@ public struct SearchView: View {
         switch item {
         case .song(let song):
             history.recordSong(song)
-            player.playCollection([song] + richResults.songs, startIndex: 0)
+            player.playOneOff(song)
         case .collection(let col):
             history.recordBrowse(
                 type: historyType(for: col.kind),
@@ -1395,7 +1398,7 @@ public struct SearchView: View {
                     isLoadingMore = false
                 }
             }
-            if let more = try? await online.searchRichContinuation(token: token),
+            if let more = try? await online.searchRichContinuation(token: token, includeVideos: filter == .videos),
                !Task.isCancelled,
                searchGeneration == generation {
                 richResults = richResults.appending(more)

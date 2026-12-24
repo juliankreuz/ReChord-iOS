@@ -35,6 +35,8 @@ public struct RemoteAudioSource: Sendable, Equatable {
     public let sourceName: String?
     public let videoURL: URL?
     public let videoHeaders: [String: String]?
+    public let resolvedAuthor: String?
+    public let resolvedTitle: String?
 
     public init(
         url: URL,
@@ -47,7 +49,9 @@ public struct RemoteAudioSource: Sendable, Equatable {
         sourceKind: TrackSourceKind = .youtube,
         sourceName: String? = nil,
         videoURL: URL? = nil,
-        videoHeaders: [String: String]? = nil
+        videoHeaders: [String: String]? = nil,
+        resolvedAuthor: String? = nil,
+        resolvedTitle: String? = nil
     ) {
         self.url = url
         self.headers = headers
@@ -60,6 +64,8 @@ public struct RemoteAudioSource: Sendable, Equatable {
         self.sourceName = sourceName
         self.videoURL = videoURL
         self.videoHeaders = videoHeaders
+        self.resolvedAuthor = resolvedAuthor
+        self.resolvedTitle = resolvedTitle
     }
 
     public var isLossless: Bool {

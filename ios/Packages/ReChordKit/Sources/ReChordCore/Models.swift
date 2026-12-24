@@ -177,6 +177,50 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.dateAdded = dateAdded
     }
 
+    /// Returns a copy of this track with updated title/artist metadata while preserving all audio, queue, and local fields.
+    public func withMetadata(title: String? = nil, artist: String? = nil) -> Song {
+        let resolvedTitle = title ?? self.title
+        let resolvedArtist = artist ?? self.artist
+        let resolvedArtists: [ArtistRef] = (self.artists.isEmpty && !resolvedArtist.isEmpty && resolvedArtist.caseInsensitiveCompare("Unknown Artist") != .orderedSame)
+            ? [ArtistRef(name: resolvedArtist, browseId: self.artistId)]
+            : self.artists
+        return Song(
+            videoId: videoId,
+            title: resolvedTitle,
+            artist: resolvedArtist,
+            thumbnailURL: thumbnailURL,
+            durationSeconds: durationSeconds,
+            artistId: artistId,
+            artists: resolvedArtists,
+            albumId: albumId,
+            albumName: albumName,
+            albumArtist: albumArtist,
+            genre: genre,
+            trackNumber: trackNumber,
+            discNumber: discNumber,
+            year: year,
+            isVideo: isVideo,
+            isVideoOrigin: isVideoOrigin,
+            isExplicit: isExplicit,
+            setVideoId: setVideoId,
+            queueTier: queueTier,
+            queueEntryId: queueEntryId,
+            radioName: radioName,
+            localURL: localURL,
+            sourceKind: sourceKind,
+            codecName: codecName,
+            sampleRateHz: sampleRateHz,
+            bitDepth: bitDepth,
+            channelCount: channelCount,
+            bitrateKbps: bitrateKbps,
+            replayGainTrackDb: replayGainTrackDb,
+            replayGainAlbumDb: replayGainAlbumDb,
+            cueStartSeconds: cueStartSeconds,
+            cueEndSeconds: cueEndSeconds,
+            dateAdded: dateAdded
+        )
+    }
+
     /// True when this track is a virtual slice of a monolithic album image defined by a `.cue` sheet.
     /// Tag writers and file deleters must never mutate the shared backing image from a CUE-split track.
     public var isCueSplitTrack: Bool {

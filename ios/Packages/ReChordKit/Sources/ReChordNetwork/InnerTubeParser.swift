@@ -8,8 +8,9 @@ public enum InnerTubeParser {
 
     /// Parses a `browse` or `search` JSON payload into normalized shelves and items.
     public static func parseBrowsePage(_ root: [String: Any]) -> BrowsePage {
+        let pageArtist = extractPageHeaderArtistCredit(root)
         var shelves: [BrowseShelf] = []
-        collectShelves(in: root, into: &shelves)
+        collectShelves(in: root, fallbackArtist: pageArtist, into: &shelves)
 
         let title = extractHeaderTitle(root)
         let continuation = findFirstContinuationToken(in: root)
@@ -19,7 +20,7 @@ public enum InnerTubeParser {
     /// Parses a `FEmusic_home` continuation response (`continuationContents`) into shelves + next token.
     public static func parseHomeContinuation(_ root: [String: Any]) -> BrowsePage {
         var shelves: [BrowseShelf] = []
-        collectShelves(in: root, into: &shelves)
+        collectShelves(in: root, fallbackArtist: nil, into: &shelves)
         let continuation = findFirstContinuationToken(in: root)
         return BrowsePage(title: nil, shelves: shelves, continuationToken: continuation)
     }
@@ -39,13 +40,14 @@ public enum InnerTubeParser {
     /// never merging sibling `"Suggestions"` `musicShelfRenderer` items.
     public static func parsePlaylistShelf(_ root: [String: Any]) -> PlaylistShelfPage {
         let title = extractHeaderTitle(root)
+        let pageArtist = extractPageHeaderArtistCredit(root)
         var songs: [Song] = []
         var seenVideoIds = Set<String>()
         var continuation: String?
 
         func appendSongs(from elements: [Any]) {
             for element in elements {
-                if let item = parseBrowseItem(element),
+                if let item = parseBrowseItemWithCredit(element, fallbackArtist: pageArtist),
                    case .song(let song) = item,
                    seenVideoIds.insert(song.videoId).inserted {
                     songs.append(song)
@@ -150,7 +152,13 @@ public enum InnerTubeParser {
 
     /// Parses a YouTube Music `/search` payload into Android-style structured results
     /// (`topResult` from `musicCardShelfRenderer` + deduplicated `songs`, `artists`, `albums`, `playlists`, `more` + `continuationToken`).
-    public static func parseSearchResults(_ root: [String: Any]) -> OnlineSearchResults {
+    /// Mirrors Android `InnertubeParser.parseSearchPage(response, includeVideos)`:
+    /// when `includeVideos == false` (All / Songs tabs), music videos (`song.isVideo == true`) are excluded
+    /// from both `topResult` and `songs` so video uploads never mix into audio queues.
+    public static func parseSearchResults(
+        _ root: [String: Any],
+        includeVideos: Bool = false
+    ) -> OnlineSearchResults {
         let page = parseBrowsePage(root)
         var topResult: BrowseItem?
         var songs: [Song] = []
@@ -168,13 +176,23 @@ public enum InnerTubeParser {
         for shelf in page.shelves {
             let lowerTitle = shelf.title.lowercased()
             let isTopShelf = shelf.isTopCard || lowerTitle.contains("top result")
+            let isVideoShelf = lowerTitle == "videos" || lowerTitle.contains("music video")
+            if !includeVideos && isVideoShelf {
+                continue
+            }
             for (idx, item) in shelf.items.enumerated() {
                 if isTopShelf && idx == 0 && topResult == nil {
+                    if case .song(let topSong) = item, !includeVideos && topSong.isVideo {
+                        continue
+                    }
                     topResult = item
                     continue
                 }
                 switch item {
                 case .song(let song):
+                    if !includeVideos && song.isVideo {
+                        continue
+                    }
                     if seenSongs.insert(song.videoId).inserted {
                         songs.append(song)
                     }
@@ -242,11 +260,15 @@ public enum InnerTubeParser {
 
     // MARK: - Shelf Extraction
 
-    private static func collectShelves(in node: Any, into shelves: inout [BrowseShelf]) {
+    private static func collectShelves(
+        in node: Any,
+        fallbackArtist: String? = nil,
+        into shelves: inout [BrowseShelf]
+    ) {
         guard let dict = node as? [String: Any] else {
             if let array = node as? [Any] {
                 for element in array {
-                    collectShelves(in: element, into: &shelves)
+                    collectShelves(in: element, fallbackArtist: fallbackArtist, into: &shelves)
                 }
             }
             return
@@ -260,7 +282,7 @@ public enum InnerTubeParser {
             let subjectBrowseId = extractSubjectBrowseId(from: basicHeader?["title"])
             let moreEndpoint = extractMoreEndpoint(from: basicHeader)
             let contents = carousel["contents"] as? [Any] ?? []
-            let items = contents.compactMap(parseBrowseItem)
+            let items = contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: fallbackArtist) }
             let firstIsList = (contents.first as? [String: Any])?["musicResponsiveListItemRenderer"] != nil
             let layout = inferShelfLayout(title: title, items: items, fromList: firstIsList)
             if !items.isEmpty {
@@ -281,7 +303,7 @@ public enum InnerTubeParser {
             let title = runsText(listShelf["title"]) ?? "Songs"
             let subjectBrowseId = extractSubjectBrowseId(from: listShelf["title"])
             let contents = listShelf["contents"] as? [Any] ?? []
-            let items = contents.compactMap(parseBrowseItem)
+            let items = contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: fallbackArtist) }
             let layout = inferShelfLayout(title: title, items: items, fromList: true)
             if !items.isEmpty {
                 shelves.append(BrowseShelf(
@@ -296,7 +318,7 @@ public enum InnerTubeParser {
 
         if let playlistShelf = dict["musicPlaylistShelfRenderer"] as? [String: Any] {
             let contents = playlistShelf["contents"] as? [Any] ?? []
-            let items = contents.compactMap(parseBrowseItem)
+            let items = contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: fallbackArtist) }
             if !items.isEmpty {
                 shelves.append(BrowseShelf(title: "Tracks", items: items, layout: .list))
             }
@@ -307,12 +329,12 @@ public enum InnerTubeParser {
             let header = cardShelf["header"] as? [String: Any]
             let title = extractShelfTitle(header) ?? "Top Result"
             var items: [BrowseItem] = []
-            if let topItem = parseCardShelfTopItem(cardShelf) {
+            if let topItem = parseCardShelfTopItem(cardShelf, fallbackArtist: fallbackArtist) {
                 items.append(topItem)
             }
             let contents = cardShelf["contents"] as? [Any] ?? []
             // Rows inside an artist's promoted card often list only "Song • 4:30"; bill them to the card's artist.
-            let cardArtist = cardShelfArtistCredit(cardShelf)
+            let cardArtist = cardShelfArtistCredit(cardShelf) ?? fallbackArtist
             items.append(contentsOf: contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: cardArtist) })
             if !items.isEmpty {
                 shelves.append(BrowseShelf(title: title, items: items, isTopCard: true))
@@ -325,7 +347,7 @@ public enum InnerTubeParser {
             var directItems: [BrowseItem] = []
             var nestedElements: [Any] = []
             for element in contents {
-                if let item = parseBrowseItem(element) {
+                if let item = parseBrowseItemWithCredit(element, fallbackArtist: fallbackArtist) {
                     directItems.append(item)
                 } else {
                     nestedElements.append(element)
@@ -344,7 +366,7 @@ public enum InnerTubeParser {
                 }
             }
             for nested in nestedElements {
-                collectShelves(in: nested, into: &shelves)
+                collectShelves(in: nested, fallbackArtist: fallbackArtist, into: &shelves)
             }
             return
         }
@@ -352,7 +374,7 @@ public enum InnerTubeParser {
         if let grid = dict["gridRenderer"] as? [String: Any] {
             let title = extractShelfTitle(grid["header"]) ?? "Library"
             let contents = grid["items"] as? [Any] ?? []
-            let items = contents.compactMap(parseBrowseItem)
+            let items = contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: fallbackArtist) }
             if !items.isEmpty {
                 shelves.append(BrowseShelf(title: title, items: items))
             }
@@ -360,7 +382,7 @@ public enum InnerTubeParser {
         }
 
         for value in dict.values {
-            collectShelves(in: value, into: &shelves)
+            collectShelves(in: value, fallbackArtist: fallbackArtist, into: &shelves)
         }
     }
 
@@ -467,7 +489,7 @@ public enum InnerTubeParser {
             return parseResponsiveListItem(listItem, fallbackArtist: fallbackArtist)
         }
         if let twoRow = dict["musicTwoRowItemRenderer"] as? [String: Any] {
-            return parseTwoRowItem(twoRow)
+            return parseTwoRowItem(twoRow, fallbackArtist: fallbackArtist)
         }
         return nil
     }
@@ -478,26 +500,43 @@ public enum InnerTubeParser {
         guard !title.isEmpty else { return nil }
 
         let subtitleRaw = flexColumnText(flexColumns, index: 1) ?? ""
-        let subtitleParts = subtitleRaw.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
+        let subtitleParts = splitMetadataParts(subtitleRaw)
         let thumbURL = extractBestThumbnailURL(item["thumbnail"])
         let isExplicit = hasExplicitBadge(item)
 
+        func resolvedTrackMetadata() -> (artist: String, albumName: String?, refs: (artists: [ArtistRef], albumId: String?, albumTitle: String?), duration: Double?) {
+            let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
+            let refs = extractFlexColumnBrowseRefs(from: flexColumns)
+            let secondaryRuns = flexColumnRuns(flexColumns, startingAt: 1)
+            let runCredits = artistCreditsFromRuns(secondaryRuns)
+            let (partArtist, partAlbum) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
+            let resolvedArtist: String
+            if let linked = runCredits.artistDisplay, !linked.isEmpty {
+                resolvedArtist = linked
+            } else if !refs.artists.isEmpty {
+                resolvedArtist = refs.artists.map(\.name).joined(separator: ", ")
+            } else if let show = runCredits.showName, !show.isEmpty, partArtist == "Unknown Artist" {
+                resolvedArtist = show
+            } else {
+                resolvedArtist = partArtist
+            }
+            return (resolvedArtist, refs.albumTitle ?? runCredits.albumTitle ?? partAlbum, refs, duration)
+        }
+
         // 1. Direct track identity (`playlistItemData.videoId` or `navigationEndpoint.watchEndpoint.videoId`)
         if let directVideoId = extractDirectVideoId(from: item) {
-            let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
-            let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
-            let refs = extractFlexColumnBrowseRefs(from: flexColumns)
+            let meta = resolvedTrackMetadata()
             let isVideo = detectIsVideo(in: item, subtitle: subtitleRaw)
             let song = Song(
                 videoId: directVideoId,
                 title: title,
-                artist: artist,
+                artist: meta.artist,
                 thumbnailURL: thumbURL,
-                durationSeconds: duration,
-                artistId: refs.artists.first?.browseId,
-                artists: refs.artists,
-                albumId: refs.albumId,
-                albumName: refs.albumTitle ?? albumName,
+                durationSeconds: meta.duration,
+                artistId: meta.refs.artists.first?.browseId,
+                artists: meta.refs.artists,
+                albumId: meta.refs.albumId,
+                albumName: meta.albumName,
                 isVideo: isVideo,
                 isExplicit: isExplicit,
                 sourceKind: .youtube,
@@ -524,20 +563,18 @@ public enum InnerTubeParser {
 
         // 3. Fallback playable videoId (overlay play button, flex-column watchEndpoint, or `MPED<videoId>`)
         if let videoId = extractVideoId(from: item) ?? extractMPEDVideoId(from: item) {
-            let duration = parseDurationText(subtitleParts.last) ?? parseDurationText(fixedColumnText(item))
-            let (artist, albumName) = extractArtistAndAlbumFromParts(subtitleParts, fallbackArtist: fallbackArtist)
-            let refs = extractFlexColumnBrowseRefs(from: flexColumns)
+            let meta = resolvedTrackMetadata()
             let isVideo = detectIsVideo(in: item, subtitle: subtitleRaw)
             let song = Song(
                 videoId: videoId,
                 title: title,
-                artist: artist,
+                artist: meta.artist,
                 thumbnailURL: thumbURL,
-                durationSeconds: duration,
-                artistId: refs.artists.first?.browseId,
-                artists: refs.artists,
-                albumId: refs.albumId,
-                albumName: refs.albumTitle ?? albumName,
+                durationSeconds: meta.duration,
+                artistId: meta.refs.artists.first?.browseId,
+                artists: meta.refs.artists,
+                albumId: meta.refs.albumId,
+                albumName: meta.albumName,
                 isVideo: isVideo,
                 isExplicit: isExplicit,
                 sourceKind: .youtube,
@@ -562,7 +599,7 @@ public enum InnerTubeParser {
         return name
     }
 
-    private static func parseTwoRowItem(_ item: [String: Any]) -> BrowseItem? {
+    private static func parseTwoRowItem(_ item: [String: Any], fallbackArtist: String? = nil) -> BrowseItem? {
         guard let title = runsText(item["title"]), !title.isEmpty else { return nil }
         let subtitle = runsText(item["subtitle"]) ?? ""
         let thumbURL = extractBestThumbnailURL(item["thumbnailRenderer"])
@@ -585,14 +622,21 @@ public enum InnerTubeParser {
         }
 
         if let videoId = extractVideoId(from: item) ?? extractMPEDVideoId(from: item) {
-            let parts = subtitle.components(separatedBy: " • ")
-            let artist = extractArtistFromParts(parts)
+            let subRuns = extractRuns(from: item["subtitle"])
+            let runCredits = artistCreditsFromRuns(subRuns)
+            let parts = splitMetadataParts(subtitle)
+            let (partArtist, partAlbum) = extractArtistAndAlbumFromParts(parts, fallbackArtist: fallbackArtist)
+            let artist = runCredits.artistDisplay ?? (partArtist == "Unknown Artist" ? (runCredits.showName ?? partArtist) : partArtist)
             let isVideo = detectIsVideo(in: item, subtitle: subtitle)
             return .song(Song(
                 videoId: videoId,
                 title: title,
                 artist: artist,
                 thumbnailURL: thumbURL,
+                artistId: runCredits.artistRefs.first?.browseId,
+                artists: runCredits.artistRefs,
+                albumId: runCredits.albumId,
+                albumName: runCredits.albumTitle ?? partAlbum,
                 isVideo: isVideo,
                 isExplicit: hasExplicitBadge(item),
                 sourceKind: .youtube,
@@ -603,15 +647,18 @@ public enum InnerTubeParser {
         return nil
     }
 
-    private static func parseCardShelfTopItem(_ card: [String: Any]) -> BrowseItem? {
+    private static func parseCardShelfTopItem(_ card: [String: Any], fallbackArtist: String? = nil) -> BrowseItem? {
         guard let title = runsText(card["title"]), !title.isEmpty else { return nil }
         let subtitle = runsText(card["subtitle"]) ?? ""
-        let parts = subtitle.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
+        let parts = splitMetadataParts(subtitle)
         let thumbURL = extractBestThumbnailURL(card["thumbnail"])
 
         if let videoId = extractCardVideoId(from: card) {
             let duration = parseDurationText(parts.last)
-            let (artist, albumName) = extractArtistAndAlbumFromParts(parts)
+            let subRuns = extractRuns(from: card["subtitle"])
+            let runCredits = artistCreditsFromRuns(subRuns)
+            let (partArtist, partAlbum) = extractArtistAndAlbumFromParts(parts, fallbackArtist: fallbackArtist)
+            let artist = runCredits.artistDisplay ?? (partArtist == "Unknown Artist" ? (runCredits.showName ?? partArtist) : partArtist)
             let isVideo = detectIsVideo(in: card, subtitle: subtitle)
             return .song(Song(
                 videoId: videoId,
@@ -619,7 +666,10 @@ public enum InnerTubeParser {
                 artist: artist,
                 thumbnailURL: thumbURL,
                 durationSeconds: duration,
-                albumName: albumName,
+                artistId: runCredits.artistRefs.first?.browseId,
+                artists: runCredits.artistRefs,
+                albumId: runCredits.albumId,
+                albumName: runCredits.albumTitle ?? partAlbum,
                 isVideo: isVideo,
                 isExplicit: hasExplicitBadge(card),
                 sourceKind: .youtube,
@@ -912,22 +962,262 @@ public enum InnerTubeParser {
         return .other
     }
 
-    private static func extractArtistFromParts(_ parts: [String]) -> String {
-        extractArtistAndAlbumFromParts(parts).artist
+    private struct RunCredits {
+        let artistDisplay: String?
+        let artistRefs: [ArtistRef]
+        let albumId: String?
+        let albumTitle: String?
+        let showName: String?
+    }
+
+    private static let metadataTypeWords: Set<String> = [
+        "song", "video", "single", "ep", "album", "podcast", "episode", "playlist",
+    ]
+
+    private static let tallyRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^\s*\d[\d.,\s]*[kmb]?\s+(?:plays?|views?|listeners?|songs?|tracks?|episodes?|subscribers?|months?|years?|weeks?|days?|hours?|minutes?)\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let yearRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(?:19|20)\d{2}$"#,
+        options: []
+    )
+
+    private static func isSeparatorText(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "•" || trimmed == "·" || trimmed == "|"
+    }
+
+    private static func splitMetadataParts(_ raw: String) -> [String] {
+        raw
+            .replacingOccurrences(of: " · ", with: " • ")
+            .components(separatedBy: " • ")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func extractRuns(from node: Any?) -> [[String: Any]] {
+        guard let dict = node as? [String: Any],
+              let runs = dict["runs"] as? [[String: Any]] else {
+            return []
+        }
+        return runs
+    }
+
+    private static func flexColumnRuns(_ flexColumns: [[String: Any]], startingAt startIndex: Int) -> [[String: Any]] {
+        guard flexColumns.count > startIndex else { return [] }
+        var out: [[String: Any]] = []
+        for idx in startIndex..<flexColumns.count {
+            if let renderer = flexColumns[idx]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any] {
+                let runs = extractRuns(from: renderer["text"])
+                if !runs.isEmpty {
+                    if !out.isEmpty {
+                        out.append(["text": " • "])
+                    }
+                    out.append(contentsOf: runs)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func runPageClassification(_ run: [String: Any]) -> (kind: String, browseId: String)? {
+        guard let nav = run["navigationEndpoint"] as? [String: Any],
+              let browse = nav["browseEndpoint"] as? [String: Any],
+              let browseId = browse["browseId"] as? String, !browseId.isEmpty else {
+            return nil
+        }
+        let pageType = ((browse["browseEndpointContextSupportedConfigs"] as? [String: Any])?[
+            "browseEndpointContextMusicConfig"
+        ] as? [String: Any])?["pageType"] as? String
+        if pageType == "MUSIC_PAGE_TYPE_ALBUM" || browseId.hasPrefix("MPRE") || browseId.hasPrefix("OLAK") {
+            return ("album", browseId)
+        }
+        if pageType == "MUSIC_PAGE_TYPE_ARTIST"
+            || pageType == "MUSIC_PAGE_TYPE_USER_CHANNEL"
+            || pageType == "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+            || browseId.hasPrefix("UC")
+            || browseId.hasPrefix("MPLA") {
+            return ("artist", browseId)
+        }
+        if pageType == "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE" || browseId.hasPrefix("MPSPP") {
+            return ("show", browseId)
+        }
+        return nil
+    }
+
+    /// Mirrors Android `InnertubeParser.artistNamesFromRuns` + `creditsOf`:
+    /// captures linked artist runs AND any unlinked collaborator names sharing the same bullet group
+    /// (e.g. `"Artist A, Unlinked Collaborator & Artist B • Album • 3:45"`).
+    private static func artistCreditsFromRuns(_ runs: [[String: Any]]) -> RunCredits {
+        guard !runs.isEmpty else {
+            return RunCredits(artistDisplay: nil, artistRefs: [], albumId: nil, albumTitle: nil, showName: nil)
+        }
+
+        // Partition runs into bullet-delimited groups (` • ` / ` · `).
+        var groups: [[[String: Any]]] = [[]]
+        for run in runs {
+            let text = (run["text"] as? String) ?? ""
+            if isSeparatorText(text) {
+                if !groups[groups.count - 1].isEmpty {
+                    groups.append([])
+                }
+            } else {
+                groups[groups.count - 1].append(run)
+            }
+        }
+
+        var artistRefs: [ArtistRef] = []
+        var seenArtistIds = Set<String>()
+        var artistNames: [String] = []
+        var seenNames = Set<String>()
+        var albumId: String?
+        var albumTitle: String?
+        var showName: String?
+
+        for group in groups {
+            var groupHasArtistLink = false
+            for run in group {
+                let text = ((run["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                if let cls = runPageClassification(run) {
+                    switch cls.kind {
+                    case "artist":
+                        groupHasArtistLink = true
+                        if seenArtistIds.insert(cls.browseId).inserted {
+                            artistRefs.append(ArtistRef(name: text, browseId: cls.browseId))
+                        }
+                    case "album":
+                        if albumId == nil {
+                            albumId = cls.browseId
+                            albumTitle = text
+                        }
+                    case "show":
+                        if showName == nil {
+                            showName = text
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+
+            if groupHasArtistLink {
+                for run in group {
+                    let raw = (run["text"] as? String) ?? ""
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty || trimmed == "," || trimmed == "&" || trimmed == "and" { continue }
+                    if let cls = runPageClassification(run), cls.kind != "artist" { continue }
+                    // Split unlinked collaborator runs like ", Collaborator" or " & Collaborator" cleanly.
+                    let pieces = trimmed
+                        .components(separatedBy: CharacterSet(charactersIn: ",&"))
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty && !isNonArtistSegment($0) }
+                    for piece in pieces {
+                        let key = piece.lowercased()
+                        if seenNames.insert(key).inserted {
+                            artistNames.append(piece)
+                        }
+                    }
+                }
+            }
+        }
+
+        let display: String?
+        if !artistNames.isEmpty {
+            display = artistNames.joined(separator: ", ")
+        } else if !artistRefs.isEmpty {
+            display = artistRefs.map(\.name).joined(separator: ", ")
+        } else {
+            display = nil
+        }
+
+        return RunCredits(
+            artistDisplay: display,
+            artistRefs: artistRefs,
+            albumId: albumId,
+            albumTitle: albumTitle,
+            showName: showName
+        )
+    }
+
+    /// Extracts page-level artist fallback credit from Album/Single/EP or Artist page headers
+    /// (mirrors Android `InnertubeParser.pageCredit`), so track rows that omit the artist column
+    /// never display `"Unknown Artist"`.
+    private static func extractPageHeaderArtistCredit(_ root: [String: Any]) -> String? {
+        // 1. Artist pages (`musicImmersiveHeaderRenderer` / `musicVisualHeaderRenderer`): title IS the artist.
+        let artistHeaderKeys = ["musicImmersiveHeaderRenderer", "musicVisualHeaderRenderer"]
+        for key in artistHeaderKeys {
+            if let header = findFirstDictionary(forKey: key, in: root),
+               let name = runsText(header["title"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !name.isEmpty {
+                return name
+            }
+        }
+
+        // 2. Album / Single / EP / Playlist detail headers (`straplineTextOne` or `subtitle` runs).
+        let releaseHeaderKeys = [
+            "musicResponsiveHeaderRenderer",
+            "musicDetailHeaderRenderer",
+            "musicEditablePlaylistDetailHeaderRenderer",
+        ]
+        for key in releaseHeaderKeys {
+            guard let header = findFirstDictionary(forKey: key, in: root) else { continue }
+            let candidateFields = ["straplineTextOne", "subtitle"]
+            for field in candidateFields {
+                let runs = extractRuns(from: header[field])
+                if !runs.isEmpty {
+                    let credits = artistCreditsFromRuns(runs)
+                    if let display = credits.artistDisplay, !display.isEmpty {
+                        return display
+                    }
+                    if field == "straplineTextOne" {
+                        let parts = splitMetadataParts(runsText(header[field]) ?? "")
+                        let filtered = parts.filter { !isNonArtistSegment($0) }
+                        if let first = filtered.first, !first.isEmpty {
+                            return first
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isNonArtistSegment(_ part: String) -> Bool {
+        let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let lower = trimmed.lowercased()
+        if metadataTypeWords.contains(lower) { return true }
+        if parseDurationText(trimmed) != nil { return true }
+        if lower.contains("plays") || lower.contains("views") || lower.contains("listeners")
+            || lower.contains("subscribers") || lower.contains("monthly audience") {
+            return true
+        }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        if let yearRegex, yearRegex.firstMatch(in: trimmed, options: [], range: range) != nil {
+            return true
+        }
+        if let tallyRegex, tallyRegex.firstMatch(in: trimmed, options: [], range: range) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func extractArtistFromParts(_ parts: [String], fallbackArtist: String? = nil) -> String {
+        extractArtistAndAlbumFromParts(parts, fallbackArtist: fallbackArtist).artist
     }
 
     private static func extractArtistAndAlbumFromParts(
         _ parts: [String],
         fallbackArtist: String? = nil
     ) -> (artist: String, album: String?) {
-        let filtered = parts.filter { part in
-            let lower = part.lowercased()
-            if ["song", "video", "single", "ep", "album"].contains(lower) { return false }
-            if parseDurationText(part) != nil { return false }
-            if lower.contains("plays") || lower.contains("views") || lower.contains("listeners") { return false }
-            return !part.isEmpty
-        }
-        let artist = filtered.first ?? fallbackArtist ?? "Unknown Artist"
+        let filtered = parts.filter { !isNonArtistSegment($0) }
+        let cleanFallback = fallbackArtist?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = filtered.first
+            ?? (cleanFallback?.isEmpty == false ? cleanFallback : nil)
+            ?? "Unknown Artist"
         let album = filtered.count >= 2 ? filtered[1] : nil
         return (artist, album)
     }
@@ -1210,8 +1500,9 @@ public enum InnerTubeParser {
     }
 
     /// Detects whether an InnerTube item represents a music video (`OMV`/`UGC`) rather than a catalog audio track (`ATV`).
-    /// Matches Android `InnertubeParser.kt` (commit `88a4dfdb`): checks `watchEndpointMusicConfig.musicVideoType`
-    /// first, then falls back to `"views"` in subtitle/byline.
+    /// Matches Android `InnertubeParser.kt`: checks `watchEndpointMusicConfig.musicVideoType`
+    /// first, then subtitle `"views"`/`"video"`, then non-square widescreen thumbnail aspect ratio
+    /// (`width > height * 1.15`, excluding podcast episodes).
     public static func detectIsVideo(in item: [String: Any], subtitle: String) -> Bool {
         if let videoType = extractMusicVideoType(in: item) {
             if videoType == "MUSIC_VIDEO_TYPE_ATV" {
@@ -1222,11 +1513,37 @@ public enum InnerTubeParser {
                 || videoType == "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC" {
                 return true
             }
+            if videoType == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" {
+                return false
+            }
         }
         let lowerSub = subtitle.lowercased()
-        let parts = lowerSub.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
+        let parts = splitMetadataParts(lowerSub)
+        if parts.contains(where: { $0 == "podcast" || $0 == "episode" }) || extractMPEDVideoId(from: item) != nil {
+            return false
+        }
         if parts.contains(where: { $0.contains("views") || $0 == "video" }) {
             return true
+        }
+        if thumbnailsAreNotSquare(in: item["thumbnail"] ?? item["thumbnailRenderer"]) {
+            return true
+        }
+        return false
+    }
+
+    private static func thumbnailsAreNotSquare(in node: Any?) -> Bool {
+        guard let dict = node as? [String: Any] else { return false }
+        if let thumbs = dict["thumbnails"] as? [[String: Any]], !thumbs.isEmpty {
+            let best = thumbs.max(by: { ($0["width"] as? Int ?? 0) < ($1["width"] as? Int ?? 0) })
+            if let w = best?["width"] as? Int, let h = best?["height"] as? Int, w > 0, h > 0 {
+                return Double(w) > Double(h) * 1.15
+            }
+            return false
+        }
+        for value in dict.values {
+            if thumbnailsAreNotSquare(in: value) {
+                return true
+            }
         }
         return false
     }
@@ -1374,9 +1691,13 @@ public enum InnerTubeParser {
         guard let title = runsText(renderer["title"])?.trimmingCharacters(in: .whitespacesAndNewlines),
               !title.isEmpty else { return nil }
 
-        let longByline = runsText(renderer["longBylineText"]) ?? runsText(renderer["shortBylineText"]) ?? ""
-        let bylineParts = longByline.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
-        let (artist, albumName) = extractArtistAndAlbumFromParts(bylineParts, fallbackArtist: nil)
+        let bylineNode = renderer["longBylineText"] ?? renderer["shortBylineText"]
+        let longByline = runsText(bylineNode) ?? ""
+        let bylineRuns = extractRuns(from: bylineNode)
+        let runCredits = artistCreditsFromRuns(bylineRuns)
+        let bylineParts = splitMetadataParts(longByline)
+        let (partArtist, partAlbum) = extractArtistAndAlbumFromParts(bylineParts, fallbackArtist: nil)
+        let artist = runCredits.artistDisplay ?? (partArtist == "Unknown Artist" ? (runCredits.showName ?? partArtist) : partArtist)
         let duration = parseDurationText(runsText(renderer["lengthText"]))
         let thumbURL = extractBestThumbnailURL(renderer["thumbnail"])
         let isVideo = detectIsVideo(in: renderer, subtitle: longByline)
@@ -1387,7 +1708,10 @@ public enum InnerTubeParser {
             artist: artist,
             thumbnailURL: thumbURL,
             durationSeconds: duration,
-            albumName: albumName,
+            artistId: runCredits.artistRefs.first?.browseId,
+            artists: runCredits.artistRefs,
+            albumId: runCredits.albumId,
+            albumName: runCredits.albumTitle ?? partAlbum,
             isVideo: isVideo,
             isExplicit: hasExplicitBadge(renderer),
             sourceKind: .youtube,

@@ -543,7 +543,7 @@ public struct SettingsView: View {
 
         // 4. Appearance
         let appearanceTitle = ReChordL10n.string("appearance", fallback: "Appearance")
-        if matches(appearanceTitle, "Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Full-screen", "Cover Art", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Lyrics", "Romanize", "Swap", "Blur", "Volume Bar", "Status Bar", "Visualizer") {
+        if matches(appearanceTitle, "Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Full-screen", "Cover Art", "Animated", "Canvas", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Speaker", "Lyrics", "Romanize", "Swap", "Blur", "Volume Bar", "Status Bar", "Visualizer") {
             list.append(CategoryRowEntry(id: "appearance", view: AnyView(
                 NavigationLink {
                     AppearanceSettingsSubmenu(player: player)
@@ -1767,6 +1767,22 @@ private struct AppearanceSettingsSubmenu: View {
                         ),
                         colors: colors
                     )
+                    if player.settings.appMode != .localOnly {
+                        ReChordRowDivider(colors: colors)
+                        ReChordSettingsToggleRow(
+                            icon: "sparkles.tv",
+                            title: ReChordL10n.string("poster_animated_artwork", fallback: "Animated artwork on Poster"),
+                            subtitle: ReChordL10n.string(
+                                "poster_animated_artwork_subtitle",
+                                fallback: "Show looping motion artwork inside the curved Poster frame"
+                            ),
+                            isOn: Binding(
+                                get: { player.settings.posterAnimatedArtwork },
+                                set: { player.settings.posterAnimatedArtwork = $0 }
+                            ),
+                            colors: colors
+                        )
+                    }
                 }
 
                 // Lyrics Customization
@@ -1861,6 +1877,33 @@ private struct AppearanceSettingsSubmenu: View {
                         ),
                         colors: colors
                     )
+                    if player.settings.appMode != .localOnly {
+                        ReChordRowDivider(colors: colors)
+                        ReChordSettingsToggleRow(
+                            icon: "play.square.stack",
+                            title: ReChordL10n.string("animated_cover_art", fallback: "Animated cover art"),
+                            subtitle: ReChordL10n.string(
+                                "animated_cover_art_subtitle",
+                                fallback: "Loop motion artwork when available on Default and Poster skins"
+                            ),
+                            isOn: Binding(
+                                get: { player.settings.animatedCoverArt },
+                                set: { player.settings.animatedCoverArt = $0 }
+                            ),
+                            colors: colors
+                        )
+                        if player.settings.animatedCoverArt {
+                            ReChordSettingsSubRow(
+                                icon: "cellularbars",
+                                title: ReChordL10n.string("animated_cover_cellular", fallback: "Load on mobile data"),
+                                isOn: Binding(
+                                    get: { player.settings.canvasOverCellular },
+                                    set: { player.settings.canvasOverCellular = $0 }
+                                ),
+                                colors: colors
+                            )
+                        }
+                    }
                     ReChordRowDivider(colors: colors)
                     ReChordSettingsToggleRow(
                         icon: "paintpalette",

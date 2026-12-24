@@ -472,7 +472,9 @@ struct ReChordApp: App {
             sourceKind: resolved.sourceKind,
             sourceName: resolved.sourceName,
             videoURL: resolved.videoURL,
-            videoHeaders: resolved.videoHeaders
+            videoHeaders: resolved.videoHeaders,
+            resolvedAuthor: resolved.resolvedAuthor,
+            resolvedTitle: resolved.resolvedTitle
         )
     }
 
@@ -546,6 +548,7 @@ struct ReChordApp: App {
                     }
                     for await _ in warnings {
                         await ArtworkCache.shared.purgeAll()
+                        await CanvasRepository.shared.trimMemory()
                         await online.purgeMemoryCaches()
                         TapeDeckTextureCache.shared.purgeAll()
                         VinylTextureCache.shared.purgeAll()

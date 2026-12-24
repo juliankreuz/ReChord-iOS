@@ -310,6 +310,64 @@ public struct PosterRimProjection: Sendable, Equatable {
 /// toward the right (`y = 0.95·H − 0.33·curveHeight·x²`), NOT a symmetric U/sag. Progress runs left → right.
 /// Sideways (landscape): the cover's right edge runs from `x = 0.90·W` at the top to `x = 0.66·W`
 /// at the bottom. Progress runs bottom → top, matching Android `PosterSidewaysArc`.
+/// Canonical miniature stage metrics for `NowPlayingLayoutPickerView` (matching Android
+/// `NowPlayingLayoutPicker.kt` `STAGE_SHORT_SIDE = 408.dp` × `STAGE_LONG_SIDE = 776.dp`).
+/// Shared between `NowPlayingLayoutPickerView` and unit tests so Vinyl, Poster, Tape Deck,
+/// and Speaker previews preserve true portrait proportions and orientation-button clearance.
+public struct NowPlayingLayoutPreviewMetrics: Sendable, Equatable {
+    public static let portraitWidth: Double = 408.0
+    public static let portraitHeight: Double = 776.0
+    public static let landscapeWidth: Double = 776.0
+    public static let landscapeHeight: Double = 408.0
+
+    public static func portraitStageSize() -> SkinSize {
+        SkinSize(width: portraitWidth, height: portraitHeight)
+    }
+
+    /// Bottom limit for portrait deck skins (Vinyl, Tape Deck, Speaker) above credits & footer.
+    public static func portraitDeckMaxBottom(hideVolumeBar: Bool) -> Double {
+        hideVolumeBar ? 580.0 : 548.0
+    }
+
+    /// Estimated footer height (volume bar + technical badge + 3-slot action bar) inside the 408×776 preview.
+    public static func portraitFooterHeight(hideVolumeBar: Bool) -> Double {
+        hideVolumeBar ? 84.0 : 112.0
+    }
+
+    /// Exact portrait Poster stage metrics for the 408×776 miniature preview.
+    public static func portraitPosterMetrics(hideVolumeBar: Bool) -> PosterPortraitStageMetrics {
+        PosterRimGeometry.portraitStageMetrics(
+            fullHeight: portraitHeight,
+            stageWidth: portraitWidth,
+            bottomSafeInset: 0.0,
+            estimatedFooterHeight: portraitFooterHeight(hideVolumeBar: hideVolumeBar),
+            compact: false
+        )
+    }
+}
+
+public struct PosterPortraitStageMetrics: Sendable, Equatable {
+    public let artworkLimit: Double
+    public let coverHeight: Double
+    public let curveHeight: Double
+    public let seekFooter: Double
+    public let stageHeight: Double
+
+    public init(
+        artworkLimit: Double,
+        coverHeight: Double,
+        curveHeight: Double,
+        seekFooter: Double,
+        stageHeight: Double
+    ) {
+        self.artworkLimit = artworkLimit
+        self.coverHeight = coverHeight
+        self.curveHeight = curveHeight
+        self.seekFooter = seekFooter
+        self.stageHeight = stageHeight
+    }
+}
+
 public struct PosterRimGeometry: Sendable, Equatable {
     /// Touch tolerance in points matching Android `POSTER_RIM_TOUCH_TOLERANCE_DP`.
     public static let touchTolerance: Double = 34.0
@@ -317,6 +375,8 @@ public struct PosterRimGeometry: Sendable, Equatable {
     public static let seekRimGap: Double = 9.0
     /// Reserved gutter right of the sideways cover for the rim track, visualizer bars, and thumb.
     public static let sidewaysGutter: Double = 42.0
+    /// Reference portrait seek footer used when deriving Android `curveHeight` (`POSTER_SEEK_FOOTER = 38.dp`).
+    public static let portraitSeekFooterReference: Double = 38.0
     /// Reference curve height as a fraction of the cover area (Android `curveHeight` ≈ 0.57 · stage − footer).
     public static let curveHeightFraction: Double = 0.60
 
@@ -332,7 +392,38 @@ public struct PosterRimGeometry: Sendable, Equatable {
         max(8.0, 36.0 - height * 0.05)
     }
 
-    public init(size: SkinSize, sideways: Bool = false) {
+    /// Computes Android `AlternateNowPlaying.kt` portrait Poster stage sizing without subtracting
+    /// the floating right-hand pill rail, so full-width artwork extends down near the orientation button
+    /// while preserving dedicated room for expressive lyrics, credits, and the bottom footer.
+    public static func portraitStageMetrics(
+        fullHeight: Double,
+        stageWidth: Double,
+        bottomSafeInset: Double,
+        estimatedFooterHeight: Double,
+        compact: Bool = false
+    ) -> PosterPortraitStageMetrics {
+        let safeFullHeight = max(240.0, fullHeight.isFinite ? fullHeight : 240.0)
+        let safeWidth = max(120.0, stageWidth.isFinite ? stageWidth : 390.0)
+        let safeBottom = max(0.0, bottomSafeInset.isFinite ? bottomSafeInset : 0.0)
+        let safeFooter = max(0.0, estimatedFooterHeight.isFinite ? estimatedFooterHeight : 128.0)
+        let creditsDeckHeight: Double = compact ? 72.0 : 76.0
+        let artworkLimit = max(180.0, safeFullHeight - safeBottom - safeFooter - creditsDeckHeight)
+        let lyricsRoom = min(artworkLimit * 0.42, max(112.0, artworkLimit * 0.28))
+        let coverHeight = max(120.0, min(artworkLimit - lyricsRoom, safeWidth * 1.22))
+        let seekFooter = Self.portraitFooter(forHeight: coverHeight)
+        let stageHeight = coverHeight + seekFooter
+        let previousHeight = artworkLimit * (compact ? 0.59 : 0.57)
+        let curveHeight = max(1.0, min(coverHeight, previousHeight - Self.portraitSeekFooterReference))
+        return PosterPortraitStageMetrics(
+            artworkLimit: artworkLimit,
+            coverHeight: coverHeight,
+            curveHeight: curveHeight,
+            seekFooter: seekFooter,
+            stageHeight: stageHeight
+        )
+    }
+
+    public init(size: SkinSize, sideways: Bool = false, referenceCurveHeight: Double? = nil) {
         let w = max(1, size.width)
         let h = max(1, size.height)
         self.isSideways = sideways
@@ -347,7 +438,12 @@ public struct PosterRimGeometry: Sendable, Equatable {
             self.p3 = SkinPoint(x: topX, y: 0)
         } else {
             let areaH = max(1, h - Self.portraitFooter(forHeight: h))
-            let curveHeight = areaH * Self.curveHeightFraction
+            let curveHeight: Double
+            if let referenceCurveHeight, referenceCurveHeight.isFinite, referenceCurveHeight > 0 {
+                curveHeight = min(areaH, referenceCurveHeight)
+            } else {
+                curveHeight = areaH * Self.curveHeightFraction
+            }
             let baseY = areaH * 0.95
             self.p0 = SkinPoint(x: 0, y: baseY)
             self.c1 = SkinPoint(x: w / 3.0, y: baseY)

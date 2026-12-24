@@ -124,6 +124,15 @@ public struct NowPlayingView: View {
         return (posterNeeds || speakerNeeds) && !showLyrics && !showMusicVideo && !showQueue
     }
 
+    private var canShowAnimatedCoverArt: Bool {
+        player.settings.appMode != .localOnly
+            && player.settings.animatedCoverArt
+            && !reduceMotion
+            && !showLyrics
+            && !showQueue
+            && !showMusicVideo
+    }
+
     private var playbackOriginText: String? {
         guard !player.settings.hideSongStatus, let song = player.currentSong else { return nil }
         let addonName = (player.activeStreamSourceKind == .addon) ? player.activeStreamSourceName : nil
@@ -715,16 +724,27 @@ public struct NowPlayingView: View {
                             .padding(.top, 28)
                     }
 
-                    SongArtworkView(
-                        song: player.currentSong,
-                        size: nil,
-                        cornerRadius: 0,
-                        showsPlaceholderSymbol: false,
-                        placeholderColor: .clear,
-                        showBorder: false,
-                        preservePreviousDuringLoad: true,
-                        onImageLoaded: { defaultArtLoaded = ($0 != nil) }
-                    )
+                    ZStack {
+                        SongArtworkView(
+                            song: player.currentSong,
+                            size: nil,
+                            cornerRadius: 0,
+                            showsPlaceholderSymbol: false,
+                            placeholderColor: .clear,
+                            showBorder: false,
+                            preservePreviousDuringLoad: true,
+                            onImageLoaded: { defaultArtLoaded = ($0 != nil) }
+                        )
+                        CanvasArtworkOverlay(
+                            song: player.currentSong,
+                            isPlaying: player.isPlaying,
+                            isActive: canShowAnimatedCoverArt,
+                            enabled: player.settings.animatedCoverArt && player.settings.appMode != .localOnly,
+                            allowCellular: player.settings.canvasOverCellular,
+                            preferPortrait: true,
+                            reduceAnimation: reduceMotion
+                        )
+                    }
                     .frame(width: size.width)
                     .frame(maxHeight: .infinity)
                     .mask(defaultFullBleedFeatherGradient(startPoint: .top, endPoint: .bottom))
@@ -773,6 +793,17 @@ public struct NowPlayingView: View {
                         preservePreviousDuringLoad: true,
                         onImageLoaded: { defaultArtLoaded = ($0 != nil) }
                     )
+                    CanvasArtworkOverlay(
+                        song: player.currentSong,
+                        isPlaying: player.isPlaying,
+                        isActive: canShowAnimatedCoverArt,
+                        enabled: player.settings.animatedCoverArt && player.settings.appMode != .localOnly,
+                        allowCellular: player.settings.canvasOverCellular,
+                        preferPortrait: false,
+                        reduceAnimation: reduceMotion
+                    )
+                    .frame(width: framedSide, height: framedSide)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .frame(width: framedSide, height: framedSide)
                 .shadow(
@@ -861,16 +892,27 @@ public struct NowPlayingView: View {
                             if !defaultArtLoaded {
                                 defaultUnloadedArtTile(side: min(artSide, 220))
                             }
-                            SongArtworkView(
-                                song: player.currentSong,
-                                size: nil,
-                                cornerRadius: 0,
-                                showsPlaceholderSymbol: false,
-                                placeholderColor: .clear,
-                                showBorder: false,
-                                preservePreviousDuringLoad: true,
-                                onImageLoaded: { defaultArtLoaded = ($0 != nil) }
-                            )
+                            ZStack {
+                                SongArtworkView(
+                                    song: player.currentSong,
+                                    size: nil,
+                                    cornerRadius: 0,
+                                    showsPlaceholderSymbol: false,
+                                    placeholderColor: .clear,
+                                    showBorder: false,
+                                    preservePreviousDuringLoad: true,
+                                    onImageLoaded: { defaultArtLoaded = ($0 != nil) }
+                                )
+                                CanvasArtworkOverlay(
+                                    song: player.currentSong,
+                                    isPlaying: player.isPlaying,
+                                    isActive: canShowAnimatedCoverArt,
+                                    enabled: player.settings.animatedCoverArt && player.settings.appMode != .localOnly,
+                                    allowCellular: player.settings.canvasOverCellular,
+                                    preferPortrait: false,
+                                    reduceAnimation: reduceMotion
+                                )
+                            }
                             .frame(width: bleedWidth, height: bleedHeight)
                             .mask(defaultLandscapeFullBleedMask())
                         }
@@ -902,6 +944,17 @@ public struct NowPlayingView: View {
                             preservePreviousDuringLoad: true,
                             onImageLoaded: { defaultArtLoaded = ($0 != nil) }
                         )
+                        CanvasArtworkOverlay(
+                            song: player.currentSong,
+                            isPlaying: player.isPlaying,
+                            isActive: canShowAnimatedCoverArt,
+                            enabled: player.settings.animatedCoverArt && player.settings.appMode != .localOnly,
+                            allowCellular: player.settings.canvasOverCellular,
+                            preferPortrait: false,
+                            reduceAnimation: reduceMotion
+                        )
+                        .frame(width: artSide, height: artSide)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .frame(width: artSide, height: artSide)
                     .shadow(
@@ -1164,16 +1217,18 @@ public struct NowPlayingView: View {
             let isLandscape = size.width > size.height * 1.15
             let fullHeight = size.height + safeAreaInsets.top + safeAreaInsets.bottom
 
-            let hasRotatePill = PlayerOrientationController.isRotationAvailable
             let compactRail = size.height < 650
-            let railHeightBudget: CGFloat = compactRail ? 152 : (hasRotatePill ? 292 : 244)
             let estimatedFooter: CGFloat = (player.settings.showNerdStats ? 156 : 128)
                 - (player.settings.hideVolumeBar ? 44 : 0)
 
-            let fullPosterStageHeight = min(
-                fullHeight * 0.44,
-                max(fullHeight * 0.35, fullHeight - safeAreaInsets.bottom - estimatedFooter - railHeightBudget - 96)
+            let posterMetrics = PosterRimGeometry.portraitStageMetrics(
+                fullHeight: Double(fullHeight),
+                stageWidth: Double(size.width),
+                bottomSafeInset: Double(safeAreaInsets.bottom),
+                estimatedFooterHeight: Double(estimatedFooter),
+                compact: compactRail
             )
+            let fullPosterStageHeight = CGFloat(posterMetrics.stageHeight)
             let visiblePosterLayoutHeight = max(120, fullPosterStageHeight - safeAreaInsets.top)
 
             let fallbackCreditsHeight: CGFloat = 112
@@ -1205,11 +1260,11 @@ public struct NowPlayingView: View {
             let stageWidth = isLandscape ? landscapeStageWidth : size.width
             let stageHeight: CGFloat = {
                 if isLandscape {
-                    return skin == .speaker ? size.height : fullHeight
+                    return fullHeight
                 }
                 return skin == .poster ? fullPosterStageHeight : fullHeight
             }()
-            let stageOffsetY: CGFloat = (isLandscape && skin == .speaker) ? 0 : -safeAreaInsets.top
+            let stageOffsetY: CGFloat = -safeAreaInsets.top
             let stageLeftBleed: CGFloat = (isLandscape && skin == .poster) ? safeAreaInsets.leading : 0
             let stageMountTopInset: CGFloat = {
                 if isLandscape {
@@ -1232,7 +1287,8 @@ public struct NowPlayingView: View {
                             landscape: isLandscape,
                             leftBleed: stageLeftBleed,
                             mountTopInset: stageMountTopInset,
-                            maxStageBottom: stageMaxBottom
+                            maxStageBottom: stageMaxBottom,
+                            posterCurveHeight: isLandscape ? nil : posterMetrics.curveHeight
                         )
                         .frame(width: stageWidth, height: stageHeight)
                         .clipShape(
@@ -1262,6 +1318,12 @@ public struct NowPlayingView: View {
                 }
             }
             .coordinateSpace(name: "AlternatePortraitStage")
+            .onChange(of: skin) { _, _ in
+                alternatePortraitCreditsTopY = nil
+            }
+            .onChange(of: isLandscape) { _, _ in
+                alternatePortraitCreditsTopY = nil
+            }
         }
     }
 
@@ -1710,7 +1772,8 @@ public struct NowPlayingView: View {
         landscape: Bool,
         leftBleed: CGFloat = 0,
         mountTopInset: CGFloat = 0,
-        maxStageBottom: CGFloat? = nil
+        maxStageBottom: CGFloat? = nil,
+        posterCurveHeight: Double? = nil
     ) -> some View {
         let activeTint: ArtworkTintSample? = player.settings.dynamicArtworkTint ? tintSample : nil
         switch skin {
@@ -1747,11 +1810,14 @@ public struct NowPlayingView: View {
                 reduceAnimation: reduceMotion,
                 sideways: landscape,
                 leftBleed: leftBleed,
+                referenceCurveHeight: posterCurveHeight,
                 tintSample: activeTint,
                 showTotalDuration: player.settings.showTotalDuration,
                 clock: player.clock,
                 spectrumAnalyzer: player.spectrumAnalyzer,
                 hapticEnabled: hapticsEnabled,
+                animatedArtworkEnabled: canShowAnimatedCoverArt && player.settings.posterAnimatedArtwork,
+                allowCanvasOverCellular: player.settings.canvasOverCellular,
                 onSeek: { player.seek(to: $0) },
                 onSkipNext: { player.skipNext(manual: true) },
                 onSkipPrevious: { player.skipPrevious() }

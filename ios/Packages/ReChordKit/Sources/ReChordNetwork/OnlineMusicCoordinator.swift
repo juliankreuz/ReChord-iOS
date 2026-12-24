@@ -1382,8 +1382,8 @@ public final class OnlineMusicStore {
         (try? await searchRichChecked(query: query, filter: filter)) ?? OnlineSearchResults()
     }
 
-    public func searchRichContinuation(token: String) async throws -> OnlineSearchResults {
-        let results = try await innerTube.searchRichContinuation(token: token)
+    public func searchRichContinuation(token: String, includeVideos: Bool = false) async throws -> OnlineSearchResults {
+        let results = try await innerTube.searchRichContinuation(token: token, includeVideos: includeVideos)
         return filterSearchResultsIfNeeded(results)
     }
 

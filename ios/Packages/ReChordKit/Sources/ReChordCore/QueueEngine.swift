@@ -128,6 +128,32 @@ public enum QueueEngine {
         )
     }
 
+    /// Builds a one-off playback queue matching Android `QueueTimeline.buildOneOffQueue`:
+    /// `[tappedSong (.context)] + upcoming (.userQueue & .appendQueue)`.
+    /// Prevents Search / single-track taps from flooding the queue with unrelated search results
+    /// while preserving any songs the user explicitly queued via Play Next / Add to Queue.
+    public static func buildOneOffQueue(
+        from state: QueueState,
+        tappedSong: Song
+    ) -> QueueState {
+        let tapped = stamped(tappedSong, tier: .context)
+        let upcomingUser: [Song]
+        if let current = state.currentIndex, state.items.indices.contains(current) {
+            upcomingUser = state.items[(current + 1)...].filter {
+                $0.queueTier == .userQueue || $0.queueTier == .appendQueue
+            }
+        } else {
+            upcomingUser = []
+        }
+        return QueueState(
+            items: [tapped] + upcomingUser,
+            currentIndex: 0,
+            isShuffled: false,
+            repeatMode: state.repeatMode,
+            unshuffledContextOrder: [tapped.queueEntryId].compactMap { $0 }
+        )
+    }
+
     /// Finds the insertion index for user-queued tracks matching upstream `QueueTimeline.findUserQueueInsertionIndex`.
     /// - "Play Next" (`isNext: true`) inserts at the head of `.userQueue` (immediately after `currentIndex`).
     /// - "Add to Queue" (`isNext: false`) inserts at the tail of `.userQueue` (FIFO order, ahead of

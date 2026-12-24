@@ -748,6 +748,7 @@ public struct SpeakerSkinView: View {
                 // Single persistent driver layer across Portrait ↔ Landscape (zero view destruction/remount;
                 // Portrait applies identity joltScale=1, joltY=0, no ripples, no swap glow — 100% unchanged).
                 SpeakerAnimatedDriverLayer(
+                    stageSize: geo.size,
                     chassisBitmap: cachedChassis,
                     chassisCanvasSide: chassisSide,
                     coneBitmap: cachedCone,
@@ -937,6 +938,7 @@ public struct SpeakerSkinView: View {
 // MARK: - Isolated 60 Hz GPU-Scaled Cone & Dust-Cap Layer
 
 private struct SpeakerAnimatedDriverLayer: View {
+    let stageSize: CGSize
     let chassisBitmap: SpeakerTextureCache.CachedBitmap?
     let chassisCanvasSide: CGFloat
     let coneBitmap: SpeakerTextureCache.CachedBitmap?
@@ -982,6 +984,7 @@ private struct SpeakerAnimatedDriverLayer: View {
             let _ = notifyIfSettled(motion)
             let joltScale = landscapeStyle ? CGFloat(1.0 + 0.012 * motion.jolt) : 1.0
             let joltY = landscapeStyle ? CGFloat(2.0 * motion.jolt) : 0.0
+            let capRelativeScale = CGFloat(motion.capScale) / max(0.001, CGFloat(motion.coneScale))
 
             ZStack(alignment: .topLeading) {
                 if let chassisBitmap {
@@ -993,66 +996,70 @@ private struct SpeakerAnimatedDriverLayer: View {
                         .position(x: center.x, y: center.y + joltY)
                 }
 
-                if let coneBitmap {
-                    Image(decorative: coneBitmap.image, scale: coneBitmap.scale)
-                        .resizable()
-                        .interpolation(.medium)
-                        .frame(width: coneCanvasSide, height: coneCanvasSide)
-                        .scaleEffect(motion.coneScale * joltScale)
-                        .position(x: center.x, y: center.y + joltY)
-                }
-
-                if landscapeStyle && !motion.ripples.isEmpty {
-                    Canvas { ctx, canvasSize in
-                        let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
-                        let rc = coneRadius
-                        let capEdge = capDiameter * 0.54
-                        ctx.clip(to: Path(ellipseIn: CGRect(x: c.x - rc, y: c.y - rc, width: rc * 2, height: rc * 2)))
-                        for ripple in motion.ripples {
-                            let fromCenter = abs(ripple.originX) < 0.001 && abs(ripple.originY) < 0.001
-                            let pt = CGPoint(
-                                x: c.x + CGFloat(ripple.originX) * rc,
-                                y: c.y + CGFloat(ripple.originY) * rc
-                            )
-                            let r = fromCenter
-                                ? capEdge + (rc - capEdge) * CGFloat(ripple.age)
-                                : 4.0 + rc * 0.8 * CGFloat(ripple.age)
-                            let fade = 1.0 - ripple.age
-                            let strokeW = CGFloat(2.5 * (1.0 - ripple.age * 0.5))
-                            let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
-                            ctx.stroke(
-                                Path(ellipseIn: rect),
-                                with: .color(.white.opacity(0.26 * ripple.strength * fade)),
-                                lineWidth: strokeW
-                            )
-                            let outerRect = rect.insetBy(dx: -2.0, dy: -2.0)
-                            ctx.stroke(
-                                Path(ellipseIn: outerRect),
-                                with: .color(.black.opacity(0.18 * ripple.strength * fade)),
-                                lineWidth: max(1.0, strokeW * 0.8)
-                            )
-                        }
+                // Unified centered cone container (exact Android SpeakerDriver.kt nesting parity):
+                // cone texture, air ripples, and circular dust-cap artwork share one geometric center
+                // so the album art stays dead-center inside the cone in both Portrait and Landscape.
+                ZStack(alignment: .center) {
+                    if let coneBitmap {
+                        Image(decorative: coneBitmap.image, scale: coneBitmap.scale)
+                            .resizable()
+                            .interpolation(.medium)
+                            .frame(width: coneCanvasSide, height: coneCanvasSide)
                     }
-                    .frame(width: coneCanvasSide, height: coneCanvasSide)
-                    .scaleEffect(motion.coneScale * joltScale)
-                    .position(x: center.x, y: center.y + joltY)
-                }
 
-                SpeakerCenterCapView(
-                    song: song,
-                    swapOutgoingSong: landscapeStyle ? swapOutgoingSong : nil,
-                    capDiameter: capDiameter,
-                    bezelDiameter: bezelDiameter,
-                    tapFlashOpacity: tapFlashOpacity,
-                    landscapeStyle: landscapeStyle,
-                    glowAccent: glowAccent,
-                    screenNewAlpha: landscapeStyle ? motion.screenNewAlpha : 1.0,
-                    screenOldAlpha: landscapeStyle ? motion.screenOldAlpha : 0.0
-                )
-                .equatable()
-                .scaleEffect(motion.capScale * joltScale)
+                    if landscapeStyle && !motion.ripples.isEmpty {
+                        Canvas { ctx, canvasSize in
+                            let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                            let rc = coneRadius
+                            let capEdge = capDiameter * 0.54
+                            ctx.clip(to: Path(ellipseIn: CGRect(x: c.x - rc, y: c.y - rc, width: rc * 2, height: rc * 2)))
+                            for ripple in motion.ripples {
+                                let fromCenter = abs(ripple.originX) < 0.001 && abs(ripple.originY) < 0.001
+                                let pt = CGPoint(
+                                    x: c.x + CGFloat(ripple.originX) * rc,
+                                    y: c.y + CGFloat(ripple.originY) * rc
+                                )
+                                let r = fromCenter
+                                    ? capEdge + (rc - capEdge) * CGFloat(ripple.age)
+                                    : 4.0 + rc * 0.8 * CGFloat(ripple.age)
+                                let fade = 1.0 - ripple.age
+                                let strokeW = CGFloat(2.5 * (1.0 - ripple.age * 0.5))
+                                let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
+                                ctx.stroke(
+                                    Path(ellipseIn: rect),
+                                    with: .color(.white.opacity(0.26 * ripple.strength * fade)),
+                                    lineWidth: strokeW
+                                )
+                                let outerRect = rect.insetBy(dx: -2.0, dy: -2.0)
+                                ctx.stroke(
+                                    Path(ellipseIn: outerRect),
+                                    with: .color(.black.opacity(0.18 * ripple.strength * fade)),
+                                    lineWidth: max(1.0, strokeW * 0.8)
+                                )
+                            }
+                        }
+                        .frame(width: coneCanvasSide, height: coneCanvasSide)
+                    }
+
+                    SpeakerCenterCapView(
+                        song: song,
+                        swapOutgoingSong: landscapeStyle ? swapOutgoingSong : nil,
+                        capDiameter: capDiameter,
+                        bezelDiameter: bezelDiameter,
+                        tapFlashOpacity: tapFlashOpacity,
+                        landscapeStyle: landscapeStyle,
+                        glowAccent: glowAccent,
+                        screenNewAlpha: landscapeStyle ? motion.screenNewAlpha : 1.0,
+                        screenOldAlpha: landscapeStyle ? motion.screenOldAlpha : 0.0
+                    )
+                    .equatable()
+                    .scaleEffect(capRelativeScale)
+                }
+                .frame(width: coneCanvasSide, height: coneCanvasSide)
+                .scaleEffect(CGFloat(motion.coneScale) * joltScale)
                 .position(x: center.x, y: center.y + joltY)
             }
+            .frame(width: stageSize.width, height: stageSize.height)
         }
     }
 
@@ -1096,9 +1103,10 @@ private struct SpeakerCenterCapView: View, Equatable {
     var body: some View {
         let shadowSpread = max(8.0, capDiameter * 0.16)
         let shadowDiameter = bezelDiameter + shadowSpread * 2.0
+        let capBoxSide = max(bezelDiameter * 1.6, shadowDiameter + 8.0)
         let litIntensity = max(screenOldAlpha, screenNewAlpha)
 
-        ZStack {
+        ZStack(alignment: .center) {
             // Landscape-only subtle screen glow thrown onto the surrounding cone (Android SpeakerDriver.kt drawScreenBezel parity)
             if landscapeStyle && litIntensity > 0.02 {
                 Circle()
@@ -1146,7 +1154,7 @@ private struct SpeakerCenterCapView: View, Equatable {
                 .frame(width: bezelDiameter, height: bezelDiameter)
 
             // Circular artwork display
-            ZStack {
+            ZStack(alignment: .center) {
                 Group {
                     if let song {
                         SongArtworkView(
@@ -1157,6 +1165,7 @@ private struct SpeakerCenterCapView: View, Equatable {
                             preservePreviousDuringLoad: true,
                             preferredPixelSize: 1024
                         )
+                        .environment(\.rechordSquareVideoThumbnails, true)
                     } else {
                         Circle()
                             .fill(Color(white: 0.12))
@@ -1179,6 +1188,7 @@ private struct SpeakerCenterCapView: View, Equatable {
                         preservePreviousDuringLoad: true,
                         preferredPixelSize: 1024
                     )
+                    .environment(\.rechordSquareVideoThumbnails, true)
                     .overlay(Color.black.opacity(max(0, min(1, 1.0 - screenOldAlpha))))
                 }
             }
@@ -1199,6 +1209,7 @@ private struct SpeakerCenterCapView: View, Equatable {
                     .strokeBorder(.white.opacity(0.22), lineWidth: 1)
             )
         }
+        .frame(width: capBoxSide, height: capBoxSide)
     }
 }
 

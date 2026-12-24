@@ -697,7 +697,15 @@ public actor LocalLibraryScanner {
                     let identifierRaw = item.identifier?.rawValue.lowercased() ?? ""
                     let keyRaw = (item.key as? String)?.lowercased() ?? ""
 
-                    if albumArtist == nil,
+                    if artist == "Unknown Artist",
+                       identifierRaw.hasSuffix("/tpe1") || identifierRaw.hasSuffix("/©art")
+                        || identifierRaw.hasSuffix("/artist")
+                        || keyRaw == "tpe1" || keyRaw == "©art" || keyRaw == "artist" || keyRaw == "author" {
+                        if let val = try? await item.load(.stringValue) {
+                            let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty { artist = trimmed }
+                        }
+                    } else if albumArtist == nil,
                        identifierRaw.contains("albumartist") || identifierRaw.hasSuffix("/tpe2") || identifierRaw.hasSuffix("/aart")
                         || keyRaw == "tpe2" || keyRaw == "aart" || keyRaw == "albumartist" || keyRaw == "album_artist" {
                         if let val = try? await item.load(.stringValue) {
@@ -761,6 +769,10 @@ public actor LocalLibraryScanner {
             if year == nil { year = flacMeta.year }
             if trackNumber == nil { trackNumber = flacMeta.trackNumber }
             if discNumber == nil { discNumber = flacMeta.discNumber }
+        }
+
+        if artist == "Unknown Artist", let aa = albumArtist, !aa.isEmpty {
+            artist = aa
         }
 
         let dateAdded = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
