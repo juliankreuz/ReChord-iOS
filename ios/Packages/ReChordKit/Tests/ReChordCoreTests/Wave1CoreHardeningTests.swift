@@ -5,6 +5,7 @@
 import Foundation
 import Testing
 @testable import ReChordCore
+import ReChordSkinMath
 
 @Suite("Wave 1 Core Hardening & Crash Regression")
 struct Wave1CoreHardeningTests {

@@ -3,6 +3,7 @@
 
 import Foundation
 import ReChordCore
+import ReChordSkinMath
 import Testing
 
 @Suite("Tape Deck Rolling Math & Download Path Templates")

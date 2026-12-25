@@ -3,6 +3,7 @@
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import Foundation
+import ReChordCore
 
 /// Pure geometry math matching Android `AppChromeBars.kt` side-by-side landscape floating chrome.
 public enum LandscapeChromeLayoutMath {

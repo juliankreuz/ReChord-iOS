@@ -5,6 +5,7 @@
 import Foundation
 import Testing
 @testable import ReChordCore
+import ReChordSkinMath
 
 @Suite("ReChord v1.32.3 Core Parity")
 struct V1323ParityTests {

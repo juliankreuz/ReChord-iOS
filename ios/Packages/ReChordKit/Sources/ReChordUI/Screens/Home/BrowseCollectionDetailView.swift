@@ -1,6 +1,7 @@
 // BrowseCollectionDetailView — Online album, playlist & artist detail page.
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import ReChordNetwork
 import SwiftUI

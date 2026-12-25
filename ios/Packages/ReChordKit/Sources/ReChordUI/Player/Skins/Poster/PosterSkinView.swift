@@ -7,6 +7,7 @@
 
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordDSP
 import ReChordLibrary
 import SwiftUI

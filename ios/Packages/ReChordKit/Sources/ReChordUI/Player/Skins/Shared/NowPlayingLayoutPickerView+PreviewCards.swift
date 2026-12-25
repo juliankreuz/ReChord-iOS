@@ -1,6 +1,7 @@
 // NowPlayingLayoutPickerView — Live scaled miniature preview cards for all 5 Now Playing skins.
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import SwiftUI
 

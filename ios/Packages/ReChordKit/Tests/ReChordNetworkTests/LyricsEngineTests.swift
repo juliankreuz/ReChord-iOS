@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ReChordCore
+import ReChordSkinMath
 @testable import ReChordNetwork
 
 @Suite("Phase 3 Synced Lyrics Parsers & Engine")

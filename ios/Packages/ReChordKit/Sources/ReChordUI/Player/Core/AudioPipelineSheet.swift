@@ -5,6 +5,7 @@
 
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import SwiftUI
 
 // MARK: - PreferenceKey for 5-Stage Signal Bus Coordinates

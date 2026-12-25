@@ -1,4 +1,5 @@
 import Foundation
+import ReChordCore
 
 /// Frame-by-frame angular integrator for Tape Deck supply reel, take-up reel, and guide rollers.
 /// Driven by linear tape velocity `v` so `omega = v / r_pack(progress)`. Never snaps to 0° on pause

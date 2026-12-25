@@ -1,4 +1,5 @@
 import Foundation
+import ReChordCore
 
 // MARK: - 4. Poster Expressive Lyrics & Full-Bleed Feather Math (Android Parity)
 

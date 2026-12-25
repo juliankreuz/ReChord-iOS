@@ -10,6 +10,7 @@ import CoreGraphics
 import Foundation
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import SwiftUI
 #if canImport(UIKit)

@@ -6,6 +6,7 @@
 import CoreGraphics
 import Observation
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import SwiftUI
 

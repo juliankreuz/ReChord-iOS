@@ -10,6 +10,7 @@
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import ReChordCore
+import ReChordSkinMath
 import SwiftUI
 #if os(iOS)
 import UIKit

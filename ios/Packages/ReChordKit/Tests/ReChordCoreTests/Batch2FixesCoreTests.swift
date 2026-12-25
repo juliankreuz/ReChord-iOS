@@ -4,6 +4,7 @@
 import Foundation
 import Testing
 @testable import ReChordCore
+import ReChordSkinMath
 
 @Suite("Batch 2 — Speaker & Poster Portrait Geometry")
 struct Batch2FixesCoreTests {

@@ -1,6 +1,7 @@
 // ReChordCoreTests — Unit tests for GestureNavigationMath (Apple HIG gesture navigation).
 
 import ReChordCore
+import ReChordSkinMath
 import Testing
 
 @Suite("GestureNavigationMath")

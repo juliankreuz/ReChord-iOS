@@ -1,6 +1,7 @@
 // LocalMusicView — Release-page collection detail, song list detail & hub customize sheet.
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import ReChordNetwork
 import SwiftUI

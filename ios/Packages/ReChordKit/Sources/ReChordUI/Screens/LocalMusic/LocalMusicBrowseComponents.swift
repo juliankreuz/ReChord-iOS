@@ -1,6 +1,7 @@
 // LocalMusicView — Shared track row, collection list/grid browser, folders & category groups.
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import ReChordNetwork
 import SwiftUI

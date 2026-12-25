@@ -5,6 +5,7 @@
 
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import ReChordNetwork
 import SwiftUI

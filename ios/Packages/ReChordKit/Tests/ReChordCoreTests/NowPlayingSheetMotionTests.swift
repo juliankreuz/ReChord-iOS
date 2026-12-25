@@ -1,6 +1,7 @@
 // ReChordCoreTests — Unit tests for NowPlayingSheetMotionMath (Android PlayerSheetMotion parity).
 
 import ReChordCore
+import ReChordSkinMath
 import Testing
 
 @Suite("NowPlayingSheetMotionMath")

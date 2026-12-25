@@ -1,6 +1,7 @@
 // LocalMusicView — Live grouped hub search, Classic Tabs layout & hub category navigation.
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import ReChordNetwork
 import SwiftUI

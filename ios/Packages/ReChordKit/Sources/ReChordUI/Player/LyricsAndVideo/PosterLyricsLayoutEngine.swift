@@ -1,6 +1,7 @@
 // PosterExpressiveLyricsView — Precomputed timeline & exact platform font measurement engine.
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import SwiftUI
 #if os(iOS)

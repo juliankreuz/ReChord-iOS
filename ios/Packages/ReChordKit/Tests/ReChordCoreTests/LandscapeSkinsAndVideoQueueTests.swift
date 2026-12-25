@@ -4,6 +4,7 @@
 import Foundation
 import Testing
 @testable import ReChordCore
+import ReChordSkinMath
 
 @Suite("Landscape Skin Clearance & Music Video Queue Parity")
 struct LandscapeSkinsAndVideoQueueTests {

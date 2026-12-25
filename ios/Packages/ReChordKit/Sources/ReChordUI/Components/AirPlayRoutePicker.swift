@@ -7,6 +7,7 @@ import AVKit
 import MediaPlayer
 import Observation
 import ReChordCore
+import ReChordSkinMath
 import SwiftUI
 #if os(iOS)
 import UIKit

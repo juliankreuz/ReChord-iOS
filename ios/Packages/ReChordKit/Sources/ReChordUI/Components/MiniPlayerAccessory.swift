@@ -6,6 +6,7 @@
 
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import SwiftUI
 
 /// Visual container style for `MiniPlayerAccessory` so rubber-band lift and horizontal track-swipe

@@ -13,6 +13,7 @@
 
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import SwiftUI
 #if os(iOS)

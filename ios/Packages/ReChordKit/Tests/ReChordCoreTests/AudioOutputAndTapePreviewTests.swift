@@ -4,6 +4,7 @@
 
 import Foundation
 import ReChordCore
+import ReChordSkinMath
 import Testing
 
 @Suite("Audio Output Labels & Tape Deck Portrait Preview Parity")

@@ -4,6 +4,7 @@
 import Foundation
 import Testing
 @testable import ReChordCore
+import ReChordSkinMath
 
 @Suite("Priority 2 Responsive Landscape Chrome & A–Z Quick-Jump Math")
 struct Priority2ResponsiveChromeTests {

@@ -1,6 +1,7 @@
 // PosterExpressiveLyricsView — 60 Hz timed stage, per-word animated line block & interlude countdown.
 import ReChordAudio
 import ReChordCore
+import ReChordSkinMath
 import ReChordLibrary
 import SwiftUI
 #if os(iOS)

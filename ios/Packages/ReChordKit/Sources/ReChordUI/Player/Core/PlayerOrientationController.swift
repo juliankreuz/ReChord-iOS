@@ -6,6 +6,7 @@
 
 import Foundation
 import ReChordCore
+import ReChordSkinMath
 #if os(iOS)
 import UIKit
 #endif

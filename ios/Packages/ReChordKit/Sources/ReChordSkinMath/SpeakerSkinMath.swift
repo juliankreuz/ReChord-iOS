@@ -1,4 +1,5 @@
 import Foundation
+import ReChordCore
 
 // MARK: - 5. Speaker Driver Geometry, Arc Scrubber & Spring Physics (Upstream v1.31.0 SpeakerDriver.kt Parity)
 

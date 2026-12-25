@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ReChordCore
+import ReChordSkinMath
 @testable import ReChordDSP
 
 @Suite("ReChordDSP Real-Time & Native C++17 Analyzer")

@@ -22,6 +22,7 @@ let package = Package(
     ],
     products: [
         .library(name: "ReChordCore", targets: ["ReChordCore"]),
+        .library(name: "ReChordSkinMath", targets: ["ReChordSkinMath"]),
         .library(name: "ReChordDSP", targets: ["ReChordDSP"]),
         .library(name: "ReChordAudio", targets: ["ReChordAudio"]),
         .library(name: "ReChordLibrary", targets: ["ReChordLibrary"]),
@@ -32,6 +33,17 @@ let package = Package(
         // MARK: - Domain & Settings (zero UI/AVFoundation dependencies)
         .target(
             name: "ReChordCore",
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+
+        // MARK: - Pure Now Playing Skin, Gesture & Responsive Chrome Geometry (zero UI/AVFoundation dependencies)
+        .target(
+            name: "ReChordSkinMath",
+            dependencies: [
+                "ReChordCore",
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]
@@ -140,6 +152,7 @@ let package = Package(
             name: "ReChordUI",
             dependencies: [
                 "ReChordCore",
+                "ReChordSkinMath",
                 "ReChordDSP",
                 "ReChordAudio",
                 "ReChordLibrary",
@@ -153,12 +166,12 @@ let package = Package(
         // MARK: - Swift Testing Suites
         .testTarget(
             name: "ReChordCoreTests",
-            dependencies: ["ReChordCore"],
+            dependencies: ["ReChordCore", "ReChordSkinMath"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "ReChordDSPTests",
-            dependencies: ["ReChordDSP", "ReChordCore"],
+            dependencies: ["ReChordDSP", "ReChordCore", "ReChordSkinMath"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
@@ -173,7 +186,7 @@ let package = Package(
         ),
         .testTarget(
             name: "ReChordNetworkTests",
-            dependencies: ["ReChordNetwork", "ReChordCore"],
+            dependencies: ["ReChordNetwork", "ReChordCore", "ReChordSkinMath"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
     ],

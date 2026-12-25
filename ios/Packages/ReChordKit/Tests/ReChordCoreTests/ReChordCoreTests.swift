@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ReChordCore
+import ReChordSkinMath
 
 @Suite("ReChordCore Domain & Math")
 struct ReChordCoreTests {
