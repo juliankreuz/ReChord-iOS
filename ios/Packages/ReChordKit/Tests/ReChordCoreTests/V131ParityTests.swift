@@ -52,18 +52,55 @@ struct V131ParityTests {
         #expect(closeup.progress(at: p1) >= 0.95)
     }
 
-    @Test("SpeakerDriverGeometry landscape centers cleanly inside safe stage without Dynamic Island overlap")
+    @Test("SpeakerDriverGeometry landscape close-up and full modes match Android SpeakerGeometry 1:1")
     func speakerGeometryLandscape() {
-        // iPhone 18 Pro Landscape 50% safe stage (~404 × 409 pt inside horizontal & bottom safe areas)
+        // Landscape 50% deck pane (~404 × 409 pt)
         let stage = SkinSize(width: 404, height: 409)
-        let geom = SpeakerDriverGeometry(stageSize: stage, mountTopInset: 12, landscape: true, whole: false)
-        #expect(geom.radius > 140)
-        #expect(geom.center.x - geom.radius >= 8)
-        #expect(geom.center.x + geom.radius <= stage.width - 8)
-        #expect(geom.center.y - geom.radius >= 8)
-        #expect(geom.center.y + geom.radius <= stage.height - 8)
-        #expect(geom.arc == .full)
-        #expect(geom.screwTurn == -12.5)
+        let closeUp = SpeakerDriverGeometry(stageSize: stage, mountTopInset: 0, landscape: true, whole: false, full: false)
+        #expect(abs(closeUp.radius - min(stage.height * 0.56, stage.width * 0.62)) < 0.01)
+        #expect(closeUp.center.x < stage.width * 0.25)
+        #expect(abs(closeUp.center.y - stage.height * 0.50) < 0.01)
+        #expect(closeUp.arc == .cropped)
+        #expect(closeUp.screwTurn == 0.0)
+
+        let full = SpeakerDriverGeometry(stageSize: stage, mountTopInset: 0, landscape: true, whole: true, full: true)
+        #expect(abs(full.radius - min(stage.height * 0.48, stage.width * 0.405)) < 0.01)
+        #expect(full.center.x - full.radius >= stage.width * 0.02)
+        #expect(full.center.x + full.radius <= stage.width)
+        #expect(full.center.y - full.radius >= 0)
+        #expect(full.center.y + full.radius <= stage.height)
+        #expect(full.arc == .full)
+        #expect(full.screwTurn == -12.5)
+    }
+
+    @Test("SpeakerDriverGeometry surroundCrest, punchStrength, and white palette fallback match Android")
+    func speakerSurroundPunchAndPaletteParity() {
+        #expect(abs(SpeakerDriverGeometry.surroundCrest(push: 0.0) - 0.5) < 0.001)
+        #expect(SpeakerDriverGeometry.surroundCrest(push: 1.0) < 0.5)
+        #expect(SpeakerDriverGeometry.surroundCrest(push: -1.0) > 0.5)
+        #expect(SpeakerDriverGeometry.surroundCrest(push: 10.0) == 0.25)
+        #expect(SpeakerDriverGeometry.surroundCrest(push: -10.0) == 0.65)
+
+        let g = SpeakerDriverGeometry(stageSize: SkinSize(width: 400, height: 800), centered: true)
+        #expect(g.punchStrength(at: g.center) == 1.0)
+        #expect(g.punchStrength(at: g.point(atAngle: 0, distance: g.capRadius)) == 1.0)
+        let rimPunch = g.punchStrength(at: g.point(atAngle: 90, distance: g.coneRadius * 0.99))
+        #expect(rimPunch >= 0.54 && rimPunch <= 0.60)
+        #expect(g.punchStrength(at: g.point(atAngle: 90, distance: g.arcRadius)) == 0.0)
+
+        let whiteFallback = SpeakerPaletteRGB.resolve(
+            finish: .paper,
+            colorMode: .album,
+            customColorHex: nil,
+            albumPrimaryRGB: SpeakerRGB(r: 1.0, g: 1.0, b: 1.0)
+        )
+        let graphiteFallback = SpeakerPaletteRGB.resolve(
+            finish: .paper,
+            colorMode: .album,
+            customColorHex: nil,
+            albumPrimaryRGB: SpeakerRGB(r: 0.369, g: 0.373, b: 0.439)
+        )
+        #expect(whiteFallback == graphiteFallback)
     }
 
     @Test("VinylDiscSwapMath computes physical lift, stride, shadow spread, and swipe lift ramp")

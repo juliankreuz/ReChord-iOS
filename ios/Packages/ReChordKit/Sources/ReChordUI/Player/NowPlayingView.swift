@@ -1535,7 +1535,7 @@ public struct NowPlayingView: View {
             let stageLeftBleed: CGFloat = (isLandscape && skin == .poster) ? safeAreaInsets.leading : 0
             let stageMountTopInset: CGFloat = {
                 if isLandscape {
-                    return (skin == .vinyl || skin == .speaker) ? max(12, safeAreaInsets.top) : 0
+                    return skin == .vinyl ? max(12, safeAreaInsets.top) : 0
                 }
                 return skin == .poster ? 0 : safeAreaInsets.top
             }()

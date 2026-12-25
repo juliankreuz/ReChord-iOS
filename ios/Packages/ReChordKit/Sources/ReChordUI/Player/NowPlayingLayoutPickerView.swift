@@ -25,6 +25,12 @@ public struct NowPlayingLayoutPickerView: View {
     @State private var showVinylEditor = false
     @State private var showTapeEditor = false
     @State private var showSpeakerEditor = false
+    @State private var extractedTintSample: ArtworkTintSample? = nil
+
+    private var effectiveTintSample: ArtworkTintSample {
+        if tintSample != .neutral { return tintSample }
+        return extractedTintSample ?? .neutral
+    }
 
     public init(
         player: ReChordPlayerEngine,
@@ -198,11 +204,26 @@ public struct NowPlayingLayoutPickerView: View {
                 SpeakerAppearanceEditorView(
                     settings: player.settings,
                     song: player.currentSong,
-                    tintSample: tintSample
+                    tintSample: effectiveTintSample
                 )
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
+        }
+        .task(id: player.currentSong?.id) {
+            guard tintSample == .neutral, let song = player.currentSong else {
+                extractedTintSample = nil
+                return
+            }
+            if let img = await ArtworkCache.shared.thumbnail(
+                forAudioURL: song.localURL,
+                remoteURL: song.thumbnailURL,
+                maxPixelSize: 256
+            ) {
+                extractedTintSample = ArtworkCache.extractTintSample(from: img)
+            } else {
+                extractedTintSample = nil
+            }
         }
     }
 
@@ -296,20 +317,47 @@ public struct NowPlayingLayoutPickerView: View {
             }
             .buttonStyle(.plain)
         case .speaker:
-            Button {
+            let appearancePill = Button {
                 showSpeakerEditor = true
             } label: {
                 Label(
                     ReChordL10n.string("speaker_appearance", fallback: "Speaker appearance"),
                     systemImage: "hifispeaker"
                 )
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
                 .foregroundStyle(colors.onBackground)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .frame(height: 40)
                 .background(colors.surfaceVariant, in: Capsule())
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+
+            let hideVolumePill = Toggle(isOn: Binding(
+                get: { player.settings.hideVolumeBar },
+                set: { player.settings.hideVolumeBar = $0 }
+            )) {
+                Text(ReChordL10n.string("hide_volume_bar", fallback: "Hide volume bar"))
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+            }
+            .tint(colors.isDark ? Color(white: 0.45) : .black)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .background(colors.surfaceVariant, in: Capsule())
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    appearancePill
+                    hideVolumePill
+                }
+                VStack(spacing: 8) {
+                    appearancePill
+                    hideVolumePill
+                }
+            }
         case .poster:
             HStack(spacing: 10) {
                 Toggle(isOn: Binding(
@@ -754,7 +802,11 @@ public struct NowPlayingLayoutPickerView: View {
         }
     }
 
-    private func miniAlternatePortraitBody(song: Song, showRotatePill: Bool = false) -> some View {
+    private func miniAlternatePortraitBody(
+        song: Song,
+        showRotatePill: Bool = false,
+        showQualityBadge: Bool = true
+    ) -> some View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
             HStack(alignment: .bottom, spacing: 12) {
@@ -784,12 +836,12 @@ public struct NowPlayingLayoutPickerView: View {
             .padding(.trailing, 14)
             .padding(.bottom, 8)
 
-            miniPortraitFooter(song: song)
+            miniPortraitFooter(song: song, showQualityBadge: showQualityBadge)
         }
     }
 
     @ViewBuilder
-    private func miniPortraitFooter(song: Song) -> some View {
+    private func miniPortraitFooter(song: Song, showQualityBadge: Bool = true) -> some View {
         if !player.settings.hideVolumeBar {
             HStack(spacing: 10) {
                 Image(systemName: "speaker.fill")
@@ -811,27 +863,29 @@ public struct NowPlayingLayoutPickerView: View {
             .padding(.bottom, 8)
         }
 
-        Text(song.technicalBadgeText ?? "FLAC · 24-bit / 96 kHz")
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.72))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 3.5)
-            .background(.white.opacity(0.10), in: Capsule())
-            .padding(.bottom, 8)
+        if showQualityBadge {
+            Text(song.technicalBadgeText ?? "FLAC · 24-bit / 96 kHz")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.72))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3.5)
+                .background(.white.opacity(0.10), in: Capsule())
+                .padding(.bottom, 8)
+        }
 
         miniBottomBar
     }
 
     @ViewBuilder
     private func miniSpeakerPreview(song: Song, landscape: Bool) -> some View {
-        let activeTint = player.settings.dynamicArtworkTint ? tintSample : ArtworkTintSample.neutral
+        let activeTint = player.settings.dynamicArtworkTint ? effectiveTintSample : ArtworkTintSample.neutral
         let showRotate = PlayerOrientationController.isRotationAvailable
         if landscape {
             HStack(spacing: 0) {
                 SpeakerSkinView(
                     song: song,
                     isPlaying: false,
-                    progress: 0.42,
+                    progress: 0.38,
                     finish: player.settings.speakerConeFinish,
                     colorMode: player.settings.speakerColorMode,
                     customColorHex: player.settings.speakerCustomColorHex,
@@ -841,10 +895,10 @@ public struct NowPlayingLayoutPickerView: View {
                     landscape: true,
                     tintSample: activeTint,
                     previewOnly: true,
-                    mountTopInset: 18
+                    mountTopInset: 0
                 )
-                .frame(width: 400)
-                miniAlternateInfoColumn(song: song, showRotatePill: showRotate)
+                .frame(width: 388)
+                miniAlternateInfoColumn(song: song, showRotatePill: showRotate, includeSpeakerFooter: true)
             }
         } else {
             let maxDiscBottom = NowPlayingLayoutPreviewMetrics.portraitDeckMaxBottom(
@@ -854,7 +908,7 @@ public struct NowPlayingLayoutPickerView: View {
                 SpeakerSkinView(
                     song: song,
                     isPlaying: false,
-                    progress: 0.42,
+                    progress: 0.38,
                     finish: player.settings.speakerConeFinish,
                     colorMode: player.settings.speakerColorMode,
                     customColorHex: player.settings.speakerCustomColorHex,
@@ -864,12 +918,12 @@ public struct NowPlayingLayoutPickerView: View {
                     landscape: false,
                     tintSample: activeTint,
                     previewOnly: true,
-                    mountTopInset: 18,
+                    mountTopInset: 0,
                     maxDiscBottom: maxDiscBottom
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                miniAlternatePortraitBody(song: song, showRotatePill: showRotate)
+                miniAlternatePortraitBody(song: song, showRotatePill: showRotate, showQualityBadge: false)
             }
         }
     }
@@ -922,15 +976,26 @@ public struct NowPlayingLayoutPickerView: View {
         .padding(.bottom, 12)
     }
 
-    private func miniAlternateInfoColumn(song: Song, showRotatePill: Bool = false) -> some View {
+    private func miniAlternateInfoColumn(
+        song: Song,
+        showRotatePill: Bool = false,
+        includeSpeakerFooter: Bool = false
+    ) -> some View {
         let icons = showRotatePill
             ? ["backward.fill", "pause.fill", "forward.fill", "heart", "ellipsis", "rotate.right"]
             : ["backward.fill", "pause.fill", "forward.fill", "heart", "ellipsis"]
-        return VStack(alignment: .leading, spacing: 18) {
-            Spacer()
+        return VStack(alignment: .leading, spacing: includeSpeakerFooter ? 12 : 18) {
+            Spacer(minLength: 8)
             VStack(alignment: .leading, spacing: 4) {
                 Text(song.title).font(.system(size: 22, weight: .bold)).foregroundStyle(.white).lineLimit(2)
                 Text(song.artist).font(.system(size: 16)).foregroundStyle(.white.opacity(0.68)).lineLimit(1)
+                if includeSpeakerFooter && player.settings.syncedLyricsEnabled && !player.settings.hideLyricsPreview {
+                    Text("Every note echoes through the midnight air")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(1)
+                        .padding(.top, 4)
+                }
             }
             HStack(spacing: 6) {
                 ForEach(icons, id: \.self) { icon in
@@ -941,7 +1006,37 @@ public struct NowPlayingLayoutPickerView: View {
                         .overlay(Image(systemName: icon).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white))
                 }
             }
-            Spacer()
+            if includeSpeakerFooter && !player.settings.hideVolumeBar {
+                HStack(spacing: 10) {
+                    Image(systemName: "speaker.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Capsule()
+                        .fill(.white.opacity(0.24))
+                        .frame(height: 5)
+                        .overlay(alignment: .leading) {
+                            Capsule()
+                                .fill(.white.opacity(0.85))
+                                .frame(width: 140, height: 5)
+                        }
+                    Image(systemName: "speaker.wave.3.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            Spacer(minLength: 6)
+            if includeSpeakerFooter {
+                HStack {
+                    Image(systemName: "quote.bubble").foregroundStyle(.white.opacity(0.74))
+                    Spacer()
+                    Image(systemName: "airplayaudio").foregroundStyle(.white.opacity(0.74))
+                    Spacer()
+                    Image(systemName: "list.bullet").foregroundStyle(.white.opacity(0.74))
+                }
+                .font(.system(size: 20))
+                .frame(height: 36)
+                .padding(.bottom, 6)
+            }
         }
         .padding(.horizontal, 24)
     }

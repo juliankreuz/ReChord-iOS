@@ -1899,6 +1899,12 @@ public struct SpeakerDriverGeometry: Sendable, Equatable {
         return abs(next - shown) * travelPx >= 0.25
     }
 
+    /// Where the surround's crest sits across its width with the cone at `push`: 0 at the cone, 1 at the frame
+    /// (exact Android `SpeakerDriver.kt` `surroundCrest` parity).
+    public static func surroundCrest(push: Double) -> Double {
+        ReChordSafeMath.clampedFinite(0.5 - 0.17 * push, min: 0.25, max: 0.65, default: 0.5)
+    }
+
     private static let handleReach: Double = 0.105
     private static let handleDepth: Double = 0.09
     private static let handleTouch: Double = 0.05
@@ -1951,24 +1957,29 @@ public struct SpeakerDriverGeometry: Sendable, Equatable {
         if centered {
             resolvedRadius = min(w, h) * 0.46
             resolvedCenter = SkinPoint(x: w * 0.5, y: h * 0.5)
-        } else if landscape {
-            // Landscape-only Dynamic Island-safe framing: keep the complete speaker chassis,
-            // screws, seek arc, and bottom scrub-time readout strictly inside the horizontal safe stage
-            // so neither Landscape Left nor Landscape Right Dynamic Island ever overlaps the driver.
-            let r = max(1.0, min(h * 0.45, w * 0.43))
-            resolvedRadius = r
-            resolvedCenter = SkinPoint(x: w * 0.5, y: h * 0.5)
         } else if full && !landscape {
             let top = mountTopInset + w * 0.05
             let bottom = (maxDiscBottom != nil && (maxDiscBottom ?? 0) > 0) ? (maxDiscBottom ?? h * 0.62) : (h * 0.62)
             resolvedRadius = max(1.0, min(w * 0.44, (bottom - top) * 0.5))
             resolvedCenter = SkinPoint(x: w * 0.5, y: top + resolvedRadius)
+        } else if landscape && (whole || full) {
+            // Exact Android SpeakerGeometry -> RecordGeometry(landscape = true, wholeDisc = true).
+            let r = max(1.0, min(h * 0.48, w * 0.405))
+            resolvedRadius = r
+            resolvedCenter = SkinPoint(x: r + w * 0.025, y: h * 0.50)
+        } else if !landscape && whole {
+            // Exact Android SpeakerGeometry -> RecordGeometry(landscape = false, wholeDisc = true).
+            let base = min(w * 0.405, h * 0.446)
+            let raw = (maxDiscBottom != nil && (maxDiscBottom ?? 0) > 0) ? min(base, (maxDiscBottom ?? 0) * 0.5) : base
+            let r = max(1.0, raw)
+            resolvedRadius = r
+            resolvedCenter = SkinPoint(x: r + w * 0.025, y: r)
         } else {
-            // Portrait close-up: reuses VinylTonearmGeometry for exact crop/sizing (untouched in portrait).
+            // Portrait close-up and landscape close-up: exact Android RecordGeometry reuse.
             let record = VinylTonearmGeometry(
                 stageSize: stageSize,
                 landscape: landscape,
-                fullDisc: whole || full,
+                fullDisc: false,
                 mountTopInset: mountTopInset,
                 maxDiscBottom: maxDiscBottom
             )
@@ -2001,7 +2012,7 @@ public struct SpeakerDriverGeometry: Sendable, Equatable {
             clearedStart = start
         }
 
-        if (full || landscape) && !centered {
+        if full && !centered {
             self.arc = .full
         } else if clearedStart > SpeakerArc.cropped.start {
             self.arc = SpeakerArc(start: clearedStart, end: SpeakerArc.cropped.end)
@@ -2011,8 +2022,10 @@ public struct SpeakerDriverGeometry: Sendable, Equatable {
 
         if centered {
             self.screwTurn = 0.0
-        } else if full || landscape {
+        } else if full {
             self.screwTurn = -12.5
+        } else if landscape {
+            self.screwTurn = 0.0
         } else {
             let handlePt = SkinPoint(x: w * 0.5, y: mountTopInset + w * Self.handleTouch * 0.5)
             let angle = atan2(handlePt.x - resolvedCenter.x, -(handlePt.y - resolvedCenter.y)) * 180.0 / .pi
@@ -2050,6 +2063,17 @@ public struct SpeakerDriverGeometry: Sendable, Equatable {
         guard abs(d - arcRadius) <= tolerance else { return false }
         let a = angle(of: point)
         return a >= arc.start - 12.0 && a <= arc.end + 12.0
+    }
+
+    /// How hard a tap at `point` hits the cone: 1.0 on the screen cap, easing down to 0.55 at the rim; 0 off the cone
+    /// (exact Android `SpeakerGeometry.punchAt` parity).
+    public func punchStrength(at point: SkinPoint) -> Double {
+        let d = point.distance(to: center)
+        guard radius > 0, d <= coneRadius else { return 0.0 }
+        let span = max(1e-6, coneRadius - capRadius)
+        let t = ReChordSafeMath.clampedFinite((d - capRadius) / span, min: 0.0, max: 1.0, default: 0.0)
+        let eased = t * t * (3.0 - 2.0 * t)
+        return 1.0 - 0.45 * eased
     }
 }
 
@@ -2202,7 +2226,9 @@ public struct SpeakerPaletteRGB: Sendable, Equatable, Hashable {
         case .graphite:
             tone = baseGraphite
         case .album:
-            tone = SpeakerRGB(r: 0.227, g: 0.231, b: 0.282).blended(with: albumPrimaryRGB, fraction: 0.60)
+            let isPureWhite = albumPrimaryRGB.r >= 0.995 && albumPrimaryRGB.g >= 0.995 && albumPrimaryRGB.b >= 0.995
+            let usable = isPureWhite ? baseGraphite : albumPrimaryRGB
+            tone = SpeakerRGB(r: 0.227, g: 0.231, b: 0.282).blended(with: usable, fraction: 0.60)
         case .custom:
             tone = SpeakerRGB.parseHex(customColorHex) ?? baseGraphite
         }

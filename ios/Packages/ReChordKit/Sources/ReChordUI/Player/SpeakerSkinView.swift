@@ -1,11 +1,12 @@
-// ReChordUI — Physical Hi-Fi Speaker Driver Now Playing Skin (Upstream v1.31.0 SpeakerDriver.kt Parity).
-// Features metallic chassis, 8 perimeter screws, Paper/Woven/Aluminum cone textures,
-// Graphite/Album/Custom color modes, close-up vs. full-speaker framing, real-time bass cone excursion,
-// curved arc scrubber clear of pull handle, and landscape Dynamic Island clearance.
-// Performance architecture: pre-rasterized bounded-LRU chassis & cone textures (zero per-frame Canvas
-// redraws or drawLayer VRAM churn on Paper/Woven/Aluminum), single-pass reference-type physics driver
-// with pure GPU scaleEffect transforms, baked dust-cap drop shadow (zero dynamic Gaussian blur),
-// and isolated PlaybackClock observation inside the curved seek arc leaf view.
+// ReChordUI — Physical Hi-Fi Speaker Driver Now Playing Skin (1:1 Android SpeakerDriver.kt Parity).
+// Features cast metal frame with brushed dual-lobe sheen, grain, beveled lips & 8 Phillips cross-head
+// screws, dynamic rolling rubber surround tracking cone excursion, Paper/Woven/Aluminum 14-ridge cone
+// finishes, Graphite/Album/Custom color modes, close-up vs. whole-speaker framing, center screen
+// bezel/glass/glint with SpeakerSwap track transitions, air ripples, cabinet jolt, and tinted glowing
+// curved seek arc with scrub-time pill across both Portrait and Landscape.
+// Performance architecture: pre-rasterized bounded-LRU frame & cone textures (zero per-frame path
+// rebuilding), single-pass reference-type physics driver, and isolated PlaybackClock observation
+// inside the curved seek arc leaf view.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import CoreGraphics
@@ -59,13 +60,263 @@ public struct SpeakerVisualPalette: Sendable, Equatable, Hashable {
     }
 }
 
+// MARK: - Android SpeakerDriver.kt Lighting, Color & Procedural Tile Helpers
+
+private enum SpeakerLighting {
+    /// Light falls from the top-left. Sweep angles: 0° at 3 o'clock, turning clockwise (matches Compose `sweepGradient`).
+    static let lightAngle: Double = 225.0
+    static let awayAngle: Double = 45.0
+    static let ridgeCount: Int = 14
+    static let bezelRatio: CGFloat = 1.08
+    static let screenBoxRatio: CGFloat = 1.6
+
+    static func easeInOut(_ x: Double) -> Double {
+        let t = min(1.0, max(0.0, x))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    static func lerpColor(_ a: SpeakerRGB, _ b: SpeakerRGB, fraction: Double) -> Color {
+        let c = a.blended(with: b, fraction: fraction)
+        return Color(red: c.r, green: c.g, blue: c.b)
+    }
+
+    static func lerpRGB(_ a: (Double, Double, Double), _ b: (Double, Double, Double), fraction: Double) -> (Double, Double, Double) {
+        let t = min(1.0, max(0.0, fraction))
+        return (
+            a.0 + (b.0 - a.0) * t,
+            a.1 + (b.1 - a.1) * t,
+            a.2 + (b.2 - a.2) * t
+        )
+    }
+
+    /// Sweep gradient around center lit toward `toward` and dark opposite (exact `bevel()` in `SpeakerDriver.kt`).
+    static func bevelGradient(light: Double, dark: Double, toward: Double = lightAngle) -> Gradient {
+        var stops: [Gradient.Stop] = []
+        stops.reserveCapacity(37)
+        for i in 0...36 {
+            let angle = Double(i) * 10.0
+            let v = cos((angle - toward) * .pi / 180.0)
+            let color: Color = v >= 0
+                ? Color.white.opacity(light * v)
+                : Color.black.opacity(dark * -v)
+            stops.append(.init(color: color, location: Double(i) / 36.0))
+        }
+        return Gradient(stops: stops)
+    }
+
+    /// Soft directional highlight or shadow lobes around center (exact `lobes()` in `SpeakerDriver.kt`).
+    static func lobeGradient(
+        peaks: [Double],
+        alpha: Double,
+        width: Double = 38.0,
+        tint: Color = .white
+    ) -> Gradient {
+        var stops: [Gradient.Stop] = []
+        stops.reserveCapacity(73)
+        for i in 0...72 {
+            let angle = Double(i) * 5.0
+            var v = 0.0
+            for p in peaks {
+                var d = abs(angle - p).truncatingRemainder(dividingBy: 360.0)
+                if d > 180.0 { d = 360.0 - d }
+                v = max(v, 1.0 - d / width)
+            }
+            stops.append(.init(color: tint.opacity(alpha * easeInOut(v)), location: Double(i) / 72.0))
+        }
+        return Gradient(stops: stops)
+    }
+
+    /// Exact Android `SpeakerScrubber` arc color: `lerp(lerp(#C9C6F2, accent, 0.35), .white, 0.20)`.
+    static func arcTintRGB(from tintSample: ArtworkTintSample) -> (Double, Double, Double) {
+        let base: (Double, Double, Double) = (201.0 / 255.0, 198.0 / 255.0, 242.0 / 255.0)
+        let accent: (Double, Double, Double) = (tintSample.lyricAccentRed, tintSample.lyricAccentGreen, tintSample.lyricAccentBlue)
+        let mixed = lerpRGB(base, accent, fraction: 0.35)
+        return lerpRGB(mixed, (1.0, 1.0, 1.0), fraction: 0.20)
+    }
+
+    /// Exact Android `glowColor`: `lerp(tone, .white, 0.25)` falling back to white when neutral.
+    static func screenGlowColor(from tintSample: ArtworkTintSample) -> Color {
+        let isNeutral = tintSample == .neutral
+        let tone: (Double, Double, Double) = isNeutral
+            ? (1.0, 1.0, 1.0)
+            : (tintSample.primaryRed, tintSample.primaryGreen, tintSample.primaryBlue)
+        let mixed = lerpRGB(tone, (1.0, 1.0, 1.0), fraction: 0.25)
+        return Color(red: mixed.0, green: mixed.1, blue: mixed.2)
+    }
+}
+
+/// Deterministic PRNG for procedural grain and Paper cone fibres (exact repeatability across launches).
+private struct SpeakerDeterministicRNG {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        self.state = seed &+ 0x9E3779B97F4A7C15
+    }
+
+    mutating func nextUInt64() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+
+    mutating func nextDouble() -> Double {
+        Double(nextUInt64() >> 11) * (1.0 / 9007199254740992.0)
+    }
+
+    mutating func nextInt(upperBound: Int) -> Int {
+        guard upperBound > 0 else { return 0 }
+        return Int(nextUInt64() % UInt64(upperBound))
+    }
+}
+
+/// Shared repeating procedural tiles (fine grain, 45° woven cross-hatch, and screen pixel grid).
+@MainActor
+private final class SpeakerProceduralTiles {
+    static let shared = SpeakerProceduralTiles()
+
+    private static let tileCells = 8
+    private var cachedGrain: CGImage?
+    private var cachedWeave: [Int: (image: CGImage, scale: CGFloat)] = [:]
+    private var cachedPixels: [Int: (image: CGImage, scale: CGFloat)] = [:]
+
+    func purgeAll() {
+        cachedWeave.removeAll(keepingCapacity: false)
+        cachedPixels.removeAll(keepingCapacity: false)
+    }
+
+    /// 128x128 fine grain bitmap (exact Android `SpeakerGrain`: 4 alternating light/dark point passes, seed 7).
+    var grainImage: CGImage? {
+        if let cachedGrain { return cachedGrain }
+        let size = 128
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: size * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
+        var rng = SpeakerDeterministicRNG(seed: 7)
+        let count = (size * size) / 9
+        for level in 0..<4 {
+            let light = level % 2 == 0
+            let alpha = CGFloat(0.25 + Double(level) * 0.18)
+            ctx.setFillColor(red: light ? 1 : 0, green: light ? 1 : 0, blue: light ? 1 : 0, alpha: alpha)
+            for _ in 0..<count {
+                let x = CGFloat(rng.nextInt(upperBound: size))
+                let y = CGFloat(rng.nextInt(upperBound: size))
+                ctx.fill(CGRect(x: x, y: y, width: 1, height: 1))
+            }
+        }
+        let image = ctx.makeImage()
+        cachedGrain = image
+        return image
+    }
+
+    /// Seamless 45° diagonal woven cross-hatch tile (exact Android `SpeakerTiles.weave`).
+    func weaveTile(stepPoints: CGFloat, renderScale: CGFloat) -> (image: CGImage, scale: CGFloat)? {
+        let clampedScale = max(1.0, min(3.0, (renderScale * 2.0).rounded() / 2.0))
+        let stepPx = max(2.0, stepPoints * clampedScale)
+        let sidePx = max(Self.tileCells, Int((stepPx * CGFloat(Self.tileCells)).rounded()))
+        let key = sidePx * 16 + Int(clampedScale * 4)
+        if let existing = cachedWeave[key] { return existing }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: sidePx,
+            height: sidePx,
+            bitsPerComponent: 8,
+            bytesPerRow: sidePx * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: sidePx, height: sidePx))
+        ctx.setShouldAntialias(true)
+        let side = CGFloat(sidePx)
+        let step = side / CGFloat(Self.tileCells)
+
+        func strokeThreads(shift: CGFloat, white: CGFloat, alpha: CGFloat, lineWidth: CGFloat) {
+            ctx.setStrokeColor(red: white, green: white, blue: white, alpha: alpha)
+            ctx.setLineWidth(lineWidth)
+            ctx.beginPath()
+            for k in (-Self.tileCells - 1)...(2 * Self.tileCells + 1) {
+                let d = CGFloat(k) * step + shift
+                ctx.move(to: CGPoint(x: d - step, y: -step))
+                ctx.addLine(to: CGPoint(x: d + side + step, y: side + step))
+                ctx.move(to: CGPoint(x: d + step, y: -step))
+                ctx.addLine(to: CGPoint(x: d - side - step, y: side + step))
+            }
+            ctx.strokePath()
+        }
+
+        let threadScale = step / 4.0
+        strokeThreads(shift: step * 0.5, white: 0, alpha: 0.16, lineWidth: max(1.0, 1.4 * threadScale))
+        strokeThreads(shift: 0, white: 1, alpha: 0.08, lineWidth: max(0.7, 0.9 * threadScale))
+
+        guard let img = ctx.makeImage() else { return nil }
+        let entry = (image: img, scale: clampedScale)
+        if cachedWeave.count >= 8 { cachedWeave.removeAll(keepingCapacity: true) }
+        cachedWeave[key] = entry
+        return entry
+    }
+
+    /// Seamless 2pt screen pixel grid tile (exact Android `SpeakerTiles.pixels`).
+    func pixelGridTile(renderScale: CGFloat) -> (image: CGImage, scale: CGFloat)? {
+        let clampedScale = max(1.0, min(3.0, (renderScale * 2.0).rounded() / 2.0))
+        let stepPx = max(2.0, 2.0 * clampedScale)
+        let sidePx = max(Self.tileCells, Int((stepPx * CGFloat(Self.tileCells)).rounded()))
+        let key = sidePx * 16 + Int(clampedScale * 4)
+        if let existing = cachedPixels[key] { return existing }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: sidePx,
+            height: sidePx,
+            bitsPerComponent: 8,
+            bytesPerRow: sidePx * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: sidePx, height: sidePx))
+        let side = CGFloat(sidePx)
+        let step = side / CGFloat(Self.tileCells)
+        ctx.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 0.07)
+        ctx.setLineWidth(0.6)
+        ctx.beginPath()
+        for k in 0...Self.tileCells {
+            let p = CGFloat(k) * step
+            ctx.move(to: CGPoint(x: p, y: -1))
+            ctx.addLine(to: CGPoint(x: p, y: side + 1))
+            ctx.move(to: CGPoint(x: -1, y: p))
+            ctx.addLine(to: CGPoint(x: side + 1, y: p))
+        }
+        ctx.strokePath()
+
+        guard let img = ctx.makeImage() else { return nil }
+        let entry = (image: img, scale: clampedScale)
+        if cachedPixels.count >= 6 { cachedPixels.removeAll(keepingCapacity: true) }
+        cachedPixels[key] = entry
+        return entry
+    }
+}
+
 // MARK: - Bounded Pre-Rasterized Texture Cache (Zero Per-Frame Draw Calls & Zero Leaks)
 
 @MainActor
 internal final class SpeakerTextureCache: NSObject {
-    static let shared = SpeakerTextureCache(maxEntriesPerKind: 8)
-    /// Centered square canvas diameter multiplier for chassis bitmaps (`1.14 * 2`, comfortably containing shadow & rim).
-    static let chassisCanvasFactor: CGFloat = 2.28
+    static let shared = SpeakerTextureCache(maxEntriesPerKind: 10)
+    /// Centered square canvas diameter multiplier for cast frame bitmaps (`1.02 * 2`, tight around frame + screws).
+    static let chassisCanvasFactor: CGFloat = 2.04
     /// Centered square canvas diameter multiplier for cone bitmaps (`1.015 * 2`, scaling proportionally across sizes).
     static let coneCanvasFactor: CGFloat = 2.03
 
@@ -79,9 +330,7 @@ internal final class SpeakerTextureCache: NSObject {
         let screwTurnHalfDeg: Int
         let frameLightRGB24: UInt32
         let frameDarkRGB24: UInt32
-        let surroundRGB24: UInt32
         let screwRGB24: UInt32
-        let landscapeStyle: Bool
     }
 
     struct ConeKey: Hashable {
@@ -89,7 +338,6 @@ internal final class SpeakerTextureCache: NSObject {
         let finish: SpeakerConeFinish
         let coneRGB24: UInt32
         let coneDeepRGB24: UInt32
-        let landscapeStyle: Bool
     }
 
     private let maxEntriesPerKind: Int
@@ -98,7 +346,7 @@ internal final class SpeakerTextureCache: NSObject {
     private var coneEntries: [ConeKey: CachedBitmap] = [:]
     private var coneOrder: [ConeKey] = []
 
-    init(maxEntriesPerKind: Int = 8) {
+    init(maxEntriesPerKind: Int = 10) {
         self.maxEntriesPerKind = max(1, maxEntriesPerKind)
         super.init()
         #if canImport(UIKit)
@@ -131,6 +379,7 @@ internal final class SpeakerTextureCache: NSObject {
         chassisOrder.removeAll(keepingCapacity: false)
         coneEntries.removeAll(keepingCapacity: false)
         coneOrder.removeAll(keepingCapacity: false)
+        SpeakerProceduralTiles.shared.purgeAll()
     }
 
     /// Computes a memory-safe quantized backing scale so no texture exceeds `maxPixelDimension` per side
@@ -149,8 +398,7 @@ internal final class SpeakerTextureCache: NSObject {
         driverRadius: CGFloat,
         screwTurn: Double,
         palette: SpeakerVisualPalette,
-        displayScale: CGFloat,
-        landscapeStyle: Bool = false
+        displayScale: CGFloat
     ) -> CachedBitmap? {
         guard driverRadius > 4 else { return nil }
         let isLargeBucket = driverRadius >= 110.0
@@ -166,20 +414,19 @@ internal final class SpeakerTextureCache: NSObject {
             screwTurnHalfDeg: screwTurnHalfDeg,
             frameLightRGB24: palette.rgb.frameLight.quantizedRGB24,
             frameDarkRGB24: palette.rgb.frameDark.quantizedRGB24,
-            surroundRGB24: palette.rgb.surround.quantizedRGB24,
-            screwRGB24: palette.rgb.screw.quantizedRGB24,
-            landscapeStyle: landscapeStyle
+            screwRGB24: palette.rgb.screw.quantizedRGB24
         )
         if let existing = chassisEntries[key] {
             touchLRU(key, in: &chassisOrder)
             return existing
         }
 
+        let grain = SpeakerProceduralTiles.shared.grainImage
         let view = SpeakerStaticChassisCanvas(
             radius: canonicalRadius,
             screwTurn: Double(screwTurnHalfDeg) * 0.5,
             palette: palette,
-            landscapeStyle: landscapeStyle
+            grainImage: grain
         )
         .frame(width: canvasSide, height: canvasSide)
         let renderer = ImageRenderer(content: view)
@@ -197,8 +444,7 @@ internal final class SpeakerTextureCache: NSObject {
         driverRadius: CGFloat,
         finish: SpeakerConeFinish,
         palette: SpeakerVisualPalette,
-        displayScale: CGFloat,
-        landscapeStyle: Bool = false
+        displayScale: CGFloat
     ) -> CachedBitmap? {
         guard driverRadius > 4 else { return nil }
         let isLargeBucket = driverRadius >= 110.0
@@ -213,20 +459,25 @@ internal final class SpeakerTextureCache: NSObject {
             isLargeBucket: isLargeBucket,
             finish: finish,
             coneRGB24: palette.rgb.cone.quantizedRGB24,
-            coneDeepRGB24: palette.rgb.coneDeep.quantizedRGB24,
-            landscapeStyle: landscapeStyle
+            coneDeepRGB24: palette.rgb.coneDeep.quantizedRGB24
         )
         if let existing = coneEntries[key] {
             touchLRU(key, in: &coneOrder)
             return existing
         }
 
+        let detailScale: CGFloat = isLargeBucket ? 1.0 : 0.5
+        let grain = SpeakerProceduralTiles.shared.grainImage
+        let weave = finish == .woven
+            ? SpeakerProceduralTiles.shared.weaveTile(stepPoints: 4.0 * detailScale, renderScale: renderScale)
+            : nil
         let view = SpeakerStaticConeCanvas(
             coneRadius: canonicalConeRadius,
-            driverRadius: canonicalDriverRadius,
             finish: finish,
             palette: palette,
-            landscapeStyle: landscapeStyle
+            detailScale: detailScale,
+            grainImage: grain,
+            weaveTile: weave
         )
         .frame(width: canvasSide, height: canvasSide)
         let renderer = ImageRenderer(content: view)
@@ -240,31 +491,29 @@ internal final class SpeakerTextureCache: NSObject {
         return bitmap
     }
 
-    /// Pre-warms the opposite orientation's chassis & cone off the rotation critical path so
-    /// Portrait ↔ Landscape rotation runs with 0 ms of main-thread `ImageRenderer` work.
+    /// Pre-warms the opposite orientation's screw angle so Portrait ↔ Landscape rotation has 0 ms main-thread work.
     func prewarmOppositeOrientation(
         driverRadius: CGFloat,
         portraitScrewTurn: Double,
+        fullView: Bool,
         finish: SpeakerConeFinish,
         palette: SpeakerVisualPalette,
         displayScale: CGFloat,
         currentlyLandscape: Bool
     ) {
         let targetLandscape = !currentlyLandscape
-        let targetScrewTurn = targetLandscape ? -12.5 : portraitScrewTurn
+        let targetScrewTurn = fullView ? -12.5 : (targetLandscape ? 0.0 : portraitScrewTurn)
         _ = chassisBitmap(
             driverRadius: max(120.0, driverRadius),
             screwTurn: targetScrewTurn,
             palette: palette,
-            displayScale: displayScale,
-            landscapeStyle: targetLandscape
+            displayScale: displayScale
         )
         _ = coneBitmap(
             driverRadius: max(120.0, driverRadius),
             finish: finish,
             palette: palette,
-            displayScale: displayScale,
-            landscapeStyle: targetLandscape
+            displayScale: displayScale
         )
     }
 
@@ -290,6 +539,24 @@ internal final class SpeakerTextureCache: NSObject {
     }
 }
 
+// MARK: - Shared Swap Visual State (Arc Glow & Cabinet Jolt Only Update During 820 ms Swap)
+
+@MainActor
+@Observable
+private final class SpeakerSwapVisualState {
+    var swapGlow: Double = 1.0
+    var jolt: Double = 0.0
+
+    func update(glow: Double, jolt: Double) {
+        if abs(self.swapGlow - glow) > 0.004 || (glow == 1.0 && self.swapGlow != 1.0) {
+            self.swapGlow = glow
+        }
+        if abs(self.jolt - jolt) > 0.004 || (jolt == 0.0 && self.jolt != 0.0) {
+            self.jolt = jolt
+        }
+    }
+}
+
 // MARK: - Reference-Type 60 Hz Cone Physics Driver (Single Pass/Frame, Zero @State Churn)
 
 @MainActor
@@ -302,6 +569,8 @@ private final class SpeakerMotionDriver {
     }
 
     struct Frame {
+        let conePush: Double
+        let screenPush: Double
         let coneScale: CGFloat
         let capScale: CGFloat
         let isSettled: Bool
@@ -329,7 +598,7 @@ private final class SpeakerMotionDriver {
     private var unheardDuration: Double = 0
     private var didNotifySettled: Bool = true
 
-    // Landscape-only SpeakerSwap + ripple + cabinet jolt state (Android SpeakerDriver.kt parity)
+    // Unified SpeakerSwap + air ripples + cabinet jolt state (1:1 Android SpeakerDriver.kt)
     private var swapStartTime: TimeInterval? = nil
     private var swapDidLandKick: Bool = false
     private var joltStartTime: TimeInterval? = nil
@@ -351,7 +620,7 @@ private final class SpeakerMotionDriver {
         unheardDuration = 0
     }
 
-    func startLandscapeSwap(at now: TimeInterval) {
+    func startTrackSwap(at now: TimeInterval) {
         swapStartTime = now
         swapDidLandKick = false
         joltStartTime = nil
@@ -391,18 +660,19 @@ private final class SpeakerMotionDriver {
         moveWithMusic: Bool,
         reduceAnimation: Bool,
         previewOnly: Bool,
-        landscapeEffects: Bool,
         coneRadius: Double = 0,
         capRadius: Double = 0,
         sampleBassEnergy: (() -> Float)?
     ) -> Frame {
-        guard !previewOnly, !reduceAnimation, moveWithMusic else {
+        guard !reduceAnimation else {
             lastTickTime = 0
             swapStartTime = nil
             joltStartTime = nil
             shownConePos = 0
             shownCapPos = 0
             return Frame(
+                conePush: 0,
+                screenPush: 0,
                 coneScale: 1.0,
                 capScale: 1.0,
                 isSettled: true,
@@ -413,6 +683,8 @@ private final class SpeakerMotionDriver {
                 ripples: []
             )
         }
+
+        let musicAllowed = !previewOnly && moveWithMusic
 
         if lastTickTime == 0 {
             if !isPlaying
@@ -430,7 +702,6 @@ private final class SpeakerMotionDriver {
             }
             return currentFrame(
                 now: now,
-                landscapeEffects: landscapeEffects,
                 coneRadius: coneRadius,
                 capRadius: capRadius
             )
@@ -441,7 +712,7 @@ private final class SpeakerMotionDriver {
 
         var swapPower: Double = 1.0
         var swapAnticipation: Double = 0.0
-        if landscapeEffects, let swapStart = swapStartTime {
+        if let swapStart = swapStartTime {
             let t = (now - swapStart) / SpeakerSwapCurve.durationSeconds
             if t >= 1.0 {
                 swapStartTime = nil
@@ -454,40 +725,42 @@ private final class SpeakerMotionDriver {
                     spring.kick(strength: SpeakerSwapCurve.kickStrength)
                     joltStartTime = now
                     emitRipple(at: now, strength: 1.0)
+                    emitRipple(at: now + 0.09, strength: 0.8)
                 }
             }
         }
 
-        if isPlaying {
+        let playingWithMusic = isPlaying && musicAllowed
+        if playingWithMusic {
             didNotifySettled = false
             let prevSec = elapsedPlaySeconds
             elapsedPlaySeconds += dt
 
-            var rest = SpeakerBeatDetector.fallbackBreath(seconds: elapsedPlaySeconds)
-            let heard = Double(sampleBassEnergy?() ?? -1)
-            if heard >= 0 {
-                unheardDuration = 0
-                let kick = beatDetector.feed(heard: heard, dt: dt)
-                rest += beatDetector.sway
-                if kick > 0 {
-                    let scaledKick = kick * swapPower
-                    spring.kick(strength: scaledKick)
-                    if landscapeEffects && scaledKick >= 0.72 {
-                        emitRipple(at: now, strength: min(1.0, scaledKick))
+            var rest = swapAnticipation + SpeakerBeatDetector.fallbackBreath(seconds: elapsedPlaySeconds) * swapPower
+            if swapPower > 0.5 {
+                let heard = Double(sampleBassEnergy?() ?? -1)
+                let kick: Double
+                if heard >= 0 {
+                    unheardDuration = 0
+                    kick = beatDetector.feed(heard: heard, dt: dt)
+                    rest += beatDetector.sway * swapPower
+                } else {
+                    unheardDuration += dt
+                    if unheardDuration > 3.0,
+                       SpeakerBeatDetector.fallbackBeat(from: prevSec, to: elapsedPlaySeconds) {
+                        kick = SpeakerBeatDetector.fallbackKick(seconds: elapsedPlaySeconds)
+                    } else {
+                        kick = 0
                     }
                 }
-            } else {
-                unheardDuration += dt
-                if unheardDuration > 3.0,
-                   SpeakerBeatDetector.fallbackBeat(from: prevSec, to: elapsedPlaySeconds) {
-                    let fk = SpeakerBeatDetector.fallbackKick(seconds: elapsedPlaySeconds) * swapPower
-                    spring.kick(strength: fk)
-                    if landscapeEffects && fk >= 0.85 {
-                        emitRipple(at: now, strength: 0.75)
+                if kick > 0 {
+                    spring.kick(strength: kick * swapPower)
+                    if kick >= 0.6 {
+                        emitRipple(at: now, strength: min(1.0, kick))
                     }
                 }
             }
-            spring.step(dt: dt, rest: rest * swapPower + swapAnticipation)
+            spring.step(dt: dt, rest: rest)
             follower.step(dt: dt, target: spring.position)
         } else {
             spring.step(dt: dt, rest: swapAnticipation)
@@ -507,7 +780,6 @@ private final class SpeakerMotionDriver {
 
         return currentFrame(
             now: now,
-            landscapeEffects: landscapeEffects,
             coneRadius: coneRadius,
             capRadius: capRadius
         )
@@ -521,7 +793,6 @@ private final class SpeakerMotionDriver {
 
     private func currentFrame(
         now: TimeInterval,
-        landscapeEffects: Bool,
         coneRadius: Double,
         capRadius: Double
     ) -> Frame {
@@ -547,7 +818,7 @@ private final class SpeakerMotionDriver {
         var swapGlow = 1.0
         var screenOldAlpha = 0.0
         var screenNewAlpha = 1.0
-        if landscapeEffects, let swapStart = swapStartTime {
+        if let swapStart = swapStartTime {
             let t = (now - swapStart) / SpeakerSwapCurve.durationSeconds
             if t < 1.0 {
                 let curve = SpeakerSwapCurve(t: t)
@@ -558,29 +829,30 @@ private final class SpeakerMotionDriver {
         }
 
         var jolt = 0.0
-        if landscapeEffects, let jStart = joltStartTime {
-            let u = (now - jStart) / SpeakerSwapCurve.joltDurationSeconds
-            if u >= 1.0 {
+        if let jStart = joltStartTime {
+            let elapsed = max(0.0, now - jStart)
+            let decayed = exp(-elapsed / SpeakerSwapCurve.joltDurationSeconds)
+            if decayed < 0.01 {
                 joltStartTime = nil
-            } else if u >= 0 {
-                jolt = sin(u * .pi)
+            } else {
+                jolt = decayed
             }
         }
 
         var activeRipples: [Ripple] = []
-        if landscapeEffects {
-            for slot in rippleSlots where slot.startTime > 0 {
-                let age = (now - slot.startTime) / Self.rippleDuration
-                if age >= 0 && age < 1.0 {
-                    activeRipples.append(
-                        Ripple(originX: slot.originX, originY: slot.originY, age: age, strength: slot.strength)
-                    )
-                }
+        for slot in rippleSlots where slot.startTime > 0 {
+            let age = (now - slot.startTime) / Self.rippleDuration
+            if age >= 0 && age < 1.0 {
+                activeRipples.append(
+                    Ripple(originX: slot.originX, originY: slot.originY, age: age, strength: slot.strength)
+                )
             }
         }
 
         let settledNow = isSettled && activeRipples.isEmpty
         return Frame(
+            conePush: shownConePos,
+            screenPush: shownCapPos,
             coneScale: coneScale,
             capScale: capScale,
             isSettled: settledNow,
@@ -595,7 +867,7 @@ private final class SpeakerMotionDriver {
 
 // MARK: - Interactive Physical Speaker Driver View
 
-/// Interactive physical Speaker Driver Now Playing skin.
+/// Interactive physical Speaker Driver Now Playing skin (1:1 Android `SpeakerDriver.kt`).
 public struct SpeakerSkinView: View {
     public let song: Song?
     public let isPlaying: Bool
@@ -627,6 +899,7 @@ public struct SpeakerSkinView: View {
     @GestureState private var isArcDragActive: Bool = false
     @State private var scrubGestureToken = UUID()
     @State private var motionDriver = SpeakerMotionDriver()
+    @State private var swapVisual = SpeakerSwapVisualState()
     @State private var hasActiveImpulse: Bool = false
     @State private var activeArcClaimed: Bool? = nil
     @State private var isScrubbingArc: Bool = false
@@ -636,6 +909,7 @@ public struct SpeakerSkinView: View {
     @State private var swapOutgoingSong: Song? = nil
     @State private var swipeState = TrackSwipeState()
     @State private var cachedPortraitScrewTurn: Double = 0.0
+    @State private var punchStartTime: TimeInterval = 0
 
     private var effectiveReduceAnimation: Bool {
         reduceAnimation || systemReduceMotion
@@ -702,18 +976,16 @@ public struct SpeakerSkinView: View {
         )
     }
 
-    private var useLandscapeStyle: Bool {
-        landscape && !centeredPreview
-    }
-
     private var prewarmKey: String {
         let p = palette.rgb
-        return "\(landscape)|\(finish.rawValue)|\(p.frameLight.quantizedRGB24)|\(p.cone.quantizedRGB24)|\(Int(displayScale * 4))|\(previewOnly)|\(centeredPreview)"
+        return "\(landscape)|\(fullView)|\(finish.rawValue)|\(p.frameLight.quantizedRGB24)|\(p.cone.quantizedRGB24)|\(Int(displayScale * 4))|\(previewOnly)|\(centeredPreview)"
     }
 
     public var body: some View {
         let resolvedPalette = palette
-        let landscapeStyle = useLandscapeStyle
+        let glowColor = SpeakerLighting.screenGlowColor(from: tintSample)
+        let arcTintRGB = SpeakerLighting.arcTintRGB(from: tintSample)
+
         GeometryReader { geo in
             let geometry = SpeakerDriverGeometry(
                 stageSize: SkinSize(width: geo.size.width, height: geo.size.height),
@@ -729,29 +1001,27 @@ public struct SpeakerSkinView: View {
             let chassisSide = driverRadius * SpeakerTextureCache.chassisCanvasFactor
             let coneRadius = CGFloat(geometry.coneRadius)
             let coneSide = Self.coneCanvasSide(coneRadius: coneRadius)
-            let capDiameter = max(24.0, CGFloat(geometry.capRadius * 2.0))
-            let bezelDiameter = capDiameter * 1.08
+            let capDiameter = max(16.0, CGFloat(geometry.capRadius * 2.0))
+            let bezelDiameter = capDiameter * SpeakerLighting.bezelRatio
 
             let cachedChassis = SpeakerTextureCache.shared.chassisBitmap(
                 driverRadius: driverRadius,
                 screwTurn: geometry.screwTurn,
                 palette: resolvedPalette,
-                displayScale: displayScale,
-                landscapeStyle: landscapeStyle
+                displayScale: displayScale
             )
             let cachedCone = SpeakerTextureCache.shared.coneBitmap(
                 driverRadius: driverRadius,
                 finish: finish,
                 palette: resolvedPalette,
-                displayScale: displayScale,
-                landscapeStyle: landscapeStyle
+                displayScale: displayScale
             )
 
             ZStack(alignment: .topLeading) {
-                // Single persistent driver layer across Portrait ↔ Landscape (zero view destruction/remount;
-                // Portrait applies identity joltScale=1, joltY=0, no ripples, no swap glow — 100% unchanged).
                 SpeakerAnimatedDriverLayer(
                     stageSize: geo.size,
+                    geometry: geometry,
+                    palette: resolvedPalette,
                     chassisBitmap: cachedChassis,
                     chassisCanvasSide: chassisSide,
                     coneBitmap: cachedCone,
@@ -762,17 +1032,19 @@ public struct SpeakerSkinView: View {
                     capDiameter: capDiameter,
                     bezelDiameter: bezelDiameter,
                     song: song,
-                    swapOutgoingSong: landscapeStyle ? swapOutgoingSong : nil,
-                    glowAccent: landscapeStyle ? tintSample.lyricAccent : .white,
+                    swapOutgoingSong: previewOnly ? nil : swapOutgoingSong,
+                    glowColor: glowColor,
                     tapFlashOpacity: tapFlashOpacity,
                     isPlaying: isPlaying,
                     moveWithMusic: moveWithMusic,
                     reduceAnimation: effectiveReduceAnimation,
                     previewOnly: previewOnly,
-                    landscapeStyle: landscapeStyle,
+                    centeredPreview: centeredPreview,
+                    landscape: landscape,
                     sceneActive: scenePhase == .active,
                     hasActiveImpulse: hasActiveImpulse,
                     motionDriver: motionDriver,
+                    swapVisual: swapVisual,
                     sampleBassEnergy: sampleBassEnergy,
                     onSettled: {
                         if hasActiveImpulse {
@@ -785,7 +1057,7 @@ public struct SpeakerSkinView: View {
                 )
                 .allowsHitTesting(false)
 
-                // Layer 3: Isolated curved seek arc (ONLY this tiny leaf subscribes to `clock?.progress`)
+                // Isolated curved seek arc (ONLY this tiny leaf subscribes to `clock?.progress`)
                 if !centeredPreview {
                     SpeakerSeekArcLayer(
                         clock: clock,
@@ -793,8 +1065,11 @@ public struct SpeakerSkinView: View {
                         scrubPreviewProgress: scrubPreviewProgress,
                         isScrubbingArc: isScrubbingArc,
                         geometry: geometry,
-                        landscapeStyle: landscapeStyle,
-                        accentColor: tintSample.lyricAccent,
+                        stageSize: geo.size,
+                        fullView: fullView,
+                        arcTintRGB: arcTintRGB,
+                        reduceAnimation: effectiveReduceAnimation,
+                        swapVisual: swapVisual,
                         durationSeconds: clock?.duration ?? song?.durationSeconds ?? 0,
                         previewOnly: previewOnly,
                         onSeekProgress: onSeekProgress
@@ -802,7 +1077,6 @@ public struct SpeakerSkinView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
-            .clipped()
             .contentShape(Rectangle())
             .task(id: prewarmKey) {
                 guard !previewOnly, !centeredPreview else { return }
@@ -814,10 +1088,11 @@ public struct SpeakerSkinView: View {
                 SpeakerTextureCache.shared.prewarmOppositeOrientation(
                     driverRadius: driverRadius,
                     portraitScrewTurn: cachedPortraitScrewTurn,
+                    fullView: fullView,
                     finish: finish,
                     palette: resolvedPalette,
                     displayScale: displayScale,
-                    currentlyLandscape: landscapeStyle
+                    currentlyLandscape: landscape
                 )
             }
             .simultaneousGesture(
@@ -826,7 +1101,7 @@ public struct SpeakerSkinView: View {
                         state = true
                     }
                     .onChanged { value in
-                        guard !previewOnly else { return }
+                        guard !previewOnly, !centeredPreview else { return }
                         if sheetGestureState?.isSheetDragging == true {
                             activeArcClaimed = false
                             sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
@@ -838,27 +1113,17 @@ public struct SpeakerSkinView: View {
                             return
                         }
                         if activeArcClaimed == nil {
+                            punchStartTime = Date.timeIntervalSinceReferenceDate
                             let startPt = SkinPoint(x: value.startLocation.x, y: value.startLocation.y)
-                            let hitTol = max(24.0, geometry.radius * 0.11)
+                            let hitTol = max(26.0, geometry.radius * 0.12)
                             if geometry.isOnArc(startPt, tolerance: hitTol) {
                                 activeArcClaimed = true
                                 isScrubbingArc = true
                                 sheetGestureState?.setChildGestureActive(true, token: scrubGestureToken)
                                 onScrubChanged?(true)
-                                if landscapeStyle {
-                                    ReChordHaptics.tap(enabled: hapticEnabled)
-                                }
+                                ReChordHaptics.tap(enabled: hapticEnabled)
                             } else {
                                 activeArcClaimed = false
-                                if value.translation.width == 0 && value.translation.height == 0 {
-                                    // Tap on cone: tactile punch or soft glass flash
-                                    let dist = startPt.distance(to: geometry.center)
-                                    if dist <= geometry.coneRadius && dist >= geometry.capRadius * 0.85 {
-                                        let normX = (startPt.x - geometry.center.x) / max(1.0, geometry.coneRadius)
-                                        let normY = (startPt.y - geometry.center.y) / max(1.0, geometry.coneRadius)
-                                        triggerConePunch(normX: normX, normY: normY)
-                                    }
-                                }
                             }
                         }
                         if activeArcClaimed == true && isScrubbingArc {
@@ -867,16 +1132,32 @@ public struct SpeakerSkinView: View {
                         }
                     }
                     .onEnded { value in
+                        let wasArc = activeArcClaimed == true
                         activeArcClaimed = nil
                         sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
-                        guard !previewOnly else { return }
-                        if isScrubbingArc {
+                        guard !previewOnly, !centeredPreview else { return }
+                        if wasArc && isScrubbingArc {
                             let pt = SkinPoint(x: value.location.x, y: value.location.y)
                             let finalProgress = scrubPreviewProgress ?? geometry.progress(at: pt)
                             isScrubbingArc = false
                             scrubPreviewProgress = nil
                             onScrubChanged?(false)
                             onSeekProgress?(finalProgress)
+                        } else if !wasArc {
+                            // Android SpeakerScrubber punch gesture: only claim on lift if finger stayed inside touch slop & <= 500ms.
+                            let dx = value.location.x - value.startLocation.x
+                            let dy = value.location.y - value.startLocation.y
+                            let moved = hypot(dx, dy)
+                            let elapsed = Date.timeIntervalSinceReferenceDate - punchStartTime
+                            if moved < 14.0 && elapsed <= 0.50 && sheetGestureState?.isSheetDragging != true {
+                                let startPt = SkinPoint(x: value.startLocation.x, y: value.startLocation.y)
+                                let strength = geometry.punchStrength(at: startPt)
+                                if strength > 0 {
+                                    let normX = (startPt.x - geometry.center.x) / max(1.0, geometry.coneRadius)
+                                    let normY = (startPt.y - geometry.center.y) / max(1.0, geometry.coneRadius)
+                                    triggerConePunch(strength: strength, normX: normX, normY: normY)
+                                }
+                            }
                         }
                     }
             )
@@ -911,9 +1192,9 @@ public struct SpeakerSkinView: View {
                     onScrubChanged?(false)
                 }
             }
-            // Landscape-only horizontal track swipe (cabinet holds still while playing SpeakerSwap!)
+            // Horizontal track swipe in BOTH Portrait and Landscape (cabinet holds still while playing SpeakerSwap!)
             .alternateTrackSwipe(
-                enabled: landscapeStyle && !previewOnly && !isScrubbingArc && (onSkipNext != nil || onSkipPrevious != nil),
+                enabled: !previewOnly && !centeredPreview && !isScrubbingArc && (onSkipNext != nil || onSkipPrevious != nil),
                 reduceMotion: effectiveReduceAnimation,
                 hapticEnabled: hapticEnabled,
                 state: $swipeState,
@@ -935,20 +1216,17 @@ public struct SpeakerSkinView: View {
             let previous = lastObservedSong
             lastObservedSong = song
             motionDriver.onTrackChanged()
-            guard !effectiveReduceAnimation, moveWithMusic, !previewOnly else { return }
-            if useLandscapeStyle, let prev = previous, let curr = song, prev.id != curr.id {
+            guard !effectiveReduceAnimation, !previewOnly, !centeredPreview else { return }
+            if let prev = previous, let curr = song, prev.id != curr.id {
                 swapOutgoingSong = prev
-                motionDriver.startLandscapeSwap(at: Date.timeIntervalSinceReferenceDate)
-                hasActiveImpulse = true
-            } else {
-                motionDriver.kick(strength: 0.95)
+                motionDriver.startTrackSwap(at: Date.timeIntervalSinceReferenceDate)
                 hasActiveImpulse = true
             }
         }
         .onChange(of: isPlaying) { _, playing in
             if !playing {
                 motionDriver.onPause()
-                if !motionDriver.isSettled && !effectiveReduceAnimation && moveWithMusic && !previewOnly {
+                if !motionDriver.isSettled && !effectiveReduceAnimation && !previewOnly {
                     hasActiveImpulse = true
                 }
             } else {
@@ -962,35 +1240,40 @@ public struct SpeakerSkinView: View {
         }
         .onDisappear {
             motionDriver.resetClock()
+            swapVisual.update(glow: 1.0, jolt: 0.0)
         }
     }
 
-    private func triggerConePunch(normX: Double = 0, normY: Double = 0) {
+    private func triggerConePunch(strength: Double, normX: Double, normY: Double) {
+        if strength > 0.85 {
+            ReChordHaptics.medium(enabled: hapticEnabled)
+        } else {
+            ReChordHaptics.tap(enabled: hapticEnabled)
+        }
         if effectiveReduceAnimation {
-            tapFlashOpacity = 0.26
-            withAnimation(.easeOut(duration: 0.26)) {
+            tapFlashOpacity = 1.0
+            withAnimation(.easeOut(duration: 0.15)) {
                 tapFlashOpacity = 0
             }
-        } else if moveWithMusic {
-            motionDriver.kick(strength: useLandscapeStyle ? 1.0 : 0.85)
-            if useLandscapeStyle {
-                motionDriver.emitRipple(
-                    at: Date.timeIntervalSinceReferenceDate,
-                    strength: 0.9,
-                    normX: normX,
-                    normY: normY
-                )
-                ReChordHaptics.tap(enabled: hapticEnabled)
-            }
+        } else {
+            motionDriver.kick(strength: 1.2 * strength)
+            motionDriver.emitRipple(
+                at: Date.timeIntervalSinceReferenceDate,
+                strength: strength,
+                normX: normX,
+                normY: normY
+            )
             hasActiveImpulse = true
         }
     }
 }
 
-// MARK: - Isolated 60 Hz GPU-Scaled Cone & Dust-Cap Layer
+// MARK: - Isolated 60 Hz GPU-Scaled Driver, Dynamic Surround, Cone & Center Screen Layer
 
 private struct SpeakerAnimatedDriverLayer: View {
     let stageSize: CGSize
+    let geometry: SpeakerDriverGeometry
+    let palette: SpeakerVisualPalette
     let chassisBitmap: SpeakerTextureCache.CachedBitmap?
     let chassisCanvasSide: CGFloat
     let coneBitmap: SpeakerTextureCache.CachedBitmap?
@@ -1002,28 +1285,35 @@ private struct SpeakerAnimatedDriverLayer: View {
     let bezelDiameter: CGFloat
     let song: Song?
     let swapOutgoingSong: Song?
-    let glowAccent: Color
+    let glowColor: Color
     let tapFlashOpacity: Double
     let isPlaying: Bool
     let moveWithMusic: Bool
     let reduceAnimation: Bool
     let previewOnly: Bool
-    let landscapeStyle: Bool
+    let centeredPreview: Bool
+    let landscape: Bool
     let sceneActive: Bool
     let hasActiveImpulse: Bool
     let motionDriver: SpeakerMotionDriver
+    let swapVisual: SpeakerSwapVisualState
     let sampleBassEnergy: (() -> Float)?
     let onSettled: @MainActor @Sendable () -> Void
 
     @Environment(\.nowPlayingSheetController) private var sheetController
 
     private var pauseTimeline: Bool {
-        previewOnly || !sceneActive || reduceAnimation || !moveWithMusic || (!isPlaying && !hasActiveImpulse)
+        if reduceAnimation || !sceneActive { return true }
+        if previewOnly { return true }
+        return (!isPlaying || !moveWithMusic) && !hasActiveImpulse
     }
 
     var body: some View {
-        let dockEnabled = !landscapeStyle && !previewOnly
+        let dockEnabled = !landscape && !previewOnly && !centeredPreview
         let hideCapArtworkForDock = dockEnabled && (sheetController?.isDockFlightVisible ?? false)
+        let driverRadius = CGFloat(geometry.radius)
+        let grainImage = SpeakerProceduralTiles.shared.grainImage
+        let pixelGridTile = SpeakerProceduralTiles.shared.pixelGridTile(renderScale: displayScale)
 
         TimelineView(.animation(paused: pauseTimeline)) { timeline in
             let pixelScale = max(1.0, Double(displayScale))
@@ -1033,17 +1323,41 @@ private struct SpeakerAnimatedDriverLayer: View {
                 moveWithMusic: moveWithMusic,
                 reduceAnimation: reduceAnimation,
                 previewOnly: previewOnly,
-                landscapeEffects: landscapeStyle,
                 coneRadius: Double(coneRadius) * pixelScale,
                 capRadius: Double(capDiameter * 0.5) * pixelScale,
                 sampleBassEnergy: sampleBassEnergy
             )
-            let _ = notifyIfSettled(motion)
-            let joltScale = landscapeStyle ? CGFloat(1.0 + 0.012 * motion.jolt) : 1.0
-            let joltY = landscapeStyle ? CGFloat(2.0 * motion.jolt) : 0.0
+            let _ = syncAndNotify(motion)
+            let joltScale = CGFloat(1.0 + 0.012 * motion.jolt)
+            let joltY = CGFloat(2.0 * motion.jolt)
             let capRelativeScale = CGFloat(motion.capScale) / max(0.001, CGFloat(motion.coneScale))
 
             ZStack(alignment: .topLeading) {
+                // 1. Speaker drop shadow on backdrop (exact `speakerShadow()` in `SpeakerDriver.kt`, omitted when centered)
+                if !centeredPreview && driverRadius > 4 {
+                    let shadowR = driverRadius * 1.22
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                stops: [
+                                    .init(color: .black.opacity(0.60), location: 0.70),
+                                    .init(color: .black.opacity(0.25), location: 0.88),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                center: .center,
+                                startRadius: 0,
+                                endRadius: shadowR
+                            )
+                        )
+                        .frame(width: shadowR * 2, height: shadowR * 2)
+                        .scaleEffect(joltScale)
+                        .position(
+                            x: center.x + driverRadius * 0.06,
+                            y: center.y + driverRadius * 0.24 + joltY
+                        )
+                }
+
+                // 2. Cached cast-metal frame + bevels + 8 Phillips cross-head screws
                 if let chassisBitmap {
                     Image(decorative: chassisBitmap.image, scale: chassisBitmap.scale)
                         .resizable()
@@ -1053,9 +1367,22 @@ private struct SpeakerAnimatedDriverLayer: View {
                         .position(x: center.x, y: center.y + joltY)
                 }
 
-                // Unified centered cone container (exact Android SpeakerDriver.kt nesting parity):
-                // cone texture, air ripples, and circular dust-cap artwork share one geometric center
-                // so the album art stays dead-center inside the cone in both Portrait and Landscape.
+                // 3. Dynamic rolling rubber surround (crest & shadow react to cone push in real time)
+                if driverRadius > 4 {
+                    SpeakerDynamicSurroundCanvas(
+                        driverRadius: driverRadius,
+                        coneRadius: coneRadius,
+                        palette: palette,
+                        push: motion.conePush,
+                        glow: motion.swapGlow,
+                        grainImage: grainImage
+                    )
+                    .frame(width: driverRadius * 1.80, height: driverRadius * 1.80)
+                    .scaleEffect(joltScale)
+                    .position(x: center.x, y: center.y + joltY)
+                }
+
+                // 4. Unified centered cone container (cone texture, push sheen / pull depth, air ripples, center screen)
                 ZStack(alignment: .center) {
                     if let coneBitmap {
                         Image(decorative: coneBitmap.image, scale: coneBitmap.scale)
@@ -1064,35 +1391,87 @@ private struct SpeakerAnimatedDriverLayer: View {
                             .frame(width: coneCanvasSide, height: coneCanvasSide)
                     }
 
-                    if landscapeStyle && !motion.ripples.isEmpty {
+                    // Dynamic cone push sheen, pull depth & air ripples (exact `SpeakerDriver.kt L1290–1324`)
+                    if abs(motion.conePush) > 0.02 || !motion.ripples.isEmpty {
                         Canvas { ctx, canvasSize in
                             let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
                             let rc = coneRadius
-                            let capEdge = capDiameter * 0.54
-                            ctx.clip(to: Path(ellipseIn: CGRect(x: c.x - rc, y: c.y - rc, width: rc * 2, height: rc * 2)))
-                            for ripple in motion.ripples {
-                                let fromCenter = abs(ripple.originX) < 0.001 && abs(ripple.originY) < 0.001
-                                let pt = CGPoint(
-                                    x: c.x + CGFloat(ripple.originX) * rc,
-                                    y: c.y + CGFloat(ripple.originY) * rc
+                            let capEdge = rc * CGFloat(SpeakerDriverGeometry.capFraction / SpeakerDriverGeometry.coneFraction) * SpeakerLighting.bezelRatio
+                            let coneRect = CGRect(x: c.x - rc, y: c.y - rc, width: rc * 2, height: rc * 2)
+                            let conePath = Path(ellipseIn: coneRect)
+
+                            if motion.conePush > 0.02 {
+                                let sheenAlpha = 0.16 * min(1.0, motion.conePush)
+                                ctx.fill(
+                                    conePath,
+                                    with: .conicGradient(
+                                        SpeakerLighting.lobeGradient(
+                                            peaks: [SpeakerLighting.lightAngle - 5.0, SpeakerLighting.awayAngle - 5.0],
+                                            alpha: sheenAlpha
+                                        ),
+                                        center: c
+                                    )
                                 )
-                                let r = fromCenter
-                                    ? capEdge + (rc - capEdge) * CGFloat(ripple.age)
-                                    : 4.0 + rc * 0.8 * CGFloat(ripple.age)
-                                let fade = 1.0 - ripple.age
-                                let strokeW = CGFloat(2.5 * (1.0 - ripple.age * 0.5))
-                                let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
-                                ctx.stroke(
-                                    Path(ellipseIn: rect),
-                                    with: .color(.white.opacity(0.26 * ripple.strength * fade)),
-                                    lineWidth: strokeW
+                            } else if motion.conePush < -0.02 {
+                                let depthAlpha = min(0.5, -0.7 * motion.conePush)
+                                let capShare = Double(capEdge / max(1, rc))
+                                ctx.fill(
+                                    conePath,
+                                    with: .radialGradient(
+                                        Gradient(stops: [
+                                            .init(color: .black.opacity(depthAlpha), location: min(0.75, capShare)),
+                                            .init(color: .black.opacity(0.25 * depthAlpha), location: 0.80),
+                                            .init(color: .black.opacity(0.60 * depthAlpha), location: 1.0),
+                                        ]),
+                                        center: c,
+                                        startRadius: 0,
+                                        endRadius: rc
+                                    )
                                 )
-                                let outerRect = rect.insetBy(dx: -2.0, dy: -2.0)
-                                ctx.stroke(
-                                    Path(ellipseIn: outerRect),
-                                    with: .color(.black.opacity(0.18 * ripple.strength * fade)),
-                                    lineWidth: max(1.0, strokeW * 0.8)
-                                )
+                            }
+
+                            if !motion.ripples.isEmpty {
+                                for ripple in motion.ripples {
+                                    let fromCenter = abs(ripple.originX) < 0.001 && abs(ripple.originY) < 0.001
+                                    let pt = CGPoint(
+                                        x: c.x + CGFloat(ripple.originX) * rc,
+                                        y: c.y + CGFloat(ripple.originY) * rc
+                                    )
+                                    let r = fromCenter
+                                        ? capEdge + max(0, rc - capEdge - 3.0) * CGFloat(ripple.age)
+                                        : 4.0 + rc * 0.8 * CGFloat(ripple.age)
+                                    let fade = 1.0 - ripple.age
+                                    let wWhite = CGFloat(2.5 * (1.0 - ripple.age * 0.5))
+                                    let wBlack = CGFloat(2.0 * (1.0 - ripple.age * 0.5))
+                                    let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
+                                    let outerRect = rect.insetBy(dx: -2.0, dy: -2.0)
+
+                                    if fromCenter {
+                                        ctx.stroke(
+                                            Path(ellipseIn: rect),
+                                            with: .color(.white.opacity(0.26 * ripple.strength * fade)),
+                                            lineWidth: wWhite
+                                        )
+                                        ctx.stroke(
+                                            Path(ellipseIn: outerRect),
+                                            with: .color(.black.opacity(0.18 * ripple.strength * fade)),
+                                            lineWidth: wBlack
+                                        )
+                                    } else {
+                                        var clipped = ctx
+                                        clipped.clip(to: conePath)
+                                        clipped.stroke(
+                                            Path(ellipseIn: rect),
+                                            with: .color(.white.opacity(0.26 * ripple.strength * fade)),
+                                            lineWidth: wWhite
+                                        )
+                                        clipped.stroke(
+                                            Path(ellipseIn: outerRect),
+                                            with: .color(.black.opacity(0.18 * ripple.strength * fade)),
+                                            lineWidth: wBlack
+                                        )
+                                    }
+                                }
                             }
                         }
                         .frame(width: coneCanvasSide, height: coneCanvasSide)
@@ -1100,15 +1479,16 @@ private struct SpeakerAnimatedDriverLayer: View {
 
                     SpeakerCenterCapView(
                         song: song,
-                        swapOutgoingSong: landscapeStyle ? swapOutgoingSong : nil,
+                        swapOutgoingSong: swapOutgoingSong,
                         capDiameter: capDiameter,
                         bezelDiameter: bezelDiameter,
+                        screenPush: motion.screenPush,
                         tapFlashOpacity: tapFlashOpacity,
-                        landscapeStyle: landscapeStyle,
-                        glowAccent: glowAccent,
-                        screenNewAlpha: landscapeStyle ? motion.screenNewAlpha : 1.0,
-                        screenOldAlpha: landscapeStyle ? motion.screenOldAlpha : 0.0,
-                        hideArtworkForDock: hideCapArtworkForDock
+                        glowColor: glowColor,
+                        screenNewAlpha: motion.screenNewAlpha,
+                        screenOldAlpha: motion.screenOldAlpha,
+                        hideArtworkForDock: hideCapArtworkForDock,
+                        pixelGridTile: pixelGridTile
                     )
                     .equatable()
                     .scaleEffect(capRelativeScale)
@@ -1135,29 +1515,161 @@ private struct SpeakerAnimatedDriverLayer: View {
         }
     }
 
-    private func notifyIfSettled(_ frame: SpeakerMotionDriver.Frame) {
-        if motionDriver.consumeSettleNotificationIfNeeded(isPlaying: isPlaying, frame: frame) {
+    private func syncAndNotify(_ frame: SpeakerMotionDriver.Frame) {
+        let glowChanged = abs(swapVisual.swapGlow - frame.swapGlow) > 0.004 || (frame.swapGlow == 1.0 && swapVisual.swapGlow != 1.0)
+        let joltChanged = abs(swapVisual.jolt - frame.jolt) > 0.004 || (frame.jolt == 0.0 && swapVisual.jolt != 0.0)
+        let settled = motionDriver.consumeSettleNotificationIfNeeded(isPlaying: isPlaying, frame: frame)
+        if glowChanged || joltChanged || settled {
+            let glow = frame.swapGlow
+            let jolt = frame.jolt
+            let visual = swapVisual
             let callback = onSettled
             Task { @MainActor in
-                callback()
+                if glowChanged || joltChanged {
+                    visual.update(glow: glow, jolt: jolt)
+                }
+                if settled {
+                    callback()
+                }
             }
         }
     }
 }
 
-// MARK: - Center Dust-Cap Artwork Screen (Zero Dynamic Blur Shadow)
+// MARK: - Dynamic Rubber Surround Canvas (1:1 Android `drawSpeakerSurround`)
+
+private struct SpeakerDynamicSurroundCanvas: View {
+    let driverRadius: CGFloat
+    let coneRadius: CGFloat
+    let palette: SpeakerVisualPalette
+    let push: Double
+    let glow: Double
+    let grainImage: CGImage?
+
+    var body: some View {
+        Canvas { ctx, canvasSize in
+            let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+            Self.drawSurround(
+                ctx: &ctx,
+                center: c,
+                driverRadius: driverRadius,
+                coneRadius: coneRadius,
+                palette: palette,
+                push: push,
+                glow: glow,
+                grainImage: grainImage
+            )
+        }
+    }
+
+    static func drawSurround(
+        ctx: inout GraphicsContext,
+        center c: CGPoint,
+        driverRadius r: CGFloat,
+        coneRadius: CGFloat,
+        palette: SpeakerVisualPalette,
+        push: Double,
+        glow: Double,
+        grainImage: CGImage?
+    ) {
+        let outer = r * CGFloat(SpeakerDriverGeometry.surroundOuterFraction)
+        let rim = coneRadius * CGFloat(1.0 + SpeakerDriverGeometry.coneTravel * push)
+        let inner = rim - r * 0.01
+        let width = max(1.0, outer - inner)
+        let mid = (inner + outer) * 0.5
+        let f0 = Double(max(0.0, min(0.95, inner / max(1.0, outer))))
+        let crestAt = SpeakerDriverGeometry.surroundCrest(push: push)
+
+        let whiteRGB = SpeakerRGB(r: 1, g: 1, b: 1)
+        let blackRGB = SpeakerRGB(r: 0, g: 0, b: 0)
+        let rubberHighlight = min(0.20, max(0.03, 0.10 + 0.07 * push * glow))
+        let rubberColor = SpeakerLighting.lerpColor(palette.rgb.surround, whiteRGB, fraction: rubberHighlight)
+        let innerDark = SpeakerLighting.lerpColor(palette.rgb.surround, blackRGB, fraction: 0.40)
+        let outerDark = SpeakerLighting.lerpColor(palette.rgb.surround, blackRGB, fraction: 0.50)
+
+        let midRect = CGRect(x: c.x - mid, y: c.y - mid, width: mid * 2, height: mid * 2)
+        let midPath = Path(ellipseIn: midRect)
+
+        ctx.stroke(
+            midPath,
+            with: .radialGradient(
+                Gradient(stops: [
+                    .init(color: palette.surround, location: 0.0),
+                    .init(color: innerDark, location: f0),
+                    .init(color: rubberColor, location: f0 + (1.0 - f0) * crestAt),
+                    .init(color: outerDark, location: 1.0),
+                ]),
+                center: c,
+                startRadius: 0,
+                endRadius: outer
+            ),
+            lineWidth: width
+        )
+
+        // Subtle grain along rubber roll (alpha 0.05)
+        if let grainImage {
+            let ringPath = midPath.strokedPath(StrokeStyle(lineWidth: width))
+            var grainCtx = ctx
+            grainCtx.opacity = 0.05
+            grainCtx.fill(
+                ringPath,
+                with: .tiledImage(Image(decorative: grainImage, scale: 2.0))
+            )
+        }
+
+        // Layered crest highlight & shade lobes (3 passes: 0.5, 0.3, 0.14)
+        let crest = inner + width * CGFloat(crestAt)
+        let room = max(0.5, 2.0 * min(crest - inner, outer - crest))
+        let lit = min(1.0, max(0.2, 0.5 + 0.5 * push * glow))
+        let crestRect = CGRect(x: c.x - crest, y: c.y - crest, width: crest * 2, height: crest * 2)
+        let crestPath = Path(ellipseIn: crestRect)
+        let crestLobe = SpeakerLighting.lobeGradient(peaks: [SpeakerLighting.lightAngle], alpha: 0.22 * lit, width: 95.0, tint: .white)
+        let shadeLobe = SpeakerLighting.lobeGradient(peaks: [SpeakerLighting.awayAngle], alpha: 0.17, width: 95.0, tint: .black)
+        for share in [0.5, 0.3, 0.14] as [CGFloat] {
+            ctx.stroke(crestPath, with: .conicGradient(crestLobe, center: c), lineWidth: room * share)
+            ctx.stroke(crestPath, with: .conicGradient(shadeLobe, center: c), lineWidth: room * share * 1.4)
+        }
+
+        // Cone drop shadow onto rubber surround when pushed out, or overall shade when pulled in
+        if push > 0 {
+            let fall = CGPoint(x: c.x + 0.02 * r * CGFloat(push), y: c.y + 0.03 * r * CGFloat(push))
+            ctx.stroke(
+                midPath,
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: .black.opacity(min(0.60, 0.55 * push)), location: 0.90),
+                        .init(color: .clear, location: 1.0),
+                    ]),
+                    center: fall,
+                    startRadius: 0,
+                    endRadius: rim * 1.09
+                ),
+                lineWidth: width
+            )
+        } else if push < 0 {
+            ctx.stroke(
+                midPath,
+                with: .color(.black.opacity(min(0.40, -0.40 * push))),
+                lineWidth: width
+            )
+        }
+    }
+}
+
+// MARK: - Center Screen Bezel, Artwork & Glass (1:1 Android `drawScreenBezel` + `ScreenGlass`)
 
 private struct SpeakerCenterCapView: View, Equatable {
     let song: Song?
     let swapOutgoingSong: Song?
     let capDiameter: CGFloat
     let bezelDiameter: CGFloat
+    let screenPush: Double
     let tapFlashOpacity: Double
-    let landscapeStyle: Bool
-    let glowAccent: Color
+    let glowColor: Color
     let screenNewAlpha: Double
     let screenOldAlpha: Double
     let hideArtworkForDock: Bool
+    let pixelGridTile: (image: CGImage, scale: CGFloat)?
 
     nonisolated static func == (lhs: SpeakerCenterCapView, rhs: SpeakerCenterCapView) -> Bool {
         lhs.song?.id == rhs.song?.id &&
@@ -1166,75 +1678,44 @@ private struct SpeakerCenterCapView: View, Equatable {
             lhs.swapOutgoingSong?.id == rhs.swapOutgoingSong?.id &&
             lhs.capDiameter == rhs.capDiameter &&
             lhs.bezelDiameter == rhs.bezelDiameter &&
+            abs(lhs.screenPush - rhs.screenPush) < 0.005 &&
             lhs.tapFlashOpacity == rhs.tapFlashOpacity &&
-            lhs.landscapeStyle == rhs.landscapeStyle &&
-            lhs.glowAccent == rhs.glowAccent &&
+            lhs.glowColor == rhs.glowColor &&
             lhs.hideArtworkForDock == rhs.hideArtworkForDock &&
             abs(lhs.screenNewAlpha - rhs.screenNewAlpha) < 0.005 &&
             abs(lhs.screenOldAlpha - rhs.screenOldAlpha) < 0.005
     }
 
     var body: some View {
-        let shadowSpread = max(8.0, capDiameter * 0.16)
-        let shadowDiameter = bezelDiameter + shadowSpread * 2.0
-        let capBoxSide = max(bezelDiameter * 1.6, shadowDiameter + 8.0)
-        let litIntensity = max(screenOldAlpha, screenNewAlpha)
+        let capRadius = capDiameter * 0.5
+        let bezelRadius = bezelDiameter * 0.5
+        let boxSide = capDiameter * SpeakerLighting.screenBoxRatio
+        let litIntensity = hideArtworkForDock ? 0.0 : max(screenOldAlpha, screenNewAlpha)
 
         ZStack(alignment: .center) {
-            // Landscape-only subtle screen glow thrown onto the surrounding cone (Android SpeakerDriver.kt drawScreenBezel parity)
-            if landscapeStyle && litIntensity > 0.02 {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            stops: [
-                                .init(color: glowAccent.opacity(0.24 * litIntensity), location: 0.56),
-                                .init(color: glowAccent.opacity(0.08 * litIntensity), location: 0.78),
-                                .init(color: .clear, location: 1.0),
-                            ],
-                            center: .center,
-                            startRadius: bezelDiameter * 0.45,
-                            endRadius: bezelDiameter * 0.80
-                        )
-                    )
-                    .frame(width: bezelDiameter * 1.6, height: bezelDiameter * 1.6)
+            // Bezel, cone glow, dynamic shadow, chrome lip & inner glass seat (exact `drawScreenBezel`)
+            Canvas { ctx, canvasSize in
+                let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                Self.drawBezel(
+                    ctx: &ctx,
+                    center: c,
+                    capRadius: capRadius,
+                    bezelRadius: bezelRadius,
+                    push: screenPush,
+                    lit: litIntensity,
+                    glowColor: glowColor
+                )
             }
+            .frame(width: boxSide, height: boxSide)
 
-            // Baked radial drop shadow (eliminates per-frame dynamic CoreAnimation Gaussian blur pass)
-            Circle()
-                .fill(
-                    RadialGradient(
-                        stops: [
-                            .init(color: .black.opacity(0.60), location: 0.68),
-                            .init(color: .black.opacity(0.28), location: 0.84),
-                            .init(color: .clear, location: 1.0),
-                        ],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: shadowDiameter * 0.5
-                    )
-                )
-                .frame(width: shadowDiameter, height: shadowDiameter)
-                .offset(y: 4)
-
-            // Recessed metallic screen bezel
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: [Color(white: 0.24), Color(white: 0.06)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .frame(width: bezelDiameter, height: bezelDiameter)
-
-            // Circular artwork display
+            // Circular artwork display + SpeakerSwap outgoing overlay
             ZStack(alignment: .center) {
                 Group {
                     if let song {
                         SongArtworkView(
                             song: song,
                             size: capDiameter,
-                            cornerRadius: capDiameter * 0.5,
+                            cornerRadius: capRadius,
                             showBorder: false,
                             preservePreviousDuringLoad: true,
                             preferredPixelSize: 1024
@@ -1242,22 +1723,29 @@ private struct SpeakerCenterCapView: View, Equatable {
                         .environment(\.rechordSquareVideoThumbnails, true)
                     } else {
                         Circle()
-                            .fill(Color(white: 0.12))
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color(red: 0x23 / 255.0, green: 0x24 / 255.0, blue: 0x2C / 255.0),
+                                             Color(red: 0x0A / 255.0, green: 0x0A / 255.0, blue: 0x0D / 255.0)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
                             .overlay(
                                 Image(systemName: "hifispeaker.fill")
-                                    .font(.system(size: capDiameter * 0.34, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.45))
+                                    .font(.system(size: capDiameter * 0.32, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.40))
                             )
                     }
                 }
-                if landscapeStyle && screenNewAlpha < 0.995 {
+                if screenNewAlpha < 0.995 {
                     Color.black.opacity(max(0, min(1, 1.0 - screenNewAlpha)))
                 }
-                if landscapeStyle, let outgoing = swapOutgoingSong, screenOldAlpha > 0.01 {
+                if let outgoing = swapOutgoingSong, screenOldAlpha > 0.01 {
                     SongArtworkView(
                         song: outgoing,
                         size: capDiameter,
-                        cornerRadius: capDiameter * 0.5,
+                        cornerRadius: capRadius,
                         showBorder: false,
                         preservePreviousDuringLoad: true,
                         preferredPixelSize: 1024
@@ -1269,26 +1757,173 @@ private struct SpeakerCenterCapView: View, Equatable {
             .frame(width: capDiameter, height: capDiameter)
             .clipShape(Circle())
             .opacity(hideArtworkForDock ? 0 : 1)
-            .overlay(
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [.white.opacity(0.18 + tapFlashOpacity), .clear, .black.opacity(0.28)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
+
+            // Screen glass overlay: pixel grid, vignette, sliding diagonal reflection, rim light, specular glint
+            Canvas { ctx, canvasSize in
+                let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                let r = min(canvasSize.width, canvasSize.height) * 0.5
+                let fullRect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
+                let clipPath = Path(ellipseIn: fullRect)
+                ctx.clip(to: clipPath)
+
+                // 1. Fine 2pt pixel grid
+                if let pixelGridTile {
+                    ctx.fill(
+                        clipPath,
+                        with: .tiledImage(Image(decorative: pixelGridTile.image, scale: pixelGridTile.scale))
                     )
-            )
-            .overlay(
-                Circle()
-                    .strokeBorder(.white.opacity(0.22), lineWidth: 1)
+                }
+
+                // 2. Circular vignette (0.62..1.0 black 0.42)
+                ctx.fill(
+                    clipPath,
+                    with: .radialGradient(
+                        Gradient(stops: [
+                            .init(color: .clear, location: 0.62),
+                            .init(color: .black.opacity(0.42), location: 1.0),
+                        ]),
+                        center: c,
+                        startRadius: 0,
+                        endRadius: r
+                    )
+                )
+
+                // 3. Sliding diagonal reflection (`shift = 4 * screenPush`)
+                let shift = CGFloat(4.0 * screenPush)
+                let reflCenter = CGPoint(x: c.x - shift, y: c.y - shift)
+                let reflR = r * 1.2
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: reflCenter.x - reflR, y: reflCenter.y - reflR, width: reflR * 2, height: reflR * 2)),
+                    with: .linearGradient(
+                        Gradient(stops: [
+                            .init(color: .white.opacity(0.20), location: 0.0),
+                            .init(color: .white.opacity(0.05), location: 0.42),
+                            .init(color: .clear, location: 0.43),
+                        ]),
+                        startPoint: CGPoint(x: reflCenter.x - r, y: reflCenter.y - r),
+                        endPoint: CGPoint(x: reflCenter.x + r, y: reflCenter.y + r)
+                    )
+                )
+
+                // 4. Lower-right rim light (0.86..1.0 white 0.14)
+                ctx.fill(
+                    clipPath,
+                    with: .radialGradient(
+                        Gradient(stops: [
+                            .init(color: .clear, location: 0.86),
+                            .init(color: .white.opacity(0.14), location: 1.0),
+                        ]),
+                        center: CGPoint(x: c.x + r * 0.06, y: c.y + r * 0.06),
+                        startRadius: 0,
+                        endRadius: r
+                    )
+                )
+
+                // 5. Specular top-left glint (`r * 0.12` at `-0.48r, -0.52r - shift`)
+                let glintCenter = CGPoint(x: c.x - r * 0.48 - shift, y: c.y - r * 0.52 - shift)
+                let glintR = r * 0.12
+                let glintAlpha = min(1.0, 0.55 + 0.25 * min(1.0, max(0.0, screenPush)) + 0.45 * tapFlashOpacity)
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: glintCenter.x - glintR, y: glintCenter.y - glintR, width: glintR * 2, height: glintR * 2)),
+                    with: .radialGradient(
+                        Gradient(colors: [.white.opacity(glintAlpha), .clear]),
+                        center: glintCenter,
+                        startRadius: 0,
+                        endRadius: glintR
+                    )
+                )
+
+                // 6. Reduced-motion tap flash
+                if tapFlashOpacity > 0.005 {
+                    ctx.fill(clipPath, with: .color(.white.opacity(0.18 * tapFlashOpacity)))
+                }
+            }
+            .frame(width: capDiameter, height: capDiameter)
+            .clipShape(Circle())
+            .opacity(hideArtworkForDock ? 0 : 1)
+        }
+        .frame(width: boxSide, height: boxSide)
+    }
+
+    static func drawBezel(
+        ctx: inout GraphicsContext,
+        center c: CGPoint,
+        capRadius cap: CGFloat,
+        bezelRadius bezel: CGFloat,
+        push: Double,
+        lit: Double,
+        glowColor: Color
+    ) {
+        // 1. Screen glow cast onto surrounding cone
+        if lit > 0.005 {
+            let glowR = bezel * 1.6
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: c.x - glowR, y: c.y - glowR, width: glowR * 2, height: glowR * 2)),
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: glowColor.opacity(0.20 * min(1.0, lit)), location: 1.0 / 1.6),
+                        .init(color: .clear, location: 1.0),
+                    ]),
+                    center: c,
+                    startRadius: 0,
+                    endRadius: glowR
+                )
             )
         }
-        .frame(width: capBoxSide, height: capBoxSide)
+
+        // 2. Dynamic offset shadow lengthening as the screen pushes out
+        let lift = cap * CGFloat(0.07 + 0.08 * min(1.5, max(-0.8, push)))
+        let shadowCenter = CGPoint(x: c.x + lift, y: c.y + lift * 1.2)
+        let shadowR = bezel * 1.18
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: shadowCenter.x - shadowR, y: shadowCenter.y - shadowR, width: shadowR * 2, height: shadowR * 2)),
+            with: .radialGradient(
+                Gradient(stops: [
+                    .init(color: .black.opacity(0.50), location: 0.78),
+                    .init(color: .clear, location: 1.0),
+                ]),
+                center: shadowCenter,
+                startRadius: 0,
+                endRadius: shadowR
+            )
+        )
+
+        // 3. Metallic bezel body (`#3A3B44 -> #0C0C10`)
+        let bezelRect = CGRect(x: c.x - bezel, y: c.y - bezel, width: bezel * 2, height: bezel * 2)
+        let bezelPath = Path(ellipseIn: bezelRect)
+        ctx.fill(
+            bezelPath,
+            with: .linearGradient(
+                Gradient(colors: [
+                    Color(red: 0x3A / 255.0, green: 0x3B / 255.0, blue: 0x44 / 255.0),
+                    Color(red: 0x0C / 255.0, green: 0x0C / 255.0, blue: 0x10 / 255.0),
+                ]),
+                startPoint: CGPoint(x: c.x - bezel, y: c.y - bezel),
+                endPoint: CGPoint(x: c.x + bezel, y: c.y + bezel)
+            )
+        )
+
+        // 4. Outer chrome lip bevel (`light: 0.55, dark: 0.55`, width `0.03 * bezel`)
+        ctx.stroke(
+            bezelPath,
+            with: .conicGradient(SpeakerLighting.bevelGradient(light: 0.55, dark: 0.55), center: c),
+            lineWidth: max(0.8, bezel * 0.03)
+        )
+
+        // 5. Inner glass seat bevel (`light: 0.22, dark: 0.60, toward: AWAY`, radius `cap * 1.005`, width `0.03 * cap`)
+        let seatR = cap * 1.005
+        ctx.stroke(
+            Path(ellipseIn: CGRect(x: c.x - seatR, y: c.y - seatR, width: seatR * 2, height: seatR * 2)),
+            with: .conicGradient(
+                SpeakerLighting.bevelGradient(light: 0.22, dark: 0.60, toward: SpeakerLighting.awayAngle),
+                center: c
+            ),
+            lineWidth: max(0.8, cap * 0.03)
+        )
     }
 }
 
-// MARK: - Isolated Curved Seek Arc Layer
+// MARK: - Isolated Curved Seek Arc Layer (1:1 Android `SpeakerScrubber`)
 
 private struct SpeakerSeekArcLayer: View {
     let clock: PlaybackClock?
@@ -1296,20 +1931,29 @@ private struct SpeakerSeekArcLayer: View {
     let scrubPreviewProgress: Double?
     let isScrubbingArc: Bool
     let geometry: SpeakerDriverGeometry
-    let landscapeStyle: Bool
-    let accentColor: Color
+    let stageSize: CGSize
+    let fullView: Bool
+    let arcTintRGB: (Double, Double, Double)
+    let reduceAnimation: Bool
+    let swapVisual: SpeakerSwapVisualState
     let durationSeconds: Double
     let previewOnly: Bool
     let onSeekProgress: ((Double) -> Void)?
 
     var body: some View {
-        let effectiveProgress = scrubPreviewProgress ?? clock?.progress ?? fallbackProgress
+        let effectiveProgress = max(0.0, min(1.0, scrubPreviewProgress ?? clock?.progress ?? fallbackProgress))
+        let arcColor = Color(red: arcTintRGB.0, green: arcTintRGB.1, blue: arcTintRGB.2)
+        let knobColorRGB = SpeakerLighting.lerpRGB(arcTintRGB, (1.0, 1.0, 1.0), fraction: 0.50)
+        let knobColor = Color(red: knobColorRGB.0, green: knobColorRGB.1, blue: knobColorRGB.2)
+        let glow = previewOnly ? 1.0 : swapVisual.swapGlow
+        let joltY = previewOnly ? 0.0 : CGFloat(2.0 * swapVisual.jolt)
+
         ZStack(alignment: .topLeading) {
             Canvas { ctx, _ in
                 guard geometry.radius > 4 else { return }
                 let c = CGPoint(x: geometry.center.x, y: geometry.center.y)
                 let arcR = CGFloat(geometry.arcRadius)
-                let trackWidth = landscapeStyle ? 3.5 : max(2.8, CGFloat(geometry.radius) * 0.015)
+                let trackWidth: CGFloat = 3.5
 
                 // SwiftUI Path.addArc uses 0° at 3 o'clock clockwise, while SpeakerArc uses 0° at 12 o'clock clockwise.
                 let startSwift = Angle(degrees: geometry.arc.start - 90.0)
@@ -1320,51 +1964,51 @@ private struct SpeakerSeekArcLayer: View {
                 baseArc.addArc(center: c, radius: arcR, startAngle: startSwift, endAngle: endSwift, clockwise: false)
                 ctx.stroke(
                     baseArc,
-                    with: .color(landscapeStyle ? .black.opacity(0.50) : .white.opacity(0.16)),
+                    with: .color(.black.opacity(0.50)),
                     style: StrokeStyle(lineWidth: trackWidth, lineCap: .round)
                 )
 
-                var activeArc = Path()
-                activeArc.addArc(center: c, radius: arcR, startAngle: startSwift, endAngle: curSwift, clockwise: false)
-                if landscapeStyle && effectiveProgress > 0.001 {
+                if effectiveProgress > 0.0005 {
+                    var activeArc = Path()
+                    activeArc.addArc(center: c, radius: arcR, startAngle: startSwift, endAngle: curSwift, clockwise: false)
                     ctx.stroke(
                         activeArc,
-                        with: .color(accentColor.opacity(0.28)),
+                        with: .color(arcColor.opacity(0.25 * glow)),
                         style: StrokeStyle(lineWidth: 8.0, lineCap: .round)
                     )
+                    ctx.stroke(
+                        activeArc,
+                        with: .color(arcColor.opacity(max(0.50, glow))),
+                        style: StrokeStyle(lineWidth: trackWidth, lineCap: .round)
+                    )
                 }
-                ctx.stroke(
-                    activeArc,
-                    with: .color(landscapeStyle ? accentColor.opacity(0.95) : .white.opacity(0.92)),
-                    style: StrokeStyle(lineWidth: trackWidth, lineCap: .round)
-                )
-
-                let kp = geometry.knobPoint(progress: effectiveProgress)
-                let knobR: CGFloat = landscapeStyle
-                    ? (isScrubbingArc ? 9.0 : 6.0)
-                    : (isScrubbingArc ? trackWidth * 2.15 : trackWidth * 1.55)
-                let knobRect = CGRect(x: kp.x - knobR, y: kp.y - knobR, width: knobR * 2, height: knobR * 2)
-                ctx.fill(
-                    Path(ellipseIn: knobRect.insetBy(dx: -1.5, dy: -1.5).offsetBy(dx: 0, dy: 1)),
-                    with: .color(.black.opacity(0.40))
-                )
-                ctx.fill(Path(ellipseIn: knobRect), with: .color(.white))
             }
             .allowsHitTesting(false)
 
-            // Landscape Android parity: scrub time pill centered in the bottom gap (180°) of SPEAKER_FULL_ARC
-            if landscapeStyle && isScrubbingArc && durationSeconds > 0 {
-                let bottomPt = geometry.point(atAngle: 180.0, distance: geometry.arcRadius)
-                let elapsed = formatTime(durationSeconds * effectiveProgress)
-                let total = formatTime(durationSeconds)
-                Text("\(elapsed) / \(total)")
-                    .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.96))
-                    .lineLimit(1)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.64), in: Capsule())
-                    .position(x: bottomPt.x, y: bottomPt.y)
+            // Animated seek knob (smooth 180ms grow 6pt -> 9pt while scrubbing, matching Android SpeakerScrubber)
+            if geometry.radius > 4 {
+                let kp = geometry.knobPoint(progress: effectiveProgress)
+                let shadowD: CGFloat = isScrubbingArc ? 20.0 : 14.0
+                let fillD: CGFloat = isScrubbingArc ? 18.0 : 12.0
+                ZStack {
+                    Circle()
+                        .fill(Color.black.opacity(0.35))
+                        .frame(width: shadowD, height: shadowD)
+                        .offset(y: 1)
+                    Circle()
+                        .fill(knobColor)
+                        .frame(width: fillD, height: fillD)
+                }
+                .animation(reduceAnimation ? nil : .easeInOut(duration: 0.18), value: isScrubbingArc)
+                .position(x: kp.x, y: kp.y)
+                .allowsHitTesting(false)
+            }
+
+            // Scrub time pill in BOTH Portrait and Landscape (exact Android `SpeakerScrubber L1551–1583`)
+            if durationSeconds > 0 {
+                scrubTimePill(effectiveProgress: effectiveProgress)
+                    .opacity(isScrubbingArc ? 1.0 : 0.0)
+                    .animation(reduceAnimation ? nil : .easeInOut(duration: 0.18), value: isScrubbingArc)
                     .allowsHitTesting(false)
             }
 
@@ -1385,6 +2029,48 @@ private struct SpeakerSeekArcLayer: View {
                     }
             }
         }
+        .offset(y: joltY)
+    }
+
+    @ViewBuilder
+    private func scrubTimePill(effectiveProgress: Double) -> some View {
+        let elapsed = formatTime(durationSeconds * effectiveProgress)
+        let bothText = "\(elapsed) / \(formatTime(durationSeconds))"
+        let r = geometry.arcRadius
+        let approxBothWidth = CGFloat(bothText.count) * 8.6 + 16.0
+        let approxElapsedWidth = CGFloat(elapsed.count) * 8.6 + 16.0
+
+        if fullView {
+            // Centered in the bottom gap of `SPEAKER_FULL_ARC` (`180°`)
+            let gapChord = 2.0 * r * sin((180.0 + geometry.arc.start) * .pi / 180.0) - 2.0 * (8.0 + 9.0)
+            let label = approxBothWidth <= CGFloat(gapChord) ? bothText : elapsed
+            let bottom = geometry.point(atAngle: 180.0, distance: r)
+            scrubPillLabel(label)
+                .position(x: bottom.x, y: bottom.y)
+        } else {
+            // Beside `arc.end` (`+14pt` right), clamped inside stage bounds
+            let endPt = geometry.point(atAngle: geometry.arc.end, distance: r)
+            let left = CGFloat(endPt.x) + 14.0
+            let room = stageSize.width - left - 8.0
+            let useBoth = approxBothWidth <= room
+            let label = useBoth ? bothText : elapsed
+            let estW = useBoth ? approxBothWidth : approxElapsedWidth
+            let clampedLeft = min(left, max(8.0, stageSize.width - estW - 4.0))
+            let clampedY = min(max(16.0, CGFloat(endPt.y)), max(16.0, stageSize.height - 16.0))
+            scrubPillLabel(label)
+                .position(x: clampedLeft + estW * 0.5, y: clampedY)
+        }
+    }
+
+    private func scrubPillLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 14.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.95))
+            .shadow(color: .black.opacity(0.60), radius: 3, x: 0, y: 0)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.black.opacity(0.60), in: Capsule())
     }
 
     private func formatTime(_ seconds: Double) -> String {
@@ -1393,13 +2079,123 @@ private struct SpeakerSeekArcLayer: View {
     }
 }
 
-// MARK: - One-Shot Static Chassis & Cone Rasterization Canvases (Cached in SpeakerTextureCache)
+// MARK: - Speaker Finish Swatch (1:1 Android `SpeakerFinishSwatch` for Appearance Editor Tiles)
 
+/// Miniature centered speaker rendered with exact cast frame, 8 screws, rubber surround, 14-ridge cone finish,
+/// metallic bezel, and dark center cap (matches Android `SpeakerFinishSwatch` in `SpeakerDriver.kt`).
+public struct SpeakerFinishSwatch: View {
+    public let finish: SpeakerConeFinish
+    public let colorMode: SpeakerColorMode
+    public let customColorHex: String?
+    public let tintSample: ArtworkTintSample
+    public let size: CGFloat
+
+    @Environment(\.displayScale) private var displayScale
+
+    public init(
+        finish: SpeakerConeFinish,
+        colorMode: SpeakerColorMode,
+        customColorHex: String? = nil,
+        tintSample: ArtworkTintSample = .neutral,
+        size: CGFloat = 52
+    ) {
+        self.finish = finish
+        self.colorMode = colorMode
+        self.customColorHex = customColorHex
+        self.tintSample = tintSample
+        self.size = size
+    }
+
+    public var body: some View {
+        let palette = SpeakerVisualPalette.resolve(
+            finish: finish,
+            colorMode: colorMode,
+            customColorHex: customColorHex,
+            tintSample: tintSample
+        )
+        let r = size * 0.46
+        let coneR = r * CGFloat(SpeakerDriverGeometry.coneFraction)
+        let capR = r * CGFloat(SpeakerDriverGeometry.capFraction)
+        let bezelR = capR * SpeakerLighting.bezelRatio
+        let cachedChassis = SpeakerTextureCache.shared.chassisBitmap(
+            driverRadius: r,
+            screwTurn: 0.0,
+            palette: palette,
+            displayScale: displayScale
+        )
+        let cachedCone = SpeakerTextureCache.shared.coneBitmap(
+            driverRadius: r,
+            finish: finish,
+            palette: palette,
+            displayScale: displayScale
+        )
+        let grain = SpeakerProceduralTiles.shared.grainImage
+
+        ZStack {
+            if let cachedChassis {
+                Image(decorative: cachedChassis.image, scale: cachedChassis.scale)
+                    .resizable()
+                    .interpolation(.medium)
+                    .frame(width: r * SpeakerTextureCache.chassisCanvasFactor, height: r * SpeakerTextureCache.chassisCanvasFactor)
+            }
+            Canvas { ctx, canvasSize in
+                let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                SpeakerDynamicSurroundCanvas.drawSurround(
+                    ctx: &ctx,
+                    center: c,
+                    driverRadius: r,
+                    coneRadius: coneR,
+                    palette: palette,
+                    push: 0.0,
+                    glow: 1.0,
+                    grainImage: grain
+                )
+            }
+            if let cachedCone {
+                Image(decorative: cachedCone.image, scale: cachedCone.scale)
+                    .resizable()
+                    .interpolation(.medium)
+                    .frame(width: coneR * SpeakerTextureCache.coneCanvasFactor, height: coneR * SpeakerTextureCache.coneCanvasFactor)
+            }
+            Canvas { ctx, canvasSize in
+                let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                SpeakerCenterCapView.drawBezel(
+                    ctx: &ctx,
+                    center: c,
+                    capRadius: capR,
+                    bezelRadius: bezelR,
+                    push: 0.0,
+                    lit: 0.0,
+                    glowColor: .white
+                )
+                let capRect = CGRect(x: c.x - capR, y: c.y - capR, width: capR * 2, height: capR * 2)
+                ctx.fill(
+                    Path(ellipseIn: capRect),
+                    with: .linearGradient(
+                        Gradient(colors: [
+                            Color(red: 0x23 / 255.0, green: 0x24 / 255.0, blue: 0x2C / 255.0),
+                            Color(red: 0x0A / 255.0, green: 0x0A / 255.0, blue: 0x0D / 255.0),
+                        ]),
+                        startPoint: CGPoint(x: c.x - capR, y: c.y - capR),
+                        endPoint: CGPoint(x: c.x + capR, y: c.y + capR)
+                    )
+                )
+            }
+        }
+        .frame(width: size, height: size)
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - One-Shot Static Frame & Cone Rasterization Canvases (Cached in SpeakerTextureCache)
+
+/// Cast-metal frame, brushed dual-lobe sheen, fine grain, outer/inner beveled lips, groove shadow & 8 Phillips screws
+/// (exact 1:1 Android `drawSpeakerFrame` + `drawScrew`).
 private struct SpeakerStaticChassisCanvas: View {
     let radius: CGFloat
     let screwTurn: Double
     let palette: SpeakerVisualPalette
-    let landscapeStyle: Bool
+    let grainImage: CGImage?
 
     var body: some View {
         Canvas { ctx, canvasSize in
@@ -1407,253 +2203,313 @@ private struct SpeakerStaticChassisCanvas: View {
             let r = radius
             guard r > 4 else { return }
 
-            // 1. Outer cast-aluminum basket shadow + beveled metallic frame
             let outerRect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
+            let outerPath = Path(ellipseIn: outerRect)
+
+            // 1. Cast metal base gradient
             ctx.fill(
-                Path(ellipseIn: outerRect.insetBy(dx: -r * 0.012, dy: -r * 0.012)),
-                with: .radialGradient(
-                    Gradient(colors: [Color.black.opacity(0.60), Color.black.opacity(0.0)]),
-                    center: CGPoint(x: c.x + r * 0.03, y: c.y + r * 0.05),
-                    startRadius: r * 0.88,
-                    endRadius: r * 1.08
-                )
-            )
-            ctx.fill(
-                Path(ellipseIn: outerRect),
+                outerPath,
                 with: .linearGradient(
                     Gradient(colors: [palette.frameLight, palette.frameDark]),
                     startPoint: CGPoint(x: c.x - r, y: c.y - r),
                     endPoint: CGPoint(x: c.x + r, y: c.y + r)
                 )
             )
-            if landscapeStyle {
-                // Brushed dual-lobe metallic rim sheen + stepped inner gasket lip (Android SpeakerDriver.kt drawSpeakerFrame)
-                ctx.fill(
-                    Path(ellipseIn: outerRect),
-                    with: .conicGradient(
-                        Gradient(stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: .white.opacity(0.09), location: 0.125),
-                            .init(color: .clear, location: 0.25),
-                            .init(color: .clear, location: 0.50),
-                            .init(color: .white.opacity(0.11), location: 0.625),
-                            .init(color: .clear, location: 0.75),
-                            .init(color: .clear, location: 1.0),
-                        ]),
-                        center: c
-                    )
-                )
-                let lipR = r * 0.985
-                ctx.stroke(
-                    Path(ellipseIn: CGRect(x: c.x - lipR, y: c.y - lipR, width: lipR * 2, height: lipR * 2)),
-                    with: .linearGradient(
-                        Gradient(colors: [.white.opacity(0.28), .clear, .black.opacity(0.50)]),
-                        startPoint: CGPoint(x: c.x - r, y: c.y - r),
-                        endPoint: CGPoint(x: c.x + r, y: c.y + r)
+
+            // 2. Brushed dual-lobe rim sheen (`LIGHT, AWAY`, alpha 0.08, width 50°)
+            ctx.fill(
+                outerPath,
+                with: .conicGradient(
+                    SpeakerLighting.lobeGradient(
+                        peaks: [SpeakerLighting.lightAngle, SpeakerLighting.awayAngle],
+                        alpha: 0.08,
+                        width: 50.0
                     ),
-                    lineWidth: max(1.6, r * 0.026)
+                    center: c
                 )
-                let stepR = r * 0.905
-                ctx.stroke(
-                    Path(ellipseIn: CGRect(x: c.x - stepR, y: c.y - stepR, width: stepR * 2, height: stepR * 2)),
-                    with: .linearGradient(
-                        Gradient(colors: [.black.opacity(0.42), .clear, .white.opacity(0.16)]),
-                        startPoint: CGPoint(x: c.x - r, y: c.y - r),
-                        endPoint: CGPoint(x: c.x + r, y: c.y + r)
-                    ),
-                    lineWidth: max(1.2, r * 0.018)
-                )
-            } else {
-                ctx.stroke(
-                    Path(ellipseIn: outerRect.insetBy(dx: 0.75, dy: 0.75)),
-                    with: .linearGradient(
-                        Gradient(colors: [.white.opacity(0.24), .clear, .black.opacity(0.45)]),
-                        startPoint: CGPoint(x: c.x - r, y: c.y - r),
-                        endPoint: CGPoint(x: c.x + r, y: c.y + r)
-                    ),
-                    lineWidth: 1.4
-                )
+            )
+
+            // 3. Fine grain overlay (alpha 0.07)
+            if let grainImage {
+                var grainCtx = ctx
+                grainCtx.opacity = 0.07
+                grainCtx.fill(outerPath, with: .tiledImage(Image(decorative: grainImage, scale: 2.0)))
             }
 
-            // 2. 8 perimeter recessed socket screws
+            // 4. Raised outer lip bevel (`r * 0.985`, stroke `r * 0.028`, light 0.26 / dark 0.50)
+            let outerLipR = r * 0.985
+            ctx.stroke(
+                Path(ellipseIn: CGRect(x: c.x - outerLipR, y: c.y - outerLipR, width: outerLipR * 2, height: outerLipR * 2)),
+                with: .conicGradient(SpeakerLighting.bevelGradient(light: 0.26, dark: 0.50), center: c),
+                lineWidth: r * 0.028
+            )
+
+            // 5. Stepped inner gasket lip bevel (`r * 0.905`, stroke `r * 0.02`, light 0.16 / dark 0.40 toward AWAY)
+            let innerLipR = r * 0.905
+            let innerLipPath = Path(ellipseIn: CGRect(x: c.x - innerLipR, y: c.y - innerLipR, width: innerLipR * 2, height: innerLipR * 2))
+            ctx.stroke(
+                innerLipPath,
+                with: .conicGradient(
+                    SpeakerLighting.bevelGradient(light: 0.16, dark: 0.40, toward: SpeakerLighting.awayAngle),
+                    center: c
+                ),
+                lineWidth: r * 0.02
+            )
+
+            // 6. Inner step groove shadow (`0.94 -> clear, 0.975 -> black 0.65, 1.0 -> clear`)
+            ctx.fill(
+                innerLipPath,
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: .clear, location: 0.94),
+                        .init(color: .black.opacity(0.65), location: 0.975),
+                        .init(color: .clear, location: 1.0),
+                    ]),
+                    center: c,
+                    startRadius: 0,
+                    endRadius: innerLipR
+                )
+            )
+
+            // 7. 8 Phillips cross-head screws (`SPEAKER_SCREWS + screwTurn`, `dist = 0.962r`, `sr = 0.024r`)
             let screwDist = Double(r) * SpeakerDriverGeometry.screwFraction
-            let screwR = max(2.2, r * 0.024)
+            let sr = r * 0.024
+            let screwEdgeColor = Color(red: 0x34 / 255.0, green: 0x35 / 255.0, blue: 0x3D / 255.0)
+            let slotColor = Color(red: 0x1B / 255.0, green: 0x1C / 255.0, blue: 0x22 / 255.0)
+
             for baseDeg in SpeakerDriverGeometry.screwAngles {
-                let deg = baseDeg + screwTurn
-                let rad = deg * .pi / 180.0
-                let pt = CGPoint(
+                let angle = baseDeg + screwTurn
+                let rad = angle * .pi / 180.0
+                let at = CGPoint(
                     x: c.x + CGFloat(sin(rad) * screwDist),
                     y: c.y - CGFloat(cos(rad) * screwDist)
                 )
-                let sRect = CGRect(x: pt.x - screwR, y: pt.y - screwR, width: screwR * 2, height: screwR * 2)
+
+                // Screw drop shadow (`1.18 * sr` at `+0.25, +0.35`)
+                let shR = sr * 1.18
+                let shCenter = CGPoint(x: at.x + sr * 0.25, y: at.y + sr * 0.35)
                 ctx.fill(
-                    Path(ellipseIn: sRect.insetBy(dx: -screwR * 0.28, dy: -screwR * 0.28)),
-                    with: .color(.black.opacity(0.42))
+                    Path(ellipseIn: CGRect(x: shCenter.x - shR, y: shCenter.y - shR, width: shR * 2, height: shR * 2)),
+                    with: .color(.black.opacity(0.45))
                 )
+
+                // Metallic screw head (`white 0.95 -> screw -> #34353D` offset `-0.45, -0.45`, radius `1.6 * sr`)
                 ctx.fill(
-                    Path(ellipseIn: sRect),
-                    with: .linearGradient(
-                        Gradient(colors: [palette.screw.opacity(0.95), Color(white: 0.18)]),
-                        startPoint: CGPoint(x: pt.x - screwR, y: pt.y - screwR),
-                        endPoint: CGPoint(x: pt.x + screwR, y: pt.y + screwR)
+                    Path(ellipseIn: CGRect(x: at.x - sr, y: at.y - sr, width: sr * 2, height: sr * 2)),
+                    with: .radialGradient(
+                        Gradient(colors: [.white.opacity(0.95), palette.screw, screwEdgeColor]),
+                        center: CGPoint(x: at.x - sr * 0.45, y: at.y - sr * 0.45),
+                        startRadius: 0,
+                        endRadius: sr * 1.6
                     )
                 )
-                if landscapeStyle {
-                    // Android SpeakerDriver.kt drawScrew cross-head Phillips slot rotated per screw
-                    let slotRad = (deg * 1.7) * .pi / 180.0
-                    let slotLen = screwR * 0.62
-                    let dx1 = CGFloat(cos(slotRad)) * slotLen
-                    let dy1 = CGFloat(sin(slotRad)) * slotLen
-                    let dx2 = -dy1
-                    let dy2 = dx1
-                    var cross = Path()
-                    cross.move(to: CGPoint(x: pt.x - dx1, y: pt.y - dy1))
-                    cross.addLine(to: CGPoint(x: pt.x + dx1, y: pt.y + dy1))
-                    cross.move(to: CGPoint(x: pt.x - dx2, y: pt.y - dy2))
-                    cross.addLine(to: CGPoint(x: pt.x + dx2, y: pt.y + dy2))
+
+                // Cross slot turned uniquely per screw (`(angle * 1.7 + 20)°`) with lower-edge catchlight
+                let turn = (angle * 1.7 + 20.0) * .pi / 180.0
+                for k in 0..<2 {
+                    let a = turn + Double(k) * (.pi * 0.5)
+                    let dx = CGFloat(cos(a)) * sr * 0.62
+                    let dy = CGFloat(sin(a)) * sr * 0.62
+                    var slotPath = Path()
+                    slotPath.move(to: CGPoint(x: at.x - dx, y: at.y - dy))
+                    slotPath.addLine(to: CGPoint(x: at.x + dx, y: at.y + dy))
                     ctx.stroke(
-                        cross,
-                        with: .color(.black.opacity(0.72)),
-                        style: StrokeStyle(lineWidth: max(0.9, screwR * 0.28), lineCap: .round)
+                        slotPath,
+                        with: .color(slotColor),
+                        style: StrokeStyle(lineWidth: max(0.5, sr * 0.24), lineCap: .round)
                     )
-                } else {
-                    let hexR = screwR * 0.45
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: pt.x - hexR, y: pt.y - hexR, width: hexR * 2, height: hexR * 2)),
-                        with: .color(.black.opacity(0.68))
+
+                    var catchPath = Path()
+                    let yOff = sr * 0.14
+                    catchPath.move(to: CGPoint(x: at.x - dx, y: at.y - dy + yOff))
+                    catchPath.addLine(to: CGPoint(x: at.x + dx, y: at.y + dy + yOff))
+                    ctx.stroke(
+                        catchPath,
+                        with: .color(.white.opacity(0.25)),
+                        lineWidth: max(0.3, sr * 0.06)
                     )
                 }
             }
-
-            // 3. Gasket ring & rolled rubber surround
-            let gasketR = r * CGFloat(SpeakerDriverGeometry.gasketFraction)
-            let gasketRect = CGRect(x: c.x - gasketR, y: c.y - gasketR, width: gasketR * 2, height: gasketR * 2)
-            ctx.fill(Path(ellipseIn: gasketRect), with: .color(Color(white: 0.07)))
-
-            let surroundR = r * CGFloat(SpeakerDriverGeometry.surroundOuterFraction)
-            let surroundRect = CGRect(x: c.x - surroundR, y: c.y - surroundR, width: surroundR * 2, height: surroundR * 2)
-            ctx.fill(
-                Path(ellipseIn: surroundRect),
-                with: .radialGradient(
-                    Gradient(stops: [
-                        .init(color: palette.surround.opacity(0.92), location: 0.72),
-                        .init(color: Color.white.opacity(landscapeStyle ? 0.20 : 0.14), location: 0.84),
-                        .init(color: Color.black.opacity(0.88), location: 0.96),
-                        .init(color: Color.black.opacity(0.95), location: 1.0),
-                    ]),
-                    center: CGPoint(x: c.x - r * 0.03, y: c.y - r * 0.03),
-                    startRadius: surroundR * 0.65,
-                    endRadius: surroundR
-                )
-            )
         }
     }
 }
 
+/// Cone surface with Paper radial fibres, 45° Woven cross-hatch, or Aluminum lathe rings + 14 raised concentric
+/// ridges, directional cone sheen, and surround rim shadows (exact 1:1 Android `drawSpeakerCone`).
 private struct SpeakerStaticConeCanvas: View {
     let coneRadius: CGFloat
-    let driverRadius: CGFloat
     let finish: SpeakerConeFinish
     let palette: SpeakerVisualPalette
-    let landscapeStyle: Bool
+    let detailScale: CGFloat
+    let grainImage: CGImage?
+    let weaveTile: (image: CGImage, scale: CGFloat)?
 
     var body: some View {
         Canvas { ctx, canvasSize in
             let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
-            let coneR = coneRadius
-            guard coneR > 4 else { return }
-            let coneRect = CGRect(x: c.x - coneR, y: c.y - coneR, width: coneR * 2, height: coneR * 2)
+            let rc = coneRadius
+            guard rc > 4 else { return }
 
-            // Base cone radial shading
+            let capShare = SpeakerDriverGeometry.capFraction / SpeakerDriverGeometry.coneFraction
+            let capR = rc * CGFloat(capShare)
+            let coneRect = CGRect(x: c.x - rc, y: c.y - rc, width: rc * 2, height: rc * 2)
+            let conePath = Path(ellipseIn: coneRect)
+
+            // 1. Base cone radial gradient (`0..capShare -> coneDeep`, `1 -> cone`)
             ctx.fill(
-                Path(ellipseIn: coneRect),
+                conePath,
                 with: .radialGradient(
                     Gradient(stops: [
                         .init(color: palette.coneDeep, location: 0.0),
-                        .init(color: palette.cone, location: 0.56),
-                        .init(color: palette.coneDeep.opacity(0.95), location: 0.96),
-                        .init(color: Color.black.opacity(0.55), location: 1.0),
+                        .init(color: palette.coneDeep, location: capShare),
+                        .init(color: palette.cone, location: 1.0),
                     ]),
-                    center: CGPoint(x: c.x - coneR * 0.08, y: c.y - coneR * 0.08),
-                    startRadius: coneR * 0.12,
-                    endRadius: coneR
+                    center: c,
+                    startRadius: 0,
+                    endRadius: rc
                 )
             )
 
-            // Cone finish texture details (rasterized ONCE per cache miss, never at 60 Hz!)
+            // 2. Center dip darkening (`capShare -> black 0.38`, `capShare + 0.3 -> clear`)
+            ctx.fill(
+                conePath,
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: .black.opacity(0.38), location: capShare),
+                        .init(color: .clear, location: min(1.0, capShare + 0.30)),
+                    ]),
+                    center: c,
+                    startRadius: 0,
+                    endRadius: rc
+                )
+            )
+
+            // 3. Clipped cone finish texture (Paper / Woven / Aluminum)
+            var clipped = ctx
+            clipped.clip(to: conePath)
             switch finish {
             case .paper:
-                let ringCount = landscapeStyle ? 14 : 10
-                for idx in 1...ringCount {
-                    let frac = 0.38 + (Double(idx) / Double(ringCount)) * 0.58
-                    let rr = coneR * CGFloat(frac)
-                    let ringRect = CGRect(x: c.x - rr, y: c.y - rr, width: rr * 2, height: rr * 2)
-                    if landscapeStyle {
-                        ctx.stroke(
-                            Path(ellipseIn: ringRect),
-                            with: .linearGradient(
-                                Gradient(colors: [.white.opacity(0.08), .clear, .black.opacity(0.14)]),
-                                startPoint: CGPoint(x: c.x - rr, y: c.y - rr),
-                                endPoint: CGPoint(x: c.x + rr, y: c.y + rr)
-                            ),
-                            lineWidth: max(0.8, driverRadius * 0.005)
-                        )
+                if let grainImage {
+                    var grainCtx = clipped
+                    grainCtx.opacity = 0.10
+                    grainCtx.fill(conePath, with: .tiledImage(Image(decorative: grainImage, scale: 2.0)))
+                }
+                let bezelStart = capR * SpeakerLighting.bezelRatio
+                var rng = SpeakerDeterministicRNG(seed: 11)
+                var lightFibres = Path()
+                var darkFibres = Path()
+                for i in 0..<220 {
+                    let a = rng.nextDouble() * 2.0 * .pi
+                    let from = bezelStart + CGFloat(rng.nextDouble()) * (rc - bezelStart) * 0.92
+                    let length = CGFloat(6.0 + rng.nextDouble() * 12.0) * detailScale
+                    let dx = CGFloat(cos(a))
+                    let dy = CGFloat(sin(a))
+                    let endR = min(from + length, rc * 0.98)
+                    let startPt = CGPoint(x: c.x + dx * from, y: c.y + dy * from)
+                    let endPt = CGPoint(x: c.x + dx * endR, y: c.y + dy * endR)
+                    if i % 2 == 0 {
+                        lightFibres.move(to: startPt)
+                        lightFibres.addLine(to: endPt)
                     } else {
-                        ctx.stroke(
-                            Path(ellipseIn: ringRect),
-                            with: .color(idx % 2 == 0 ? .white.opacity(0.045) : .black.opacity(0.08)),
-                            lineWidth: max(0.6, driverRadius * 0.004)
-                        )
+                        darkFibres.move(to: startPt)
+                        darkFibres.addLine(to: endPt)
                     }
                 }
+                let fibreWidth = max(0.35, 0.6 * detailScale)
+                clipped.stroke(lightFibres, with: .color(.white.opacity(0.06)), lineWidth: fibreWidth)
+                clipped.stroke(darkFibres, with: .color(.black.opacity(0.10)), lineWidth: fibreWidth)
+
             case .woven:
-                // Cross-hatched Kevlar / carbon weave clipped directly to cone (zero offscreen drawLayer)
-                var clipped = ctx
-                clipped.clip(to: Path(ellipseIn: coneRect))
-                let step = landscapeStyle ? max(5.0, coneR * 0.068) : max(6.0, coneR * 0.085)
-                var path = Path()
-                var x = c.x - coneR * 1.45
-                while x <= c.x + coneR {
-                    path.move(to: CGPoint(x: x, y: c.y - coneR))
-                    path.addLine(to: CGPoint(x: x + coneR * 0.45, y: c.y + coneR))
-                    path.move(to: CGPoint(x: x + coneR * 0.45, y: c.y - coneR))
-                    path.addLine(to: CGPoint(x: x, y: c.y + coneR))
-                    x += step
+                if let weaveTile {
+                    clipped.fill(
+                        conePath,
+                        with: .tiledImage(Image(decorative: weaveTile.image, scale: weaveTile.scale))
+                    )
                 }
-                clipped.stroke(path, with: .color(.white.opacity(landscapeStyle ? 0.08 : 0.065)), lineWidth: 0.85)
+                if let grainImage {
+                    var grainCtx = clipped
+                    grainCtx.opacity = 0.05
+                    grainCtx.fill(conePath, with: .tiledImage(Image(decorative: grainImage, scale: 2.0)))
+                }
+
             case .aluminum:
-                // Anisotropic spun metallic specular highlight + fine lathe grooves
-                ctx.fill(
-                    Path(ellipseIn: coneRect),
-                    with: .conicGradient(
-                        Gradient(colors: [
-                            .white.opacity(0.18),
-                            .black.opacity(0.10),
-                            .white.opacity(0.24),
-                            .black.opacity(0.14),
-                            .white.opacity(0.18),
-                        ]),
-                        center: c
+                var ring = capR
+                var isLight = true
+                let step = max(1.0, 2.0 * detailScale)
+                while ring < rc {
+                    let ringRect = CGRect(x: c.x - ring, y: c.y - ring, width: ring * 2, height: ring * 2)
+                    clipped.stroke(
+                        Path(ellipseIn: ringRect),
+                        with: .color((isLight ? Color.white : Color.black).opacity(0.05)),
+                        lineWidth: 0.75
                     )
-                )
-                for idx in 1...14 {
-                    let frac = 0.36 + (Double(idx) / 14.0) * 0.62
-                    let rr = coneR * CGFloat(frac)
-                    ctx.stroke(
-                        Path(ellipseIn: CGRect(x: c.x - rr, y: c.y - rr, width: rr * 2, height: rr * 2)),
-                        with: .color(.white.opacity(0.06)),
-                        lineWidth: 0.65
-                    )
+                    ring += step
+                    isLight.toggle()
                 }
             }
 
-            // Directional top-left highlight across cone
+            // 4. 14 raised concentric ridges (ALL 3 finishes — dark shadow offset +0.8, light highlight offset -0.8)
+            let ridgeStep = (rc - capR) / CGFloat(SpeakerLighting.ridgeCount + 1)
+            let ridgeOffset = 0.8 * detailScale
+            let ridgeLineWidth = max(0.45, ridgeStep * 0.20)
+            for i in 1...SpeakerLighting.ridgeCount {
+                let ring = capR + ridgeStep * CGFloat(i)
+                let darkRect = CGRect(
+                    x: c.x + ridgeOffset - ring,
+                    y: c.y + ridgeOffset - ring,
+                    width: ring * 2,
+                    height: ring * 2
+                )
+                let lightRect = CGRect(
+                    x: c.x - ridgeOffset - ring,
+                    y: c.y - ridgeOffset - ring,
+                    width: ring * 2,
+                    height: ring * 2
+                )
+                ctx.stroke(Path(ellipseIn: darkRect), with: .color(.black.opacity(0.22)), lineWidth: ridgeLineWidth)
+                ctx.stroke(Path(ellipseIn: lightRect), with: .color(.white.opacity(0.10)), lineWidth: ridgeLineWidth)
+            }
+
+            // 5. Cone directional sheen (4-lobe 0.30 for Aluminum, 2-lobe 0.16 for Paper & Woven)
+            let sheenGradient: Gradient = finish == .aluminum
+                ? SpeakerLighting.lobeGradient(
+                    peaks: [
+                        SpeakerLighting.lightAngle,
+                        SpeakerLighting.awayAngle,
+                        SpeakerLighting.lightAngle - 90.0,
+                        SpeakerLighting.awayAngle - 90.0,
+                    ],
+                    alpha: 0.30
+                )
+                : SpeakerLighting.lobeGradient(
+                    peaks: [SpeakerLighting.lightAngle - 5.0, SpeakerLighting.awayAngle - 5.0],
+                    alpha: 0.16
+                )
+            ctx.fill(conePath, with: .conicGradient(sheenGradient, center: c))
+
+            // 6. Surround shadow thrown onto the cone's outer rim
             ctx.fill(
-                Path(ellipseIn: coneRect),
-                with: .linearGradient(
-                    Gradient(colors: [.white.opacity(0.15), .clear, .black.opacity(0.24)]),
-                    startPoint: CGPoint(x: c.x - coneR, y: c.y - coneR),
-                    endPoint: CGPoint(x: c.x + coneR, y: c.y + coneR)
+                conePath,
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: .clear, location: 0.86),
+                        .init(color: .black.opacity(0.50), location: 1.0),
+                    ]),
+                    center: CGPoint(x: c.x + rc * 0.04, y: c.y + rc * 0.06),
+                    startRadius: 0,
+                    endRadius: rc
+                )
+            )
+            ctx.fill(
+                conePath,
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: .clear, location: 0.92),
+                        .init(color: .black.opacity(0.35), location: 1.0),
+                    ]),
+                    center: c,
+                    startRadius: 0,
+                    endRadius: rc
                 )
             )
         }

@@ -242,16 +242,17 @@ public struct SpeakerAppearanceEditorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var customHexDraft: String = ""
+    @State private var extractedTintSample: ArtworkTintSample? = nil
 
-    private let customPresets: [(name: String, hex: String)] = [
-        ("Graphite", "5E5F70"),
-        ("Slate", "3B4657"),
-        ("Burgundy", "6D1E2E"),
-        ("Forest", "1F4E3D"),
-        ("Copper", "9C5B38"),
-        ("Sand", "9E8D74"),
-        ("Cobalt", "254175"),
-        ("Charcoal", "26272E"),
+    /// Exact Android `SpeakerAppearanceEditor.kt` custom color preset swatches.
+    private static let androidCustomPresets: [(name: String, hex: String)] = [
+        ("Indigo Slate", "4B4E6D"),
+        ("Deep Navy", "2E3A4F"),
+        ("Plum", "5B3A4A"),
+        ("Forest", "2F4A3E"),
+        ("Bronze", "6B5B3A"),
+        ("Silver Mist", "B9BBC6"),
+        ("Obsidian", "14161A"),
     ]
 
     public init(settings: AppSettings, song: Song? = nil, tintSample: ArtworkTintSample = .neutral) {
@@ -264,28 +265,87 @@ public struct SpeakerAppearanceEditorView: View {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
+    private var effectiveTintSample: ArtworkTintSample {
+        if tintSample != .neutral { return tintSample }
+        return extractedTintSample ?? .neutral
+    }
+
+    private var activePaletteHex: String? {
+        guard effectiveTintSample != .neutral else { return nil }
+        let r = ReChordSafeMath.safeRoundedInt(effectiveTintSample.primaryRed * 255.0, min: 0, max: 255)
+        let g = ReChordSafeMath.safeRoundedInt(effectiveTintSample.primaryGreen * 255.0, min: 0, max: 255)
+        let b = ReChordSafeMath.safeRoundedInt(effectiveTintSample.primaryBlue * 255.0, min: 0, max: 255)
+        return String(format: "%02X%02X%02X", r, g, b)
+    }
+
+    private var customSwatches: [(name: String, hex: String)] {
+        var list: [(name: String, hex: String)] = []
+        var seen: Set<String> = []
+        if let albumHex = activePaletteHex {
+            list.append(("Album", albumHex))
+            seen.insert(albumHex)
+        }
+        for preset in Self.androidCustomPresets where !seen.contains(preset.hex) {
+            list.append(preset)
+            seen.insert(preset.hex)
+        }
+        return list
+    }
+
+    private var backdropTopColor: Color {
+        let baseR = 0x14 / 255.0
+        let baseG = 0x14 / 255.0
+        let baseB = 0x17 / 255.0
+        let accentR: Double
+        let accentG: Double
+        let accentB: Double
+        if effectiveTintSample != .neutral {
+            accentR = effectiveTintSample.primaryRed
+            accentG = effectiveTintSample.primaryGreen
+            accentB = effectiveTintSample.primaryBlue
+        } else {
+            accentR = 0x5E / 255.0
+            accentG = 0x5F / 255.0
+            accentB = 0x70 / 255.0
+        }
+        return Color(
+            red: baseR + (accentR - baseR) * 0.30,
+            green: baseG + (accentG - baseG) * 0.30,
+            blue: baseB + (accentB - baseB) * 0.30
+        )
+    }
+
     public var body: some View {
         GeometryReader { geo in
-            let isLandscape = geo.size.width > geo.size.height * 1.15
+            let isLandscape = geo.size.width >= 520 && geo.size.width > geo.size.height
             Group {
                 if isLandscape {
-                    HStack(spacing: 18) {
-                        showcaseCard(landscape: true)
-                            .frame(width: geo.size.width * 0.45)
+                    HStack(spacing: 16) {
+                        showcaseCard
+                            .frame(width: geo.size.width * 0.44)
+                            .frame(maxHeight: .infinity)
                         ScrollView {
                             controlsColumn
                                 .padding(.vertical, 12)
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 } else {
-                    ScrollView {
-                        VStack(spacing: 18) {
-                            showcaseCard(landscape: false)
-                                .frame(height: 245)
+                    let previewHeight = min(220.0, max(140.0, geo.size.height * 0.36))
+                    VStack(spacing: 14) {
+                        showcaseCard
+                            .frame(maxWidth: .infinity)
+                            .frame(height: previewHeight)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 12)
+                        ScrollView {
                             controlsColumn
+                                .padding(.horizontal, 16)
+                                .padding(.bottom, 20)
                         }
-                        .padding(16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
@@ -298,43 +358,61 @@ public struct SpeakerAppearanceEditorView: View {
         .onAppear {
             customHexDraft = settings.speakerCustomColorHex ?? ""
         }
+        .task(id: song?.id) {
+            guard tintSample == .neutral, let song else {
+                extractedTintSample = nil
+                return
+            }
+            if let img = await ArtworkCache.shared.thumbnail(
+                forAudioURL: song.localURL,
+                remoteURL: song.thumbnailURL,
+                maxPixelSize: 256
+            ) {
+                extractedTintSample = ArtworkCache.extractTintSample(from: img)
+            } else {
+                extractedTintSample = nil
+            }
+        }
     }
 
-    private func showcaseCard(landscape: Bool) -> some View {
+    private var showcaseCard: some View {
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let backdropBase = Color(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x17 / 255.0)
         return ZStack {
             LinearGradient(
-                colors: [tintSample.primary.opacity(0.75), Color(white: 0.06)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+                colors: [backdropTopColor, backdropBase],
+                startPoint: .top,
+                endPoint: .bottom
             )
             SpeakerSkinView(
                 song: song,
-                isPlaying: true,
-                progress: 0.42,
+                isPlaying: !settings.reduceAnimation,
+                progress: 0.38,
                 finish: settings.speakerConeFinish,
                 colorMode: settings.speakerColorMode,
                 customColorHex: settings.speakerCustomColorHex,
-                fullView: settings.speakerFullView,
+                fullView: true,
                 moveWithMusic: settings.speakerMoveWithMusic,
                 reduceAnimation: settings.reduceAnimation,
-                landscape: landscape,
-                tintSample: tintSample,
-                previewOnly: true,
+                landscape: false,
+                tintSample: effectiveTintSample,
+                previewOnly: false,
                 centeredPreview: true
             )
+            .padding(10)
+            .allowsHitTesting(false)
         }
         .clipShape(shape)
-        .overlay(shape.strokeBorder(colors.outline.opacity(0.6), lineWidth: 0.75))
+        .overlay(shape.strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
     }
 
     private var controlsColumn: some View {
         VStack(alignment: .leading, spacing: 16) {
-            // Cone texture selector: Paper / Woven / Aluminum
+            // Cone texture selector: Paper / Woven / Aluminum with real 52pt SpeakerFinishSwatch previews
             VStack(alignment: .leading, spacing: 10) {
                 Text(ReChordL10n.string("speaker_cone_finish", fallback: "Cone material"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(colors.onSurfaceVariant)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(colors.onBackground)
                 HStack(spacing: 10) {
                     ForEach(SpeakerConeFinish.allCases) { finish in
                         let selected = settings.speakerConeFinish == finish
@@ -342,27 +420,33 @@ public struct SpeakerAppearanceEditorView: View {
                             ReChordHaptics.tick(enabled: settings.hapticFeedback)
                             settings.speakerConeFinish = finish
                         } label: {
-                            VStack(spacing: 6) {
-                                Image(systemName: iconName(for: finish))
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .frame(height: 20)
-                                    .foregroundStyle(selected ? colors.onPrimary : colors.onBackground)
+                            VStack(spacing: 8) {
+                                SpeakerFinishSwatch(
+                                    finish: finish,
+                                    colorMode: settings.speakerColorMode,
+                                    customColorHex: settings.speakerCustomColorHex,
+                                    tintSample: effectiveTintSample,
+                                    size: 52
+                                )
                                 Text(finishLabel(for: finish))
                                     .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.75)
-                                    .foregroundStyle(selected ? colors.onPrimary : colors.onBackground)
+                                    .foregroundStyle(colors.onBackground)
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, minHeight: 68)
+                            .frame(maxWidth: .infinity)
                             .background(
-                                selected ? colors.primary : colors.surfaceVariant,
+                                selected ? colors.surfaceContainerHigh : colors.surfaceVariant,
                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(selected ? colors.primary : colors.outline.opacity(0.4), lineWidth: selected ? 1.6 : 0.75)
+                                    .strokeBorder(
+                                        selected ? colors.primary : colors.outline.opacity(0.4),
+                                        lineWidth: selected ? 1.8 : 0.75
+                                    )
                             )
                         }
                         .buttonStyle(.plain)
@@ -373,8 +457,8 @@ public struct SpeakerAppearanceEditorView: View {
             // Color mode selector: Graphite / Album / Custom
             VStack(alignment: .leading, spacing: 10) {
                 Text(ReChordL10n.string("speaker_color", fallback: "Speaker color"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(colors.onSurfaceVariant)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(colors.onBackground)
                 Picker("", selection: Binding(
                     get: { settings.speakerColorMode },
                     set: {
@@ -393,8 +477,8 @@ public struct SpeakerAppearanceEditorView: View {
 
                 if settings.speakerColorMode == .custom {
                     VStack(alignment: .leading, spacing: 12) {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 42), spacing: 10)], spacing: 10) {
-                            ForEach(customPresets, id: \.hex) { preset in
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 42), spacing: 8)], spacing: 8) {
+                            ForEach(customSwatches, id: \.hex) { preset in
                                 let selected = settings.speakerCustomColorHex?.uppercased() == preset.hex
                                 Button {
                                     ReChordHaptics.tick(enabled: settings.hapticFeedback)
@@ -410,7 +494,7 @@ public struct SpeakerAppearanceEditorView: View {
                                         )
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel(preset.name)
+                                .accessibilityLabel("\(preset.name) #\(preset.hex)")
                             }
                         }
 
@@ -484,14 +568,6 @@ public struct SpeakerAppearanceEditorView: View {
             }
             .padding(14)
             .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-    }
-
-    private func iconName(for finish: SpeakerConeFinish) -> String {
-        switch finish {
-        case .paper: return "circle.circle"
-        case .woven: return "square.grid.3x3"
-        case .aluminum: return "sparkles"
         }
     }
 
