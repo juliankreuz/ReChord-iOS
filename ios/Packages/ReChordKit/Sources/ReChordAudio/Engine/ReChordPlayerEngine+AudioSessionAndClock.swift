@@ -1,0 +1,547 @@
+// ReChordPlayerEngine — Audio session/USB rate negotiation, observers, fidelity, clock loop & Now Playing.
+import AVFAudio
+import AVFoundation
+import Foundation
+import Observation
+import OSLog
+import ReChordCore
+import ReChordDSP
+import Synchronization
+
+extension ReChordPlayerEngine {
+    /// Negotiates the CoreAudio `AVAudioSession` sample rate for the active track.
+    /// Tears down any live `AVAudioEngine` *before* requesting a different sample rate so no active
+    /// IOProc pins an external USB DAC to its previous 48 kHz clock.
+    func negotiateAudioSessionForTrack(
+        preferredSampleRateHz: Int?,
+        matchNativeRate: Bool,
+        forceRateRenegotiation: Bool = false
+    ) async -> AudioRouteSnapshot {
+        let nativeMatchingSetting = settings.nativeSampleRateMatching
+        let purePathSetting = settings.purePathBitPerfect
+        let autoUsbPurePathSetting = settings.usbDacAutoPurePath
+        let matchPolicy: @Sendable (AudioRouteKind) -> Bool = { routeKind in
+            guard matchNativeRate, routeKind.supportsNativeClockSwitching else { return false }
+            return nativeMatchingSetting || purePathSetting || (autoUsbPurePathSetting && routeKind == .usbDAC)
+        }
+
+        let currentRouteKind = sessionSupervisor.currentRoute.routeKind
+        if matchPolicy(currentRouteKind), let targetRate = preferredSampleRateHz, targetRate >= 8_000 {
+            let currentHardwareRate = sessionSupervisor.currentRoute.hardwareSampleRateHz
+            let currentEngineRate = Int(engineSampleRate.rounded())
+            if forceRateRenegotiation
+                || abs(currentHardwareRate - targetRate) >= 1
+                || (engine != nil && abs(currentEngineRate - targetRate) >= 1) {
+                teardownEngine()
+            }
+        }
+        activeSessionRenegotiations += 1
+        defer {
+            activeSessionRenegotiations = max(0, activeSessionRenegotiations - 1)
+            if activeSessionRenegotiations == 0 && pendingRouteSwitchDuringRenegotiation {
+                pendingRouteSwitchDuringRenegotiation = false
+                if wantsPlayback && (isPlaying || isBuffering) && currentSong != nil {
+                    routeReconfigureTask?.cancel()
+                    routeReconfigureTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.reconfigureActiveOutputPipeline(forceRateRenegotiation: true)
+                    }
+                } else if currentSong != nil {
+                    needsEngineReconfigureOnResume = true
+                    teardownEngine()
+                }
+            }
+        }
+        let route = await sessionSupervisor.activateAsync(
+            preferredSampleRateHz: preferredSampleRateHz,
+            matchNativeRateForRoute: matchPolicy,
+            forceRateRenegotiation: forceRateRenegotiation
+        )
+        if matchPolicy(route.routeKind), let targetRate = preferredSampleRateHz, targetRate >= 8_000 {
+            lastNegotiatedRateKey = RouteRateNegotiationKey(
+                routeKind: route.routeKind,
+                portName: route.portName,
+                desiredSampleRateHz: targetRate
+            )
+        } else {
+            lastNegotiatedRateKey = nil
+        }
+        return route
+    }
+
+    /// Rebuilds the active playback pipeline after a route switch (e.g. USB DAC hot-plug),
+    /// engine configuration change, or live Pure Path / sample-rate setting toggle.
+    func reconfigureActiveOutputPipeline(forceRateRenegotiation: Bool) async {
+        let loadGen = trackLoadGeneration
+        let resumePos = clock.currentTime
+
+        if !isPlaying || !wantsPlayback {
+            needsEngineReconfigureOnResume = true
+            teardownEngine()
+            let route = await sessionSupervisor.refreshRouteSnapshotAsync()
+            guard !Task.isCancelled else { return }
+            updateActiveRouteSnapshot(with: route)
+            syncDspSettings()
+            return
+        }
+
+        let sourceRate = activeFormat.sourceSampleRateHz
+        let currentRouteKind = sessionSupervisor.currentRoute.routeKind != .unknown
+            ? sessionSupervisor.currentRoute.routeKind
+            : activeFormat.routeKind
+        let matchNativeRate = sourceRate != nil && settings.shouldMatchNativeSampleRate(for: currentRouteKind)
+
+        if usingRemoteTransport {
+            guard matchNativeRate else {
+                let route = await sessionSupervisor.refreshRouteSnapshotAsync()
+                guard !Task.isCancelled, trackLoadGeneration == loadGen else { return }
+                updateActiveRouteSnapshot(with: route)
+                syncDspSettings()
+                if isPlaying && wantsPlayback && usingRemoteTransport,
+                   (remotePlayer.audioPlayer?.rate ?? 0) == 0 {
+                    remotePlayer.play(resetVolume: true)
+                }
+                return
+            }
+            remotePlayer.pause()
+            let route = await negotiateAudioSessionForTrack(
+                preferredSampleRateHz: sourceRate,
+                matchNativeRate: true,
+                forceRateRenegotiation: forceRateRenegotiation
+            )
+            guard !Task.isCancelled, trackLoadGeneration == loadGen else { return }
+            updateActiveRouteSnapshot(with: route)
+            syncDspSettings()
+            guard isPlaying && wantsPlayback && usingRemoteTransport else {
+                needsEngineReconfigureOnResume = true
+                return
+            }
+            remotePlayer.play(resetVolume: true)
+            return
+        }
+
+        decodeTask?.cancel()
+        decodeTask = nil
+        renderState.setPlaying(false)
+        teardownEngine()
+
+        let route = await negotiateAudioSessionForTrack(
+            preferredSampleRateHz: sourceRate,
+            matchNativeRate: sourceRate != nil,
+            forceRateRenegotiation: forceRateRenegotiation
+        )
+        guard !Task.isCancelled, trackLoadGeneration == loadGen else { return }
+        guard isPlaying && wantsPlayback else {
+            needsEngineReconfigureOnResume = true
+            teardownEngine()
+            updateActiveRouteSnapshot(with: route)
+            syncDspSettings()
+            return
+        }
+
+        updateActiveRouteSnapshot(with: route)
+        syncDspSettings()
+
+        let currentPos = clock.currentTime > 0 ? clock.currentTime : resumePos
+        let preferDirect = settings.isPurePathEffective(for: route.routeKind)
+
+        if let progressive = activeProgressiveStream {
+            let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : (sourceRate ?? 48_000))
+            do {
+                let actualRate = try ensureEngineConfigured(
+                    sampleRate: targetRate,
+                    startImmediately: true,
+                    preferDirectOutput: preferDirect
+                )
+                restoreUnityOutputVolume()
+                restartProgressiveDecode(stream: progressive, startOffsetSeconds: currentPos, autoPlay: true)
+                updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
+                return
+            } catch {
+                Self.logger.error("Failed to reconfigure engine for progressive lossless stream: \(error.localizedDescription, privacy: .public)")
+                needsEngineReconfigureOnResume = true
+                handleDecodeError("Unable to reconfigure audio output: \(error.localizedDescription)")
+                return
+            }
+        }
+        if let webmOpus = activeWebMOpusStream {
+            let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : 48_000)
+            do {
+                let actualRate = try ensureEngineConfigured(
+                    sampleRate: targetRate,
+                    startImmediately: true,
+                    preferDirectOutput: preferDirect
+                )
+                restoreUnityOutputVolume()
+                restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: currentPos, autoPlay: true)
+                updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
+                return
+            } catch {
+                Self.logger.error("Failed to reconfigure engine for WebM/Opus stream: \(error.localizedDescription, privacy: .public)")
+                needsEngineReconfigureOnResume = true
+                handleDecodeError("Unable to reconfigure audio output: \(error.localizedDescription)")
+                return
+            }
+        }
+        if let meta = activeLocalMetadata, meta.songVideoId == currentSong?.videoId {
+            let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : meta.sourceRateInt)
+            do {
+                let actualRate = try ensureEngineConfigured(
+                    sampleRate: targetRate,
+                    startImmediately: true,
+                    preferDirectOutput: preferDirect
+                )
+                restoreUnityOutputVolume()
+                restartLocalDecode(metadata: meta, startOffsetSeconds: currentPos, autoPlay: true)
+                updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
+                return
+            } catch {
+                Self.logger.error("Failed to reconfigure engine for local track: \(error.localizedDescription, privacy: .public)")
+                needsEngineReconfigureOnResume = true
+                handleDecodeError("Unable to reconfigure audio output: \(error.localizedDescription)")
+                return
+            }
+        }
+        if let song = currentSong, let url = activeLocalPlaybackURL ?? song.localURL {
+            startDecoding(url: url, song: song, startOffsetSeconds: currentPos, autoPlay: true)
+        } else {
+            teardownEngine()
+            updateActiveRouteSnapshot(with: route)
+        }
+    }
+
+    func handleEngineConfigurationChange() {
+        // Ignore notifications triggered while we are actively cycling AVAudioSession for a rate switch.
+        guard !isRenegotiatingAudioSession else { return }
+        let wasPlaying = isPlaying && wantsPlayback
+        if !wasPlaying {
+            // Defer AVAudioEngine rebuild until resume so route/config churn while paused never wakes hardware.
+            needsEngineReconfigureOnResume = true
+            teardownEngine()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let route = await self.sessionSupervisor.refreshRouteSnapshotAsync()
+                self.updateActiveRouteSnapshot(with: route)
+                self.syncDspSettings()
+            }
+            return
+        }
+        routeReconfigureTask?.cancel()
+        routeReconfigureTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let freshRoute = await self.sessionSupervisor.refreshRouteSnapshotAsync()
+            guard !Task.isCancelled else { return }
+            let desiredRate = self.activeFormat.sourceSampleRateHz
+            let matchRate = desiredRate != nil && self.settings.shouldMatchNativeSampleRate(for: freshRoute.routeKind)
+            let rateKey = desiredRate.map {
+                RouteRateNegotiationKey(routeKind: freshRoute.routeKind, portName: freshRoute.portName, desiredSampleRateHz: $0)
+            }
+            let shouldForceRenegotiate = matchRate
+                && desiredRate != nil
+                && abs(freshRoute.hardwareSampleRateHz - (desiredRate ?? 0)) >= 1
+                && rateKey != self.lastNegotiatedRateKey
+            await self.reconfigureActiveOutputPipeline(forceRateRenegotiation: shouldForceRenegotiate)
+        }
+    }
+
+    func setupObservers() {
+        sessionSupervisor.onEvent = { [weak self] event in
+            self?.handleAudioSessionEvent(event)
+        }
+        sessionSupervisor.startObserving()
+    }
+
+    /// Handles audio session interruption, route-change, and media-services-reset events cleanly.
+    internal func handleAudioSessionEvent(_ event: AudioSessionEvent) {
+        switch event {
+        case .routeChanged(let snapshot, let shouldPause):
+            let previousRouteKind = activeFormat.routeKind
+            let previousPortName = activeFormat.outputPortName
+            let routeSwitched = snapshot.routeKind != previousRouteKind || snapshot.portName != previousPortName
+
+            if shouldPause {
+                pauseInternal(fromInterruption: false, skipFade: true)
+            }
+            updateActiveRouteSnapshot(with: snapshot)
+            // Always re-sync DSP immediately when entering/leaving a USB DAC so Auto Pure Path engages or restores EQ.
+            syncDspSettings()
+
+            if shouldPause {
+                if routeSwitched {
+                    lastNegotiatedRateKey = nil
+                    needsEngineReconfigureOnResume = true
+                    teardownEngine()
+                }
+                return
+            }
+
+            if isRenegotiatingAudioSession {
+                if routeSwitched {
+                    lastNegotiatedRateKey = nil
+                    pendingRouteSwitchDuringRenegotiation = true
+                }
+                return
+            }
+
+            let desiredRate = activeFormat.sourceSampleRateHz
+            let matchRate = desiredRate != nil && settings.shouldMatchNativeSampleRate(for: snapshot.routeKind)
+            let rateKey = desiredRate.map {
+                RouteRateNegotiationKey(routeKind: snapshot.routeKind, portName: snapshot.portName, desiredSampleRateHz: $0)
+            }
+            let rateMismatch = matchRate
+                && desiredRate != nil
+                && abs(snapshot.hardwareSampleRateHz - (desiredRate ?? 0)) >= 1
+                && rateKey != lastNegotiatedRateKey
+            let graphMismatch = !usingRemoteTransport && engine != nil && requestedDirectOutputGraph != shouldPreferDirectOutputGraph
+
+            if routeSwitched || rateMismatch || graphMismatch {
+                if routeSwitched {
+                    lastNegotiatedRateKey = nil
+                }
+                if !isPlaying || !wantsPlayback {
+                    needsEngineReconfigureOnResume = true
+                    teardownEngine()
+                } else if currentSong != nil {
+                    routeReconfigureTask?.cancel()
+                    routeReconfigureTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.reconfigureActiveOutputPipeline(forceRateRenegotiation: routeSwitched || rateMismatch)
+                    }
+                }
+            }
+        case .interruptionBegan:
+            if isPlaying || wantsPlayback {
+                wasPlayingBeforeInterruption = true
+            }
+            pauseInternal(fromInterruption: true)
+        case .interruptionEnded(let shouldResume):
+            let shouldAutoResume = shouldResume && wasPlayingBeforeInterruption
+            wasPlayingBeforeInterruption = false
+            if shouldAutoResume {
+                // Force AVAudioSession re-activation even after brief interruptions (< idleHardwareReleaseDelay).
+                isAudioHardwareSuspendedForIdle = true
+                resume()
+            }
+        case .mediaServicesReset:
+            wasPlayingBeforeInterruption = false
+            needsEngineReconfigureOnResume = true
+            isAudioHardwareSuspendedForIdle = true
+            lastNegotiatedRateKey = nil
+            pendingRouteSwitchDuringRenegotiation = false
+            decodeTask?.cancel()
+            decodeTask = nil
+            teardownEngine()
+            remotePlayer.stop()
+            pauseInternal(fromInterruption: false, skipFade: true)
+        case .volumeChanged:
+            let verifiedRate = (!usingRemoteTransport && engine != nil && engineSampleRate > 0)
+                ? Int(engineSampleRate.rounded())
+                : nil
+            updateActiveRouteSnapshot(with: sessionSupervisor.currentRoute, verifiedGraphSampleRateHz: verifiedRate)
+        }
+    }
+
+    public func updateActiveRouteSnapshot() {
+        updateActiveRouteSnapshot(with: sessionSupervisor.currentRoute)
+    }
+
+    func updateActiveRouteSnapshot(
+        with route: AudioRouteSnapshot,
+        verifiedGraphSampleRateHz: Int? = nil
+    ) {
+        let reportedOutputRate = verifiedGraphSampleRateHz ?? route.hardwareSampleRateHz
+        activeFormat = PlaybackAudioFormat(
+            codecName: activeFormat.codecName,
+            sourceSampleRateHz: activeFormat.sourceSampleRateHz,
+            outputSampleRateHz: reportedOutputRate,
+            sourceBitDepth: activeFormat.sourceBitDepth,
+            outputBitDepth: activeFormat.outputBitDepth,
+            bitrateKbps: activeFormat.bitrateKbps,
+            channelCount: activeFormat.channelCount,
+            routeKind: route.routeKind,
+            outputPortName: route.portName,
+            systemOutputVolume: route.systemOutputVolume,
+            isDSD: activeFormat.isDSD,
+            isDoPActive: activeFormat.isDoPActive,
+            isDolbyAtmos: activeFormat.isDolbyAtmos
+        )
+        syncOutputLatency()
+        recomputeFidelity()
+    }
+
+    func recomputeFidelity() {
+        // AVPlayer bypasses our AVAudioEngine DSP graph, so only count DSP penalties on the local/CoreAudio path.
+        let effectivePurePath = isEffectivePurePathActive
+        let bypass = effectivePurePath || usingRemoteTransport
+        let rgActive = !bypass
+            && activeLoudnessSource != nil
+            && abs(activeLoudnessGainDb ?? 0) > 0.001
+        let inputs = AudioFidelity.Inputs(
+            routeKind: activeFormat.routeKind,
+            outputPortName: activeFormat.outputPortName,
+            sourceSampleRateHz: activeFormat.sourceSampleRateHz,
+            outputSampleRateHz: activeFormat.outputSampleRateHz,
+            sourceBitDepth: activeFormat.sourceBitDepth,
+            outputBitDepth: activeFormat.outputBitDepth,
+            dspBypassed: bypass,
+            equalizerActive: !bypass && settings.eqEnabled && settings.activeEqCurve != .flat,
+            replayGainActive: rgActive,
+            crossfadeOrAutomixActive: !bypass && settings.crossfadeSeconds > 0,
+            playbackRateModified: false,
+            isDSD: activeFormat.isDSD,
+            isDoPActive: activeFormat.isDoPActive,
+            systemOutputVolume: activeFormat.systemOutputVolume,
+            inAppSoftwareVolume: currentAppOutputGain,
+            directOutputGraphActive: !usingRemoteTransport && isDirectOutputGraphActive,
+            purePathRequested: effectivePurePath,
+            isMqa: currentSong?.isMqa ?? false,
+            mqaOriginalSampleRateHz: currentSong?.mqaOriginalSampleRateHz
+        )
+        fidelityAssessment = AudioFidelity.assess(inputs)
+    }
+
+    func scheduleIdleHardwareRelease(delay: Duration) {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard let self, !self.isPlaying, !Task.isCancelled else { return }
+            self.engine?.pause()
+            self.sessionSupervisor.deactivate()
+            self.isAudioHardwareSuspendedForIdle = true
+        }
+    }
+
+    func cancelIdleHardwareRelease() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
+    }
+
+    func refreshClockImmediately() {
+        if usingRemoteTransport {
+            let dur = remotePlayer.durationSeconds()
+            if dur > 0 {
+                let changed = abs(dur - clock.duration) >= 0.05
+                clock.duration = dur
+                if changed { updateNowPlayingMetadata() }
+            }
+            clock.currentTime = remotePlayer.currentSeconds()
+        } else {
+            let snap = renderState.playbackSnapshot()
+            let elapsed = max(0, snap.seconds)
+            clock.currentTime = clock.duration > 0 ? min(clock.duration, elapsed) : elapsed
+        }
+    }
+
+    func startClockLoop() {
+        clockTask?.cancel()
+        clockTask = nil
+        guard isPlaying else { return }
+
+        // Power optimization: remote AVPlayer fires .AVPlayerItemDidPlayToEndTime natively and
+        // MPNowPlayingInfoCenter extrapolates Lock Screen time automatically — 0 Hz polling in background!
+        if usingRemoteTransport && !isAppForeground {
+            return
+        }
+
+        clockTask = Task { @MainActor [weak self] in
+            var tickCount: UInt64 = 0
+            while !Task.isCancelled {
+                guard let self, self.isPlaying else { return }
+                tickCount &+= 1
+                if self.usingRemoteTransport {
+                    if !self.isAppForeground { return }
+                    let dur = self.remotePlayer.durationSeconds()
+                    if dur > 0 && abs(dur - self.clock.duration) >= 0.05 {
+                        self.clock.duration = dur
+                        self.updateNowPlayingMetadata()
+                    }
+                    let nextTime = self.remotePlayer.currentSeconds()
+                    if abs(nextTime - self.clock.currentTime) >= 0.02 {
+                        self.clock.currentTime = nextTime
+                    }
+                    if self.videoDisplayRequested && (tickCount % 5 == 0) {
+                        self.remotePlayer.syncVideoDriftIfNeeded()
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                } else {
+                    let snap = self.renderState.playbackSnapshot()
+                    if snap.isPlaying {
+                        let elapsed = max(0, snap.seconds)
+                        let nextTime = self.clock.duration > 0 ? min(self.clock.duration, elapsed) : elapsed
+                        if abs(nextTime - self.clock.currentTime) >= 0.02 {
+                            self.clock.currentTime = nextTime
+                        }
+                        if self.isAppForeground && self.videoDisplayRequested && (tickCount % 5 == 0) {
+                            self.remotePlayer.syncVideoToExternalClock(seconds: self.clock.currentTime, playing: true)
+                        }
+                        if snap.reachedEnd {
+                            self.skipNext(manual: false)
+                            return
+                        }
+                    }
+                    if self.isAppForeground {
+                        try? await Task.sleep(for: .milliseconds(100))
+                    } else {
+                        // Adaptive low-power background polling for local/bit-perfect tracks:
+                        // wakes at 1 Hz mid-track and tightens to 250 ms near end for crisp track handoff.
+                        let remaining = max(0, self.clock.duration - self.clock.currentTime)
+                        let sleepMs = Int(min(1_000.0, max(250.0, remaining * 500.0)))
+                        try? await Task.sleep(for: .milliseconds(sleepMs))
+                    }
+                }
+            }
+        }
+    }
+
+    func updateNowPlayingMetadata() {
+        let song = currentSong
+        nowPlayingBridge.updateNowPlaying(
+            song: song,
+            elapsedSeconds: clock.currentTime,
+            durationSeconds: clock.duration,
+            isPlaying: isPlaying
+        )
+        guard let song else {
+            nowPlayingArtworkTask?.cancel()
+            nowPlayingArtworkTask = nil
+            cachedNowPlayingArtworkSongId = nil
+            return
+        }
+        guard cachedNowPlayingArtworkSongId != song.videoId,
+              let provider = artworkDataProvider else {
+            return
+        }
+        cachedNowPlayingArtworkSongId = song.videoId
+        nowPlayingArtworkTask?.cancel()
+        let songSnapshot = song
+        nowPlayingArtworkTask = Task { @MainActor [weak self] in
+            let data = await provider(songSnapshot)
+            guard let self, !Task.isCancelled, self.currentSong?.videoId == songSnapshot.videoId else { return }
+            if let data {
+                self.nowPlayingBridge.updateNowPlaying(
+                    song: self.currentSong ?? songSnapshot,
+                    elapsedSeconds: self.clock.currentTime,
+                    durationSeconds: self.clock.duration,
+                    isPlaying: self.isPlaying,
+                    artworkData: data
+                )
+            } else {
+                // Allow retry on next metadata refresh if artwork was still loading.
+                if self.cachedNowPlayingArtworkSongId == songSnapshot.videoId {
+                    self.cachedNowPlayingArtworkSongId = nil
+                }
+            }
+        }
+    }
+
+    func releaseSecurityScopedResource() {
+        if let url = activeSecurityScopedURL {
+            url.stopAccessingSecurityScopedResource()
+            activeSecurityScopedURL = nil
+        }
+    }
+}

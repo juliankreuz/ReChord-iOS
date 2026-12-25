@@ -1,0 +1,494 @@
+// ReChordAudio — Real-time safe AVAudioEngine playback engine with lock-free SPSC ring buffer,
+// CoreAudio USB DAC native sample-rate switching, Pure Path bypass, 15-slot EQ, and isolated PlaybackClock.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
+import AVFAudio
+import AVFoundation
+import Foundation
+import Observation
+import OSLog
+import ReChordCore
+import ReChordDSP
+import Synchronization
+
+/// High-frequency playback clock isolated from root UI state so 60/120Hz progress ticks
+/// never trigger unnecessary SwiftUI re-renders in lists, tabs, or player chrome.
+@MainActor
+@Observable
+public final class PlaybackClock {
+    public var currentTime: Double = 0
+    public var duration: Double = 0
+    public var progress: Double {
+        guard duration > 0 else { return 0 }
+        return max(0, min(1, currentTime / duration))
+    }
+
+    public init() {}
+
+    public func reset(duration: Double = 0) {
+        self.currentTime = 0
+        self.duration = max(0, duration)
+    }
+}
+
+/// Primary playback controller owning `AVAudioEngine`, `QueueState`, `AudioSessionSupervisor`,
+/// `AudioFidelity.Assessment`, and Lock Screen integration.
+@MainActor
+@Observable
+public final class ReChordPlayerEngine {
+    public internal(set) var queue: QueueState = QueueState()
+    public internal(set) var isPlaying: Bool = false
+    public internal(set) var isBuffering: Bool = false
+    public internal(set) var lastError: String?
+    public internal(set) var activeFormat: PlaybackAudioFormat = PlaybackAudioFormat()
+    public internal(set) var fidelityAssessment: AudioFidelity.Assessment
+    public internal(set) var activeStreamSourceKind: TrackSourceKind? = nil
+    public internal(set) var activeStreamSourceName: String? = nil
+    public internal(set) var isUpgradingQuality: Bool = false
+    /// Reflects the listener's play/pause intent even while buffering (Android `wantsPlayback` parity).
+    public internal(set) var wantsPlayback: Bool = false
+
+    public let clock = PlaybackClock()
+    public let settings: AppSettings
+
+    /// Optional async stream resolver injected by `ReChordNetwork` for online sources (YouTube Music, JioSaavn, Add-ons).
+    public var remoteStreamResolver: (@MainActor (Song) async throws -> RemoteAudioSource)?
+    /// Optional YouTube fallback resolver used if a Direct Source Stream addon URL fails at AVPlayerItem load time.
+    public var remoteFallbackStreamResolver: (@MainActor (Song) async throws -> RemoteAudioSource)?
+    /// Optional MP4/AAC last-resort fallback used if WebM/Opus fails to open or decode.
+    public var remoteMP4FallbackStreamResolver: (@MainActor (Song) async throws -> RemoteAudioSource)?
+    /// Optional background lossless upgrade resolver for Seamless Quality Upgrade mode.
+    public var seamlessUpgradeResolver: (@MainActor (Song) async -> RemoteAudioSource?)?
+    /// Optional on-demand video stream resolver invoked strictly when the user enables Music Video mode.
+    public var videoStreamResolver: (@MainActor (Song) async -> (url: URL, headers: [String: String])?)?
+    /// Optional online track version converter invoked by "Convert to video" / "Convert to audio".
+    public var trackVersionConverter: (@MainActor (Song, Bool) async -> Song?)?
+    /// Optional music-only Autoplay refill provider invoked when reaching the end of the queue.
+    public var autoplayRefillProvider: (@MainActor (Song, [Song]) async -> [Song])?
+    /// Optional provider invoked at the end of a non-repeating album when `continueNextAlbum` is enabled.
+    public var nextAlbumProvider: (@MainActor (Song) async -> [Song])?
+    /// Optional preloader invoked after the current track starts when `preloadNextTrack` is enabled.
+    public var preloadNextSongHandler: (@MainActor (Song) async -> Void)?
+    /// Optional hook invoked whenever a track starts playing (used for Listening History & Replay stats).
+    public var onTrackStarted: (@MainActor (Song) -> Void)?
+    /// Optional async artwork data provider used to populate iOS Lock Screen & Control Center artwork.
+    public var artworkDataProvider: (@MainActor (Song) async -> Data?)?
+    /// True while connected to a Listen Together party (keeps YouTube sync consistent and skips add-on swaps / video autoplay).
+    public var isInListenTogetherParty: Bool = false
+
+    public var currentSong: Song? { queue.currentSong }
+    public var spectrumAnalyzer: SpectrumAnalyzer { renderState.spectrum }
+    public var isUsingRemoteTransport: Bool { usingRemoteTransport }
+    public var currentRouteSnapshot: AudioRouteSnapshot { sessionSupervisor.currentRoute }
+    public internal(set) var activeLoudnessGainDb: Double? = nil
+    public internal(set) var activeLoudnessSource: String? = nil
+    /// True when `AVAudioSourceNode` connects directly to `AVAudioEngine.outputNode` (no `mainMixerNode`).
+    public internal(set) var isDirectOutputGraphActive: Bool = false
+
+    /// True when software DSP is bypassed for the current route — either global Pure Path is on,
+    /// or Auto Pure Path on USB DAC is active while a USB DAC is connected.
+    public var isEffectivePurePathActive: Bool {
+        settings.isPurePathEffective(for: activeFormat.routeKind)
+    }
+
+    /// True specifically when Pure Path was engaged automatically because a USB DAC is connected
+    /// (global Pure Path is off, Auto Pure Path on USB DAC is on, and current route is `.usbDAC`).
+    public var isAutoUsbPurePathActive: Bool {
+        !settings.purePathBitPerfect && settings.usbDacAutoPurePath && activeFormat.routeKind == .usbDAC
+    }
+
+    /// Route-aware Equalizer status label (shows "Bypassed" when Pure Path or USB Auto Pure Path is active).
+    public var activeEqualizerStatusLabel: String {
+        settings.activeEqualizerLabel(for: activeFormat.routeKind)
+    }
+
+    /// Active audio decoder engine name for the Audio Pipeline pop-up.
+    public var activeDecoderName: String {
+        if activeFormat.isDSD {
+            return activeFormat.isDoPActive
+                ? "DSD over PCM (DoP)"
+                : "DSD to PCM (native FIR decimator)"
+        }
+        if usingRemoteTransport {
+            return "AVPlayer (CoreMedia)"
+        }
+        if activeWebMOpusStream != nil {
+            return "WebM / Opus (CoreAudio)"
+        }
+        if activeProgressiveStream != nil {
+            return "Progressive Lossless (CoreAudio)"
+        }
+        if activeLocalPlaybackURL != nil || currentSong?.localURL != nil {
+            return "AVAudioFile (CoreAudio)"
+        }
+        return "—"
+    }
+
+    /// Concise negotiated output summary for the Audio Output flyout's Audio Pipeline row.
+    public var activeOutputFormatSummary: String {
+        AudioOutputLabelFormatter.pipelineRowSummary(for: activeFormat)
+    }
+
+    public internal(set) var activeVideoPlayer: AVPlayer? = nil
+    public internal(set) var hasActiveVideoTrack: Bool = false
+    public internal(set) var isAppForeground: Bool = true
+    public internal(set) var isAudioHardwareSuspendedForIdle: Bool = false
+
+    // MARK: - Per-Track Quality & Version Overrides (SongActionsMenu Parity)
+    public enum TrackQualityOverride: Sendable, Equatable {
+        case upgraded
+        case original
+    }
+    public internal(set) var manualQualityOverrides: [String: TrackQualityOverride] = [:]
+    public internal(set) var isConvertingMediaVersion: Bool = false
+
+    // MARK: - Sleep Timer
+    public internal(set) var sleepTimerEndDate: Date? = nil
+    public internal(set) var sleepTimerEndOfTrack: Bool = false
+    public internal(set) var sleepTimerRemainingSeconds: Int = 0
+    public var isSleepTimerActive: Bool { sleepTimerEndOfTrack || sleepTimerEndDate != nil }
+    public var sleepTimerStatusLabel: String? {
+        if sleepTimerEndOfTrack { return "End of track" }
+        guard sleepTimerEndDate != nil, sleepTimerRemainingSeconds > 0 else { return nil }
+        let mins = sleepTimerRemainingSeconds / 60
+        let secs = sleepTimerRemainingSeconds % 60
+        if mins > 0 {
+            return String(format: "%d:%02d", mins, secs)
+        }
+        return "\(secs)s"
+    }
+
+    /// Grace window before pausing `AVAudioEngine` and releasing `AVAudioSession` after user pauses
+    /// in the foreground (keeps quick bit-perfect USB DAC pause/resume instant with zero re-clock pop).
+    public var idleHardwareReleaseDelay: Duration = .seconds(8)
+    /// Duration of the gentle volume fade-out before pausing when Sleep Timer Fade Out is enabled.
+    public var sleepTimerFadeDuration: Duration = .seconds(3)
+    /// Duration of the smooth volume ramp on user pause/resume when `settings.playbackFade` is enabled.
+    public var playbackFadeDuration: Duration = .milliseconds(160)
+
+    static let logger = Logger(subsystem: "com.rechord.app", category: "PlayerEngine")
+    /// Dedicated non-cooperative serial queue for blocking PCM/Opus/FLAC decode loops so `Thread.sleep`
+    /// and `NSCondition.wait` never occupy Swift's cooperative thread pool and the SPSC ring buffer
+    /// strictly maintains single-producer ownership across rapid seeks/skips.
+    nonisolated static let decodeQueue = DispatchQueue(
+        label: "com.rechord.audio.decode",
+        qos: .userInitiated
+    )
+
+    struct ActiveLocalTrackMetadata: Sendable {
+        let url: URL
+        let songVideoId: String
+        let fileSampleRate: Double
+        let sourceRateInt: Int
+        let fileLength: AVAudioFramePosition
+        let detectedCodec: String
+        let fileBitDepth: Int?
+        let channelCount: Int
+        let isDolbyAtmos: Bool
+        let cueStart: Double
+        let cueEnd: Double?
+        let trackDuration: Double
+    }
+
+    struct RouteRateNegotiationKey: Equatable {
+        let routeKind: AudioRouteKind
+        let portName: String
+        let desiredSampleRateHz: Int
+    }
+
+    struct ManagedHandles: Sendable {
+        var activeProgressiveStream: ProgressiveLosslessStream?
+        var activeWebMOpusStream: ProgressiveWebMOpusStream?
+        var resolveTask: Task<Void, Never>?
+        var seamlessUpgradeTask: Task<Void, Never>?
+        var sessionActivationTask: Task<Void, Never>?
+        var routeReconfigureTask: Task<Void, Never>?
+        var sleepTimerTask: Task<Void, Never>?
+        var autoplayRefillTask: Task<Void, Never>?
+        var nextAlbumTask: Task<Void, Never>?
+        var preloadNextTask: Task<Void, Never>?
+        var streamCacheTask: Task<Void, Never>?
+        var playbackFadeTask: Task<Void, Never>?
+        var videoResolveTask: Task<Void, Never>?
+        var nowPlayingArtworkTask: Task<Void, Never>?
+        var decodeTask: DecodeCancellationToken?
+        var clockTask: Task<Void, Never>?
+        var idleReleaseTask: Task<Void, Never>?
+        var activeSecurityScopedURL: URL?
+    }
+
+    let sessionSupervisor: AudioSessionSupervisor
+    let nowPlayingBridge = NowPlayingBridge()
+    let renderState: PlaybackRenderState
+    let remotePlayer = RemoteStreamPlayer()
+    let managedHandles = Mutex(ManagedHandles())
+
+    var usingRemoteTransport: Bool = false
+    var videoDisplayRequested: Bool = false
+    var spectrumRequested: Bool = false
+    var hasAttemptedFallbackForCurrentTrack: Bool = false
+    var wasPlayingBeforeInterruption: Bool = false
+    var needsEngineReconfigureOnResume: Bool = false
+    var needsSeekOnResume: Bool = false
+    var activeSessionRenegotiations: Int = 0
+    var pendingRouteSwitchDuringRenegotiation: Bool = false
+    var isRenegotiatingAudioSession: Bool { activeSessionRenegotiations > 0 }
+    var requestedDirectOutputGraph: Bool = false
+    var lastNegotiatedRateKey: RouteRateNegotiationKey? = nil
+    var currentAppOutputGain: Float = 1.0
+    var cachedNowPlayingArtworkSongId: String? = nil
+    var activeLocalMetadata: ActiveLocalTrackMetadata? = nil
+    @ObservationIgnored var hasBootstrappedAudioSystem: Bool = false
+    var activeLocalPlaybackURL: URL?
+    var trackLoadGeneration: UInt64 = 0
+    // Mutated strictly on @MainActor; stopped/removed in deinit when no other references exist.
+    @ObservationIgnored nonisolated(unsafe) var engine: AVAudioEngine?
+    @ObservationIgnored var sourceNode: AVAudioSourceNode?
+    @ObservationIgnored var engineSampleRate: Double = 48_000
+    @ObservationIgnored nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
+
+    var activeProgressiveStream: ProgressiveLosslessStream? {
+        get { managedHandles.withLock { $0.activeProgressiveStream } }
+        set { managedHandles.withLock { $0.activeProgressiveStream = newValue } }
+    }
+    var activeWebMOpusStream: ProgressiveWebMOpusStream? {
+        get { managedHandles.withLock { $0.activeWebMOpusStream } }
+        set { managedHandles.withLock { $0.activeWebMOpusStream = newValue } }
+    }
+    var resolveTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.resolveTask } }
+        set { managedHandles.withLock { $0.resolveTask = newValue } }
+    }
+    var seamlessUpgradeTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.seamlessUpgradeTask } }
+        set { managedHandles.withLock { $0.seamlessUpgradeTask = newValue } }
+    }
+    var sessionActivationTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.sessionActivationTask } }
+        set { managedHandles.withLock { $0.sessionActivationTask = newValue } }
+    }
+    var routeReconfigureTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.routeReconfigureTask } }
+        set { managedHandles.withLock { $0.routeReconfigureTask = newValue } }
+    }
+    var sleepTimerTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.sleepTimerTask } }
+        set { managedHandles.withLock { $0.sleepTimerTask = newValue } }
+    }
+    var autoplayRefillTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.autoplayRefillTask } }
+        set { managedHandles.withLock { $0.autoplayRefillTask = newValue } }
+    }
+    var nextAlbumTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.nextAlbumTask } }
+        set { managedHandles.withLock { $0.nextAlbumTask = newValue } }
+    }
+    var preloadNextTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.preloadNextTask } }
+        set { managedHandles.withLock { $0.preloadNextTask = newValue } }
+    }
+    var streamCacheTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.streamCacheTask } }
+        set { managedHandles.withLock { $0.streamCacheTask = newValue } }
+    }
+    var playbackFadeTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.playbackFadeTask } }
+        set { managedHandles.withLock { $0.playbackFadeTask = newValue } }
+    }
+    var videoResolveTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.videoResolveTask } }
+        set { managedHandles.withLock { $0.videoResolveTask = newValue } }
+    }
+    var nowPlayingArtworkTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.nowPlayingArtworkTask } }
+        set { managedHandles.withLock { $0.nowPlayingArtworkTask = newValue } }
+    }
+    var decodeTask: DecodeCancellationToken? {
+        get { managedHandles.withLock { $0.decodeTask } }
+        set { managedHandles.withLock { $0.decodeTask = newValue } }
+    }
+    var clockTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.clockTask } }
+        set { managedHandles.withLock { $0.clockTask = newValue } }
+    }
+    var idleReleaseTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.idleReleaseTask } }
+        set { managedHandles.withLock { $0.idleReleaseTask = newValue } }
+    }
+    var activeSecurityScopedURL: URL? {
+        get { managedHandles.withLock { $0.activeSecurityScopedURL } }
+        set { managedHandles.withLock { $0.activeSecurityScopedURL = newValue } }
+    }
+
+    public convenience init(settings: AppSettings, deferAudioSetup: Bool = false) {
+        self.init(settings: settings, sessionSupervisor: AudioSessionSupervisor(), deferAudioSetup: deferAudioSetup)
+    }
+
+    internal init(
+        settings: AppSettings,
+        sessionSupervisor: AudioSessionSupervisor,
+        deferAudioSetup: Bool = false
+    ) {
+        self.settings = settings
+        self.sessionSupervisor = sessionSupervisor
+        self.renderState = PlaybackRenderState(sampleRate: 48_000)
+        self.fidelityAssessment = AudioFidelity.assess(AudioFidelity.Inputs(routeKind: .speaker))
+
+        remotePlayer.onTrackEnded = { [weak self] in
+            guard let self, self.wantsPlayback, self.isPlaying, !self.isBuffering, self.resolveTask == nil else { return }
+            self.skipNext(manual: false)
+        }
+        remotePlayer.onVideoStateChanged = { [weak self] hasVideo, activePlayer in
+            guard let self else { return }
+            self.hasActiveVideoTrack = hasVideo
+            self.activeVideoPlayer = activePlayer
+        }
+        remotePlayer.onMeasuredFormat = { [weak self] measured in
+            guard let self, self.usingRemoteTransport else { return }
+            let nextCodec = measured.codecName ?? self.activeFormat.codecName
+            let nextIsLossless: Bool = {
+                guard let c = nextCodec?.lowercased() else { return false }
+                return ["flac", "alac", "wav", "aiff", "pcm", "dsd"].contains { c.contains($0) }
+            }()
+            self.activeFormat = PlaybackAudioFormat(
+                codecName: nextCodec,
+                sourceSampleRateHz: measured.sampleRateHz ?? self.activeFormat.sourceSampleRateHz,
+                outputSampleRateHz: self.activeFormat.outputSampleRateHz,
+                sourceBitDepth: nextIsLossless ? (measured.bitDepth ?? self.activeFormat.sourceBitDepth) : nil,
+                outputBitDepth: self.activeFormat.outputBitDepth,
+                bitrateKbps: measured.bitrateKbps ?? self.activeFormat.bitrateKbps,
+                channelCount: measured.channelCount ?? self.activeFormat.channelCount,
+                routeKind: self.activeFormat.routeKind,
+                outputPortName: self.activeFormat.outputPortName,
+                systemOutputVolume: self.activeFormat.systemOutputVolume,
+                isDSD: self.activeFormat.isDSD,
+                isDoPActive: self.activeFormat.isDoPActive,
+                isDolbyAtmos: measured.isDolbyAtmos || self.activeFormat.isDolbyAtmos
+            )
+            self.recomputeFidelity()
+            let dur = self.remotePlayer.durationSeconds()
+            if dur.isFinite && dur > 0 && abs(dur - self.clock.duration) >= 0.05 {
+                self.clock.duration = dur
+                self.updateNowPlayingMetadata()
+            }
+        }
+        remotePlayer.onPlaybackError = { [weak self] message in
+            guard let self else { return }
+            Self.logger.error("AVPlayer playback error: \(message, privacy: .public)")
+            if (self.activeStreamSourceKind == .addon || self.activeStreamSourceKind == .qobuz),
+               !self.hasAttemptedFallbackForCurrentTrack,
+               let song = self.currentSong,
+               song.sourceKind == .youtube,
+               let fallbackResolver = self.remoteFallbackStreamResolver {
+                self.hasAttemptedFallbackForCurrentTrack = true
+                let loadGen = self.trackLoadGeneration
+                let resumeAt = self.clock.currentTime > 1.0 ? self.clock.currentTime : nil
+                let shouldPlay = self.wantsPlayback
+                self.remotePlayer.stop()
+                self.isBuffering = true
+                self.lastError = nil
+                self.resolveTask?.cancel()
+                self.resolveTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer {
+                        if self.trackLoadGeneration == loadGen {
+                            self.resolveTask = nil
+                        }
+                    }
+                    do {
+                        let fallback = try await fallbackResolver(song)
+                        if Task.isCancelled || self.trackLoadGeneration != loadGen || self.currentSong?.videoId != song.videoId { return }
+                        await self.activateAndPlayRemote(
+                            resolved: fallback,
+                            for: song,
+                            startAtSeconds: resumeAt,
+                            notifyStarted: false,
+                            autoPlay: shouldPlay,
+                            loadGeneration: loadGen
+                        )
+                    } catch {
+                        if Task.isCancelled || self.trackLoadGeneration != loadGen { return }
+                        self.isPlaying = false
+                        self.isBuffering = false
+                        self.lastError = message
+                        self.clockTask?.cancel()
+                        self.clockTask = nil
+                        self.updateNowPlayingMetadata()
+                    }
+                }
+                return
+            }
+            self.isPlaying = false
+            self.isBuffering = false
+            self.lastError = message
+            self.clockTask?.cancel()
+            self.clockTask = nil
+            self.updateNowPlayingMetadata()
+        }
+
+        if !deferAudioSetup {
+            bootstrapAudioSystemIfNeeded()
+        }
+        syncDspSettings()
+        recomputeFidelity()
+    }
+
+    /// Idempotently attaches audio session observers and remote lock-screen command targets.
+    /// Deferred until after frame 1 on app launch so `AVAudioSession` and `MPRemoteCommandCenter`
+    /// XPC calls never block startup, and invoked lazily if playback starts first.
+    public func bootstrapAudioSystemIfNeeded() {
+        guard !hasBootstrappedAudioSystem else { return }
+        hasBootstrappedAudioSystem = true
+        setupObservers()
+        nowPlayingBridge.configureRemoteCommands(RemoteCommandHandlers(
+            play: { [weak self] in self?.resume() },
+            pause: { [weak self] in self?.pause() },
+            togglePlayPause: { [weak self] in self?.togglePlayPause() },
+            next: { [weak self] in self?.skipNext(manual: true) },
+            previous: { [weak self] in self?.skipPrevious() },
+            seek: { [weak self] seconds in self?.seek(to: seconds) }
+        ))
+    }
+
+    /// Post-first-frame async bootstrap: wires observers and remote commands, then refreshes the
+    /// initial hardware audio route snapshot off `@MainActor` on `AudioSessionSupervisor`'s serial queue.
+    public func bootstrapAudioSystemAsync() async {
+        bootstrapAudioSystemIfNeeded()
+        _ = await sessionSupervisor.refreshRouteSnapshotAsync()
+        updateActiveRouteSnapshot()
+        syncDspSettings()
+    }
+
+    deinit {
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        let handles = managedHandles.withLock { state -> ManagedHandles in
+            let old = state
+            state = ManagedHandles()
+            return old
+        }
+        handles.resolveTask?.cancel()
+        handles.seamlessUpgradeTask?.cancel()
+        handles.sessionActivationTask?.cancel()
+        handles.routeReconfigureTask?.cancel()
+        handles.sleepTimerTask?.cancel()
+        handles.autoplayRefillTask?.cancel()
+        handles.nextAlbumTask?.cancel()
+        handles.preloadNextTask?.cancel()
+        handles.streamCacheTask?.cancel()
+        handles.playbackFadeTask?.cancel()
+        handles.videoResolveTask?.cancel()
+        handles.nowPlayingArtworkTask?.cancel()
+        handles.decodeTask?.cancel()
+        handles.clockTask?.cancel()
+        handles.idleReleaseTask?.cancel()
+        handles.activeProgressiveStream?.cancel()
+        handles.activeWebMOpusStream?.cancel()
+        engine?.stop()
+        if let url = handles.activeSecurityScopedURL {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+
+}
