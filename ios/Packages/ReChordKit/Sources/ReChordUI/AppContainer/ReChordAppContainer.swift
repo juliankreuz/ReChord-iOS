@@ -5,6 +5,8 @@ import ReChordAudio
 import ReChordCore
 import ReChordLibrary
 import ReChordNetwork
+import ReChordDesignSystem
+import ReChordPlayerUI
 #if canImport(UIKit)
 import UIKit
 #endif

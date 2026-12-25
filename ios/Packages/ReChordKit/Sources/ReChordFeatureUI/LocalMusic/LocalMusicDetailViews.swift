@@ -1,0 +1,456 @@
+// LocalMusicView — Release-page collection detail, song list detail & hub customize sheet.
+import ReChordAudio
+import ReChordCore
+import ReChordSkinMath
+import ReChordLibrary
+import ReChordNetwork
+import ReChordDesignSystem
+import SwiftUI
+
+// MARK: - Release-Page Collection Detail View (Album / Artist / Genre / Year / Folder / Playlist)
+
+struct LocalCollectionDetailView: View {
+    let group: LocalNamedGroup
+    let player: ReChordPlayerEngine
+    let online: OnlineMusicStore?
+    let actions: LocalTrackActions
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+    @State private var sortedSongs: [Song] = []
+    @State private var availableSortFields: [LibrarySortField] = [.title]
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    private func recomputeSort() {
+        let option = player.settings.localSongsSort
+        availableSortFields = LibrarySortEngine.availableSongFields(for: group.songs, activeField: option.field)
+        sortedSongs = LibrarySortEngine.sortSongs(
+            group.songs,
+            by: option,
+            ignoreArticles: player.settings.localIgnoreArticles
+        )
+    }
+
+    var body: some View {
+        let activeSongs = sortedSongs.isEmpty ? group.songs : sortedSongs
+        let useFullBleed = player.settings.fullBleedDetailArtwork
+        List {
+            Section {
+                DetailHeroHeader(
+                    song: group.songs.first,
+                    remoteURL: nil,
+                    title: group.title,
+                    isCircular: group.isCircularArtwork,
+                    placeholderSymbol: group.placeholderSymbol,
+                    framedSize: 168,
+                    fullBleed: useFullBleed,
+                    meshBackground: player.settings.detailMeshBackground,
+                    reduceDynamicBlur: player.settings.reduceDynamicBlur,
+                    colors: colors
+                ) {
+                    HStack(spacing: 6) {
+                        Text(group.subtitle)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                        if group.isHiRes {
+                            QualityBadge(text: "HI-RES", isHiRes: true)
+                        } else if group.isLossless {
+                            QualityBadge(text: "LOSSLESS")
+                        }
+                    }
+                } actionsContent: {
+                    HStack(spacing: 12) {
+                        Button {
+                            player.playCollection(activeSongs, startIndex: 0, shuffle: false)
+                        } label: {
+                            Label("Play", systemImage: "play.fill")
+                        }
+                        .buttonStyle(ReChordActionButtonStyle(prominent: true))
+
+                        Button {
+                            player.playCollection(activeSongs, startIndex: 0, shuffle: true)
+                        } label: {
+                            Label("Shuffle", systemImage: "shuffle")
+                        }
+                        .buttonStyle(ReChordActionButtonStyle(prominent: false))
+                    }
+                    .padding(.top, 4)
+                }
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
+                ForEach(Array(activeSongs.enumerated()), id: \.offset) { index, song in
+                    LocalTrackRow(
+                        song: song,
+                        list: activeSongs,
+                        index: index,
+                        player: player,
+                        online: online,
+                        colors: colors,
+                        actions: actions
+                    )
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle(group.title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            if group.songs.count > 1 {
+                ToolbarItem(placement: .primaryAction) {
+                    LibrarySortMenuButton(
+                        scope: .songs,
+                        availableFields: availableSortFields,
+                        selection: Binding(
+                            get: { player.settings.localSongsSort },
+                            set: { player.settings.localSongsSort = $0 }
+                        ),
+                        colors: colors
+                    )
+                }
+            }
+        }
+        .onAppear { recomputeSort() }
+        .onChange(of: player.settings.localSongsSort) { _, _ in recomputeSort() }
+        .onChange(of: player.settings.localIgnoreArticles) { _, _ in recomputeSort() }
+    }
+}
+
+// MARK: - Song List Detail View (Songs / Hi-Res / Recently Added / Recently Played / Most Played)
+
+struct LocalSongListDetailView: View {
+    let title: String
+    let songs: [Song]
+    let allowSorting: Bool
+    let emptyDescription: String
+    let emptySymbol: String
+    let player: ReChordPlayerEngine
+    let online: OnlineMusicStore?
+    let actions: LocalTrackActions
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+    @State private var sortedSongs: [Song] = []
+    @State private var availableSortFields: [LibrarySortField] = [.title]
+    @State private var isSelecting = false
+    @State private var selectedSongIds: Set<String> = []
+
+    private var activeSongs: [Song] {
+        sortedSongs.isEmpty ? songs : sortedSongs
+    }
+
+    private var alphabetIndexModel: AlphabetIndexModel {
+        guard allowSorting,
+              AlphabetIndexModel.supportsQuickJump(for: player.settings.localSongsSort.field) else {
+            return AlphabetIndexModel(sections: [])
+        }
+        let labels = activeSongs.map { AlphabetIndexModel.label(for: $0, field: player.settings.localSongsSort.field) }
+        return AlphabetIndexModel.build(
+            from: labels,
+            ignoreArticles: player.settings.localIgnoreArticles
+        )
+    }
+
+    private var selectedSongs: [Song] {
+        activeSongs.filter { selectedSongIds.contains($0.id) }
+    }
+
+    private func enterSelection(with song: Song) {
+        isSelecting = true
+        selectedSongIds = [song.id]
+    }
+
+    private func exitSelection() {
+        isSelecting = false
+        selectedSongIds.removeAll()
+    }
+
+    private func toggleSelection(for song: Song) {
+        if selectedSongIds.contains(song.id) {
+            selectedSongIds.remove(song.id)
+        } else {
+            selectedSongIds.insert(song.id)
+        }
+    }
+
+    private func recomputeSort() {
+        guard allowSorting else {
+            sortedSongs = songs
+            return
+        }
+        let option = player.settings.localSongsSort
+        availableSortFields = LibrarySortEngine.availableSongFields(for: songs, activeField: option.field)
+        sortedSongs = LibrarySortEngine.sortSongs(
+            songs,
+            by: option,
+            ignoreArticles: player.settings.localIgnoreArticles
+        )
+    }
+
+    var body: some View {
+        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+        let currentSongs = activeSongs
+        let indexModel = alphabetIndexModel
+        VStack(spacing: 0) {
+            Group {
+                if currentSongs.isEmpty {
+                    ContentUnavailableView(
+                        "No \(title)",
+                        systemImage: emptySymbol,
+                        description: Text(emptyDescription)
+                    )
+                } else {
+                    ScrollViewReader { proxy in
+                        List {
+                            HStack(spacing: 12) {
+                                Button {
+                                    player.playCollection(currentSongs, startIndex: 0, shuffle: false)
+                                } label: {
+                                    Label("Play", systemImage: "play.fill")
+                                }
+                                .buttonStyle(ReChordActionButtonStyle(prominent: true))
+
+                                Button {
+                                    player.playCollection(currentSongs, startIndex: 0, shuffle: true)
+                                } label: {
+                                    Label("Shuffle", systemImage: "shuffle")
+                                }
+                                .buttonStyle(ReChordActionButtonStyle(prominent: false))
+                            }
+                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 10, trailing: 16))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+
+                            ForEach(Array(currentSongs.enumerated()), id: \.offset) { index, song in
+                                LocalTrackRow(
+                                    song: song,
+                                    list: currentSongs,
+                                    index: index,
+                                    player: player,
+                                    online: online,
+                                    colors: colors,
+                                    actions: actions,
+                                    isSelecting: isSelecting,
+                                    isSelected: selectedSongIds.contains(song.id),
+                                    onToggleSelect: { toggleSelection(for: song) },
+                                    onEnterSelect: { enterSelection(with: song) }
+                                )
+                                .id(index)
+                                .padding(.trailing, indexModel.isEmpty ? 0 : 22)
+                            }
+                        }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .overlay(alignment: .trailing) {
+                            AlphabetQuickJumpRail(
+                                model: indexModel,
+                                colors: colors,
+                                hapticsEnabled: player.settings.hapticFeedback
+                            ) { section in
+                                proxy.scrollTo(section.firstItemIndex, anchor: .top)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if isSelecting && !currentSongs.isEmpty {
+                localSelectionBar(colors: colors)
+            }
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle(isSelecting ? "\(selectedSongs.count) selected" : title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            if isSelecting {
+                ToolbarItem(placement: .primaryAction) {
+                    let allSelected = !currentSongs.isEmpty && currentSongs.allSatisfy { selectedSongIds.contains($0.id) }
+                    Button(
+                        allSelected
+                            ? ReChordL10n.string("deselect_all", fallback: "Deselect All")
+                            : ReChordL10n.string("select_all", fallback: "Select All")
+                    ) {
+                        if allSelected {
+                            selectedSongIds.removeAll()
+                        } else {
+                            selectedSongIds = Set(currentSongs.map(\.id))
+                        }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(ReChordL10n.string("done", fallback: "Done")) {
+                        exitSelection()
+                    }
+                }
+            } else if allowSorting && !songs.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    LibrarySortMenuButton(
+                        scope: .songs,
+                        availableFields: availableSortFields,
+                        selection: Binding(
+                            get: { player.settings.localSongsSort },
+                            set: { player.settings.localSongsSort = $0 }
+                        ),
+                        colors: colors
+                    )
+                }
+            }
+        }
+        .onAppear { recomputeSort() }
+        .onChange(of: songs) { _, updatedSongs in
+            recomputeSort()
+            let validIds = Set(updatedSongs.map(\.id))
+            selectedSongIds.formIntersection(validIds)
+            if updatedSongs.isEmpty {
+                exitSelection()
+            }
+        }
+        .onChange(of: player.settings.localSongsSort) { _, _ in recomputeSort() }
+        .onChange(of: player.settings.localIgnoreArticles) { _, _ in recomputeSort() }
+    }
+
+    @ViewBuilder
+    private func localSelectionBar(colors: ReChordColors) -> some View {
+        let chosen = selectedSongs
+        let disabled = chosen.isEmpty
+        HStack(spacing: 10) {
+            Button {
+                for song in chosen.reversed() {
+                    player.playNext(song)
+                }
+                exitSelection()
+            } label: {
+                Label(ReChordL10n.string("play_next", fallback: "Play next"), systemImage: "text.insert")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.onBackground)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(colors.surfaceVariant)
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+
+            Button {
+                for song in chosen {
+                    player.addToQueue(song)
+                }
+                exitSelection()
+            } label: {
+                Label(ReChordL10n.string("add_to_queue", fallback: "Add to queue"), systemImage: "text.append")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.onPrimary)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(colors.primary)
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+        }
+        .opacity(disabled ? 0.45 : 1.0)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+            colors.background.overlay(alignment: .top) {
+                Rectangle().fill(colors.outline.opacity(0.45)).frame(height: 0.5)
+            }
+        )
+    }
+}
+
+// MARK: - Customize Local Hub Categories Sheet (Android LocalHubCustomizeDialog Parity)
+
+struct LocalHubCustomizeSheet: View {
+    let settings: AppSettings
+    let countProvider: (LocalMusicCategory) -> String
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rechordThemePreference) private var themePreference
+
+    private var colors: ReChordColors {
+        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    var body: some View {
+        let visibleCount = settings.visibleLocalCategories.count
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(LocalMusicCategory.allCases) { category in
+                        let isVisible = settings.isLocalCategoryVisible(category)
+                        let isLastVisible = isVisible && visibleCount <= 1
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill((category == .hiRes ? ReChordPalette.hiResGold : colors.primary).opacity(0.12))
+                                    .frame(width: 32, height: 32)
+                                Image(systemName: category.systemImage)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(category == .hiRes ? ReChordPalette.hiResGold : colors.onBackground)
+                            }
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(ReChordL10n.string(category.localizationKey, fallback: category.displayName))
+                                    .font(.system(size: 15.5, weight: .medium))
+                                    .foregroundStyle(colors.onBackground)
+                                Text(countProvider(category))
+                                    .font(.system(size: 12).monospacedDigit())
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+                            Spacer()
+                            Toggle(ReChordL10n.string(category.localizationKey, fallback: category.displayName), isOn: Binding(
+                                get: { settings.isLocalCategoryVisible(category) },
+                                set: { settings.setLocalCategoryVisible(category, $0) }
+                            ))
+                            .labelsHidden()
+                            .tint(colors.isDark ? Color(white: 0.45) : .black)
+                            .disabled(isLastVisible)
+                        }
+                        .listRowBackground(colors.background)
+                    }
+                } header: {
+                    Text(ReChordL10n.string(
+                        "local_customize_categories_subtitle",
+                        fallback: "Choose which categories appear in Local Music"
+                    ))
+                        .textCase(nil)
+                        .font(.system(size: 13))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(colors.background.ignoresSafeArea())
+            .navigationTitle(ReChordL10n.string("local_customize_categories", fallback: "Customize categories"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(ReChordL10n.string("reset_order", fallback: "Reset")) {
+                        settings.resetLocalHubCategories()
+                    }
+                    .disabled(settings.localHubHiddenCategories.isEmpty)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(ReChordL10n.string("done", fallback: "Done")) { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .tint(colors.primary)
+    }
+}

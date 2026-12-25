@@ -102,7 +102,7 @@ struct LocalizableCatalogTests {
         #expect(formatMismatches.isEmpty, "Found format specifier mismatches: \(formatMismatches.prefix(10))")
     }
 
-    @Test("Every static ReChordL10n key in ReChordUI and App exists in Localizable.xcstrings")
+    @Test("Every static ReChordL10n key in UI targets and App exists in Localizable.xcstrings")
     func allStaticReChordL10nKeysExist() throws {
         let root = try Self.loadCatalog()
         let strings = try #require(root["strings"] as? [String: [String: Any]])
@@ -110,6 +110,9 @@ struct LocalizableCatalogTests {
 
         let iosRoot = Self.iosRootURL()
         let searchRoots = [
+            iosRoot.appendingPathComponent("Packages/ReChordKit/Sources/ReChordDesignSystem"),
+            iosRoot.appendingPathComponent("Packages/ReChordKit/Sources/ReChordPlayerUI"),
+            iosRoot.appendingPathComponent("Packages/ReChordKit/Sources/ReChordFeatureUI"),
             iosRoot.appendingPathComponent("Packages/ReChordKit/Sources/ReChordUI"),
             iosRoot.appendingPathComponent("App"),
         ]

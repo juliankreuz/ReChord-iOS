@@ -27,6 +27,9 @@ let package = Package(
         .library(name: "ReChordAudio", targets: ["ReChordAudio"]),
         .library(name: "ReChordLibrary", targets: ["ReChordLibrary"]),
         .library(name: "ReChordNetwork", targets: ["ReChordNetwork"]),
+        .library(name: "ReChordDesignSystem", targets: ["ReChordDesignSystem"]),
+        .library(name: "ReChordPlayerUI", targets: ["ReChordPlayerUI"]),
+        .library(name: "ReChordFeatureUI", targets: ["ReChordFeatureUI"]),
         .library(name: "ReChordUI", targets: ["ReChordUI"]),
     ],
     targets: [
@@ -147,9 +150,24 @@ let package = Package(
             ]
         ),
 
-        // MARK: - Liquid Glass SwiftUI Interface & 5 Now Playing Skins
+        // MARK: - Liquid Glass Design System, Shared Components & Sheet Chrome
         .target(
-            name: "ReChordUI",
+            name: "ReChordDesignSystem",
+            dependencies: [
+                "ReChordCore",
+                "ReChordSkinMath",
+                "ReChordAudio",
+                "ReChordLibrary",
+                "ReChordNetwork",
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+
+        // MARK: - Now Playing Player Chrome, 5 Skins, Synced Lyrics & Music Video
+        .target(
+            name: "ReChordPlayerUI",
             dependencies: [
                 "ReChordCore",
                 "ReChordSkinMath",
@@ -157,6 +175,42 @@ let package = Package(
                 "ReChordAudio",
                 "ReChordLibrary",
                 "ReChordNetwork",
+                "ReChordDesignSystem",
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+
+        // MARK: - Feature Screens (Home, Library, Local Music, Search, Settings, Integrations, Replay)
+        .target(
+            name: "ReChordFeatureUI",
+            dependencies: [
+                "ReChordCore",
+                "ReChordSkinMath",
+                "ReChordAudio",
+                "ReChordLibrary",
+                "ReChordNetwork",
+                "ReChordDesignSystem",
+                "ReChordPlayerUI",
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+
+        // MARK: - App Composition Root (Root TabView Shell & App Container)
+        .target(
+            name: "ReChordUI",
+            dependencies: [
+                "ReChordCore",
+                "ReChordSkinMath",
+                "ReChordAudio",
+                "ReChordLibrary",
+                "ReChordNetwork",
+                "ReChordDesignSystem",
+                "ReChordPlayerUI",
+                "ReChordFeatureUI",
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
