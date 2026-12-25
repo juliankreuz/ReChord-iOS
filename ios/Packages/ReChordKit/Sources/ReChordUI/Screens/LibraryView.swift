@@ -26,6 +26,7 @@ public struct LibraryView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @Environment(\.rechordHideSystemTabBar) private var hideSystemTabBar
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     @State private var infoSong: Song?
     @State private var selectedCollection: BrowseCollection?
@@ -209,8 +210,15 @@ public struct LibraryView: View {
                     .padding(.bottom, 120)
                 }
                 .onChange(of: scrollToTopToken) { _, _ in
-                    withAnimation(.easeOut(duration: 0.22)) {
+                    let reduceMotion = systemReduceMotion
+                        || player.settings.reduceAnimation
+                        || player.settings.highPerformanceMode
+                    if reduceMotion {
                         scrollProxy.scrollTo("library-top", anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            scrollProxy.scrollTo("library-top", anchor: .top)
+                        }
                     }
                 }
                 .rechordInteractiveBackNavigation(popToRootToken: popToRootToken) {

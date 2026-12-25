@@ -144,6 +144,7 @@ public struct ReChordRootView: View {
             rootTabShell
                 #if os(iOS)
                 .environment(\.nowPlayingSheetController, nowPlayingSheet)
+                .environment(\.rechordTabReselectBlocked, nowPlayingSheet.isMounted || showAccountSelector)
                 #endif
                 .accessibilityHidden(isNowPlayingOpen)
 
@@ -849,7 +850,7 @@ public struct ReChordRootView: View {
     }
     #else
     private var macTabShell: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: tabSelectionBinding) {
             if !isLocalOnly {
                 Tab("Home", systemImage: "house", value: .home) {
                     HomeView(
@@ -859,7 +860,8 @@ public struct ReChordRootView: View {
                         stats: statsStore,
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
-                        onSwipeProfile: handleTopBarProfileSwipe
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        popToRootToken: tabPopToRootTokens[.home, default: 0]
                     )
                 }
 
@@ -874,7 +876,8 @@ public struct ReChordRootView: View {
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
                         onSwipeProfile: handleTopBarProfileSwipe,
-                        onSwitchToLocalTab: { selectedTab = .local }
+                        onSwitchToLocalTab: { selectedTab = .local },
+                        popToRootToken: tabPopToRootTokens[.library, default: 0]
                     )
                 }
 
@@ -887,7 +890,8 @@ public struct ReChordRootView: View {
                         remoteLibraries: remoteLibraries,
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
-                        onSwipeProfile: handleTopBarProfileSwipe
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        popToRootToken: tabPopToRootTokens[.local, default: 0]
                     )
                 }
             } else {
@@ -900,7 +904,8 @@ public struct ReChordRootView: View {
                         remoteLibraries: remoteLibraries,
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
-                        onSwipeProfile: handleTopBarProfileSwipe
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        popToRootToken: tabPopToRootTokens[.local, default: 0]
                     )
                 }
 
@@ -915,7 +920,8 @@ public struct ReChordRootView: View {
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
                         onSwipeProfile: handleTopBarProfileSwipe,
-                        onSwitchToLocalTab: { selectedTab = .local }
+                        onSwitchToLocalTab: { selectedTab = .local },
+                        popToRootToken: tabPopToRootTokens[.library, default: 0]
                     )
                 }
             }
@@ -927,7 +933,8 @@ public struct ReChordRootView: View {
                     online: online,
                     onOpenSettings: { showSettings = true },
                     onOpenAccountMenu: handleTopBarAccountTap,
-                    onSwipeProfile: handleTopBarProfileSwipe
+                    onSwipeProfile: handleTopBarProfileSwipe,
+                    popToRootToken: tabPopToRootTokens[.search, default: 0]
                 )
             }
         }

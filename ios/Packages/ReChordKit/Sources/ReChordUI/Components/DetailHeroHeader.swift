@@ -22,9 +22,34 @@ struct DetailHeroHeader<SubtitleContent: View, ActionsContent: View>: View {
     @ViewBuilder let actionsContent: () -> ActionsContent
 
     @State private var sampledTint: ArtworkTintSample?
+    @State private var loadedImage: CGImage?
+    @State private var loadedImageKey: String = ""
+    @State private var loadedImageToken: UInt64 = 0
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
+
+    private var meshEnabled: Bool {
+        meshBackground && !reduceDynamicBlur
+    }
 
     private var canShowMesh: Bool {
-        meshBackground && !reduceDynamicBlur && sampledTint != nil
+        meshEnabled && sampledTint != nil
+    }
+
+    private var isCompactHeight: Bool {
+        #if os(iOS)
+        verticalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    private var tintCacheKey: String {
+        if let song {
+            return "hero:\(song.id):\(song.thumbnailURL?.absoluteString ?? "")"
+        }
+        return "hero:\(remoteURL?.absoluteString ?? title)"
     }
 
     var body: some View {
@@ -60,6 +85,16 @@ struct DetailHeroHeader<SubtitleContent: View, ActionsContent: View>: View {
                 .allowsHitTesting(false)
             }
         }
+        .task(id: "\(meshEnabled)|\(tintCacheKey)|\(loadedImageKey)|\(loadedImageToken)") {
+            guard meshEnabled, let image = loadedImage else {
+                sampledTint = nil
+                return
+            }
+            guard loadedImageKey == tintCacheKey else { return }
+            let sample = await ArtworkCache.shared.tintSample(forKey: tintCacheKey, image: image)
+            guard !Task.isCancelled else { return }
+            sampledTint = sample
+        }
     }
 
     private var fullBleedLayout: some View {
@@ -69,7 +104,7 @@ struct DetailHeroHeader<SubtitleContent: View, ActionsContent: View>: View {
             // and spans 100% width with ~1:1 proportions on iPhone without clipping top artwork.
             Color.clear
                 .frame(maxWidth: .infinity)
-                .frame(height: 396)
+                .frame(height: isCompactHeight ? 240 : 396)
                 .overlay {
                     heroArtworkView(size: nil, cornerRadius: 0)
                 }
@@ -78,8 +113,8 @@ struct DetailHeroHeader<SubtitleContent: View, ActionsContent: View>: View {
                     LinearGradient(
                         stops: [
                             .init(color: .white, location: 0.0),
-                            .init(color: .white, location: 0.50),
-                            .init(color: .white.opacity(0.45), location: 0.78),
+                            .init(color: .white, location: 0.48),
+                            .init(color: .white.opacity(0.40), location: 0.76),
                             .init(color: .clear, location: 1.0),
                         ],
                         startPoint: .top,
@@ -90,8 +125,8 @@ struct DetailHeroHeader<SubtitleContent: View, ActionsContent: View>: View {
                     LinearGradient(
                         stops: [
                             .init(color: .clear, location: 0.0),
-                            .init(color: .clear, location: 0.44),
-                            .init(color: colors.background.opacity(0.72), location: 0.76),
+                            .init(color: .clear, location: 0.40),
+                            .init(color: colors.background.opacity(0.84), location: 0.74),
                             .init(color: colors.background, location: 1.0),
                         ],
                         startPoint: .top,
@@ -102,10 +137,11 @@ struct DetailHeroHeader<SubtitleContent: View, ActionsContent: View>: View {
             VStack(spacing: 12) {
                 VStack(spacing: 4) {
                     Text(title)
-                        .font(.system(size: 24, weight: .bold))
+                        .font(.title2.weight(.bold))
                         .foregroundStyle(colors.onBackground)
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
+                        .minimumScaleFactor(0.82)
 
                     subtitleContent()
                 }
@@ -128,10 +164,11 @@ struct DetailHeroHeader<SubtitleContent: View, ActionsContent: View>: View {
 
             VStack(spacing: 4) {
                 Text(title)
-                    .font(.system(size: 22, weight: .bold))
+                    .font(.title3.weight(.bold))
                     .foregroundStyle(colors.onBackground)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
+                    .minimumScaleFactor(0.82)
 
                 subtitleContent()
             }
@@ -169,10 +206,11 @@ struct DetailHeroHeader<SubtitleContent: View, ActionsContent: View>: View {
     }
 
     private func handleArtworkLoaded(_ cgImage: CGImage?) {
-        guard let cgImage else {
+        loadedImage = cgImage
+        loadedImageKey = cgImage == nil ? "" : tintCacheKey
+        loadedImageToken &+= 1
+        if cgImage == nil {
             sampledTint = nil
-            return
         }
-        sampledTint = ArtworkCache.extractTintSample(from: cgImage)
     }
 }

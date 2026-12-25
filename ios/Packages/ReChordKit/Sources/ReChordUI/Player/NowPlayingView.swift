@@ -2223,8 +2223,17 @@ public struct NowPlayingView: View {
                 ReChordHaptics.tick(enabled: hapticsEnabled)
                 showLyrics = false
             })
+            .padding(.horizontal, 24)
             SyncedLyricsView(player: player, store: lyricsStore, accentColor: dynamicLyricAccent)
+                .padding(.horizontal, 24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .rechordLeadingEdgeBackSwipe(
+                    isEnabled: !hasBlockingOverlay,
+                    reduceMotion: reduceMotion,
+                    hapticEnabled: hapticsEnabled
+                ) {
+                    showLyrics = false
+                }
             ThinScrubberRow(
                 player: player,
                 showQualityLabel: false,
@@ -2235,18 +2244,13 @@ public struct NowPlayingView: View {
                 onTapSleepTimer: { showSleepTimer = true },
                 onToggleDurationMode: { player.settings.showTotalDuration.toggle() }
             )
+            .padding(.horizontal, 24)
             defaultTransportRow(compact: true)
+                .padding(.horizontal, 24)
             playerActionRow
+                .padding(.horizontal, 24)
         }
-        .padding(.horizontal, 24)
         .padding(.bottom, 12)
-        .rechordLeadingEdgeBackSwipe(
-            isEnabled: !hasBlockingOverlay,
-            reduceMotion: reduceMotion,
-            hapticEnabled: hapticsEnabled
-        ) {
-            showLyrics = false
-        }
     }
 
     // MARK: - 4. Inline Queue Pane Layout (Android PlayerPane.Queue Parity)
@@ -2257,26 +2261,30 @@ public struct NowPlayingView: View {
                 ReChordHaptics.tick(enabled: hapticsEnabled)
                 showQueue = false
             })
+            .padding(.horizontal, 20)
             InlineQueuePaneView(player: player, online: online) { song in
                 infoSongOverride = song
                 showSongInfo = true
             }
+            .padding(.horizontal, 20)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .rechordLeadingEdgeBackSwipe(
+                isEnabled: !hasBlockingOverlay,
+                reduceMotion: reduceMotion,
+                hapticEnabled: hapticsEnabled
+            ) {
+                showQueue = false
+            }
             playerActionRow
+                .padding(.horizontal, 20)
         }
-        .padding(.horizontal, 20)
         .padding(.bottom, 12)
-        .rechordLeadingEdgeBackSwipe(
-            isEnabled: !hasBlockingOverlay,
-            reduceMotion: reduceMotion,
-            hapticEnabled: hapticsEnabled
-        ) {
-            showQueue = false
-        }
     }
 
     private func compactPaneHeader(onReturnToCover: @escaping () -> Void) -> some View {
-        HStack(spacing: 12) {
+        let trackTitle = player.currentSong?.title ?? "Not Playing"
+        let trackArtist = player.currentSong?.artist ?? "—"
+        return HStack(spacing: 12) {
             Button(action: onReturnToCover) {
                 HStack(spacing: 12) {
                     SongArtworkView(
@@ -2286,11 +2294,11 @@ public struct NowPlayingView: View {
                         preservePreviousDuringLoad: true
                     )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(player.currentSong?.title ?? "Not Playing")
+                        Text(trackTitle)
                             .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        Text(player.currentSong?.artist ?? "—")
+                        Text(trackArtist)
                             .font(.system(size: 13))
                             .foregroundStyle(.white.opacity(0.68))
                             .lineLimit(1)
@@ -2300,7 +2308,8 @@ public struct NowPlayingView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(ReChordL10n.string("back", fallback: "Back"))
+            .accessibilityLabel("\(trackTitle), \(trackArtist)")
+            .accessibilityHint(ReChordL10n.string("back", fallback: "Back"))
 
             circularControlButton(
                 systemImage: "ellipsis",

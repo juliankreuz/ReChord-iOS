@@ -333,13 +333,13 @@ public struct NowPlayingLayoutPickerView: View {
                 )
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .foregroundStyle(colors.onBackground)
                 .padding(.horizontal, 12)
-                .frame(height: 40)
+                .frame(height: 44)
                 .background(colors.surfaceVariant, in: Capsule())
             }
             .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
 
             let hideVolumePill = Toggle(isOn: Binding(
                 get: { player.settings.hideVolumeBar },
@@ -348,17 +348,19 @@ public struct NowPlayingLayoutPickerView: View {
                 Text(ReChordL10n.string("hide_volume_bar", fallback: "Hide volume bar"))
                     .font(.system(size: 13, weight: .medium))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
             .tint(colors.isDark ? Color(white: 0.45) : .black)
-            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 12)
-            .frame(height: 40)
+            .frame(height: 44)
             .background(colors.surfaceVariant, in: Capsule())
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     appearancePill
+                        .fixedSize(horizontal: true, vertical: false)
                     hideVolumePill
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 VStack(spacing: 8) {
                     appearancePill

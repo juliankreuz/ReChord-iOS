@@ -21,11 +21,14 @@ public struct AudioOutputDrawerOverlay: View {
     public let onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @State private var appeared = false
     @State private var isDismissing = false
     @GestureState private var isDrawerDragAlive = false
     @State private var drawerDragAxis: NowPlayingSheetDragAxis = .undecided
     @State private var dragOffset: CGFloat = 0
+    @State private var isScrollAtTop = true
+    @State private var headerMaxY: CGFloat = 0
 
     public init(
         player: ReChordPlayerEngine,
@@ -134,6 +137,12 @@ public struct AudioOutputDrawerOverlay: View {
                             .onChanged { value in
                                 guard !isDismissing else { return }
                                 if drawerDragAxis == .undecided {
+                                    let startedOnHeader = headerMaxY > 0 && value.startLocation.y <= headerMaxY
+                                    let canDismissFromBody = isScrollAtTop && sheetGestureState?.hasActiveChildGesture != true
+                                    guard startedOnHeader || canDismissFromBody else {
+                                        drawerDragAxis = .rejected
+                                        return
+                                    }
                                     let resolved = GestureNavigationMath.resolveVerticalDismissAxis(
                                         dx: Double(value.translation.width),
                                         dy: Double(value.translation.height)
@@ -142,11 +151,17 @@ public struct AudioOutputDrawerOverlay: View {
                                     drawerDragAxis = resolved
                                 }
                                 guard drawerDragAxis == .dismiss else { return }
+                                if sheetGestureState?.hasActiveChildGesture == true {
+                                    drawerDragAxis = .rejected
+                                    resetDrawerDragOffset()
+                                    return
+                                }
                                 dragOffset = max(0, value.translation.height)
                             }
                             .onEnded { value in
                                 let latched = drawerDragAxis
                                 drawerDragAxis = .undecided
+                                guard !isDismissing else { return }
                                 guard latched == .dismiss else {
                                     resetDrawerDragOffset()
                                     return
@@ -201,23 +216,32 @@ public struct AudioOutputDrawerOverlay: View {
         )
 
         VStack(alignment: .leading, spacing: 0) {
-            // Top handle bar (36 × 4 pt capsule matching Android PlayerDrawer.kt)
-            HStack {
-                Spacer()
-                Capsule(style: .continuous)
-                    .fill(.white.opacity(0.28))
-                    .frame(width: 36, height: 4)
-                Spacer()
-            }
-            .padding(.top, 10)
-            .padding(.bottom, 14)
-
-            // Title header
-            Text(ReChordL10n.string("audio_output", fallback: "Audio output"))
-                .font(.system(size: 19, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 20)
+            // Top handle bar (36 × 4 pt capsule matching Android PlayerDrawer.kt) + title header
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Spacer()
+                    Capsule(style: .continuous)
+                        .fill(.white.opacity(0.28))
+                        .frame(width: 36, height: 4)
+                    Spacer()
+                }
+                .padding(.top, 10)
                 .padding(.bottom, 14)
+
+                // Title header
+                Text(ReChordL10n.string("audio_output", fallback: "Audio output"))
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 14)
+            }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.frame(in: .global).maxY
+            } action: { newMaxY in
+                if abs(newMaxY - headerMaxY) > 1 {
+                    headerMaxY = newMaxY
+                }
+            }
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 10) {
@@ -240,6 +264,13 @@ public struct AudioOutputDrawerOverlay: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, max(20, bottomSafeInset + 14))
+            }
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentOffset.y + geo.contentInsets.top <= 1.0
+            } action: { _, isAtTop in
+                if isScrollAtTop != isAtTop {
+                    isScrollAtTop = isAtTop
+                }
             }
             .scrollBounceBehavior(.basedOnSize)
         }
@@ -496,6 +527,7 @@ public struct AudioOutputDrawerOverlay: View {
     }
 
     private func resetDrawerDragOffset() {
+        guard dragOffset != 0 else { return }
         if effectiveReduceMotion {
             dragOffset = 0
         } else {

@@ -311,6 +311,36 @@ public final class AudioSessionSupervisor {
         matchNativeRate: Bool,
         forceRateRenegotiation: Bool = false
     ) async -> AudioRouteSnapshot {
+        await activateAsync(
+            preferredSampleRateHz: preferredSampleRateHz,
+            matchNativeRate: matchNativeRate,
+            matchNativeRateForRoute: nil,
+            forceRateRenegotiation: forceRateRenegotiation
+        )
+    }
+
+    /// Evaluates native rate-matching policy against the live CoreAudio route read on `sessionQueue`,
+    /// avoiding cold-start races when `currentRoute` has not yet refreshed.
+    @discardableResult
+    internal func activateAsync(
+        preferredSampleRateHz: Int?,
+        matchNativeRateForRoute: @escaping @Sendable (AudioRouteKind) -> Bool,
+        forceRateRenegotiation: Bool = false
+    ) async -> AudioRouteSnapshot {
+        await activateAsync(
+            preferredSampleRateHz: preferredSampleRateHz,
+            matchNativeRate: false,
+            matchNativeRateForRoute: matchNativeRateForRoute,
+            forceRateRenegotiation: forceRateRenegotiation
+        )
+    }
+
+    private func activateAsync(
+        preferredSampleRateHz: Int?,
+        matchNativeRate: Bool,
+        matchNativeRateForRoute: (@Sendable (AudioRouteKind) -> Bool)?,
+        forceRateRenegotiation: Bool
+    ) async -> AudioRouteSnapshot {
         let backend = self.backend
         let stateLock = self.sessionStateLock
         let rateLock = self.lastRequestedRateLock
@@ -322,7 +352,9 @@ public final class AudioSessionSupervisor {
                     lastRequestedRateLock: rateLock,
                     preferredSampleRateHz: preferredSampleRateHz,
                     matchNativeRate: matchNativeRate,
-                    forceRateRenegotiation: forceRateRenegotiation
+                    matchNativeRateForRoute: matchNativeRateForRoute,
+                    forceRateRenegotiation: forceRateRenegotiation,
+                    allowSettleWait: true
                 )
                 continuation.resume(returning: result)
             }
@@ -338,14 +370,21 @@ public final class AudioSessionSupervisor {
         matchNativeRate: Bool,
         forceRateRenegotiation: Bool = false
     ) -> AudioRouteSnapshot {
-        let snapshot = Self.performActivate(
-            backend: backend,
-            sessionStateLock: sessionStateLock,
-            lastRequestedRateLock: lastRequestedRateLock,
-            preferredSampleRateHz: preferredSampleRateHz,
-            matchNativeRate: matchNativeRate,
-            forceRateRenegotiation: forceRateRenegotiation
-        )
+        let backend = self.backend
+        let stateLock = self.sessionStateLock
+        let rateLock = self.lastRequestedRateLock
+        let snapshot = Self.sessionQueue.sync {
+            Self.performActivate(
+                backend: backend,
+                sessionStateLock: stateLock,
+                lastRequestedRateLock: rateLock,
+                preferredSampleRateHz: preferredSampleRateHz,
+                matchNativeRate: matchNativeRate,
+                matchNativeRateForRoute: nil,
+                forceRateRenegotiation: forceRateRenegotiation,
+                allowSettleWait: false
+            )
+        }
         currentRoute = snapshot
         return snapshot
     }
@@ -354,8 +393,9 @@ public final class AudioSessionSupervisor {
         let backend = self.backend
         let stateLock = self.sessionStateLock
         Self.sessionQueue.async {
-            try? backend.setActive(false, notifyOthers: true)
-            stateLock.withLock { $0 = false }
+            if (try? backend.setActive(false, notifyOthers: true)) != nil {
+                stateLock.withLock { $0 = false }
+            }
         }
     }
 
@@ -386,24 +426,36 @@ public final class AudioSessionSupervisor {
         lastRequestedRateLock: OSAllocatedUnfairLock<Int?>,
         preferredSampleRateHz: Int?,
         matchNativeRate: Bool,
-        forceRateRenegotiation: Bool
+        matchNativeRateForRoute: (@Sendable (AudioRouteKind) -> Bool)?,
+        forceRateRenegotiation: Bool,
+        allowSettleWait: Bool
     ) -> AudioRouteSnapshot {
+        let before = backend.readSnapshot(requestedSampleRateHz: nil)
+        let policyAllowsMatch = matchNativeRateForRoute?(before.routeKind) ?? matchNativeRate
         let validPreferredRate: Int? = {
-            guard matchNativeRate, let rate = preferredSampleRateHz, rate >= 8_000, rate <= 768_000 else {
+            guard policyAllowsMatch,
+                  before.routeKind.supportsNativeClockSwitching,
+                  let rate = preferredSampleRateHz,
+                  rate >= 8_000, rate <= 768_000 else {
                 return nil
             }
             return rate
         }()
 
-        lastRequestedRateLock.withLock { $0 = validPreferredRate }
+        let previousRequestedRate = lastRequestedRateLock.withLock { current -> Int? in
+            let prev = current
+            current = validPreferredRate
+            return prev
+        }
 
-        let before = backend.readSnapshot(requestedSampleRateHz: validPreferredRate)
         let wasActive = sessionStateLock.withLock { $0 }
         let rateDiffers: Bool = {
             guard let target = validPreferredRate else { return false }
             return abs(before.hardwareSampleRateHz - target) >= 1
         }()
-        let needsReclockCycle = validPreferredRate != nil && (rateDiffers || forceRateRenegotiation)
+        let needsReclockCycle = validPreferredRate != nil
+            && before.routeKind.supportsNativeClockSwitching
+            && (rateDiffers || forceRateRenegotiation)
 
         do {
             if needsReclockCycle, let targetRate = validPreferredRate {
@@ -411,8 +463,9 @@ public final class AudioSessionSupervisor {
                 // stays active at an old clock (e.g. 48 kHz -> 44.1 kHz). Cycle inactive -> rate -> active
                 // without notifying other apps so our own playback stays exclusive.
                 if wasActive || rateDiffers || forceRateRenegotiation {
-                    try? backend.setActive(false, notifyOthers: false)
-                    sessionStateLock.withLock { $0 = false }
+                    if (try? backend.setActive(false, notifyOthers: false)) != nil {
+                        sessionStateLock.withLock { $0 = false }
+                    }
                 }
                 try backend.configurePlaybackCategory()
                 try? backend.setPreferredSampleRate(Double(targetRate))
@@ -420,19 +473,28 @@ public final class AudioSessionSupervisor {
                 sessionStateLock.withLock { $0 = true }
 
                 var after = backend.readSnapshot(requestedSampleRateHz: targetRate)
-                let supportsClockSwitch = after.routeKind == .usbDAC
-                    || after.routeKind == .wiredHeadphones
-                    || after.routeKind == .hdmi
-                if supportsClockSwitch && abs(after.hardwareSampleRateHz - targetRate) >= 1 {
+                if allowSettleWait
+                    && after.routeKind.supportsNativeClockSwitching
+                    && abs(after.hardwareSampleRateHz - targetRate) >= 1 {
                     backend.waitForHardwareClockSettle()
                     after = backend.readSnapshot(requestedSampleRateHz: targetRate)
-                    if abs(after.hardwareSampleRateHz - targetRate) >= 1 {
+                    if after.routeKind.supportsNativeClockSwitching
+                        && abs(after.hardwareSampleRateHz - targetRate) >= 1 {
                         // One bounded retry for slower UAC2 USB DACs that need a second renegotiation pass.
-                        try? backend.setActive(false, notifyOthers: false)
+                        if (try? backend.setActive(false, notifyOthers: false)) != nil {
+                            sessionStateLock.withLock { $0 = false }
+                        }
                         try? backend.setPreferredSampleRate(Double(targetRate))
-                        try? backend.setActive(true, notifyOthers: false)
+                        if (try? backend.setActive(true, notifyOthers: false)) != nil {
+                            sessionStateLock.withLock { $0 = true }
+                        }
                         after = backend.readSnapshot(requestedSampleRateHz: targetRate)
                     }
+                }
+                if !after.routeKind.supportsNativeClockSwitching {
+                    lastRequestedRateLock.withLock { $0 = nil }
+                    try? backend.setPreferredSampleRate(0)
+                    return backend.readSnapshot(requestedSampleRateHz: nil)
                 }
                 return after
             }
@@ -441,6 +503,10 @@ public final class AudioSessionSupervisor {
             if let targetRate = validPreferredRate {
                 // Hardware is already at the requested rate; keep session active for gapless continuity.
                 try? backend.setPreferredSampleRate(Double(targetRate))
+            } else if previousRequestedRate != nil {
+                // Unpin any previously requested hardware sample rate when native matching is disabled
+                // or playback moved to a fixed-clock route.
+                try? backend.setPreferredSampleRate(0)
             }
             try backend.setActive(true, notifyOthers: false)
             sessionStateLock.withLock { $0 = true }

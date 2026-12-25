@@ -242,7 +242,7 @@ public enum AudioFidelity {
                 let graphTag = inputs.directOutputGraphActive ? "Direct output" : "DSP bypassed"
                 if inputs.systemOutputVolume.isFinite && inputs.systemOutputVolume > 0.001 && inputs.systemOutputVolume < 0.995 {
                     let pct = max(1, min(99, Int((inputs.systemOutputVolume * 100).rounded())))
-                    verificationDetail = "Native rate matched via CoreAudio USB UAC2 · \(graphTag) · UAC2 volume \(pct)%"
+                    verificationDetail = "Native rate matched via CoreAudio USB UAC2 · \(graphTag) · Volume \(pct)%"
                 } else {
                     verificationDetail = "Native rate matched via CoreAudio USB UAC2 · \(graphTag)"
                 }

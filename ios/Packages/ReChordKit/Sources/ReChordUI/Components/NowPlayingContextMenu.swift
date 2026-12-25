@@ -112,6 +112,7 @@ public struct NowPlayingContextMenuOverlay: View {
     }
 
     private func resetMenuDragOffset() {
+        guard menuDragOffsetX != 0 else { return }
         if effectiveReduceMotion {
             menuDragOffsetX = 0
         } else {
@@ -170,14 +171,22 @@ public struct NowPlayingContextMenuOverlay: View {
     public var body: some View {
         GeometryReader { geo in
             let isRTL = layoutDirection == .rightToLeft
-            let swipeProgress = GestureNavigationMath.dismissProgress(
-                offset: abs(Double(menuDragOffsetX)),
-                travel: 160.0
+            let dismissVisualProgress = showingSleepTimerPanel
+                ? 0.0
+                : GestureNavigationMath.dismissProgress(
+                    offset: abs(Double(menuDragOffsetX)),
+                    travel: 160.0
+                )
+            let swiftUIMenuOffsetX = CGFloat(
+                GestureNavigationMath.swiftUIOffsetX(
+                    physicalX: Double(menuDragOffsetX),
+                    isRTL: isRTL
+                )
             )
 
             ZStack(alignment: .topTrailing) {
                 // Scrim dismiss backdrop
-                Color.black.opacity(appeared ? max(0, 0.36 * (1.0 - swipeProgress)) : 0.0)
+                Color.black.opacity(appeared ? max(0, 0.36 * (1.0 - dismissVisualProgress)) : 0.0)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -189,8 +198,8 @@ public struct NowPlayingContextMenuOverlay: View {
                     .padding(.top, max(54, geo.safeAreaInsets.top + 14))
                     .padding(.trailing, 18)
                     .scaleEffect(appeared ? 1.0 : 0.86, anchor: .topTrailing)
-                    .opacity(appeared ? max(0.35, 1.0 - swipeProgress * 0.65) : 0.0)
-                    .offset(x: effectiveReduceMotion ? 0 : menuDragOffsetX)
+                    .opacity(appeared ? max(0.35, 1.0 - dismissVisualProgress * 0.65) : 0.0)
+                    .offset(x: effectiveReduceMotion ? 0 : swiftUIMenuOffsetX)
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 12, coordinateSpace: .global)
                             .updating($isMenuDragAlive) { _, alive, _ in
@@ -212,11 +221,13 @@ public struct NowPlayingContextMenuOverlay: View {
                                 let trailingDelta = isRTL
                                     ? min(0, value.translation.width)
                                     : max(0, value.translation.width)
-                                menuDragOffsetX = trailingDelta * 0.72
+                                let damp: CGFloat = showingSleepTimerPanel ? 0.35 : 0.72
+                                menuDragOffsetX = trailingDelta * damp
                             }
                             .onEnded { value in
                                 let latched = menuDragAxis
                                 menuDragAxis = .undecided
+                                guard !isDismissing else { return }
                                 guard latched == .dismissTrailing else {
                                     resetMenuDragOffset()
                                     return

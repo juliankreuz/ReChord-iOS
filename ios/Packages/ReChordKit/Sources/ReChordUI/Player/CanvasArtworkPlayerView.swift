@@ -121,6 +121,9 @@ public struct CanvasArtworkOverlay: View {
                     artwork: artwork,
                     preferPortrait: preferPortrait,
                     shouldPlay: isPlaying && isActive && !isPausedForTransition && scenePhase == .active,
+                    allowCellular: allowCellular,
+                    isCellularOrExpensive: networkMonitor.isOnCellularOrExpensive,
+                    isOffline: networkMonitor.activeKind == .offline,
                     onReadyChanged: { ready in
                         if isVideoReady != ready {
                             isVideoReady = ready
@@ -202,30 +205,53 @@ public struct CanvasArtworkPlayerView: UIViewRepresentable {
     public let artwork: CanvasArtwork
     public let preferPortrait: Bool
     public let shouldPlay: Bool
+    public let allowCellular: Bool
+    public let isCellularOrExpensive: Bool
+    public let isOffline: Bool
     public let onReadyChanged: (Bool) -> Void
 
     public init(
         artwork: CanvasArtwork,
         preferPortrait: Bool = false,
         shouldPlay: Bool,
+        allowCellular: Bool = true,
+        isCellularOrExpensive: Bool = false,
+        isOffline: Bool = false,
         onReadyChanged: @escaping (Bool) -> Void
     ) {
         self.artwork = artwork
         self.preferPortrait = preferPortrait
         self.shouldPlay = shouldPlay
+        self.allowCellular = allowCellular
+        self.isCellularOrExpensive = isCellularOrExpensive
+        self.isOffline = isOffline
         self.onReadyChanged = onReadyChanged
     }
 
     public func makeUIView(context: Context) -> CanvasPlayerLayerView {
         let view = CanvasPlayerLayerView()
         view.onReadyChanged = onReadyChanged
-        view.configure(artwork: artwork, preferPortrait: preferPortrait, shouldPlay: shouldPlay)
+        view.configure(
+            artwork: artwork,
+            preferPortrait: preferPortrait,
+            shouldPlay: shouldPlay,
+            allowCellular: allowCellular,
+            isCellularOrExpensive: isCellularOrExpensive,
+            isOffline: isOffline
+        )
         return view
     }
 
     public func updateUIView(_ uiView: CanvasPlayerLayerView, context: Context) {
         uiView.onReadyChanged = onReadyChanged
-        uiView.configure(artwork: artwork, preferPortrait: preferPortrait, shouldPlay: shouldPlay)
+        uiView.configure(
+            artwork: artwork,
+            preferPortrait: preferPortrait,
+            shouldPlay: shouldPlay,
+            allowCellular: allowCellular,
+            isCellularOrExpensive: isCellularOrExpensive,
+            isOffline: isOffline
+        )
     }
 
     public static func dismantleUIView(_ uiView: CanvasPlayerLayerView, coordinator: ()) {
@@ -252,6 +278,10 @@ public final class CanvasPlayerLayerView: UIView {
     private let player: AVPlayer
     private var currentArtwork: CanvasArtwork?
     private var currentPreferPortrait: Bool = false
+    private var allowCellular: Bool = true
+    private var isCellularOrExpensive: Bool = false
+    private var isOffline: Bool = false
+    private var wasNetworkBlocked: Bool = false
     private var preferredTargetURL: URL?
     private var activeURL: URL?
     private var attemptedURLs: Set<URL> = []
@@ -305,11 +335,27 @@ public final class CanvasPlayerLayerView: UIView {
         }
     }
 
-    public func configure(artwork: CanvasArtwork, preferPortrait: Bool, shouldPlay: Bool) {
+    public func configure(
+        artwork: CanvasArtwork,
+        preferPortrait: Bool,
+        shouldPlay: Bool,
+        allowCellular: Bool = true,
+        isCellularOrExpensive: Bool = false,
+        isOffline: Bool = false
+    ) {
         self.shouldPlay = shouldPlay
+        self.allowCellular = allowCellular
+        self.isCellularOrExpensive = isCellularOrExpensive
+        self.isOffline = isOffline
+
+        let isNetworkBlocked = isOffline || (isCellularOrExpensive && !allowCellular)
+        let unblockedNow = wasNetworkBlocked && !isNetworkBlocked
+        wasNetworkBlocked = isNetworkBlocked
 
         let targetURL = artwork.preferredURL(preferPortrait: preferPortrait)
-        let needsReload = currentArtwork != artwork || preferredTargetURL != targetURL
+        let needsReload = currentArtwork != artwork
+            || preferredTargetURL != targetURL
+            || (hasPermanentlyFailed && unblockedNow)
         currentArtwork = artwork
         currentPreferPortrait = preferPortrait
         if needsReload {
@@ -317,6 +363,17 @@ public final class CanvasPlayerLayerView: UIView {
             attemptedURLs.removeAll(keepingCapacity: true)
             hasPermanentlyFailed = false
             loadURL(targetURL)
+        } else if isNetworkBlocked, let activeURL, CanvasRepository.isHLSStreamURL(activeURL) {
+            loadGeneration &+= 1
+            mediaPrepTask?.cancel()
+            mediaPrepTask = nil
+            clearPlaybackObservers()
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            playerLayer.player = nil
+            playerLayer.player = player
+            reportReady(false)
+            handleFailure(for: activeURL)
         }
 
         applyPlaybackState()
@@ -332,11 +389,13 @@ public final class CanvasPlayerLayerView: UIView {
         clearPlaybackObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
+        playerLayer.player = nil
         activeURL = nil
         preferredTargetURL = nil
         currentArtwork = nil
         attemptedURLs.removeAll(keepingCapacity: false)
         hasPermanentlyFailed = false
+        wasNetworkBlocked = false
         lastReportedReady = false
     }
 
@@ -384,18 +443,34 @@ public final class CanvasPlayerLayerView: UIView {
         clearPlaybackObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
+        // Detach and reattach the player so AVPlayerLayer discards any previous track's retained frame
+        // and resets `isReadyForDisplay` cleanly before loading the incoming clip.
+        playerLayer.player = nil
+        playerLayer.player = player
         reportReady(false)
 
         activeURL = url
         attemptedURLs.insert(url)
 
         if CanvasRepository.isHLSStreamURL(url) {
-            attachPlaybackItem(sourceURL: url, playbackURL: url, generation: generation)
+            if isOffline || (isCellularOrExpensive && !allowCellular) {
+                handleFailure(for: url)
+            } else {
+                attachPlaybackItem(sourceURL: url, playbackURL: url, generation: generation)
+            }
         } else {
+            let allowCell = allowCellular
+            let onCellular = isCellularOrExpensive
+            let offline = isOffline
             // Cache progressive MP4 clips locally before handing them to AVPlayer so hosts without
             // HTTP 206 byte-range support (e.g., Community Workers) decode cleanly and never re-download per loop.
             mediaPrepTask = Task { @MainActor [weak self] in
-                let localURL = await CanvasRepository.shared.cachedLocalMediaURL(for: url)
+                let cached = await CanvasRepository.shared.cachedLocalMediaURL(
+                    for: url,
+                    allowCellular: allowCell,
+                    isCellularOrExpensive: onCellular,
+                    isOffline: offline
+                )
                 guard let self,
                       !Task.isCancelled,
                       self.loadGeneration == generation,
@@ -403,7 +478,12 @@ public final class CanvasPlayerLayerView: UIView {
                       !self.hasPermanentlyFailed else {
                     return
                 }
-                self.attachPlaybackItem(sourceURL: url, playbackURL: localURL ?? url, generation: generation)
+                switch cached {
+                case .cached(let localURL):
+                    self.attachPlaybackItem(sourceURL: url, playbackURL: localURL, generation: generation)
+                case .failed:
+                    self.handleFailure(for: url)
+                }
             }
         }
     }
@@ -533,17 +613,26 @@ public struct CanvasArtworkPlayerView: View {
     public let artwork: CanvasArtwork
     public let preferPortrait: Bool
     public let shouldPlay: Bool
+    public let allowCellular: Bool
+    public let isCellularOrExpensive: Bool
+    public let isOffline: Bool
     public let onReadyChanged: (Bool) -> Void
 
     public init(
         artwork: CanvasArtwork,
         preferPortrait: Bool = false,
         shouldPlay: Bool,
+        allowCellular: Bool = true,
+        isCellularOrExpensive: Bool = false,
+        isOffline: Bool = false,
         onReadyChanged: @escaping (Bool) -> Void
     ) {
         self.artwork = artwork
         self.preferPortrait = preferPortrait
         self.shouldPlay = shouldPlay
+        self.allowCellular = allowCellular
+        self.isCellularOrExpensive = isCellularOrExpensive
+        self.isOffline = isOffline
         self.onReadyChanged = onReadyChanged
     }
 

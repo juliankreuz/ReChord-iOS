@@ -93,14 +93,23 @@ public enum GestureNavigationMath: Sendable {
         return .rejected
     }
 
+    /// Converts a physical screen-space horizontal delta (`+` = right, `-` = left, as reported by
+    /// `DragGesture.Value.translation.width`) into a SwiftUI `.offset(x:)` value, compensating for
+    /// SwiftUI's automatic horizontal mirroring in `.rightToLeft` layouts so dragged surfaces always
+    /// track the user's physical finger motion.
+    public static func swiftUIOffsetX(physicalX: Double, isRTL: Bool) -> Double {
+        guard physicalX.isFinite else { return 0 }
+        return isRTL ? -physicalX : physicalX
+    }
+
     /// Converts raw horizontal drag translation into non-negative inward progress (pt),
-    /// damped gently for visual preview feedback on inline sub-panes.
+    /// damped gently for visual preview feedback on inline sub-panes (physical screen-space dx).
     public static func edgeBackVisualOffset(
         dx: Double,
         isRTL: Bool,
         maxVisualOffset: Double = 96.0
     ) -> Double {
-        guard dx.isFinite, maxVisualOffset > 0 else { return 0 }
+        guard dx.isFinite, maxVisualOffset.isFinite, maxVisualOffset > 0 else { return 0 }
         let inward = max(0.0, isRTL ? -dx : dx)
         let damped = min(maxVisualOffset, inward * 0.55)
         return isRTL ? -damped : damped
@@ -114,7 +123,14 @@ public enum GestureNavigationMath: Sendable {
         commitDistance: Double = edgeBackCommitDistance,
         commitVelocity: Double = edgeBackCommitVelocity
     ) -> Bool {
-        guard dx.isFinite, velocityX.isFinite else { return false }
+        guard dx.isFinite,
+              velocityX.isFinite,
+              commitDistance.isFinite,
+              commitVelocity.isFinite,
+              commitDistance > 0,
+              commitVelocity >= 0 else {
+            return false
+        }
         let inwardDistance = isRTL ? -dx : dx
         let inwardVelocity = isRTL ? -velocityX : velocityX
         if inwardDistance >= commitDistance {
@@ -140,7 +156,7 @@ public enum GestureNavigationMath: Sendable {
         dy: Double,
         dominance: Double = verticalDismissDominance
     ) -> NowPlayingSheetDragAxis {
-        guard dx.isFinite, dy.isFinite else { return .rejected }
+        guard dx.isFinite, dy.isFinite, dominance.isFinite, dominance > 0 else { return .rejected }
         let absX = abs(dx)
         let absY = abs(dy)
         guard max(absX, absY) >= verticalDismissTouchSlop else { return .undecided }
@@ -158,7 +174,16 @@ public enum GestureNavigationMath: Sendable {
         velocityThreshold: Double = 520.0,
         minimumFlickOffset: Double = 24.0
     ) -> Bool {
-        guard offsetY.isFinite, velocityY.isFinite else { return false }
+        guard offsetY.isFinite,
+              velocityY.isFinite,
+              distanceThreshold.isFinite,
+              velocityThreshold.isFinite,
+              minimumFlickOffset.isFinite,
+              distanceThreshold > 0,
+              velocityThreshold >= 0,
+              minimumFlickOffset >= 0 else {
+            return false
+        }
         if offsetY >= distanceThreshold {
             return true
         }
@@ -180,8 +205,10 @@ public enum GestureNavigationMath: Sendable {
         travel: Double = 360.0,
         minScale: Double = 0.88
     ) -> Double {
+        guard minScale.isFinite else { return 1.0 }
+        let safeMinScale = min(1.0, max(0.01, minScale))
         let p = dismissProgress(offset: offsetY, travel: travel)
-        return 1.0 - (1.0 - minScale) * p
+        return 1.0 - (1.0 - safeMinScale) * p
     }
 
     /// Continuous corner radius (`0` at rest → `maxRadius` as a full-screen cover detaches from screen edges).
@@ -189,7 +216,7 @@ public enum GestureNavigationMath: Sendable {
         offsetY: Double,
         maxRadius: Double = 34.0
     ) -> Double {
-        guard offsetY.isFinite, offsetY > 1.0 else { return 0.0 }
+        guard offsetY.isFinite, offsetY > 1.0, maxRadius.isFinite, maxRadius > 0 else { return 0.0 }
         let p = min(1.0, offsetY / 44.0)
         return maxRadius * p
     }

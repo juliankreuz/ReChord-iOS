@@ -122,6 +122,7 @@ private struct MiniPlayerAccessoryContent: View {
 
     @Environment(\.nowPlayingSheetController) private var sheetController
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
 
     @GestureState private var isMiniDragAlive = false
     @State private var miniArtToken = UUID()
@@ -173,51 +174,69 @@ private struct MiniPlayerAccessoryContent: View {
         let artCorner: CGFloat = isInline ? 6 : (isLandscapeCompact ? 7 : 8)
         let hideMiniArt = sheetController?.hidesMiniArtwork == true
 
-        HStack(spacing: isInline ? 8 : (isLandscapeCompact ? 10 : 12)) {
-            SongArtworkView(
-                song: player.currentSong,
-                size: artSize,
-                cornerRadius: artCorner
+        let visualSwipeOffsetX = CGFloat(
+            GestureNavigationMath.swiftUIOffsetX(
+                physicalX: Double(swipeOffsetX),
+                isRTL: layoutDirection == .rightToLeft
             )
-            .opacity(hideMiniArt ? 0 : 1)
-            .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .global)
-            } action: { frame in
-                guard frame.width > 1, frame.height > 1,
-                      frame.origin.x.isFinite, frame.origin.y.isFinite else { return }
-                // Undo transient drag offsets so the recorded dock anchor is always the resting bar frame.
-                latestArtRestFrame = frame.offsetBy(dx: -swipeOffsetX, dy: pullLiftOffset)
-                latestArtCorner = artCorner
-                reportSavedMiniArtworkIfReady()
-            }
+        )
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(player.currentSong?.title ?? "Not Playing")
-                    .font(
-                        isInline
-                            ? .caption.weight(.semibold)
-                            : (isLandscapeCompact ? .system(size: 13, weight: .semibold) : .subheadline.weight(.semibold))
-                    )
-                    .lineLimit(1)
-                if !isInline {
-                    Text(player.currentSong?.artist ?? "Choose a track to listen")
-                        .font(isLandscapeCompact ? .system(size: 11) : .caption)
-                        .foregroundStyle(isLandscapeCompact ? Color.primary.opacity(0.72) : Color.secondary)
+        HStack(spacing: isInline ? 6 : (isLandscapeCompact ? 8 : 10)) {
+            HStack(spacing: isInline ? 8 : (isLandscapeCompact ? 10 : 12)) {
+                SongArtworkView(
+                    song: player.currentSong,
+                    size: artSize,
+                    cornerRadius: artCorner
+                )
+                .opacity(hideMiniArt ? 0 : 1)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    guard frame.width > 1, frame.height > 1,
+                          frame.origin.x.isFinite, frame.origin.y.isFinite else { return }
+                    // Undo transient physical drag offsets so the recorded dock anchor is always the resting bar frame.
+                    latestArtRestFrame = frame.offsetBy(dx: -swipeOffsetX, dy: pullLiftOffset)
+                    latestArtCorner = artCorner
+                    reportSavedMiniArtworkIfReady()
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(player.currentSong?.title ?? "Not Playing")
+                        .font(
+                            isInline
+                                ? .caption.weight(.semibold)
+                                : (isLandscapeCompact ? .system(size: 13, weight: .semibold) : .subheadline.weight(.semibold))
+                        )
                         .lineLimit(1)
+                    if !isInline {
+                        Text(player.currentSong?.artist ?? "Choose a track to listen")
+                            .font(isLandscapeCompact ? .system(size: 11) : .caption)
+                            .foregroundStyle(isLandscapeCompact ? Color.primary.opacity(0.72) : Color.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if player.currentSong != nil {
+                    onExpand()
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: isInline ? 8 : (isLandscapeCompact ? 12 : 14)) {
+            HStack(spacing: isInline ? 2 : (isLandscapeCompact ? 2 : 4)) {
                 Button {
                     player.togglePlayPause()
                 } label: {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                         .font(isInline ? .subheadline : (isLandscapeCompact ? .body.weight(.semibold) : .title3))
                         .contentTransition(.symbolEffect(.replace))
+                        .frame(minWidth: isInline ? 36 : 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(player.currentSong == nil)
+                .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
 
                 if !isInline {
                     Button {
@@ -225,22 +244,21 @@ private struct MiniPlayerAccessoryContent: View {
                     } label: {
                         Image(systemName: "forward.fill")
                             .font(isLandscapeCompact ? .subheadline : .body)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(player.queue.nextSong == nil)
+                    .accessibilityLabel("Next Track")
                 }
             }
         }
-        .padding(.horizontal, isInline ? 10 : (isLandscapeCompact ? 12 : 14))
-        .padding(.vertical, isInline ? 4 : (isLandscapeCompact ? 6 : 6))
+        .padding(.leading, isInline ? 10 : (isLandscapeCompact ? 12 : 14))
+        .padding(.trailing, isInline ? 4 : (isLandscapeCompact ? 4 : 6))
+        .padding(.vertical, isInline ? 2 : 4)
         .modifier(MiniPlayerChromeModifier(style: chromeStyle))
-        .offset(x: swipeOffsetX, y: -pullLiftOffset)
+        .offset(x: visualSwipeOffsetX, y: -pullLiftOffset)
         .contentShape(Rectangle())
-        .onTapGesture {
-            if player.currentSong != nil {
-                onExpand()
-            }
-        }
         .simultaneousGesture(miniPlayerDragGesture)
         .onAppear {
             reportSavedMiniArtworkIfReady()

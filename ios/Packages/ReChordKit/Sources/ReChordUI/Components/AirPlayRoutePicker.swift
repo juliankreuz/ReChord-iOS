@@ -143,6 +143,12 @@ public struct AirPlayRouteHitOverlay: UIViewRepresentable {
         context.coordinator.onDidEndPresenting = onDidEndPresenting
     }
 
+    public static func dismantleUIView(_ uiView: FullAreaRoutePickerView, coordinator: Coordinator) {
+        uiView.delegate = nil
+        coordinator.onWillBeginPresenting = nil
+        coordinator.onDidEndPresenting = nil
+    }
+
     public final class FullAreaRoutePickerView: AVRoutePickerView {
         public override func layoutSubviews() {
             super.layoutSubviews()
@@ -496,6 +502,7 @@ struct ThinVolumeRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
+    @GestureState private var isGestureActive = false
     @State private var controller = SystemVolumeController.shared
     @State private var volumeGestureToken = UUID()
     @State private var isDragging = false
@@ -559,6 +566,9 @@ struct ThinVolumeRow: View {
                 // Relative horizontal drag only: stray taps and vertical swipes never jump volume.
                 .gesture(
                     DragGesture(minimumDistance: 6)
+                        .updating($isGestureActive) { _, active, _ in
+                            active = true
+                        }
                         .onChanged { value in
                             guard sheetGestureState?.isSheetDragging != true else {
                                 resetDragState(commit: false)
@@ -601,10 +611,17 @@ struct ThinVolumeRow: View {
                             resetDragState(commit: shouldCommit)
                         }
                 )
+                // SwiftUI DragGesture skips `.onEnded` when cancelled by a parent sheet drag or
+                // system interruption; `@GestureState` automatically resets to `false`.
+                .onChange(of: isGestureActive) { _, active in
+                    if !active && (isDragging || rejectedAsVertical) {
+                        resetDragState(commit: false)
+                    }
+                }
                 .onDisappear {
                     resetDragState(commit: false)
                 }
-                .animation(.easeOut(duration: 0.14), value: isDragging)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isDragging)
             }
             .frame(height: 44)
             .accessibilityElement(children: .ignore)

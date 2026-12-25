@@ -17,6 +17,7 @@ public struct MarqueeText: View {
     public let reduceMotion: Bool
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var textWidth: CGFloat = 0
     @State private var textHeight: CGFloat = 24
     @State private var containerWidth: CGFloat = 0
@@ -45,6 +46,10 @@ public struct MarqueeText: View {
 
     private var overflows: Bool {
         textWidth > containerWidth + 2 && containerWidth > 0 && !effectiveReduceMotion
+    }
+
+    private var marqueeTaskKey: String {
+        "\(text)|\(Int(textWidth.isFinite ? textWidth : 0))|\(Int(containerWidth.isFinite ? containerWidth : 0))|\(effectiveReduceMotion)|\(scenePhase == .active)"
     }
 
     public var body: some View {
@@ -118,9 +123,9 @@ public struct MarqueeText: View {
             }
         }
         .frame(minHeight: estimatedHeight, maxHeight: estimatedHeight)
-        .task(id: "\(text)|\(Int(textWidth.isFinite ? textWidth : 0))|\(Int(containerWidth.isFinite ? containerWidth : 0))|\(effectiveReduceMotion)") {
+        .task(id: marqueeTaskKey) {
             offset = 0
-            guard overflows else { return }
+            guard overflows, scenePhase == .active else { return }
             let cycleDistance = textWidth + gap
             let duration = max(3.5, Double(cycleDistance) / 34.0)
             while !Task.isCancelled {
@@ -160,7 +165,10 @@ private struct MarqueeTextHeightKey: PreferenceKey {
 /// State published during horizontal track-skip gestures so skins can animate disc lift,
 /// cover slide, or tape reel reload cleanly without conflicting with vertical sheet dismiss.
 public struct TrackSwipeState: Equatable {
+    /// Visual offset ready for SwiftUI `.offset(x:)` (already RTL-adjusted).
     public var offsetX: CGFloat = 0
+    /// Signed physical horizontal drag offset in screen points (negative = left / next, positive = right / previous).
+    public var physicalOffsetX: CGFloat = 0
     public var isSwiping: Bool = false
     /// Normalized drag progress in `[-1, 1]` where negative = next track, positive = previous track.
     public var progress: Double = 0
@@ -176,6 +184,7 @@ public struct AlternateTrackSwipeModifier: ViewModifier {
 
     private let triggerThreshold: CGFloat = 78
     @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
+    @Environment(\.layoutDirection) private var layoutDirection
     @GestureState private var isDragGestureActive: Bool = false
     @State private var swipeGestureToken = UUID()
 
@@ -198,7 +207,7 @@ public struct AlternateTrackSwipeModifier: ViewModifier {
     public func body(content: Content) -> some View {
         content
             .simultaneousGesture(
-                DragGesture(minimumDistance: 18)
+                DragGesture(minimumDistance: 18, coordinateSpace: .global)
                     .updating($isDragGestureActive) { _, active, _ in
                         active = true
                     }
@@ -217,9 +226,15 @@ public struct AlternateTrackSwipeModifier: ViewModifier {
                             swipeState.isSwiping = true
                             sheetGestureState?.setChildGestureActive(true, token: swipeGestureToken)
                         }
-                        let damped = dx * 0.82
-                        swipeState.offsetX = max(-220, min(220, damped))
-                        swipeState.progress = max(-1.0, min(1.0, Double(damped / triggerThreshold)))
+                        let dampedPhysical = max(-220, min(220, dx * 0.82))
+                        swipeState.physicalOffsetX = dampedPhysical
+                        swipeState.offsetX = CGFloat(
+                            GestureNavigationMath.swiftUIOffsetX(
+                                physicalX: Double(dampedPhysical),
+                                isRTL: layoutDirection == .rightToLeft
+                            )
+                        )
+                        swipeState.progress = max(-1.0, min(1.0, Double(dampedPhysical / triggerThreshold)))
                     }
                     .onEnded { value in
                         sheetGestureState?.setChildGestureActive(false, token: swipeGestureToken)
@@ -435,6 +450,8 @@ public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
     @State private var prevNudge: CGFloat = 0
     @State private var nextNudge: CGFloat = 0
     @State private var heartScale: CGFloat = 1.0
+    @State private var nudgeTask: Task<Void, Never>?
+    @State private var heartTask: Task<Void, Never>?
 
     public init(
         isLiked: Bool,
@@ -527,8 +544,10 @@ public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
                         withAnimation(.spring(response: 0.22, dampingFraction: 0.48)) {
                             heartScale = 1.24
                         }
-                        Task { @MainActor in
+                        heartTask?.cancel()
+                        heartTask = Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(140))
+                            guard !Task.isCancelled else { return }
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
                                 heartScale = 1.0
                             }
@@ -569,6 +588,12 @@ public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(height: 48)
+        .onDisappear {
+            nudgeTask?.cancel()
+            nudgeTask = nil
+            heartTask?.cancel()
+            heartTask = nil
+        }
     }
 
     private func triggerNudge(isNext: Bool) {
@@ -576,10 +601,13 @@ public struct AdaptivePlaybackPillBar<TrailingMenu: View>: View {
         withAnimation(.spring(response: 0.16, dampingFraction: 0.55)) {
             if isNext { nextNudge = 5 } else { prevNudge = -5 }
         }
-        Task { @MainActor in
+        nudgeTask?.cancel()
+        nudgeTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
             withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
-                if isNext { nextNudge = 0 } else { prevNudge = 0 }
+                nextNudge = 0
+                prevNudge = 0
             }
         }
     }
@@ -725,7 +753,9 @@ public struct AudioQualityTierBadge: View {
                         pulseOpacity = 0.38
                     }
                 } else {
-                    pulseOpacity = 1.0
+                    withAnimation(nil) {
+                        pulseOpacity = 1.0
+                    }
                 }
             }
         }
@@ -754,6 +784,8 @@ public struct VerticalPlaybackPillRail<OverflowMenu: View>: View {
     @State private var prevNudge: CGFloat = 0
     @State private var nextNudge: CGFloat = 0
     @State private var heartScale: CGFloat = 1.0
+    @State private var nudgeTask: Task<Void, Never>?
+    @State private var heartTask: Task<Void, Never>?
 
     public init(
         isLiked: Bool,
@@ -784,30 +816,38 @@ public struct VerticalPlaybackPillRail<OverflowMenu: View>: View {
     }
 
     public var body: some View {
-        if compact {
-            HStack(alignment: .bottom, spacing: 4) {
+        Group {
+            if compact {
+                HStack(alignment: .bottom, spacing: 4) {
+                    VStack(spacing: 0) {
+                        menuPill
+                        likePill
+                        previousPill
+                    }
+                    VStack(spacing: 0) {
+                        rotatePill
+                        playPausePill
+                        nextPill
+                    }
+                }
+                .frame(width: 108, height: 144, alignment: .bottom)
+            } else {
                 VStack(spacing: 0) {
+                    rotatePill
                     menuPill
                     likePill
                     previousPill
-                }
-                VStack(spacing: 0) {
-                    rotatePill
                     playPausePill
                     nextPill
                 }
+                .frame(width: 52, height: onRotate == nil ? 240 : 288)
             }
-            .frame(width: 108, height: 144, alignment: .bottom)
-        } else {
-            VStack(spacing: 0) {
-                rotatePill
-                menuPill
-                likePill
-                previousPill
-                playPausePill
-                nextPill
-            }
-            .frame(width: 52, height: onRotate == nil ? 240 : 288)
+        }
+        .onDisappear {
+            nudgeTask?.cancel()
+            nudgeTask = nil
+            heartTask?.cancel()
+            heartTask = nil
         }
     }
 
@@ -834,8 +874,10 @@ public struct VerticalPlaybackPillRail<OverflowMenu: View>: View {
                 withAnimation(.spring(response: 0.22, dampingFraction: 0.48)) {
                     heartScale = 1.24
                 }
-                Task { @MainActor in
+                heartTask?.cancel()
+                heartTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(140))
+                    guard !Task.isCancelled else { return }
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
                         heartScale = 1.0
                     }
@@ -921,10 +963,13 @@ public struct VerticalPlaybackPillRail<OverflowMenu: View>: View {
         withAnimation(.spring(response: 0.16, dampingFraction: 0.55)) {
             if isNext { nextNudge = 5 } else { prevNudge = -5 }
         }
-        Task { @MainActor in
+        nudgeTask?.cancel()
+        nudgeTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
             withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
-                if isNext { nextNudge = 0 } else { prevNudge = 0 }
+                nextNudge = 0
+                prevNudge = 0
             }
         }
     }

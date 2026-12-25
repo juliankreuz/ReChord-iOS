@@ -20,8 +20,17 @@ struct GestureNavigationMathTests {
         #expect(!GestureNavigationMath.isWithinLeadingEdge(startX: 350, containerWidth: 393, isRTL: true))
         #expect(!GestureNavigationMath.isWithinLeadingEdge(startX: 12, containerWidth: 393, isRTL: true))
 
+        // Narrow container clamps edge width to 45% of container width; bezel tolerance allows [-8, width + 8]
+        #expect(GestureNavigationMath.isWithinLeadingEdge(startX: -8, containerWidth: 393, isRTL: false))
+        #expect(!GestureNavigationMath.isWithinLeadingEdge(startX: -9, containerWidth: 393, isRTL: false))
+        #expect(GestureNavigationMath.isWithinLeadingEdge(startX: 401, containerWidth: 393, isRTL: true))
+        #expect(!GestureNavigationMath.isWithinLeadingEdge(startX: 402, containerWidth: 393, isRTL: true))
+        #expect(GestureNavigationMath.isWithinLeadingEdge(startX: 22, containerWidth: 50, isRTL: false))
+        #expect(!GestureNavigationMath.isWithinLeadingEdge(startX: 25, containerWidth: 50, isRTL: false))
+
         // Invalid dimensions fail closed
         #expect(!GestureNavigationMath.isWithinLeadingEdge(startX: 10, containerWidth: 0, isRTL: false))
+        #expect(!GestureNavigationMath.isWithinLeadingEdge(startX: 10, containerWidth: 393, isRTL: false, edgeWidth: 0))
         #expect(!GestureNavigationMath.isWithinLeadingEdge(startX: .nan, containerWidth: 393, isRTL: false))
     }
 
@@ -51,7 +60,7 @@ struct GestureNavigationMathTests {
         #expect(!GestureNavigationMath.shouldCommitEdgeBack(dx: 80, velocityX: 500, isRTL: true))
     }
 
-    @Test("Leading-edge visual offset stays non-negative inward and bounded")
+    @Test("Leading-edge visual offset stays non-negative inward and bounded; swiftUIOffsetX compensates RTL mirroring")
     func edgeBackVisualOffset() {
         #expect(GestureNavigationMath.edgeBackVisualOffset(dx: -30, isRTL: false) == 0)
         #expect(GestureNavigationMath.edgeBackVisualOffset(dx: 40, isRTL: false) == 22.0)
@@ -60,6 +69,13 @@ struct GestureNavigationMathTests {
         #expect(GestureNavigationMath.edgeBackVisualOffset(dx: 30, isRTL: true) == 0)
         #expect(GestureNavigationMath.edgeBackVisualOffset(dx: -40, isRTL: true) == -22.0)
         #expect(GestureNavigationMath.edgeBackVisualOffset(dx: -400, isRTL: true) == -96.0)
+        #expect(GestureNavigationMath.edgeBackVisualOffset(dx: 40, isRTL: false, maxVisualOffset: .nan) == 0)
+
+        // SwiftUI `.offset(x:)` mirrors in RTL, so physical dx must be negated in RTL to track finger motion
+        #expect(GestureNavigationMath.swiftUIOffsetX(physicalX: 40, isRTL: false) == 40)
+        #expect(GestureNavigationMath.swiftUIOffsetX(physicalX: -40, isRTL: true) == 40)
+        #expect(GestureNavigationMath.swiftUIOffsetX(physicalX: 40, isRTL: true) == -40)
+        #expect(GestureNavigationMath.swiftUIOffsetX(physicalX: .nan, isRTL: true) == 0)
     }
 
     @Test("Vertical pull-down dismiss arbitration, commit, scale, corner radius, and scrim curves")
@@ -78,12 +94,19 @@ struct GestureNavigationMathTests {
         let midScale = GestureNavigationMath.fullScreenPullScale(offsetY: 180, travel: 360, minScale: 0.88)
         #expect(abs(midScale - 0.94) < 1e-6)
         #expect(abs(GestureNavigationMath.fullScreenPullScale(offsetY: 500, travel: 360, minScale: 0.88) - 0.88) < 1e-6)
+        #expect(GestureNavigationMath.fullScreenPullScale(offsetY: 180, travel: 360, minScale: .nan) == 1.0)
+        #expect(GestureNavigationMath.fullScreenPullScale(offsetY: 500, travel: 360, minScale: -2.0) >= 0.01)
 
         #expect(GestureNavigationMath.fullScreenPullCornerRadius(offsetY: 0) == 0)
         #expect(GestureNavigationMath.fullScreenPullCornerRadius(offsetY: 44) == 34.0)
+        #expect(GestureNavigationMath.fullScreenPullCornerRadius(offsetY: 44, maxRadius: .nan) == 0)
+        #expect(GestureNavigationMath.fullScreenPullCornerRadius(offsetY: 44, maxRadius: -10) == 0)
 
+        #expect(GestureNavigationMath.dismissProgress(offset: -20, travel: 280) == 0.0)
+        #expect(GestureNavigationMath.dismissProgress(offset: 100, travel: 0.5) == 0.0)
         #expect(GestureNavigationMath.scrimOpacity(baseOpacity: 0.45, offset: 0, travel: 280) == 0.45)
         #expect(GestureNavigationMath.scrimOpacity(baseOpacity: 0.45, offset: 280, travel: 280) == 0.0)
+        #expect(GestureNavigationMath.scrimOpacity(baseOpacity: -0.2, offset: 0, travel: 280) == 0.0)
     }
 
     @Test("Replay Story 2D drag arbitration separates horizontal slide swipes from pull-down dismiss")
@@ -100,9 +123,11 @@ struct GestureNavigationMathTests {
         #expect(GestureNavigationMath.storyStepDirection(dx: -24, velocityX: -400, isRTL: false) == .next)
         #expect(GestureNavigationMath.storyStepDirection(dx: -10, velocityX: -600, isRTL: false) == nil)
 
-        // RTL: mirrored
+        // RTL: mirrored (including flick velocity)
         #expect(GestureNavigationMath.storyStepDirection(dx: 60, velocityX: 0, isRTL: true) == .next)
         #expect(GestureNavigationMath.storyStepDirection(dx: -60, velocityX: 0, isRTL: true) == .previous)
+        #expect(GestureNavigationMath.storyStepDirection(dx: 24, velocityX: 400, isRTL: true) == .next)
+        #expect(GestureNavigationMath.storyStepDirection(dx: -24, velocityX: -400, isRTL: true) == .previous)
     }
 
     @Test("Floating card swipe-away supports upward and trailing dismiss with RTL support")
@@ -118,10 +143,32 @@ struct GestureNavigationMathTests {
             axis: .dismissTrailing, dx: 70, dy: 0, velocityX: 0, velocityY: 0, isRTL: false
         ))
         #expect(GestureNavigationMath.shouldCommitFloatingCardDismiss(
+            axis: .dismissTrailing, dx: 24, dy: 0, velocityX: 460, velocityY: 0, isRTL: false
+        ))
+        // RTL trailing commits on negative dx/velocity and rejects positive dx
+        #expect(GestureNavigationMath.shouldCommitFloatingCardDismiss(
+            axis: .dismissTrailing, dx: -70, dy: 0, velocityX: 0, velocityY: 0, isRTL: true
+        ))
+        #expect(GestureNavigationMath.shouldCommitFloatingCardDismiss(
+            axis: .dismissTrailing, dx: -24, dy: 0, velocityX: -460, velocityY: 0, isRTL: true
+        ))
+        #expect(!GestureNavigationMath.shouldCommitFloatingCardDismiss(
+            axis: .dismissTrailing, dx: 70, dy: 0, velocityX: 500, velocityY: 0, isRTL: true
+        ))
+        #expect(GestureNavigationMath.shouldCommitFloatingCardDismiss(
             axis: .dismissUp, dx: 0, dy: -60, velocityX: 0, velocityY: 0, isRTL: false
+        ))
+        #expect(GestureNavigationMath.shouldCommitFloatingCardDismiss(
+            axis: .dismissUp, dx: 0, dy: -22, velocityX: 0, velocityY: -450, isRTL: false
         ))
         #expect(!GestureNavigationMath.shouldCommitFloatingCardDismiss(
             axis: .dismissUp, dx: 0, dy: -12, velocityX: 0, velocityY: -600, isRTL: false
+        ))
+        #expect(!GestureNavigationMath.shouldCommitFloatingCardDismiss(
+            axis: .undecided, dx: 100, dy: -100, velocityX: 600, velocityY: -600, isRTL: false
+        ))
+        #expect(!GestureNavigationMath.shouldCommitFloatingCardDismiss(
+            axis: .rejected, dx: 100, dy: -100, velocityX: 600, velocityY: -600, isRTL: false
         ))
     }
 
@@ -132,8 +179,10 @@ struct GestureNavigationMathTests {
         #expect(!GestureNavigationMath.shouldAcceptTabReselect(now: 10.24, lastHandledAt: 10.0))
         #expect(GestureNavigationMath.shouldAcceptTabReselect(now: 10.25, lastHandledAt: 10.0))
         #expect(GestureNavigationMath.shouldAcceptTabReselect(now: 11.0, lastHandledAt: 10.0))
-        // Clock rewind never locks out tab re-taps; non-finite input fails closed
+        // Clock rewind never locks out tab re-taps; non-finite/negative window inputs fail closed
         #expect(GestureNavigationMath.shouldAcceptTabReselect(now: 2.0, lastHandledAt: 10.0))
+        #expect(GestureNavigationMath.shouldAcceptTabReselect(now: 10.0, lastHandledAt: .nan))
         #expect(!GestureNavigationMath.shouldAcceptTabReselect(now: .nan, lastHandledAt: 10.0))
+        #expect(!GestureNavigationMath.shouldAcceptTabReselect(now: 10.0, lastHandledAt: 9.0, coalesceWindow: -0.1))
     }
 }

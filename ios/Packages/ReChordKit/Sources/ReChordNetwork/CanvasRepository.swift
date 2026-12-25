@@ -49,15 +49,27 @@ public actor CanvasRepository {
         "deluxe", "expanded", "remastered", "remix", "version", "edit", "mix", "bonus",
     ]
 
+    public enum CachedMediaResult: Sendable, Equatable {
+        case cached(URL)
+        case failed
+    }
+
     private struct CacheEntry {
         let artwork: CanvasArtwork?
         let withAlbum: Bool
         let expiresAt: Date
 
-        /// A positive hit always stands; a miss reached without an album name is provisional
-        /// so late album backfill gets a second lookup round (Android `Entry.reusable` parity).
-        func isReusable(withAlbum: Bool) -> Bool {
-            artwork != nil || self.withAlbum || !withAlbum
+        /// Reuses a cached hit only if it still satisfies newly supplied album metadata;
+        /// misses reached without an album name remain provisional for album backfill.
+        func isReusable(wantTitle: String, wantArtist: String, wantAlbum: String?) -> Bool {
+            let hasAlbum = !(wantAlbum?.isEmpty ?? true)
+            if let artwork {
+                if hasAlbum && !self.withAlbum {
+                    return artwork.matches(wantTitle: wantTitle, wantArtist: wantArtist, wantAlbum: wantAlbum)
+                }
+                return true
+            }
+            return self.withAlbum || !hasAlbum
         }
     }
 
@@ -77,12 +89,18 @@ public actor CanvasRepository {
         var waiters: Set<UUID>
     }
 
+    private struct InFlightMediaDownload {
+        let id: UUID
+        let task: Task<CachedMediaResult, Never>
+        var waiters: Set<UUID>
+    }
+
     private let session: URLSession
     private let diskCacheDirectory: URL
     private var cache: [String: CacheEntry] = [:]
     private var cacheOrder: [String] = []
     private var inFlight: [String: InFlightFetch] = [:]
-    private var inFlightMediaDownloads: [URL: Task<URL?, Never>] = [:]
+    private var inFlightMediaDownloads: [URL: InFlightMediaDownload] = [:]
 
     // Apple Music web-player JWT state
     private var cachedAppleToken: String?
@@ -131,7 +149,8 @@ public actor CanvasRepository {
     public func cachedArtwork(for song: Song) -> (hit: Bool, artwork: CanvasArtwork?) {
         let cleanTitle = CanvasArtwork.cleanTitleForLookup(song.title)
         let cleanArtist = CanvasArtwork.cleanArtistForLookup(song.artist)
-        let hasAlbum = !(song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let trimmedAlbum = song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let album = (trimmedAlbum?.isEmpty == false) ? trimmedAlbum : nil
         let key = Self.cacheKey(songId: song.videoId, title: cleanTitle, artist: cleanArtist)
         guard let entry = cache[key] else { return (false, nil) }
         if Date() >= entry.expiresAt {
@@ -139,7 +158,7 @@ public actor CanvasRepository {
             cacheOrder.removeAll { $0 == key }
             return (false, nil)
         }
-        guard entry.isReusable(withAlbum: hasAlbum) else {
+        guard entry.isReusable(wantTitle: cleanTitle, wantArtist: cleanArtist, wantAlbum: album) else {
             return (false, nil)
         }
         return (true, entry.artwork)
@@ -173,7 +192,7 @@ public actor CanvasRepository {
         let key = Self.cacheKey(songId: song.videoId, title: cleanTitle, artist: cleanArtist)
         if let entry = cache[key] {
             if Date() < entry.expiresAt {
-                if entry.isReusable(withAlbum: hasAlbum) {
+                if entry.isReusable(wantTitle: cleanTitle, wantArtist: cleanArtist, wantAlbum: album) {
                     touchLRU(key)
                     return entry.artwork
                 }
@@ -226,8 +245,19 @@ public actor CanvasRepository {
 
                 // Only store a negative-hit entry when at least one upstream responded cleanly
                 // (never cache offline/timeout errors so regaining connectivity immediately works).
-                // Never overwrite an existing positive entry with a miss.
-                if !Task.isCancelled && anyNetworkSuccess && self.cache[key]?.artwork == nil {
+                // Preserve any existing positive entry that still matches this lookup; replace
+                // stale/non-reusable `withAlbum: false` entries when an album-scoped miss occurs.
+                let existingReusablePositive: Bool = {
+                    guard let existing = self.cache[key],
+                          existing.artwork != nil,
+                          Date() < existing.expiresAt else { return false }
+                    return existing.isReusable(
+                        wantTitle: cleanTitle,
+                        wantArtist: cleanArtist,
+                        wantAlbum: album
+                    )
+                }()
+                if !Task.isCancelled && anyNetworkSuccess && !existingReusablePositive {
                     self.storeCacheEntry(nil, forKey: key, withAlbum: hasAlbum, ttl: Self.negativeTTLSeconds)
                 }
                 return nil
@@ -257,9 +287,14 @@ public actor CanvasRepository {
 
     /// Downloads and caches a progressive `.mp4` canvas clip locally so `AVPlayer` plays hosts without
     /// HTTP `206` byte-range support (e.g., Community Canvas Workers) and avoids re-downloading on every loop.
-    public func cachedLocalMediaURL(for remoteURL: URL) async -> URL? {
+    public func cachedLocalMediaURL(
+        for remoteURL: URL,
+        allowCellular: Bool = true,
+        isCellularOrExpensive: Bool = false,
+        isOffline: Bool = false
+    ) async -> CachedMediaResult {
         guard !Self.isHLSStreamURL(remoteURL), Self.isSafeCanvasMediaURL(remoteURL) else {
-            return nil
+            return .failed
         }
 
         let destination = diskCacheFileURL(for: remoteURL)
@@ -269,54 +304,91 @@ public actor CanvasRepository {
            let size = attrs[.size] as? NSNumber,
            size.intValue > 0 {
             try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
-            return destination
+            return .cached(destination)
         }
 
-        if let existing = inFlightMediaDownloads[remoteURL] {
-            return await existing.value
+        if isOffline || (isCellularOrExpensive && !allowCellular) || Task.isCancelled {
+            return .failed
         }
 
-        let session = self.session
-        let cacheDir = self.diskCacheDirectory
-        let task = Task<URL?, Never> {
-            defer { self.inFlightMediaDownloads.removeValue(forKey: remoteURL) }
-            var req = URLRequest(url: remoteURL)
-            req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-            do {
-                let (tempURL, response) = try await session.download(for: req)
-                defer { try? FileManager.default.removeItem(at: tempURL) }
-                guard let http = response as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode) else {
-                    return nil
+        let waiterId = UUID()
+        let entryId: UUID
+        let task: Task<CachedMediaResult, Never>
+        if var existing = inFlightMediaDownloads[remoteURL] {
+            existing.waiters.insert(waiterId)
+            inFlightMediaDownloads[remoteURL] = existing
+            entryId = existing.id
+            task = existing.task
+        } else {
+            let newId = UUID()
+            let session = self.session
+            let cacheDir = self.diskCacheDirectory
+            let newTask = Task<CachedMediaResult, Never> {
+                defer { self.finishInFlightMedia(forURL: remoteURL, entryId: newId) }
+                var req = URLRequest(url: remoteURL)
+                req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+                do {
+                    let (tempURL, response) = try await session.download(for: req)
+                    defer { try? FileManager.default.removeItem(at: tempURL) }
+                    guard !Task.isCancelled,
+                          let http = response as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode) else {
+                        return .failed
+                    }
+                    if let mime = http.mimeType?.lowercased(),
+                       mime.hasPrefix("text/") || mime.contains("json") || mime.contains("html") {
+                        return .failed
+                    }
+                    let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+                    let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+                    guard fileSize > 0, fileSize <= Self.maxMediaFileBytes else {
+                        return .failed
+                    }
+                    try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                    let staging = cacheDir.appendingPathComponent("\(UUID().uuidString).tmp")
+                    defer { try? FileManager.default.removeItem(at: staging) }
+                    try FileManager.default.moveItem(at: tempURL, to: staging)
+                    if FileManager.default.fileExists(atPath: destination.path) {
+                        _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
+                    } else {
+                        try FileManager.default.moveItem(at: staging, to: destination)
+                    }
+                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+                    self.pruneDiskCache(maxBytes: Self.maxDiskCacheBytes, minAgeSeconds: 0)
+                    return .cached(destination)
+                } catch {
+                    canvasRepoLogger.debug("Canvas MP4 cache download failed: \(error.localizedDescription, privacy: .public)")
+                    return .failed
                 }
-                if let mime = http.mimeType?.lowercased(),
-                   mime.hasPrefix("text/") || mime.contains("json") || mime.contains("html") {
-                    return nil
-                }
-                let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
-                let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
-                guard fileSize > 0, fileSize <= Self.maxMediaFileBytes else {
-                    return nil
-                }
-                try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-                let staging = cacheDir.appendingPathComponent("\(UUID().uuidString).tmp")
-                defer { try? FileManager.default.removeItem(at: staging) }
-                try FileManager.default.moveItem(at: tempURL, to: staging)
-                if FileManager.default.fileExists(atPath: destination.path) {
-                    _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
-                } else {
-                    try FileManager.default.moveItem(at: staging, to: destination)
-                }
-                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
-                self.pruneDiskCache(maxBytes: Self.maxDiskCacheBytes, minAgeSeconds: 0)
-                return destination
-            } catch {
-                canvasRepoLogger.debug("Canvas MP4 cache download failed: \(error.localizedDescription, privacy: .public)")
-                return nil
             }
+            inFlightMediaDownloads[remoteURL] = InFlightMediaDownload(id: newId, task: newTask, waiters: [waiterId])
+            entryId = newId
+            task = newTask
         }
-        inFlightMediaDownloads[remoteURL] = task
-        return await task.value
+
+        return await withTaskCancellationHandler {
+            let result = await task.value
+            releaseInFlightMediaWaiter(forURL: remoteURL, entryId: entryId, waiterId: waiterId)
+            return Task.isCancelled ? .failed : result
+        } onCancel: {
+            Task { await self.releaseInFlightMediaWaiter(forURL: remoteURL, entryId: entryId, waiterId: waiterId) }
+        }
+    }
+
+    private func finishInFlightMedia(forURL url: URL, entryId: UUID) {
+        guard inFlightMediaDownloads[url]?.id == entryId else { return }
+        inFlightMediaDownloads.removeValue(forKey: url)
+    }
+
+    private func releaseInFlightMediaWaiter(forURL url: URL, entryId: UUID, waiterId: UUID) {
+        guard var entry = inFlightMediaDownloads[url], entry.id == entryId else { return }
+        entry.waiters.remove(waiterId)
+        if entry.waiters.isEmpty {
+            inFlightMediaDownloads.removeValue(forKey: url)
+            entry.task.cancel()
+        } else {
+            inFlightMediaDownloads[url] = entry
+        }
     }
 
     private func diskCacheFileURL(for remoteURL: URL) -> URL {
@@ -502,18 +574,18 @@ public actor CanvasRepository {
 
             if let video = attrs["editorialVideo"] as? [String: Any],
                let urls = Self.extractAppleMotionURLs(from: video) {
-                return ProviderOutcome(
-                    artwork: CanvasArtwork(
-                        url: urls.primary,
-                        fallbackURL: urls.alternate,
-                        portraitURL: urls.tall,
-                        title: songName,
-                        artist: songArtist,
-                        album: albumName,
-                        source: .apple
-                    ),
-                    networkSucceeded: true
+                let candidate = CanvasArtwork(
+                    url: urls.primary,
+                    fallbackURL: urls.alternate,
+                    portraitURL: urls.tall,
+                    title: songName,
+                    artist: songArtist,
+                    album: albumName,
+                    source: .apple
                 )
+                if candidate.matches(wantTitle: title, wantArtist: artist, wantAlbum: album) {
+                    return ProviderOutcome(artwork: candidate, networkSucceeded: true)
+                }
             }
 
             if !Task.isCancelled,
@@ -524,8 +596,10 @@ public actor CanvasRepository {
                 storefront: activeStorefront,
                 bearer: bearer,
                 songTitle: songName,
-                songArtist: songArtist
-               ) {
+                songArtist: songArtist,
+                ignoringMarkersIn: album ?? title
+               ),
+               albumArt.matches(wantTitle: title, wantArtist: artist, wantAlbum: album) {
                 return ProviderOutcome(artwork: albumArt, networkSucceeded: true)
             }
         }
@@ -538,7 +612,8 @@ public actor CanvasRepository {
         storefront: String,
         bearer: String,
         songTitle: String?,
-        songArtist: String?
+        songArtist: String?,
+        ignoringMarkersIn requestedText: String? = nil
     ) async -> CanvasArtwork? {
         var comps = URLComponents(string: "\(Self.appleAmpBase)/\(storefront)/albums/\(albumId)")
         comps?.queryItems = [URLQueryItem(name: "extend", value: "editorialVideo")]
@@ -551,7 +626,7 @@ public actor CanvasRepository {
         }
 
         let albumName = (attrs["name"] as? String) ?? ""
-        if Self.isCompilationAlbum(albumName) { return nil }
+        if Self.isCompilationAlbum(albumName, ignoringMarkersIn: requestedText) { return nil }
         guard let video = attrs["editorialVideo"] as? [String: Any],
               let urls = Self.extractAppleMotionURLs(from: video) else {
             return nil
@@ -698,16 +773,16 @@ public actor CanvasRepository {
                   let videoURL = Self.tidalCoverURL(from: videoCover) else {
                 continue
             }
-            return ProviderOutcome(
-                artwork: CanvasArtwork(
-                    url: videoURL,
-                    title: trackTitle,
-                    artist: artists.isEmpty ? nil : artists.joined(separator: ", "),
-                    album: albumObj["title"] as? String,
-                    source: .tidal
-                ),
-                networkSucceeded: true
+            let candidate = CanvasArtwork(
+                url: videoURL,
+                title: trackTitle,
+                artist: artists.isEmpty ? nil : artists.joined(separator: ", "),
+                album: albumObj["title"] as? String,
+                source: .tidal
             )
+            if candidate.matches(wantTitle: title, wantArtist: artist, wantAlbum: album) {
+                return ProviderOutcome(artwork: candidate, networkSucceeded: true)
+            }
         }
         return ProviderOutcome(artwork: nil, networkSucceeded: true)
     }
@@ -734,16 +809,16 @@ public actor CanvasRepository {
             let artistOK = !credited.isEmpty && (wantArtist.contains(credited) || credited.contains(wantArtist))
             let albumOK = listed.isEmpty || (wantAlbum?.isEmpty ?? true) || listed == wantAlbum
             if titleOK && artistOK && albumOK {
-                return ProviderOutcome(
-                    artwork: CanvasArtwork(
-                        url: entry.url,
-                        title: entry.song,
-                        artist: entry.artist,
-                        album: entry.album.isEmpty ? nil : entry.album,
-                        source: .community
-                    ),
-                    networkSucceeded: true
+                let candidate = CanvasArtwork(
+                    url: entry.url,
+                    title: entry.song,
+                    artist: entry.artist,
+                    album: entry.album.isEmpty ? nil : entry.album,
+                    source: .community
                 )
+                if candidate.matches(wantTitle: title, wantArtist: artist, wantAlbum: album) {
+                    return ProviderOutcome(artwork: candidate, networkSucceeded: true)
+                }
             }
         }
         return ProviderOutcome(artwork: nil, networkSucceeded: true)
@@ -832,14 +907,25 @@ public actor CanvasRepository {
             req.setValue(v, forHTTPHeaderField: k)
         }
         do {
-            let (data, response) = try await session.data(for: req)
+            let (bytes, response) = try await session.bytes(for: req)
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
                 return nil
             }
-            guard data.count <= maxBytes else {
-                canvasRepoLogger.debug("Canvas rawGet exceeded maxBytes (\(data.count) > \(maxBytes)) for \(url.host ?? "", privacy: .public)")
+            if http.expectedContentLength > Int64(maxBytes) {
+                canvasRepoLogger.debug("Canvas rawGet Content-Length exceeded maxBytes (\(http.expectedContentLength) > \(maxBytes)) for \(url.host ?? "", privacy: .public)")
                 return nil
+            }
+            var data = Data()
+            if http.expectedContentLength > 0 && http.expectedContentLength <= Int64(maxBytes) {
+                data.reserveCapacity(Int(http.expectedContentLength))
+            }
+            for try await byte in bytes {
+                if data.count >= maxBytes {
+                    canvasRepoLogger.debug("Canvas rawGet stream exceeded maxBytes (\(maxBytes)) for \(url.host ?? "", privacy: .public)")
+                    return nil
+                }
+                data.append(byte)
             }
             return data
         } catch {
@@ -862,16 +948,42 @@ public actor CanvasRepository {
         CanvasArtwork.splitArtists(raw)
     }
 
-    internal static func isCompilationAlbum(_ albumName: String) -> Bool {
-        let lower = albumName.lowercased()
+    private static func normalizedBoundaryWords(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        var lastWasSpace = true
+        for scalar in raw.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                out.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            } else if !lastWasSpace {
+                out.append(" ")
+                lastWasSpace = true
+            }
+        }
+        return out.trimmingCharacters(in: .whitespaces)
+    }
+
+    internal static func isCompilationAlbum(_ albumName: String, ignoringMarkersIn wanted: String? = nil) -> Bool {
+        let targetWords = normalizedBoundaryWords(albumName)
+        guard !targetWords.isEmpty else { return false }
+        let paddedTarget = " \(targetWords) "
+        let paddedWanted = wanted.map { " \(normalizedBoundaryWords($0)) " } ?? ""
         let markers = [
             "playlist", "set list", "essentials", "dj mix", "mixed",
-            "apple music", "today's hits", "session",
-            "greatest hits", "best of", "now that's what i call", "top hits",
+            "apple music", "today s hits", "session",
+            "greatest hits", "best of", "now that s what i call", "top hits",
             "essential", "anthology", "collection", "hits of", "party hits",
             "workout", "compilation", "various artists",
         ]
-        return markers.contains { lower.contains($0) }
+        return markers.contains { marker in
+            let needle = " \(marker) "
+            guard paddedTarget.contains(needle) else { return false }
+            if !paddedWanted.isEmpty && paddedWanted.contains(needle) {
+                return false
+            }
+            return true
+        }
     }
 
     /// Android `AppleMusicCanvas.score` parity: exact artist gate, title + album match weights,
@@ -888,7 +1000,8 @@ public actor CanvasRepository {
             return nil
         }
         let hitAlbum = (attrs["albumName"] as? String) ?? ""
-        if isCompilationAlbum(hitTitle) || (!hitAlbum.isEmpty && isCompilationAlbum(hitAlbum)) {
+        if isCompilationAlbum(hitTitle, ignoringMarkersIn: wantTitle)
+            || (!hitAlbum.isEmpty && isCompilationAlbum(hitAlbum, ignoringMarkersIn: wantAlbum ?? wantTitle)) {
             return nil
         }
 
@@ -986,7 +1099,7 @@ public actor CanvasRepository {
     ) -> Bool {
         guard normalizeForMatch(gotTitle) == normalizeForMatch(wantTitle) else { return false }
         let wanted = splitArtists(wantArtist)
-        let credited = gotArtists.map(normalizeForMatch).filter { !$0.isEmpty }
+        let credited = gotArtists.flatMap(splitArtists)
         guard !wanted.isEmpty, !credited.isEmpty else { return false }
         return wanted.allSatisfy { w in credited.contains(w) }
     }

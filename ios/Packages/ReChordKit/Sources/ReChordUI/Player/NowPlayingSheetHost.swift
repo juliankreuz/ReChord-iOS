@@ -294,13 +294,28 @@ public final class NowPlayingSheetController {
         guard abs(previous - fullHeight) > 0.5 else { return }
 
         if isDragging {
+            openDragOriginOffsetY = min(openDragOriginOffsetY, fullHeight)
             offsetY = min(offsetY, fullHeight)
-        } else if isClosing && offsetY < fullHeight {
+        } else if isClosing && abs(offsetY - fullHeight) > 0.5 {
             let liveFrom = Double(currentPresentationOffsetY())
+            transitionToken &+= 1
+            let token = transitionToken
+            fallbackSettleTask?.cancel()
+            fallbackSettleTask = nil
+            clearSpringTracking()
             recordSpringTracking(from: liveFrom, to: Double(fullHeight), velocityY: 0)
             let anim = Self.slideAnimation(from: liveFrom, to: Double(fullHeight), velocityY: 0)
-            withAnimation(anim) {
+            withAnimation(anim, completionCriteria: .removed) {
                 self.offsetY = fullHeight
+            } completion: { [weak self] in
+                Task { @MainActor in
+                    self?.finishCloseIfCurrent(token: token)
+                }
+            }
+            fallbackSettleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(900))
+                guard !Task.isCancelled else { return }
+                self?.finishCloseIfCurrent(token: token)
             }
         } else if isMounted && !isExpanded && !isClosing {
             offsetY = fullHeight
@@ -509,7 +524,7 @@ public final class NowPlayingSheetController {
 
     /// Moves the sheet 1:1 with the user's finger (no animation lag).
     public func updateDrag(offset: CGFloat) {
-        guard isMounted else { return }
+        guard isMounted, isDragging else { return }
         let clamped = NowPlayingSheetMotionMath.clampedInteractiveOffset(
             rawOffset: Double(offset),
             travel: Double(effectiveTravel)
@@ -577,6 +592,13 @@ public final class NowPlayingSheetController {
             return
         }
 
+        let travel = effectiveTravel
+        // Guard re-entrant animated close calls while already closing to the same travel target so
+        // an in-flight spring completion isn't superseded by a zero-delta restart.
+        if isClosing && animated && !reduceMotion && abs(offsetY - travel) < 0.5 {
+            return
+        }
+
         let liveFrom = Double(currentPresentationOffsetY())
         transitionToken &+= 1
         let token = transitionToken
@@ -586,8 +608,6 @@ public final class NowPlayingSheetController {
         clearSpringTracking()
         isDragging = false
         isOpening = false
-
-        let travel = effectiveTravel
 
         if !animated || reduceMotion || abs(Double(travel) - liveFrom) < 1.0 {
             isClosing = false
@@ -906,6 +926,7 @@ public extension View {
 private struct NowPlayingSheetClipShape: Shape {
     var cornerRadius: CGFloat
     var safeAreaInsets: EdgeInsets
+    var isRTL: Bool = false
 
     var animatableData: CGFloat {
         get { cornerRadius }
@@ -913,10 +934,12 @@ private struct NowPlayingSheetClipShape: Shape {
     }
 
     func path(in rect: CGRect) -> Path {
+        let leftInset = isRTL ? safeAreaInsets.trailing : safeAreaInsets.leading
+        let rightInset = isRTL ? safeAreaInsets.leading : safeAreaInsets.trailing
         let expanded = CGRect(
-            x: rect.minX - safeAreaInsets.leading,
+            x: rect.minX - leftInset,
             y: rect.minY - safeAreaInsets.top,
-            width: rect.width + safeAreaInsets.leading + safeAreaInsets.trailing,
+            width: rect.width + leftInset + rightInset,
             height: rect.height + safeAreaInsets.top + safeAreaInsets.bottom
         )
         let r = max(0, min(cornerRadius, min(expanded.width, expanded.height) * 0.5))
@@ -943,6 +966,8 @@ private struct NowPlayingSheetPresentationModifier: ViewModifier, Animatable {
     let size: CGSize
     let dockActive: Bool
 
+    @Environment(\.layoutDirection) private var layoutDirection
+
     nonisolated var animatableData: CGFloat {
         get { offsetY }
         set { offsetY = newValue }
@@ -961,7 +986,8 @@ private struct NowPlayingSheetPresentationModifier: ViewModifier, Animatable {
         )
         let sheetShape = NowPlayingSheetClipShape(
             cornerRadius: cornerRadius,
-            safeAreaInsets: safeAreaInsets
+            safeAreaInsets: safeAreaInsets,
+            isRTL: layoutDirection == .rightToLeft
         )
         let sheetOpacity: Double = {
             guard dockActive else { return 1.0 }
@@ -1244,6 +1270,7 @@ private struct NowPlayingDockFlightOverlay: View, Animatable {
                     .transition(.identity)
             }
         }
+        .environment(\.layoutDirection, .leftToRight)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
     }

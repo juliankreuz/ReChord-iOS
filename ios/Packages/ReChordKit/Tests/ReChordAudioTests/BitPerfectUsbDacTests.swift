@@ -309,4 +309,47 @@ struct BitPerfectUsbDacTests {
         _ = ReChordBackupCodec.apply(legacyFile, to: legacySettings, stats: legacyStats)
         #expect(legacySettings.usbDacAutoPurePath == true)
     }
+
+    @Test("Fixed-clock routes (Bluetooth, Speaker) never call setActive(false) for 44.1 kHz tracks")
+    @MainActor
+    func fixedClockRoutesNeverCycleInactive() async {
+        for fixedRoute in [AudioRouteKind.bluetooth, AudioRouteKind.speaker, AudioRouteKind.airPlay] {
+            let backend = MockAudioSessionBackend { state in
+                state.routeKind = fixedRoute
+                state.portName = fixedRoute.displayName
+                state.hardwareSampleRateHz = 48_000
+                state.isActive = true
+            }
+            let supervisor = AudioSessionSupervisor(backend: backend)
+
+            let route = await supervisor.activateAsync(
+                preferredSampleRateHz: 44_100,
+                matchNativeRate: true,
+                forceRateRenegotiation: true
+            )
+
+            #expect(route.hardwareSampleRateHz == 48_000)
+            #expect(route.requestedSampleRateHz == nil)
+            #expect(!backend.recordedOps.contains(.setActive(false, notifyOthers: false)))
+            #expect(!backend.recordedOps.contains(.setPreferredSampleRate(44_100)))
+        }
+    }
+
+    @Test("Disabling native sample-rate matching unpins a sticky sample rate by requesting 0 Hz")
+    @MainActor
+    func disablingRateMatchingResetsStickyPreferredRate() async {
+        let backend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.hardwareSampleRateHz = 48_000
+            state.isActive = true
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+
+        let matched = await supervisor.activateAsync(preferredSampleRateHz: 44_100, matchNativeRate: true)
+        #expect(matched.hardwareSampleRateHz == 44_100)
+
+        let unmatched = await supervisor.activateAsync(preferredSampleRateHz: 44_100, matchNativeRate: false)
+        #expect(unmatched.requestedSampleRateHz == nil)
+        #expect(backend.recordedOps.contains(.setPreferredSampleRate(0)))
+    }
 }

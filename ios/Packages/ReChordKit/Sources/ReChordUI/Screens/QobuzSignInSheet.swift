@@ -94,10 +94,13 @@ public struct QobuzSignInSheet: View {
                 QobuzWebLoginSheet { token, capturedAppId in
                     showWebLogin = false
                     Task {
+                        let manualId = customAppId.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let manualSecret = customAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
                         let result = await store.signIn(
                             userAuthToken: token,
-                            customAppId: capturedAppId?.isEmpty == false ? capturedAppId : (customAppId.isEmpty ? nil : customAppId),
-                            customAppSecret: customAppSecret.isEmpty ? nil : customAppSecret
+                            customAppId: manualId.isEmpty ? nil : manualId,
+                            customAppSecret: manualSecret.isEmpty ? nil : manualSecret,
+                            hintAppId: capturedAppId
                         )
                         if case .success = result {
                             localError = nil
@@ -112,6 +115,7 @@ public struct QobuzSignInSheet: View {
             #endif
             .rechordInteractiveBackNavigation()
         }
+        .interactiveDismissDisabled(store.isVerifying)
         .tint(colors.primary)
         .presentationDragIndicator(.visible)
     }
@@ -450,6 +454,7 @@ private struct QobuzWebLoginSheet: View {
     @State private var pageReady = false
     @State private var slowLoadHint = false
     @State private var geoBlocked = false
+    @State private var loadErrorMessage: String?
     @State private var reloadNonce = 0
 
     private var colors: ReChordColors {
@@ -464,12 +469,20 @@ private struct QobuzWebLoginSheet: View {
                     onLoadingChanged: { loading in
                         isLoading = loading
                     },
+                    onNavigationCommitted: {
+                        loadErrorMessage = nil
+                    },
                     onPageReady: {
                         pageReady = true
                         slowLoadHint = false
                     },
                     onGeoBlocked: {
                         geoBlocked = true
+                        loadErrorMessage = nil
+                        isLoading = false
+                    },
+                    onLoadFailed: { message in
+                        loadErrorMessage = message
                         isLoading = false
                     },
                     onTokenCaptured: onTokenCaptured
@@ -490,6 +503,34 @@ private struct QobuzWebLoginSheet: View {
                         .multilineTextAlignment(.center)
                         Button {
                             geoBlocked = false
+                            loadErrorMessage = nil
+                            pageReady = false
+                            slowLoadHint = false
+                            reloadNonce &+= 1
+                        } label: {
+                            Text(ReChordL10n.string("retry", fallback: "Retry"))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(colors.onPrimary)
+                                .padding(.horizontal, 22)
+                                .frame(minHeight: 44)
+                                .background(colors.primary, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(colors.background)
+                } else if let loadErrorMessage {
+                    VStack(spacing: 14) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.system(size: 32))
+                            .foregroundStyle(colors.onBackground)
+                        Text(loadErrorMessage)
+                            .font(.system(size: 14))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .multilineTextAlignment(.center)
+                        Button {
+                            self.loadErrorMessage = nil
                             pageReady = false
                             slowLoadHint = false
                             reloadNonce &+= 1
@@ -539,6 +580,7 @@ private struct QobuzWebLoginSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         geoBlocked = false
+                        loadErrorMessage = nil
                         pageReady = false
                         slowLoadHint = false
                         reloadNonce &+= 1
@@ -550,7 +592,7 @@ private struct QobuzWebLoginSheet: View {
             }
             .task(id: reloadNonce) {
                 try? await Task.sleep(for: .seconds(12))
-                if !Task.isCancelled && !pageReady && !geoBlocked {
+                if !Task.isCancelled && !pageReady && !geoBlocked && loadErrorMessage == nil {
                     slowLoadHint = true
                 }
             }
@@ -561,8 +603,10 @@ private struct QobuzWebLoginSheet: View {
 private struct QobuzLoginWebView: UIViewRepresentable {
     let reloadNonce: Int
     let onLoadingChanged: (Bool) -> Void
+    let onNavigationCommitted: () -> Void
     let onPageReady: () -> Void
     let onGeoBlocked: () -> Void
+    let onLoadFailed: (String) -> Void
     let onTokenCaptured: (_ token: String, _ appId: String?) -> Void
 
     private static let loginURL = URL(string: "https://play.qobuz.com/login")!
@@ -624,7 +668,7 @@ private struct QobuzLoginWebView: UIViewRepresentable {
     })();
     """
 
-    private static let inspectDomScript = """
+    private static let applyViewportScript = """
     (function(){
       try {
         var m = document.querySelector('meta[name="viewport"]');
@@ -636,6 +680,13 @@ private struct QobuzLoginWebView: UIViewRepresentable {
         if (m) {
           m.setAttribute('content', 'width=1280, initial-scale=0.35, minimum-scale=0.2, maximum-scale=3.0, user-scalable=yes');
         }
+      } catch (e) {}
+    })();
+    """
+
+    private static let inspectDomScript = """
+    (function(){
+      try {
         var txt = (document.body && document.body.innerText || '').trim();
         var lower = txt.toLowerCase();
         if (lower.indexOf('not available in your country') !== -1 ||
@@ -676,6 +727,7 @@ private struct QobuzLoginWebView: UIViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.customUserAgent = QobuzBundleExtractor.desktopUserAgent
         webView.allowsBackForwardNavigationGestures = true
         context.coordinator.attach(webView)
@@ -684,6 +736,7 @@ private struct QobuzLoginWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.parent = self
         if context.coordinator.lastReloadNonce != reloadNonce {
             context.coordinator.lastReloadNonce = reloadNonce
             context.coordinator.resetCapture()
@@ -695,15 +748,17 @@ private struct QobuzLoginWebView: UIViewRepresentable {
         coordinator.stopPolling()
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "rechordQobuz")
         uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         var parent: QobuzLoginWebView
         var lastReloadNonce: Int = 0
         private weak var webView: WKWebView?
         private var pollTask: Task<Void, Never>?
         private var didCaptureToken = false
+        private var hasReportedReady = false
 
         init(parent: QobuzLoginWebView) {
             self.parent = parent
@@ -717,6 +772,8 @@ private struct QobuzLoginWebView: UIViewRepresentable {
 
         func resetCapture() {
             didCaptureToken = false
+            hasReportedReady = false
+            startPolling()
         }
 
         func stopPolling() {
@@ -735,10 +792,18 @@ private struct QobuzLoginWebView: UIViewRepresentable {
                     let result = try? await webView.evaluateJavaScript(QobuzLoginWebView.inspectDomScript)
                     guard !Task.isCancelled, !self.didCaptureToken, let str = result as? String else { continue }
                     if str == "geo_blocked" {
+                        self.stopPolling()
                         self.parent.onGeoBlocked()
                     } else if str == "ready" {
-                        self.parent.onPageReady()
+                        if !self.hasReportedReady {
+                            self.hasReportedReady = true
+                            self.parent.onPageReady()
+                        }
                     } else if str.hasPrefix("token:") {
+                        guard let host = webView.url?.host?.lowercased(),
+                              host == "qobuz.com" || host.hasSuffix(".qobuz.com") else {
+                            continue
+                        }
                         let payload = String(str.dropFirst("token:".count))
                         let parts = payload.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
                         let appId = parts.count == 2 ? String(parts[0]) : nil
@@ -757,23 +822,75 @@ private struct QobuzLoginWebView: UIViewRepresentable {
             parent.onTokenCaptured(clean, (cleanAppId?.isEmpty == false) ? cleanAppId : nil)
         }
 
+        private static func isAllowedHost(_ host: String) -> Bool {
+            let lower = host.lowercased()
+            return QobuzLoginWebView.allowedHostSuffixes.contains {
+                lower == $0 || lower.hasSuffix(".\($0)")
+            }
+        }
+
+        private static func shouldIgnoreNavigationError(_ error: Error) -> Bool {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return true
+            }
+            // WebKit reports WebKitErrorDomain code 102 ("Frame load interrupted") when decidePolicyFor cancels a load.
+            if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 {
+                return true
+            }
+            return false
+        }
+
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "rechordQobuz",
-                  let body = message.body as? [String: Any],
+            guard message.name == "rechordQobuz" else { return }
+            let originHost = message.frameInfo.securityOrigin.host.lowercased()
+            guard originHost == "qobuz.com" || originHost.hasSuffix(".qobuz.com") else { return }
+            guard let body = message.body as? [String: Any],
                   let token = body["token"] as? String else { return }
             let appId = body["appId"] as? String
             handleCaptured(token: token, appId: appId)
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            hasReportedReady = false
             parent.onLoadingChanged(true)
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            parent.onNavigationCommitted()
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             parent.onLoadingChanged(false)
+            webView.evaluateJavaScript(QobuzLoginWebView.applyViewportScript, completionHandler: nil)
             if let urlStr = webView.url?.absoluteString, QobuzBundleExtractor.isGeoBlockedURL(urlStr) {
                 parent.onGeoBlocked()
             }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            if Self.shouldIgnoreNavigationError(error) { return }
+            parent.onLoadFailed(error.localizedDescription)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            if Self.shouldIgnoreNavigationError(error) { return }
+            parent.onLoadFailed(error.localizedDescription)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url,
+               url.scheme?.lowercased() == "https",
+               let host = url.host,
+               Self.isAllowedHost(host) {
+                webView.load(navigationAction.request)
+            }
+            return nil
         }
 
         func webView(
@@ -785,20 +902,23 @@ private struct QobuzLoginWebView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            if QobuzBundleExtractor.isGeoBlockedURL(url.absoluteString) {
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame != false
+            if isMainFrame && QobuzBundleExtractor.isGeoBlockedURL(url.absoluteString) {
                 parent.onGeoBlocked()
                 decisionHandler(.cancel)
                 return
             }
+            let rawLower = url.absoluteString.lowercased()
+            if !isMainFrame && (rawLower == "about:blank" || rawLower == "about:srcdoc") {
+                decisionHandler(.allow)
+                return
+            }
             guard url.scheme?.lowercased() == "https",
-                  let host = url.host?.lowercased() else {
+                  let host = url.host else {
                 decisionHandler(.cancel)
                 return
             }
-            let allowed = QobuzLoginWebView.allowedHostSuffixes.contains {
-                host == $0 || host.hasSuffix(".\($0)")
-            }
-            decisionHandler(allowed ? .allow : .cancel)
+            decisionHandler(Self.isAllowedHost(host) ? .allow : .cancel)
         }
     }
 }

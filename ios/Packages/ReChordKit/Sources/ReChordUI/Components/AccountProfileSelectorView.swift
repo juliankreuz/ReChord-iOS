@@ -20,6 +20,7 @@ public struct AccountProfileSelectorView: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @State private var isManaging: Bool = false
     @State private var pendingSignOutAccount: GoogleAccountSession?
+    @State private var isDismissing: Bool = false
     @GestureState private var isCardDragAlive: Bool = false
     @State private var cardDragAxis: FloatingCardDismissAxis = .undecided
     @State private var cardDragOffset: CGSize = .zero
@@ -45,6 +46,7 @@ public struct AccountProfileSelectorView: View {
     }
 
     private func resetCardDragOffset() {
+        guard cardDragOffset != .zero else { return }
         if systemReduceMotion {
             cardDragOffset = .zero
         } else {
@@ -58,12 +60,18 @@ public struct AccountProfileSelectorView: View {
         let isRTL = layoutDirection == .rightToLeft
         let dragDistance = max(abs(Double(cardDragOffset.width)), abs(Double(cardDragOffset.height)))
         let dismissProgress = GestureNavigationMath.dismissProgress(offset: dragDistance, travel: 150.0)
+        let swiftUIOffset = CGSize(
+            width: CGFloat(GestureNavigationMath.swiftUIOffsetX(physicalX: Double(cardDragOffset.width), isRTL: isRTL)),
+            height: cardDragOffset.height
+        )
 
         ZStack(alignment: .topTrailing) {
             Color.black.opacity(max(0, 0.45 * (1.0 - dismissProgress)))
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    guard !isDismissing else { return }
+                    isDismissing = true
                     onDismiss()
                 }
                 .accessibilityAddTraits(.isButton)
@@ -72,7 +80,7 @@ public struct AccountProfileSelectorView: View {
             selectorCard
                 .padding(.top, 56)
                 .padding(.horizontal, 16)
-                .offset(systemReduceMotion ? .zero : cardDragOffset)
+                .offset(systemReduceMotion ? .zero : swiftUIOffset)
                 .opacity(max(0.35, 1.0 - dismissProgress * 0.65))
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 12, coordinateSpace: .global)
@@ -80,6 +88,7 @@ public struct AccountProfileSelectorView: View {
                             alive = true
                         }
                         .onChanged { value in
+                            guard !isDismissing else { return }
                             if cardDragAxis == .undecided {
                                 let resolved = GestureNavigationMath.resolveFloatingCardDismissAxis(
                                     dx: Double(value.translation.width),
@@ -103,6 +112,7 @@ public struct AccountProfileSelectorView: View {
                         .onEnded { value in
                             let latched = cardDragAxis
                             cardDragAxis = .undecided
+                            guard !isDismissing else { return }
                             guard latched == .dismissTrailing || latched == .dismissUp else {
                                 resetCardDragOffset()
                                 return
@@ -115,7 +125,7 @@ public struct AccountProfileSelectorView: View {
                                 velocityY: Double(value.velocity.height),
                                 isRTL: isRTL
                             ) {
-                                cardDragOffset = .zero
+                                isDismissing = true
                                 onDismiss()
                             } else {
                                 resetCardDragOffset()
@@ -125,7 +135,7 @@ public struct AccountProfileSelectorView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
         }
         .onChange(of: isCardDragAlive) { _, alive in
-            if !alive && (cardDragAxis != .undecided || cardDragOffset != .zero) {
+            if !alive && !isDismissing && (cardDragAxis != .undecided || cardDragOffset != .zero) {
                 cardDragAxis = .undecided
                 resetCardDragOffset()
             }

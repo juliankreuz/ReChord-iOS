@@ -60,8 +60,37 @@ struct V1323ParityTests {
         }
         #expect(CleartextGuard.isPrivateOrLocalHost("") == false)
         #expect(CleartextGuard.isPrivateOrLocalHost("mediaserver.") == false)
+        #expect(CleartextGuard.isPrivateOrLocalHost(".local") == false)
+        #expect(CleartextGuard.isPrivateOrLocalHost(".lan") == false)
+        #expect(CleartextGuard.isPrivateOrLocalHost("localhost%25.attacker.com") == false)
+        #expect(CleartextGuard.isPrivateOrLocalHost("localhost%.attacker.com") == false)
+        #expect(CleartextGuard.isPrivateOrLocalHost("localhost%.attacker.com:80") == false)
+        #expect(CleartextGuard.isPrivateOrLocalHost("attacker%.example.com:80") == false)
+        #expect(CleartextGuard.isPrivateOrLocalHost("::1\0.attacker.com") == false)
         #expect(CleartextGuard.isPrivateOrLocalHost("::ffff:8.8.8.8") == false)
         #expect(CleartextGuard.isPrivateOrLocalHost("::ffff:192.168.1.2") == true)
+        #expect(CleartextGuard.isPrivateOrLocalHost("::ffff:127.0.0.1") == true)
+        #expect(CleartextGuard.isPrivateOrLocalHost("0000:0000:0000:0000:0000:0000:0000:0001") == true)
+        #expect(CleartextGuard.isPrivateOrLocalHost("fe80::1%en0") == true)
+        if let encodedHost = URL(string: "http://localhost%25.attacker.com:8096") {
+            #expect(CleartextGuard.isAllowed(encodedHost) == false)
+        }
+        if let encodedZoneColon = URL(string: "http://localhost%25.attacker.com%3a/") {
+            #expect(CleartextGuard.isAllowed(encodedZoneColon) == false)
+        }
+        if let encodedNul = URL(string: "http://%3a%3a1%00.attacker.com/") {
+            #expect(CleartextGuard.isAllowed(encodedNul) == false)
+        }
+        if let encodedIPv6RegName = URL(string: "http://%3a%3a1%25.attacker.com/") {
+            #expect(CleartextGuard.isAllowed(encodedIPv6RegName) == false)
+        }
+        if let encodedLinkLocalRegName = URL(string: "http://fe80%3a%3a1%25foo.attacker.com/") {
+            #expect(CleartextGuard.isAllowed(encodedLinkLocalRegName) == false)
+        }
+        let zonedLinkLocal = try #require(URL(string: "http://[fe80::1%25en0]:8096/"))
+        #expect(CleartextGuard.isAllowed(zonedLinkLocal) == true)
+        let uncompressedLoopback = try #require(URL(string: "http://[0000:0000:0000:0000:0000:0000:0000:0001]:8096"))
+        #expect(CleartextGuard.isAllowed(uncompressedLoopback) == true)
     }
 
     // MARK: - NativeCoverAspectMath

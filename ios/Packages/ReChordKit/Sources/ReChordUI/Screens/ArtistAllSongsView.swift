@@ -125,7 +125,7 @@ struct ArtistAllSongsView: View {
                     .listRowSeparator(.hidden)
             } else {
                 Section {
-                    ForEach(Array(activeSongs.enumerated()), id: \.element.videoId) { index, song in
+                    ForEach(Array(activeSongs.enumerated()), id: \.offset) { index, song in
                         HStack(spacing: 10) {
                             Button {
                                 player.playCollection(activeSongs, startIndex: index)
@@ -228,6 +228,13 @@ struct ArtistAllSongsView: View {
                 }
             }
         }
+        .task(id: statusBanner) {
+            guard statusBanner != nil else { return }
+            try? await Task.sleep(for: .seconds(3.5))
+            if !Task.isCancelled {
+                statusBanner = nil
+            }
+        }
         .task(id: artistBrowseId) {
             isHydrating = true
             defer { isHydrating = false }
@@ -236,6 +243,7 @@ struct ArtistAllSongsView: View {
                 baseSongs: initialSongs,
                 shelves: shelves
             ) { batch in
+                guard !Task.isCancelled else { return }
                 songs = batch
             }
             if !Task.isCancelled && hydrated.count >= songs.count {

@@ -972,12 +972,17 @@ public final class OnlineMusicStore {
     /// Hydrates an artist's full song discography across their `MPREb*` albums/singles (plus any
     /// discography "See all" shelves) with bounded 4-way concurrency, progressive `onBatch` updates,
     /// strict `CancellationError` propagation, and bounded cache hygiene (partial failures are never cached).
+    private static let maxHydratedArtistReleases = 80
+
     public func hydrateArtistAllSongs(
         browseId: String,
         baseSongs: [Song],
         shelves: [BrowseShelf],
         onBatch: @escaping @MainActor ([Song]) -> Void
     ) async -> [Song] {
+        guard !isLocalOnlyMode else {
+            return filterSongsIfNeeded(baseSongs)
+        }
         if let cached = artistDiscographyCache[browseId], !cached.isEmpty {
             let filtered = filterSongsIfNeeded(cached)
             onBatch(filtered)
@@ -1006,7 +1011,8 @@ public final class OnlineMusicStore {
             }
         }
 
-        let releases = Self.collectArtistReleases(from: expandedShelves)
+        let allReleases = Self.collectArtistReleases(from: expandedShelves)
+        let releases = Array(allReleases.prefix(Self.maxHydratedArtistReleases))
         guard !releases.isEmpty else {
             return filterSongsIfNeeded(baseSongs)
         }
@@ -1015,6 +1021,9 @@ public final class OnlineMusicStore {
         var nextIndex = 0
         let maxConcurrency = 4
         let client = self.innerTube
+        var releasesSinceLastEmit = 0
+        var lastEmitTime = ContinuousClock.now
+        var hasUnemittedTracks = false
 
         await withTaskGroup(of: (String, Result<[Song], Error>).self) { group in
             func enqueueNext() {
@@ -1050,12 +1059,20 @@ public final class OnlineMusicStore {
                 case .success(let fetched):
                     tracksByReleaseId[releaseId] = fetched
                     if !fetched.isEmpty {
-                        let merged = Self.mergeDiscographyTracks(
-                            baseSongs: baseSongs,
-                            releases: releases,
-                            tracksByReleaseId: tracksByReleaseId
-                        )
-                        onBatch(filterSongsIfNeeded(merged))
+                        releasesSinceLastEmit += 1
+                        hasUnemittedTracks = true
+                        let now = ContinuousClock.now
+                        if releasesSinceLastEmit >= 4 || (now - lastEmitTime) >= .milliseconds(250) {
+                            let merged = Self.mergeDiscographyTracks(
+                                baseSongs: baseSongs,
+                                releases: releases,
+                                tracksByReleaseId: tracksByReleaseId
+                            )
+                            onBatch(filterSongsIfNeeded(merged))
+                            releasesSinceLastEmit = 0
+                            lastEmitTime = now
+                            hasUnemittedTracks = false
+                        }
                     }
                 case .failure(let error):
                     if error is CancellationError {
@@ -1074,13 +1091,17 @@ public final class OnlineMusicStore {
             releases: releases,
             tracksByReleaseId: tracksByReleaseId
         )
-        if !anyFailed && !finalUnfiltered.isEmpty {
+        let finalFiltered = filterSongsIfNeeded(finalUnfiltered)
+        if hasUnemittedTracks {
+            onBatch(finalFiltered)
+        }
+        if !anyFailed && !finalUnfiltered.isEmpty && allReleases.count <= Self.maxHydratedArtistReleases {
             if artistDiscographyCache.count >= Self.maxArtistDiscographyCache {
                 artistDiscographyCache.removeAll()
             }
             artistDiscographyCache[browseId] = finalUnfiltered
         }
-        return filterSongsIfNeeded(finalUnfiltered)
+        return finalFiltered
     }
 
     /// Loads YouTube Music's signed-in Library feeds (`VLLM` Liked Music, `FEmusic_liked_videos` Songs,
@@ -2386,23 +2407,32 @@ public final class OnlineMusicStore {
     }
 
     /// Inserts or updates a validated add-on config, keeping single write ownership & persistence.
-    public func upsertAddon(_ config: AddonConfig, replacingId: String? = nil) {
+    public func upsertAddon(
+        _ config: AddonConfig,
+        replacingId: String? = nil,
+        preservePreferredQuality: Bool = true
+    ) {
+        var storedConfig = config
         if let replacingId, let idx = addons.firstIndex(where: { $0.id == replacingId }) {
             let preserveEnabled = addons[idx].enabled
             let preserveQuality = addons[idx].preferredQuality
-            var updated = config
-            updated.enabled = preserveEnabled
-            updated.preferredQuality = updated.preferredQuality ?? preserveQuality
-            addons[idx] = updated
+            storedConfig.enabled = preserveEnabled
+            if preservePreferredQuality {
+                storedConfig.preferredQuality = storedConfig.preferredQuality ?? preserveQuality
+            }
+            addons[idx] = storedConfig
             addonClients.removeValue(forKey: replacingId)
         } else if let idx = addons.firstIndex(where: {
-            $0.id == config.id || $0.baseURL.caseInsensitiveCompare(config.baseURL) == .orderedSame
+            $0.id == storedConfig.id || $0.baseURL.caseInsensitiveCompare(storedConfig.baseURL) == .orderedSame
         }) {
-            addons[idx] = config
+            addons[idx] = storedConfig
         } else {
-            addons.append(config)
+            addons.append(storedConfig)
         }
-        addonClients[config.id] = AddonClient(baseURL: config.baseURL, preferredQuality: config.preferredQuality)
+        addonClients[storedConfig.id] = AddonClient(
+            baseURL: storedConfig.baseURL,
+            preferredQuality: storedConfig.preferredQuality
+        )
     }
 
     /// Batch counterpart to single add-on install (exact Android `BulkSourceImportDialog` semantics):
@@ -2572,7 +2602,7 @@ public final class OnlineMusicStore {
         await loadLibrary(force: true)
     }
 
-    /// Evicts transient stream, add-on, lyrics, mood-browse, and JS runtime caches under memory pressure.
+    /// Evicts transient stream, add-on, lyrics, mood-browse, Qobuz, and JS runtime caches under memory pressure.
     public func purgeMemoryCaches() async {
         moodCategoryCache.removeAll()
         artistDiscographyCache.removeAll()
@@ -2580,6 +2610,7 @@ public final class OnlineMusicStore {
         for client in addonClients.values {
             await client.clearCache()
         }
+        await QobuzClient.shared.clearCaches()
         await LyricsService.shared.clearCache()
         await JavaScriptModuleRuntime.shared.purgeAll()
     }

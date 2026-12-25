@@ -398,7 +398,7 @@ public struct SourcesSettingsView: View {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(index > 0 ? colors.onBackground : colors.onSurfaceVariant.opacity(0.3))
-                            .frame(width: 26, height: 30)
+                            .frame(minWidth: 40, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -413,7 +413,7 @@ public struct SourcesSettingsView: View {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(index < online.addons.count - 1 ? colors.onBackground : colors.onSurfaceVariant.opacity(0.3))
-                            .frame(width: 26, height: 30)
+                            .frame(minWidth: 40, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -509,12 +509,6 @@ private struct AddonEditorSheet: View {
                             }
                             Button {
                                 qualityInput = item.id
-                                if let existing {
-                                    online.setAddonPreferredQuality(
-                                        id: existing.id,
-                                        quality: item.id.isEmpty ? nil : item.id
-                                    )
-                                }
                             } label: {
                                 HStack {
                                     Text(item.label)
@@ -610,7 +604,11 @@ private struct AddonEditorSheet: View {
                 var config = try await online.testAddon(rawURL: candidate)
                 guard !Task.isCancelled else { return }
                 config.preferredQuality = preferredQuality
-                online.upsertAddon(config, replacingId: replacingId)
+                online.upsertAddon(
+                    config,
+                    replacingId: replacingId,
+                    preservePreferredQuality: false
+                )
                 dismiss()
             } catch {
                 if !Task.isCancelled {
@@ -1194,12 +1192,13 @@ public struct DownloadsLibraryView: View {
                             }
                         }
                     }
-                    .onDelete { offsets in
+                    .onDelete(perform: isSelecting ? nil : { offsets in
                         let visible = filteredSongs
                         for idx in offsets {
+                            guard visible.indices.contains(idx) else { continue }
                             downloads.deleteDownload(videoId: visible[idx].videoId)
                         }
-                    }
+                    })
                 }
                 .listRowBackground(colors.surfaceVariant)
             }
@@ -1209,6 +1208,13 @@ public struct DownloadsLibraryView: View {
         .tint(colors.primary)
         .searchable(text: $searchQuery, prompt: "Search Downloads")
         .navigationTitle("Downloads")
+        .task(id: bulkToastMessage) {
+            guard bulkToastMessage != nil else { return }
+            try? await Task.sleep(for: .seconds(3.5))
+            if !Task.isCancelled {
+                bulkToastMessage = nil
+            }
+        }
         .toolbar {
             if !sortedSongs.isEmpty {
                 if online != nil {

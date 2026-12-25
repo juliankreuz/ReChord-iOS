@@ -99,6 +99,32 @@ struct FiveFixesNetworkTests {
                 wantArtist: "The Weeknd"
             ) == false
         )
+        #expect(
+            CanvasRepository.isTidalMatch(
+                gotTitle: "See You Again",
+                gotArtists: ["Tyler, The Creator", "Kali Uchis"],
+                wantTitle: "See You Again",
+                wantArtist: "Tyler, The Creator, Kali Uchis"
+            ) == true
+        )
+        #expect(
+            CanvasRepository.isTidalMatch(
+                gotTitle: "The Sound of Silence",
+                gotArtists: ["Simon & Garfunkel"],
+                wantTitle: "The Sound of Silence",
+                wantArtist: "Simon & Garfunkel"
+            ) == true
+        )
+    }
+
+    @Test("CanvasRepository compilation filter uses word boundaries and allows requested title words")
+    func compilationFilterWordBoundaries() {
+        #expect(CanvasRepository.isCompilationAlbum("Top Hits 2020") == true)
+        #expect(CanvasRepository.isCompilationAlbum("Apple Music Essentials") == true)
+        #expect(CanvasRepository.isCompilationAlbum("Obsession") == false)
+        #expect(CanvasRepository.isCompilationAlbum("Possession") == false)
+        #expect(CanvasRepository.isCompilationAlbum("Mixed Emotions", ignoringMarkersIn: "Mixed Emotions") == false)
+        #expect(CanvasRepository.isCompilationAlbum("Mixed Emotions", ignoringMarkersIn: "Blinding Lights") == true)
     }
 
     // MARK: - InnerTubeParser Artist Credits & Fallback Header

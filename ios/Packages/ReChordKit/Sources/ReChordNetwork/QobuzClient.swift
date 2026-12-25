@@ -449,11 +449,20 @@ public enum QobuzBundleExtractor: Sendable {
 
     public static func isGeoBlockedURL(_ rawURL: String) -> Bool {
         let lower = rawURL.lowercased()
-        return lower.contains("/unavailable")
+        if lower.contains("/unavailable")
             || lower.contains("/not-available")
             || lower.contains("geo-blocked")
-            || lower.contains("country-not-supported")
-            || lower.contains("/discover")
+            || lower.contains("country-not-supported") {
+            return true
+        }
+        // Only treat `/discover` as geo-blocked on `www.qobuz.com` (marketing redirect for
+        // unsupported regions); `play.qobuz.com/discover` is the signed-in Web Player home.
+        if let parsed = URL(string: rawURL),
+           parsed.host?.lowercased() == "www.qobuz.com",
+           parsed.path.lowercased().contains("/discover") {
+            return true
+        }
+        return false
     }
 
     public static func findBundleScriptPath(in loginHtml: String) -> String? {
@@ -579,7 +588,7 @@ public enum QobuzBundleExtractor: Sendable {
 
         for candidate in parsed.candidateSecrets {
             try Task.checkCancellation()
-            if await verifySecret(
+            if try await verifySecret(
                 session: session,
                 appId: parsed.appId,
                 secret: candidate,
@@ -588,6 +597,7 @@ public enum QobuzBundleExtractor: Sendable {
                 return QobuzAppCredentials(appId: parsed.appId, appSecret: candidate)
             }
         }
+        try Task.checkCancellation()
         throw QobuzError.bundleExtractionFailed(
             "Could not verify Qobuz app credentials. Check your connection or enter credentials under Advanced."
         )
@@ -598,7 +608,7 @@ public enum QobuzBundleExtractor: Sendable {
         appId: String,
         secret: String,
         userAuthToken: String?
-    ) async -> Bool {
+    ) async throws -> Bool {
         let ts = String(Int64(Date().timeIntervalSince1970))
         let sig = signGetFileUrl(
             trackId: verifyTrackId,
@@ -621,7 +631,12 @@ public enum QobuzBundleExtractor: Sendable {
             let (_, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else { return false }
             return isAcceptedVerifyStatus(http.statusCode)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
             return false
         }
     }
@@ -632,7 +647,18 @@ public enum QobuzBundleExtractor: Sendable {
         }
         var request = URLRequest(url: url)
         request.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
+            throw error
+        }
         guard let http = response as? HTTPURLResponse else {
             throw QobuzError.networkError("Invalid response from Qobuz")
         }
@@ -655,6 +681,38 @@ public enum QobuzBundleExtractor: Sendable {
     }
 }
 
+// MARK: - Qobuz Redirect Security Delegate
+
+/// Blocks HTTPS -> HTTP downgrades and strips Qobuz auth headers whenever a redirect leaves
+/// `www.qobuz.com` or `play.qobuz.com`.
+private final class QobuzRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private static let allowedAuthHosts: Set<String> = ["www.qobuz.com", "play.qobuz.com"]
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              nextURL.scheme?.lowercased() == "https" else {
+            completionHandler(nil)
+            return
+        }
+        let nextHost = nextURL.host?.lowercased() ?? ""
+        if Self.allowedAuthHosts.contains(nextHost) {
+            completionHandler(request)
+            return
+        }
+        var sanitized = request
+        sanitized.setValue(nil, forHTTPHeaderField: "X-User-Auth-Token")
+        sanitized.setValue(nil, forHTTPHeaderField: "X-App-Id")
+        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        completionHandler(sanitized)
+    }
+}
+
 // MARK: - Qobuz API Client Actor
 
 public actor QobuzClient {
@@ -672,6 +730,7 @@ public actor QobuzClient {
     }
 
     private let session: URLSession
+    private let ownsSession: Bool
     private let keychain: KeychainStore
     private let nowSec: @Sendable () -> Int64
     private let bundleExtractor: @Sendable (String?) async throws -> QobuzAppCredentials
@@ -683,6 +742,8 @@ public actor QobuzClient {
     public static let keychainAccountToken = "qobuz.user_auth_token"
     public static let keychainAccountAppId = "qobuz.app_id"
     public static let keychainAccountAppSecret = "qobuz.app_secret"
+    public static let keychainAccountCustomAppId = "qobuz.custom_app_id"
+    public static let keychainAccountCustomAppSecret = "qobuz.custom_app_secret"
 
     public init(
         session: URLSession? = nil,
@@ -693,6 +754,7 @@ public actor QobuzClient {
         let resolvedSession: URLSession
         if let session {
             resolvedSession = session
+            self.ownsSession = false
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
@@ -700,7 +762,12 @@ public actor QobuzClient {
             config.urlCache = nil
             config.timeoutIntervalForRequest = 12
             config.timeoutIntervalForResource = 20
-            resolvedSession = URLSession(configuration: config)
+            resolvedSession = URLSession(
+                configuration: config,
+                delegate: QobuzRedirectDelegate(),
+                delegateQueue: nil
+            )
+            self.ownsSession = true
         }
         self.session = resolvedSession
         self.keychain = keychain
@@ -711,6 +778,12 @@ public actor QobuzClient {
             self.bundleExtractor = { token in
                 try await QobuzBundleExtractor.extract(session: resolvedSession, userAuthToken: token)
             }
+        }
+    }
+
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
         }
     }
 
@@ -850,16 +923,18 @@ public actor QobuzClient {
         forceRefresh: Bool = false,
         customAppId: String? = nil,
         customAppSecret: String? = nil,
-        userAuthToken: String? = nil
+        userAuthToken: String? = nil,
+        allowSavedCustomOverride: Bool = true
     ) async throws -> QobuzAppCredentials {
         let cleanId = customAppId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanSecret = customAppSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !cleanId.isEmpty && !cleanSecret.isEmpty {
-            let manual = QobuzAppCredentials(appId: cleanId, appSecret: cleanSecret)
-            saveAppCredentialsToKeychain(manual)
-            return manual
+            return QobuzAppCredentials(appId: cleanId, appSecret: cleanSecret)
         }
         if !forceRefresh {
+            if allowSavedCustomOverride, let custom = loadCustomAppCredentialsFromKeychain() {
+                return custom
+            }
             if let cached = cachedCredentials {
                 return cached
             }
@@ -878,7 +953,8 @@ public actor QobuzClient {
         userAuthToken: String,
         customAppId: String? = nil,
         customAppSecret: String? = nil,
-        userId: String? = nil
+        userId: String? = nil,
+        hintAppId: String? = nil
     ) async throws -> QobuzUser {
         guard let cleanToken = Self.normalizeAuthToken(userAuthToken) else {
             throw QobuzError.invalidAuthToken
@@ -886,31 +962,39 @@ public actor QobuzClient {
 
         let resolvedAppId: String
         let manualId = customAppId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !manualId.isEmpty {
+        let manualSecret = customAppSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanHintId = hintAppId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fallbackAppId: String? = {
+            if !manualId.isEmpty { return manualId }
+            if !cleanHintId.isEmpty { return cleanHintId }
+            return loadAppCredentialsFromKeychain()?.appId
+        }()
+
+        // Only skip auto-extraction when the user supplied a complete manual override pair;
+        // otherwise extract and cache appId + appSecret while VPN / sign-in network is active.
+        if !manualId.isEmpty && !manualSecret.isEmpty {
             resolvedAppId = manualId
-            let manualSecret = customAppSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !manualSecret.isEmpty {
-                saveAppCredentialsToKeychain(QobuzAppCredentials(appId: manualId, appSecret: manualSecret))
-            }
         } else {
             do {
                 resolvedAppId = try await ensureAppCredentials(
-                    customAppId: customAppId,
-                    customAppSecret: customAppSecret,
-                    userAuthToken: cleanToken
+                    userAuthToken: cleanToken,
+                    allowSavedCustomOverride: false
                 ).appId
             } catch is CancellationError {
                 throw CancellationError()
             } catch let geo as QobuzError {
                 if case .geoBlocked = geo { throw geo }
-                if let fallbackId = loadAppCredentialsFromKeychain()?.appId {
-                    resolvedAppId = fallbackId
+                if let fallbackAppId {
+                    resolvedAppId = fallbackAppId
                 } else {
                     throw geo
                 }
             } catch {
-                if let fallbackId = loadAppCredentialsFromKeychain()?.appId {
-                    resolvedAppId = fallbackId
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                if let fallbackAppId {
+                    resolvedAppId = fallbackAppId
                 } else {
                     throw QobuzError.bundleExtractionFailed(
                         "Could not determine Qobuz app ID. Try signing in again."
@@ -920,14 +1004,9 @@ public actor QobuzClient {
         }
 
         var components = URLComponents(string: "\(Self.apiBase)/user/get")!
-        var items = [
-            URLQueryItem(name: "app_id", value: resolvedAppId),
-            URLQueryItem(name: "user_auth_token", value: cleanToken),
-        ]
         if let userId = userId?.trimmingCharacters(in: .whitespacesAndNewlines), !userId.isEmpty {
-            items.append(URLQueryItem(name: "user_id", value: userId))
+            components.queryItems = [URLQueryItem(name: "user_id", value: userId)]
         }
-        components.queryItems = items
         guard let url = components.url else {
             throw QobuzError.networkError("Invalid Qobuz user/get URL")
         }
@@ -937,7 +1016,18 @@ public actor QobuzClient {
         request.setValue(cleanToken, forHTTPHeaderField: "X-User-Auth-Token")
         request.setValue(QobuzBundleExtractor.desktopUserAgent, forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
+            throw error
+        }
         guard let http = response as? HTTPURLResponse else {
             throw QobuzError.networkError("Invalid response from Qobuz")
         }
@@ -1125,6 +1215,15 @@ public actor QobuzClient {
         Self.normalizeAuthToken(try? keychain.string(forAccount: Self.keychainAccountToken))
     }
 
+    private func loadCustomAppCredentialsFromKeychain() -> QobuzAppCredentials? {
+        guard let id = try? keychain.string(forAccount: Self.keychainAccountCustomAppId),
+              let secret = try? keychain.string(forAccount: Self.keychainAccountCustomAppSecret),
+              !id.isEmpty, !secret.isEmpty else {
+            return nil
+        }
+        return QobuzAppCredentials(appId: id, appSecret: secret)
+    }
+
     private func loadAppCredentialsFromKeychain() -> QobuzAppCredentials? {
         guard let id = try? keychain.string(forAccount: Self.keychainAccountAppId),
               let secret = try? keychain.string(forAccount: Self.keychainAccountAppSecret),
@@ -1165,6 +1264,7 @@ public final class QobuzStore {
     private let defaults: UserDefaults
     private let keychain: KeychainStore
     private let client: QobuzClient
+    private var sessionGeneration: UInt64 = 0
 
     private enum Keys {
         static let userId = "rechord.qobuz.userId"
@@ -1199,11 +1299,11 @@ public final class QobuzStore {
     }
 
     public var savedCustomAppId: String {
-        (try? keychain.string(forAccount: QobuzClient.keychainAccountAppId)) ?? ""
+        (try? keychain.string(forAccount: QobuzClient.keychainAccountCustomAppId)) ?? ""
     }
 
     public var savedCustomAppSecret: String {
-        (try? keychain.string(forAccount: QobuzClient.keychainAccountAppSecret)) ?? ""
+        (try? keychain.string(forAccount: QobuzClient.keychainAccountCustomAppSecret)) ?? ""
     }
 
     /// Signs in using a captured WebView or pasted `user_auth_token`, verifying subscription entitlement.
@@ -1211,30 +1311,44 @@ public final class QobuzStore {
         userAuthToken rawToken: String,
         customAppId: String? = nil,
         customAppSecret: String? = nil,
-        userId hintUserId: String? = nil
+        userId hintUserId: String? = nil,
+        hintAppId: String? = nil
     ) async -> Result<QobuzUser, Error> {
         guard let cleanToken = QobuzClient.normalizeAuthToken(rawToken) else {
             let err = QobuzError.invalidAuthToken
             errorMessage = err.localizedDescription
             return .failure(err)
         }
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         isVerifying = true
         errorMessage = nil
-        defer { isVerifying = false }
+        defer {
+            if sessionGeneration == gen {
+                isVerifying = false
+            }
+        }
 
         do {
             let user = try await client.verifySession(
                 userAuthToken: cleanToken,
                 customAppId: customAppId,
                 customAppSecret: customAppSecret,
-                userId: hintUserId
+                userId: hintUserId,
+                hintAppId: hintAppId
             )
+            guard sessionGeneration == gen else {
+                return .failure(CancellationError())
+            }
             try keychain.setString(cleanToken, forAccount: QobuzClient.keychainAccountToken)
-            if let id = customAppId?.trimmingCharacters(in: .whitespacesAndNewlines),
-               let secret = customAppSecret?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !id.isEmpty, !secret.isEmpty {
-                try keychain.setString(id, forAccount: QobuzClient.keychainAccountAppId)
-                try keychain.setString(secret, forAccount: QobuzClient.keychainAccountAppSecret)
+            let manualId = customAppId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let manualSecret = customAppSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !manualId.isEmpty && !manualSecret.isEmpty {
+                try keychain.setString(manualId, forAccount: QobuzClient.keychainAccountCustomAppId)
+                try keychain.setString(manualSecret, forAccount: QobuzClient.keychainAccountCustomAppSecret)
+            } else {
+                try? keychain.remove(account: QobuzClient.keychainAccountCustomAppId)
+                try? keychain.remove(account: QobuzClient.keychainAccountCustomAppSecret)
             }
             applyProfile(user)
             isSignedIn = true
@@ -1243,7 +1357,12 @@ public final class QobuzStore {
         } catch is CancellationError {
             return .failure(CancellationError())
         } catch {
-            errorMessage = error.localizedDescription
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                return .failure(CancellationError())
+            }
+            if sessionGeneration == gen {
+                errorMessage = error.localizedDescription
+            }
             return .failure(error)
         }
     }
@@ -1256,16 +1375,31 @@ public final class QobuzStore {
             isSignedIn = false
             return
         }
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         isVerifying = true
-        defer { isVerifying = false }
+        defer {
+            if sessionGeneration == gen {
+                isVerifying = false
+            }
+        }
+        let customId = savedCustomAppId
+        let customSecret = savedCustomAppSecret
         do {
-            let user = try await client.verifySession(userAuthToken: token, userId: userId)
+            let user = try await client.verifySession(
+                userAuthToken: token,
+                customAppId: customId.isEmpty ? nil : customId,
+                customAppSecret: customSecret.isEmpty ? nil : customSecret,
+                userId: userId
+            )
+            guard sessionGeneration == gen else { return }
             applyProfile(user)
             isSignedIn = true
             errorMessage = nil
         } catch is CancellationError {
             return
         } catch let err as QobuzError {
+            guard sessionGeneration == gen else { return }
             if case .authExpired(let msg) = err {
                 errorMessage = msg
                 canStream = false
@@ -1274,19 +1408,27 @@ public final class QobuzStore {
                 errorMessage = err.localizedDescription
             }
         } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                return
+            }
+            guard sessionGeneration == gen else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     public func signOut() {
+        sessionGeneration &+= 1
         try? keychain.remove(account: QobuzClient.keychainAccountToken)
         try? keychain.remove(account: QobuzClient.keychainAccountAppId)
         try? keychain.remove(account: QobuzClient.keychainAccountAppSecret)
+        try? keychain.remove(account: QobuzClient.keychainAccountCustomAppId)
+        try? keychain.remove(account: QobuzClient.keychainAccountCustomAppSecret)
         defaults.removeObject(forKey: Keys.userId)
         defaults.removeObject(forKey: Keys.displayName)
         defaults.removeObject(forKey: Keys.subscriptionLabel)
         defaults.removeObject(forKey: Keys.canStream)
         isSignedIn = false
+        isVerifying = false
         userId = nil
         displayName = ""
         subscriptionLabel = nil
@@ -1306,6 +1448,7 @@ public final class QobuzStore {
             : rawTrackId
         guard !trackId.isEmpty else { return nil }
         let tier = requestedTier ?? preferredQuality
+        let gen = sessionGeneration
         do {
             guard let fileUrl = try await client.getTrackFileUrl(
                 trackId: trackId,
@@ -1315,9 +1458,21 @@ public final class QobuzStore {
                 return nil
             }
             return Self.makeResolvedStream(from: fileUrl, url: streamURL)
+        } catch let err as QobuzError {
+            if case .authExpired(let msg) = err, sessionGeneration == gen {
+                errorMessage = msg
+                canStream = false
+                defaults.set(false, forKey: Keys.canStream)
+            }
+            return nil
         } catch {
             return nil
         }
+    }
+
+    private enum DirectResolveOutcome: Sendable {
+        case resolved(ResolvedStream?)
+        case authExpired(String)
     }
 
     /// Resolves a direct Qobuz stream for an arbitrary track (title/artist/album/duration/explicit).
@@ -1342,8 +1497,9 @@ public final class QobuzStore {
         let albumName = song.albumName
         let durationSeconds = song.durationSeconds
         let isExplicit = song.isExplicit
+        let gen = sessionGeneration
 
-        return await withTaskGroup(of: ResolvedStream?.self) { group in
+        let outcome = await withTaskGroup(of: DirectResolveOutcome.self) { group in
             group.addTask {
                 do {
                     let candidates = try await apiClient.searchTracks(query: query, limit: 20)
@@ -1355,27 +1511,44 @@ public final class QobuzStore {
                         durationSeconds: durationSeconds,
                         isExplicit: isExplicit
                     ) else {
-                        return nil
+                        return .resolved(nil)
                     }
                     guard let fileUrl = try await apiClient.getTrackFileUrl(
                         trackId: String(matched.id),
                         requestedTier: requestedTier
                     ),
                           let streamURL = URL(string: fileUrl.url) else {
-                        return nil
+                        return .resolved(nil)
                     }
-                    return Self.makeResolvedStream(from: fileUrl, url: streamURL)
+                    return .resolved(Self.makeResolvedStream(from: fileUrl, url: streamURL))
+                } catch let err as QobuzError {
+                    if case .authExpired(let msg) = err {
+                        return .authExpired(msg)
+                    }
+                    return .resolved(nil)
                 } catch {
-                    return nil
+                    return .resolved(nil)
                 }
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(timeoutSeconds))
-                return nil
+                return .resolved(nil)
             }
-            let first = await group.next() ?? nil
+            let first = await group.next() ?? .resolved(nil)
             group.cancelAll()
             return first
+        }
+
+        switch outcome {
+        case .resolved(let stream):
+            return stream
+        case .authExpired(let msg):
+            if sessionGeneration == gen {
+                errorMessage = msg
+                canStream = false
+                defaults.set(false, forKey: Keys.canStream)
+            }
+            return nil
         }
     }
 

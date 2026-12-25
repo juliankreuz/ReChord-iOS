@@ -592,11 +592,17 @@ public enum PlaylistLinkImporter: Sendable {
                         // Retry once on transient network/search failure before falling back so
                         // temporary blips don't silently gray out playlist tracks.
                         try Task.checkCancellation()
-                        match = try? await matchSingleTrack(
-                            track,
-                            language: cleanLang,
-                            innerTube: innerTube
-                        )
+                        do {
+                            match = try await matchSingleTrack(
+                                track,
+                                language: cleanLang,
+                                innerTube: innerTube
+                            )
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            match = nil
+                        }
                     }
                     return (idx, match, track)
                 }
@@ -608,6 +614,7 @@ public enum PlaylistLinkImporter: Sendable {
             }
 
             for try await (idx, song, track) in group {
+                try Task.checkCancellation()
                 if let song {
                     matchedByIndex[idx] = song
                 } else {

@@ -65,6 +65,7 @@ struct V1323NetworkTests {
         // Geo-blocked URL detection
         #expect(QobuzBundleExtractor.isGeoBlockedURL("https://www.qobuz.com/unavailable") == true)
         #expect(QobuzBundleExtractor.isGeoBlockedURL("https://www.qobuz.com/us-en/discover") == true)
+        #expect(QobuzBundleExtractor.isGeoBlockedURL("https://play.qobuz.com/discover") == false)
         #expect(QobuzBundleExtractor.isGeoBlockedURL("https://play.qobuz.com/login") == false)
     }
 
@@ -261,6 +262,39 @@ struct V1323NetworkTests {
         } else {
             Issue.record("Expected Deluxe Edition collection in Other versions shelf")
         }
+
+        // Two-column album/playlist layout must extract the header artwork from
+        // musicResponsiveHeaderRenderer rather than grabbing a track thumbnail.
+        let twoColJson: [String: Any] = [
+            "contents": [
+                "twoColumnBrowseResultsRenderer": [
+                    "tabs": [[
+                        "tabRenderer": [
+                            "content": [
+                                "sectionListRenderer": [
+                                    "contents": [[
+                                        "musicResponsiveHeaderRenderer": [
+                                            "title": ["runs": [["text": "Two-Column Album"]]],
+                                            "thumbnail": [
+                                                "musicThumbnailRenderer": [
+                                                    "thumbnail": [
+                                                        "thumbnails": [
+                                                            ["url": "https://lh3.googleusercontent.com/album-cover=w1200-h1200", "width": 1200, "height": 1200]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ],
+                                        ]
+                                    ]]
+                                ]
+                            ]
+                        ]
+                    ]]
+                ]
+            ]
+        ]
+        let twoColPage = InnerTubeParser.parseBrowsePage(twoColJson)
+        #expect(twoColPage.headerThumbnailURL?.absoluteString.contains("album-cover") == true)
     }
 
     @Test("OnlineMusicStore collects unique MPREb releases and deduplicates/backfills discography tracks")

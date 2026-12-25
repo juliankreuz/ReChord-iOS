@@ -126,6 +126,16 @@ private enum SpeakerLighting {
         return Gradient(stops: stops)
     }
 
+    /// Precomputed constant lighting gradients shared across every 60 Hz frame.
+    static let surroundShadeLobe: Gradient = lobeGradient(
+        peaks: [awayAngle],
+        alpha: 0.17,
+        width: 95.0,
+        tint: .black
+    )
+    static let outerBezelBevel: Gradient = bevelGradient(light: 0.55, dark: 0.55)
+    static let innerSeatBevel: Gradient = bevelGradient(light: 0.22, dark: 0.60, toward: awayAngle)
+
     /// Exact Android `SpeakerScrubber` arc color: `lerp(lerp(#C9C6F2, accent, 0.35), .white, 0.20)`.
     static func arcTintRGB(from tintSample: ArtworkTintSample) -> (Double, Double, Double) {
         let base: (Double, Double, Double) = (201.0 / 255.0, 198.0 / 255.0, 242.0 / 255.0)
@@ -546,8 +556,22 @@ internal final class SpeakerTextureCache: NSObject {
 private final class SpeakerSwapVisualState {
     var swapGlow: Double = 1.0
     var jolt: Double = 0.0
+    @ObservationIgnored private var lastSubmittedGlow: Double = 1.0
+    @ObservationIgnored private var lastSubmittedJolt: Double = 0.0
+
+    /// Checks whether visual state changed without touching `@Observable` properties inside `TimelineView`.
+    func claimUpdateIfNeeded(glow: Double, jolt: Double) -> Bool {
+        let glowChanged = abs(lastSubmittedGlow - glow) > 0.004 || (glow == 1.0 && lastSubmittedGlow != 1.0)
+        let joltChanged = abs(lastSubmittedJolt - jolt) > 0.004 || (jolt == 0.0 && lastSubmittedJolt != 0.0)
+        guard glowChanged || joltChanged else { return false }
+        lastSubmittedGlow = glow
+        lastSubmittedJolt = jolt
+        return true
+    }
 
     func update(glow: Double, jolt: Double) {
+        lastSubmittedGlow = glow
+        lastSubmittedJolt = jolt
         if abs(self.swapGlow - glow) > 0.004 || (glow == 1.0 && self.swapGlow != 1.0) {
             self.swapGlow = glow
         }
@@ -577,6 +601,7 @@ private final class SpeakerMotionDriver {
         let swapGlow: Double
         let screenOldAlpha: Double
         let screenNewAlpha: Double
+        let outgoingSong: Song?
         let jolt: Double
         let ripples: [Ripple]
     }
@@ -599,6 +624,8 @@ private final class SpeakerMotionDriver {
     private var didNotifySettled: Bool = true
 
     // Unified SpeakerSwap + air ripples + cabinet jolt state (1:1 Android SpeakerDriver.kt)
+    private var trackedSong: Song? = nil
+    private var swapOutgoingSong: Song? = nil
     private var swapStartTime: TimeInterval? = nil
     private var swapDidLandKick: Bool = false
     private var joltStartTime: TimeInterval? = nil
@@ -611,8 +638,36 @@ private final class SpeakerMotionDriver {
             && shownConePos == 0 && shownCapPos == 0
     }
 
+    var hasActiveSwap: Bool {
+        swapStartTime != nil
+    }
+
     func resetClock() {
         lastTickTime = 0
+    }
+
+    /// Synchronously reconciles song transitions during `body` evaluation so Frame 0 renders the
+    /// outgoing cover art immediately without flashing the incoming track first.
+    @discardableResult
+    func reconcileSong(_ song: Song?, now: TimeInterval, allowSwap: Bool) -> Bool {
+        let previous = trackedSong
+        guard previous?.id != song?.id else {
+            if let song {
+                trackedSong = song
+            }
+            return false
+        }
+        trackedSong = song
+        beatDetector.reset()
+        unheardDuration = 0
+        guard allowSwap, let prev = previous, song != nil else {
+            swapOutgoingSong = nil
+            swapStartTime = nil
+            return false
+        }
+        swapOutgoingSong = prev
+        startTrackSwap(at: now)
+        return true
     }
 
     func onTrackChanged() {
@@ -648,8 +703,8 @@ private final class SpeakerMotionDriver {
         didNotifySettled = false
     }
 
-    func consumeSettleNotificationIfNeeded(isPlaying: Bool, frame: Frame) -> Bool {
-        guard !isPlaying, frame.isSettled, !didNotifySettled else { return false }
+    func consumeSettleNotificationIfNeeded(isDrivingMusic: Bool, frame: Frame) -> Bool {
+        guard !isDrivingMusic, frame.isSettled, !didNotifySettled else { return false }
         didNotifySettled = true
         return true
     }
@@ -667,6 +722,7 @@ private final class SpeakerMotionDriver {
         guard !reduceAnimation else {
             lastTickTime = 0
             swapStartTime = nil
+            swapOutgoingSong = nil
             joltStartTime = nil
             shownConePos = 0
             shownCapPos = 0
@@ -679,6 +735,7 @@ private final class SpeakerMotionDriver {
                 swapGlow: 1.0,
                 screenOldAlpha: 0.0,
                 screenNewAlpha: 1.0,
+                outgoingSong: nil,
                 jolt: 0.0,
                 ripples: []
             )
@@ -716,6 +773,7 @@ private final class SpeakerMotionDriver {
             let t = (now - swapStart) / SpeakerSwapCurve.durationSeconds
             if t >= 1.0 {
                 swapStartTime = nil
+                swapOutgoingSong = nil
             } else {
                 let curve = SpeakerSwapCurve(t: t)
                 swapPower = curve.powerDown
@@ -859,6 +917,7 @@ private final class SpeakerMotionDriver {
             swapGlow: swapGlow,
             screenOldAlpha: screenOldAlpha,
             screenNewAlpha: screenNewAlpha,
+            outgoingSong: swapStartTime != nil ? swapOutgoingSong : nil,
             jolt: jolt,
             ripples: activeRipples
         )
@@ -905,8 +964,6 @@ public struct SpeakerSkinView: View {
     @State private var isScrubbingArc: Bool = false
     @State private var scrubPreviewProgress: Double?
     @State private var tapFlashOpacity: Double = 0
-    @State private var lastObservedSong: Song? = nil
-    @State private var swapOutgoingSong: Song? = nil
     @State private var swipeState = TrackSwipeState()
     @State private var cachedPortraitScrewTurn: Double = 0.0
     @State private var punchStartTime: TimeInterval = 0
@@ -1032,7 +1089,6 @@ public struct SpeakerSkinView: View {
                     capDiameter: capDiameter,
                     bezelDiameter: bezelDiameter,
                     song: song,
-                    swapOutgoingSong: previewOnly ? nil : swapOutgoingSong,
                     glowColor: glowColor,
                     tapFlashOpacity: tapFlashOpacity,
                     isPlaying: isPlaying,
@@ -1049,9 +1105,6 @@ public struct SpeakerSkinView: View {
                     onSettled: {
                         if hasActiveImpulse {
                             hasActiveImpulse = false
-                        }
-                        if swapOutgoingSong != nil {
-                            swapOutgoingSong = nil
                         }
                     }
                 )
@@ -1202,9 +1255,6 @@ public struct SpeakerSkinView: View {
                 onSkipPrevious: { onSkipPrevious?() }
             )
         }
-        .onAppear {
-            lastObservedSong = song
-        }
         .onChange(of: song?.id) { _, _ in
             activeArcClaimed = nil
             sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
@@ -1213,18 +1263,23 @@ public struct SpeakerSkinView: View {
                 scrubPreviewProgress = nil
                 onScrubChanged?(false)
             }
-            let previous = lastObservedSong
-            lastObservedSong = song
-            motionDriver.onTrackChanged()
             guard !effectiveReduceAnimation, !previewOnly, !centeredPreview else { return }
-            if let prev = previous, let curr = song, prev.id != curr.id {
-                swapOutgoingSong = prev
-                motionDriver.startTrackSwap(at: Date.timeIntervalSinceReferenceDate)
+            if motionDriver.hasActiveSwap || !motionDriver.isSettled {
                 hasActiveImpulse = true
             }
         }
         .onChange(of: isPlaying) { _, playing in
             if !playing {
+                motionDriver.onPause()
+                if !motionDriver.isSettled && !effectiveReduceAnimation && !previewOnly {
+                    hasActiveImpulse = true
+                }
+            } else {
+                motionDriver.resetClock()
+            }
+        }
+        .onChange(of: moveWithMusic) { _, moving in
+            if !moving {
                 motionDriver.onPause()
                 if !motionDriver.isSettled && !effectiveReduceAnimation && !previewOnly {
                     hasActiveImpulse = true
@@ -1284,7 +1339,6 @@ private struct SpeakerAnimatedDriverLayer: View {
     let capDiameter: CGFloat
     let bezelDiameter: CGFloat
     let song: Song?
-    let swapOutgoingSong: Song?
     let glowColor: Color
     let tapFlashOpacity: Double
     let isPlaying: Bool
@@ -1302,13 +1356,22 @@ private struct SpeakerAnimatedDriverLayer: View {
 
     @Environment(\.nowPlayingSheetController) private var sheetController
 
+    private var isDrivingMusic: Bool {
+        !previewOnly && isPlaying && moveWithMusic
+    }
+
     private var pauseTimeline: Bool {
         if reduceAnimation || !sceneActive { return true }
         if previewOnly { return true }
-        return (!isPlaying || !moveWithMusic) && !hasActiveImpulse
+        return !isDrivingMusic && !hasActiveImpulse && !motionDriver.hasActiveSwap
     }
 
     var body: some View {
+        let _ = motionDriver.reconcileSong(
+            song,
+            now: Date.timeIntervalSinceReferenceDate,
+            allowSwap: !reduceAnimation && !previewOnly && !centeredPreview
+        )
         let dockEnabled = !landscape && !previewOnly && !centeredPreview
         let hideCapArtworkForDock = dockEnabled && (sheetController?.isDockFlightVisible ?? false)
         let driverRadius = CGFloat(geometry.radius)
@@ -1479,7 +1542,7 @@ private struct SpeakerAnimatedDriverLayer: View {
 
                     SpeakerCenterCapView(
                         song: song,
-                        swapOutgoingSong: swapOutgoingSong,
+                        swapOutgoingSong: previewOnly ? nil : motion.outgoingSong,
                         capDiameter: capDiameter,
                         bezelDiameter: bezelDiameter,
                         screenPush: motion.screenPush,
@@ -1516,16 +1579,15 @@ private struct SpeakerAnimatedDriverLayer: View {
     }
 
     private func syncAndNotify(_ frame: SpeakerMotionDriver.Frame) {
-        let glowChanged = abs(swapVisual.swapGlow - frame.swapGlow) > 0.004 || (frame.swapGlow == 1.0 && swapVisual.swapGlow != 1.0)
-        let joltChanged = abs(swapVisual.jolt - frame.jolt) > 0.004 || (frame.jolt == 0.0 && swapVisual.jolt != 0.0)
-        let settled = motionDriver.consumeSettleNotificationIfNeeded(isPlaying: isPlaying, frame: frame)
-        if glowChanged || joltChanged || settled {
+        let visualChanged = swapVisual.claimUpdateIfNeeded(glow: frame.swapGlow, jolt: frame.jolt)
+        let settled = motionDriver.consumeSettleNotificationIfNeeded(isDrivingMusic: isDrivingMusic, frame: frame)
+        if visualChanged || settled {
             let glow = frame.swapGlow
             let jolt = frame.jolt
             let visual = swapVisual
             let callback = onSettled
             Task { @MainActor in
-                if glowChanged || joltChanged {
+                if visualChanged {
                     visual.update(glow: glow, jolt: jolt)
                 }
                 if settled {
@@ -1624,7 +1686,7 @@ private struct SpeakerDynamicSurroundCanvas: View {
         let crestRect = CGRect(x: c.x - crest, y: c.y - crest, width: crest * 2, height: crest * 2)
         let crestPath = Path(ellipseIn: crestRect)
         let crestLobe = SpeakerLighting.lobeGradient(peaks: [SpeakerLighting.lightAngle], alpha: 0.22 * lit, width: 95.0, tint: .white)
-        let shadeLobe = SpeakerLighting.lobeGradient(peaks: [SpeakerLighting.awayAngle], alpha: 0.17, width: 95.0, tint: .black)
+        let shadeLobe = SpeakerLighting.surroundShadeLobe
         for share in [0.5, 0.3, 0.14] as [CGFloat] {
             ctx.stroke(crestPath, with: .conicGradient(crestLobe, center: c), lineWidth: room * share)
             ctx.stroke(crestPath, with: .conicGradient(shadeLobe, center: c), lineWidth: room * share * 1.4)
@@ -1906,7 +1968,7 @@ private struct SpeakerCenterCapView: View, Equatable {
         // 4. Outer chrome lip bevel (`light: 0.55, dark: 0.55`, width `0.03 * bezel`)
         ctx.stroke(
             bezelPath,
-            with: .conicGradient(SpeakerLighting.bevelGradient(light: 0.55, dark: 0.55), center: c),
+            with: .conicGradient(SpeakerLighting.outerBezelBevel, center: c),
             lineWidth: max(0.8, bezel * 0.03)
         )
 
@@ -1915,7 +1977,7 @@ private struct SpeakerCenterCapView: View, Equatable {
         ctx.stroke(
             Path(ellipseIn: CGRect(x: c.x - seatR, y: c.y - seatR, width: seatR * 2, height: seatR * 2)),
             with: .conicGradient(
-                SpeakerLighting.bevelGradient(light: 0.22, dark: 0.60, toward: SpeakerLighting.awayAngle),
+                SpeakerLighting.innerSeatBevel,
                 center: c
             ),
             lineWidth: max(0.8, cap * 0.03)

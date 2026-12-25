@@ -134,7 +134,9 @@ struct ReChordAudioTests {
 
         #expect(!engine.isAudioHardwareSuspendedForIdle)
         engine.pause()
-        try await Task.sleep(for: .milliseconds(120))
+        for _ in 0..<50 where !engine.isAudioHardwareSuspendedForIdle {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         #expect(engine.isAudioHardwareSuspendedForIdle)
 
         // Lazy video must stay nil until explicitly requested while foregrounded

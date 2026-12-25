@@ -69,8 +69,10 @@ public enum InnerTubeParser {
             }
             return
         }
-        for value in dict.values {
-            collectCarouselShelves(in: value, fallbackArtist: fallbackArtist, into: &shelves)
+        for key in dict.keys.sorted() {
+            if let value = dict[key] {
+                collectCarouselShelves(in: value, fallbackArtist: fallbackArtist, into: &shelves)
+            }
         }
     }
 
@@ -860,11 +862,20 @@ public enum InnerTubeParser {
                 }
             }
         }
-        if let twoCol = findFirstDictionary(forKey: "twoColumnBrowseResultsRenderer", in: root),
-           let tabs = twoCol["tabs"] as? [[String: Any]] {
-            for tab in tabs {
-                if let url = extractBestThumbnailURL(tab["tabRenderer"]) {
+        if let twoCol = findFirstDictionary(forKey: "twoColumnBrowseResultsRenderer", in: root) {
+            if let header = findFirstDictionary(forKey: "musicResponsiveHeaderRenderer", in: twoCol) {
+                if let url = extractBestThumbnailURL(header["thumbnail"]) {
                     return url
+                }
+                if let url = extractBestThumbnailURL(header["foregroundThumbnail"]) {
+                    return url
+                }
+            }
+            if let tabs = twoCol["tabs"] as? [[String: Any]] {
+                for tab in tabs {
+                    if let url = extractBestThumbnailURL(tab["tabRenderer"]) {
+                        return url
+                    }
                 }
             }
         }

@@ -54,6 +54,7 @@ public struct LocalMusicView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @Environment(\.rechordHideSystemTabBar) private var hideSystemTabBar
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     @State private var selectedTab: LocalMusicCategory = .songs
     @State private var activeHubCategory: LocalMusicCategory?
@@ -71,6 +72,13 @@ public struct LocalMusicView: View {
     @State private var artworkReloadNonce: UInt64 = 0
     @State private var infoSong: Song?
     @State private var containerWidth: CGFloat = 390
+    @State private var scrollToTopToken = 0
+
+    private var effectiveReduceMotion: Bool {
+        systemReduceMotion
+            || player.settings.reduceAnimation
+            || player.settings.highPerformanceMode
+    }
 
     private func openFolderPicker(initialMode: LocalMusicScanMode? = nil) {
         folderPickerRequest = LocalFolderPickerRequest(initialMode: initialMode)
@@ -482,7 +490,9 @@ public struct LocalMusicView: View {
             }
             .background(colors.background.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
-            .rechordInteractiveBackNavigation(popToRootToken: popToRootToken)
+            .rechordInteractiveBackNavigation(popToRootToken: popToRootToken) {
+                scrollToTopToken &+= 1
+            }
             .navigationTitle(ReChordL10n.string("local_music", fallback: "Local Music"))
             #if os(iOS)
             .toolbar(hideSystemTabBar ? .hidden : .visible, for: .tabBar)
@@ -1056,9 +1066,14 @@ public struct LocalMusicView: View {
             repeating: GridItem(.flexible(), spacing: 12),
             count: hubColumnCount
         )
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                scanProgressBanner
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id("local-hub-top")
+
+                    scanProgressBanner
 
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(visibleCategories) { category in
@@ -1133,6 +1148,16 @@ public struct LocalMusicView: View {
         .refreshable {
             library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
         }
+        .onChange(of: scrollToTopToken) { _, _ in
+            if effectiveReduceMotion {
+                proxy.scrollTo("local-hub-top", anchor: .top)
+            } else {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    proxy.scrollTo("local-hub-top", anchor: .top)
+                }
+            }
+        }
+        }
     }
 
     private func walkmanHubTile(_ category: LocalMusicCategory) -> some View {
@@ -1202,59 +1227,92 @@ public struct LocalMusicView: View {
         }
         let isEmpty = matchedArtists.isEmpty && matchedAlbums.isEmpty && matchedPlaylists.isEmpty
             && matchedFolders.isEmpty && matchedSongs.isEmpty
+        let topSearchAnchorId: String? =
+            !matchedArtists.isEmpty ? "local-search-artists" :
+            !matchedAlbums.isEmpty ? "local-search-albums" :
+            !matchedPlaylists.isEmpty ? "local-search-playlists" :
+            !matchedFolders.isEmpty ? "local-search-folders" :
+            !matchedSongs.isEmpty ? "local-search-songs" : nil
 
         return Group {
             if isEmpty {
                 ContentUnavailableView.search(text: query)
             } else {
-                List {
-                    if !matchedArtists.isEmpty {
-                        Section(ReChordL10n.string("artists", fallback: "Artists")) {
-                            ForEach(matchedArtists.prefix(8)) { group in
-                                searchGroupRow(group)
+                ScrollViewReader { proxy in
+                    List {
+                        if !matchedArtists.isEmpty {
+                            Section {
+                                ForEach(matchedArtists.prefix(8)) { group in
+                                    searchGroupRow(group)
+                                }
+                            } header: {
+                                Text(ReChordL10n.string("artists", fallback: "Artists"))
+                                    .id("local-search-artists")
+                            }
+                        }
+                        if !matchedAlbums.isEmpty {
+                            Section {
+                                ForEach(matchedAlbums.prefix(8)) { group in
+                                    searchGroupRow(group)
+                                }
+                            } header: {
+                                Text(ReChordL10n.string("albums", fallback: "Albums"))
+                                    .id("local-search-albums")
+                            }
+                        }
+                        if !matchedPlaylists.isEmpty {
+                            Section {
+                                ForEach(matchedPlaylists.prefix(8)) { group in
+                                    searchGroupRow(group)
+                                }
+                            } header: {
+                                Text(ReChordL10n.string("playlists", fallback: "Playlists"))
+                                    .id("local-search-playlists")
+                            }
+                        }
+                        if !matchedFolders.isEmpty {
+                            Section {
+                                ForEach(matchedFolders.prefix(8)) { group in
+                                    searchGroupRow(group)
+                                }
+                            } header: {
+                                Text(ReChordL10n.string("folders", fallback: "Folders"))
+                                    .id("local-search-folders")
+                            }
+                        }
+                        if !matchedSongs.isEmpty {
+                            Section {
+                                ForEach(Array(matchedSongs.enumerated()), id: \.offset) { index, song in
+                                    LocalTrackRow(
+                                        song: song,
+                                        list: matchedSongs,
+                                        index: index,
+                                        player: player,
+                                        online: online,
+                                        colors: colors,
+                                        actions: trackActions
+                                    )
+                                }
+                            } header: {
+                                Text(ReChordL10n.string("songs", fallback: "Songs"))
+                                    .id("local-search-songs")
                             }
                         }
                     }
-                    if !matchedAlbums.isEmpty {
-                        Section(ReChordL10n.string("albums", fallback: "Albums")) {
-                            ForEach(matchedAlbums.prefix(8)) { group in
-                                searchGroupRow(group)
-                            }
-                        }
-                    }
-                    if !matchedPlaylists.isEmpty {
-                        Section(ReChordL10n.string("playlists", fallback: "Playlists")) {
-                            ForEach(matchedPlaylists.prefix(8)) { group in
-                                searchGroupRow(group)
-                            }
-                        }
-                    }
-                    if !matchedFolders.isEmpty {
-                        Section(ReChordL10n.string("folders", fallback: "Folders")) {
-                            ForEach(matchedFolders.prefix(8)) { group in
-                                searchGroupRow(group)
-                            }
-                        }
-                    }
-                    if !matchedSongs.isEmpty {
-                        Section(ReChordL10n.string("songs", fallback: "Songs")) {
-                            ForEach(Array(matchedSongs.enumerated()), id: \.offset) { index, song in
-                                LocalTrackRow(
-                                    song: song,
-                                    list: matchedSongs,
-                                    index: index,
-                                    player: player,
-                                    online: online,
-                                    colors: colors,
-                                    actions: trackActions
-                                )
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .background(colors.background)
+                    .onChange(of: scrollToTopToken) { _, _ in
+                        guard let topSearchAnchorId else { return }
+                        if effectiveReduceMotion {
+                            proxy.scrollTo(topSearchAnchorId, anchor: .top)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo(topSearchAnchorId, anchor: .top)
                             }
                         }
                     }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
-                .background(colors.background)
             }
         }
     }
@@ -1570,6 +1628,7 @@ public struct LocalMusicView: View {
                     List {
                         Section {
                             playShuffleBar(songs: sorted)
+                                .id("local-tabs-songs-top")
                                 .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
@@ -1599,6 +1658,15 @@ public struct LocalMusicView: View {
                             hapticsEnabled: player.settings.hapticFeedback
                         ) { section in
                             proxy.scrollTo(section.firstItemIndex, anchor: .top)
+                        }
+                    }
+                    .onChange(of: scrollToTopToken) { _, _ in
+                        if effectiveReduceMotion {
+                            proxy.scrollTo("local-tabs-songs-top", anchor: .top)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo("local-tabs-songs-top", anchor: .top)
+                            }
                         }
                     }
                 }

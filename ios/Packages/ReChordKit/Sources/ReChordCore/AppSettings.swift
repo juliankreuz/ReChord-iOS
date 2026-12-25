@@ -754,8 +754,11 @@ public final class AppSettings {
     }
 
     /// Returns true when CoreAudio should match hardware sample rate to the active track's source rate.
+    /// Fixed-clock outputs (built-in speaker, Bluetooth, AirPlay, CarPlay) return false so they never
+    /// undergo unnecessary audio-session deactivation or engine teardown on 44.1 kHz tracks.
     public func shouldMatchNativeSampleRate(for routeKind: AudioRouteKind) -> Bool {
-        nativeSampleRateMatching || isPurePathEffective(for: routeKind)
+        guard routeKind.supportsNativeClockSwitching else { return false }
+        return nativeSampleRateMatching || isPurePathEffective(for: routeKind)
     }
 
     /// Computes the active `EqCurve` based on current manual/tone-pad settings.

@@ -1,12 +1,12 @@
 // ReChordUI — App-wide Apple HIG gesture navigation helpers.
 // 1. `ReChordInteractivePopEnabler`: keeps UIKit's `interactivePopGestureRecognizer` (and iOS 26
-//    `interactiveContentPopGestureRecognizer`) active across all `NavigationStack` screens,
-//    guards against root-stack freezes, yields leading-edge horizontal `UIScrollView`s so
-//    carousels/shelves never swallow edge swipe-back, and handles Apple HIG tab re-tap
-//    pop-to-root (with `onAlreadyAtRoot` callback for scroll-to-top).
+//    `interactiveContentPopGestureRecognizer`) enabled across `NavigationStack` screens while
+//    preserving UIKit's native transition delegate, and handles Apple HIG tab re-tap pop-to-root
+//    (with `onAlreadyAtRoot` callback for scroll-to-top) while filtering out minimized tab-bar
+//    expansion taps, accessory controls, and active full-screen overlays.
 // 2. `rechordLeadingEdgeBackSwipe`: RTL-aware leading-edge horizontal back gesture for inline
 //    sub-panes (Now Playing Lyrics/Queue, Context Menu Sleep Timer sub-panel) with 1:1 preview
-//    offset and `@GestureState` cancellation safety.
+//    offset, `NowPlayingSheetGestureState` arbitration, and `@GestureState` cancellation safety.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import ReChordCore
@@ -15,33 +15,56 @@ import SwiftUI
 import UIKit
 #endif
 
+// MARK: - Root Overlay Blocking Environment Key
+
+private struct ReChordTabReselectBlockedKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+public extension EnvironmentValues {
+    /// Set `true` by `ReChordRootView` while a SwiftUI overlay (e.g. `NowPlayingSheetHost` or
+    /// `AccountProfileSelectorView`) covers the tab shell so tab-bar re-tap handlers stay inert.
+    var rechordTabReselectBlocked: Bool {
+        get { self[ReChordTabReselectBlockedKey.self] }
+        set { self[ReChordTabReselectBlockedKey.self] = newValue }
+    }
+}
+
 // MARK: - NavigationStack Interactive Pop Enabler (iOS 18 & iOS 26)
 
 #if os(iOS)
 private struct ReChordInteractivePopEnabler: UIViewControllerRepresentable {
     let popToRootToken: Int
     let enablesTabReselectPop: Bool
+    let isTabReselectBlocked: Bool
     let onAlreadyAtRoot: (() -> Void)?
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(initialPopToken: popToRootToken)
+        Coordinator(
+            initialPopToken: popToRootToken,
+            enablesTabReselectPop: enablesTabReselectPop,
+            isTabReselectBlocked: isTabReselectBlocked
+        )
     }
 
     func makeUIViewController(context: Context) -> BridgeViewController {
         let controller = BridgeViewController()
         controller.onAttachedToHierarchy = { [weak coordinator = context.coordinator] bridge in
-            coordinator?.attach(from: bridge, enablesTabReselectPop: enablesTabReselectPop)
+            coordinator?.attach(from: bridge)
         }
         return controller
     }
 
     func updateUIViewController(_ uiViewController: BridgeViewController, context: Context) {
         context.coordinator.onAlreadyAtRoot = onAlreadyAtRoot
-        context.coordinator.attach(from: uiViewController, enablesTabReselectPop: enablesTabReselectPop)
+        context.coordinator.enablesTabReselectPop = enablesTabReselectPop
+        context.coordinator.isTabReselectBlocked = isTabReselectBlocked
+        context.coordinator.attach(from: uiViewController)
         context.coordinator.handlePopToRootIfNeeded(token: popToRootToken)
     }
 
     static func dismantleUIViewController(_ uiViewController: BridgeViewController, coordinator: Coordinator) {
+        uiViewController.onAttachedToHierarchy = nil
         coordinator.detach()
     }
 
@@ -107,13 +130,18 @@ private struct ReChordInteractivePopEnabler: UIViewControllerRepresentable {
         private var tabBarTapRecognizer: UITapGestureRecognizer?
         private var preTapSelectedIndex: Int = NSNotFound
         private var preTapSelectedTabID: String?
+        private var preTapTabBarWidth: CGFloat = 0
         private var preTapWasActiveTab = false
         private var lastHandledPopToken: Int
         private var lastPopActionTimestamp: Double?
+        var enablesTabReselectPop: Bool
+        var isTabReselectBlocked: Bool
         var onAlreadyAtRoot: (() -> Void)?
 
-        init(initialPopToken: Int) {
+        init(initialPopToken: Int, enablesTabReselectPop: Bool, isTabReselectBlocked: Bool) {
             self.lastHandledPopToken = initialPopToken
+            self.enablesTabReselectPop = enablesTabReselectPop
+            self.isTabReselectBlocked = isTabReselectBlocked
         }
 
         private var isNavigationStackVisible: Bool {
@@ -121,18 +149,24 @@ private struct ReChordInteractivePopEnabler: UIViewControllerRepresentable {
             return nav.isViewLoaded && nav.view.window != nil && !nav.view.isHidden
         }
 
-        func attach(from bridge: BridgeViewController, enablesTabReselectPop: Bool) {
+        func attach(from bridge: BridgeViewController) {
             if let nav = bridge.resolvedNavigationController {
+                let isNewNav = navigationController !== nav
                 navigationController = nav
                 // Preserve UIKit's native interactive pop delegate (_UINavigationInteractiveTransition)
                 // so both screen-edge pop (iOS 18+) and full-screen content pop (iOS 26+) work natively.
-                nav.interactivePopGestureRecognizer?.isEnabled = true
-                if #available(iOS 26.0, *) {
-                    nav.interactiveContentPopGestureRecognizer?.isEnabled = true
+                // Enable when first attaching so views that intentionally disable interactive pop later
+                // are not overridden on every SwiftUI body refresh.
+                if isNewNav {
+                    nav.interactivePopGestureRecognizer?.isEnabled = true
+                    if #available(iOS 26.0, *) {
+                        nav.interactiveContentPopGestureRecognizer?.isEnabled = true
+                    }
                 }
             }
 
             guard enablesTabReselectPop, let tabBarController = bridge.resolvedTabBarController else {
+                detachTabBarTap()
                 return
             }
             self.tabBarController = tabBarController
@@ -174,7 +208,14 @@ private struct ReChordInteractivePopEnabler: UIViewControllerRepresentable {
         }
 
         private func performPopToRootOrScrollTop() {
-            if let nav = navigationController, nav.transitionCoordinator != nil {
+            guard !isTabReselectBlocked else { return }
+            if let nav = navigationController {
+                guard nav.transitionCoordinator == nil,
+                      nav.presentedViewController == nil else {
+                    return
+                }
+            }
+            if let tab = tabBarController, tab.presentedViewController != nil {
                 return
             }
             let now = CACurrentMediaTime()
@@ -193,24 +234,70 @@ private struct ReChordInteractivePopEnabler: UIViewControllerRepresentable {
             }
         }
 
+        /// Returns `true` only when `touch` landed on an actual tab-bar item target rather than
+        /// empty tab-bar chrome, a SwiftUI bottom accessory (`MiniPlayerAccessory`), a sidebar
+        /// button, or a minimized iOS 26 pill awaiting expansion.
+        private func isLikelyTabItemTouch(_ touch: UITouch, in tabBar: UITabBar) -> Bool {
+            guard let hitView = touch.view, hitView !== tabBar else {
+                return false
+            }
+
+            // Walk ancestors from hitView up to tabBar; reject SwiftUI accessory hosting views
+            // and ordinary UIButtons (such as sidebar toggles or inline MiniPlayer buttons).
+            var cursor: UIView? = hitView
+            var foundControlOrItem = false
+            while let view = cursor, view !== tabBar {
+                let className = NSStringFromClass(type(of: view))
+                if className.contains("HostingView") || className.contains("BottomAccessory") {
+                    return false
+                }
+                if view is UIButton {
+                    return false
+                }
+                if view is UIControl || className.contains("TabBarButton") || className.contains("TabBarItem") || className.contains("Platter") {
+                    foundControlOrItem = true
+                }
+                cursor = view.superview
+            }
+            guard foundControlOrItem else { return false }
+
+            // On iOS 26 `.tabBarMinimizeBehavior(.onScrollDown)`, a minimized tab bar shrinks
+            // horizontally into a compact pill (much narrower than the container window). Tapping
+            // it expands the bar rather than re-selecting the active tab.
+            if let windowWidth = tabBar.window?.bounds.width,
+               windowWidth > 0,
+               (tabBar.items?.count ?? 0) >= 3,
+               tabBar.bounds.width < windowWidth * 0.55 {
+                return false
+            }
+
+            return true
+        }
+
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard gestureRecognizer === tabBarTapRecognizer,
+                  enablesTabReselectPop,
+                  !isTabReselectBlocked,
                   let tabBarController,
                   let tabBar = observedTabBar,
-                  isNavigationStackVisible else {
+                  isNavigationStackVisible,
+                  tabBarController.presentedViewController == nil,
+                  navigationController?.presentedViewController == nil else {
                 preTapWasActiveTab = false
                 return false
             }
             let location = touch.location(in: tabBar)
-            guard location.x >= 12,
-                  location.x <= tabBar.bounds.width - 12,
+            guard location.x >= 0,
+                  location.x <= tabBar.bounds.width,
                   location.y >= 0,
-                  location.y <= tabBar.bounds.height else {
+                  location.y <= tabBar.bounds.height,
+                  isLikelyTabItemTouch(touch, in: tabBar) else {
                 preTapWasActiveTab = false
                 return false
             }
             preTapSelectedIndex = tabBarController.selectedIndex
             preTapSelectedTabID = tabBarController.selectedTab?.identifier
+            preTapTabBarWidth = tabBar.bounds.width
             preTapWasActiveTab = true
             return true
         }
@@ -225,26 +312,39 @@ private struct ReChordInteractivePopEnabler: UIViewControllerRepresentable {
         @objc private func handleTabBarTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended,
                   preTapWasActiveTab,
+                  !isTabReselectBlocked,
                   let tabBarController else {
                 preTapWasActiveTab = false
                 preTapSelectedIndex = NSNotFound
                 preTapSelectedTabID = nil
+                preTapTabBarWidth = 0
                 return
             }
             let capturedIndex = preTapSelectedIndex
             let capturedTabID = preTapSelectedTabID
+            let capturedWidth = preTapTabBarWidth
             preTapWasActiveTab = false
             preTapSelectedIndex = NSNotFound
             preTapSelectedTabID = nil
-            // Defer one main runloop turn so UITabBarController finishes switching tabs first.
+            preTapTabBarWidth = 0
+            // Defer one main runloop turn so UITabBarController finishes switching tabs or expanding
+            // a minimized bar first.
             DispatchQueue.main.async { [weak self, weak tabBarController] in
                 guard let self, let tabBarController else { return }
+                guard self.enablesTabReselectPop, !self.isTabReselectBlocked else { return }
                 guard self.isNavigationStackVisible else { return }
+                // If tapping expanded/collapsed the tab bar (iOS 26 minimize behavior), do not pop.
+                if let bar = self.observedTabBar, abs(bar.bounds.width - capturedWidth) > 2 {
+                    return
+                }
                 guard tabBarController.selectedIndex == capturedIndex,
                       tabBarController.selectedTab?.identifier == capturedTabID else {
                     return
                 }
-                guard tabBarController.presentedViewController == nil else { return }
+                guard tabBarController.presentedViewController == nil,
+                      self.navigationController?.presentedViewController == nil else {
+                    return
+                }
                 self.performPopToRootOrScrollTop()
             }
         }
@@ -264,10 +364,12 @@ private struct ReChordLeadingEdgeBackSwipeModifier: ViewModifier {
 
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @GestureState private var isGestureAlive = false
     @State private var containerFrame: CGRect = .zero
     @State private var axis: EdgeBackSwipeAxis = .undecided
     @State private var visualOffsetX: CGFloat = 0
+    @State private var gestureLockToken = UUID()
 
     private var isRTL: Bool {
         layoutDirection == .rightToLeft
@@ -277,10 +379,23 @@ private struct ReChordLeadingEdgeBackSwipeModifier: ViewModifier {
         reduceMotion || systemReduceMotion
     }
 
+    private var hasConflictingSheetOrChildGesture: Bool {
+        guard let state = sheetGestureState else { return false }
+        if state.isSheetDragging { return true }
+        let otherTokens = state.activeChildGestureTokens.subtracting([gestureLockToken])
+        return !otherTokens.isEmpty
+    }
+
     func body(content: Content) -> some View {
+        let swiftUIOffsetX = CGFloat(
+            GestureNavigationMath.swiftUIOffsetX(
+                physicalX: Double(visualOffsetX),
+                isRTL: isRTL
+            )
+        )
+
         content
             .contentShape(Rectangle())
-            .offset(x: applyVisualOffset ? visualOffsetX : 0)
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { newFrame in
@@ -289,6 +404,7 @@ private struct ReChordLeadingEdgeBackSwipeModifier: ViewModifier {
                     containerFrame = newFrame
                 }
             }
+            .offset(x: applyVisualOffset ? swiftUIOffsetX : 0)
             .simultaneousGesture(
                 DragGesture(minimumDistance: CGFloat(GestureNavigationMath.edgeBackTouchSlop), coordinateSpace: .global)
                     .updating($isGestureAlive) { _, alive, _ in
@@ -296,7 +412,16 @@ private struct ReChordLeadingEdgeBackSwipeModifier: ViewModifier {
                     }
                     .onChanged { value in
                         guard isEnabled else {
+                            releaseGestureLock()
                             resetDrag(animated: false)
+                            return
+                        }
+                        if hasConflictingSheetOrChildGesture {
+                            if axis != .rejected {
+                                axis = .rejected
+                                releaseGestureLock()
+                                resetDrag(animated: false)
+                            }
                             return
                         }
                         if axis == .undecided {
@@ -317,6 +442,9 @@ private struct ReChordLeadingEdgeBackSwipeModifier: ViewModifier {
                             )
                             guard resolved != .undecided else { return }
                             axis = resolved
+                            if resolved == .back {
+                                sheetGestureState?.setChildGestureActive(true, token: gestureLockToken)
+                            }
                         }
 
                         guard axis == .back else { return }
@@ -332,7 +460,8 @@ private struct ReChordLeadingEdgeBackSwipeModifier: ViewModifier {
                     .onEnded { value in
                         let latched = axis
                         axis = .undecided
-                        guard isEnabled, latched == .back else {
+                        releaseGestureLock()
+                        guard isEnabled, latched == .back, !hasConflictingSheetOrChildGesture else {
                             resetDrag(animated: true)
                             return
                         }
@@ -354,18 +483,30 @@ private struct ReChordLeadingEdgeBackSwipeModifier: ViewModifier {
             .onChange(of: isGestureAlive) { _, alive in
                 if !alive && (axis != .undecided || visualOffsetX != 0) {
                     axis = .undecided
+                    releaseGestureLock()
                     resetDrag(animated: true)
                 }
             }
             .onChange(of: isEnabled) { _, enabled in
                 if !enabled {
                     axis = .undecided
+                    releaseGestureLock()
                     resetDrag(animated: false)
                 }
             }
+            .onDisappear {
+                axis = .undecided
+                visualOffsetX = 0
+                releaseGestureLock()
+            }
+    }
+
+    private func releaseGestureLock() {
+        sheetGestureState?.setChildGestureActive(false, token: gestureLockToken)
     }
 
     private func resetDrag(animated: Bool) {
+        guard visualOffsetX != 0 else { return }
         if !animated || effectiveReduceMotion {
             visualOffsetX = 0
         } else {
@@ -378,10 +519,10 @@ private struct ReChordLeadingEdgeBackSwipeModifier: ViewModifier {
 
 public extension View {
     /// Ensures native iOS interactive swipe-back (`interactivePopGestureRecognizer` on iOS 18+
-    /// and `interactiveContentPopGestureRecognizer` on iOS 26+) works smoothly across pushed
-    /// screens inside a `NavigationStack`, including alongside horizontal shelves/carousels.
-    /// When `popToRootToken` increments, pops the enclosing `NavigationStack` back to root
-    /// or invokes `onAlreadyAtRoot` when already at root (for scroll-to-top).
+    /// and `interactiveContentPopGestureRecognizer` on iOS 26+) stays enabled across pushed
+    /// screens inside a `NavigationStack` while preserving UIKit's native transition delegate.
+    /// When `popToRootToken` increments or the active tab is re-tapped, pops the enclosing
+    /// `NavigationStack` back to root or invokes `onAlreadyAtRoot` when already at root.
     @ViewBuilder
     func rechordInteractiveBackNavigation(
         popToRootToken: Int = 0,
@@ -389,15 +530,12 @@ public extension View {
         onAlreadyAtRoot: (() -> Void)? = nil
     ) -> some View {
         #if os(iOS)
-        self.background(
-            ReChordInteractivePopEnabler(
+        modifier(
+            ReChordInteractiveBackNavigationModifier(
                 popToRootToken: popToRootToken,
                 enablesTabReselectPop: enablesTabReselectPop,
                 onAlreadyAtRoot: onAlreadyAtRoot
             )
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
         )
         #else
         self.onChange(of: popToRootToken) { _, _ in
@@ -408,7 +546,7 @@ public extension View {
 
     /// Attaches an RTL-aware leading-edge horizontal back-swipe gesture for inline sub-panes
     /// (e.g., Now Playing Lyrics / Queue panes or in-place sub-panels) without blocking vertical
-    /// scrolling or trailing row swipe actions.
+    /// scrolling, scrubbers, or trailing row swipe actions.
     func rechordLeadingEdgeBackSwipe(
         isEnabled: Bool = true,
         reduceMotion: Bool = false,
@@ -429,3 +567,27 @@ public extension View {
         )
     }
 }
+
+#if os(iOS)
+private struct ReChordInteractiveBackNavigationModifier: ViewModifier {
+    let popToRootToken: Int
+    let enablesTabReselectPop: Bool
+    let onAlreadyAtRoot: (() -> Void)?
+
+    @Environment(\.rechordTabReselectBlocked) private var isTabReselectBlocked
+
+    func body(content: Content) -> some View {
+        content.background(
+            ReChordInteractivePopEnabler(
+                popToRootToken: popToRootToken,
+                enablesTabReselectPop: enablesTabReselectPop,
+                isTabReselectBlocked: isTabReselectBlocked,
+                onAlreadyAtRoot: onAlreadyAtRoot
+            )
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        )
+    }
+}
+#endif

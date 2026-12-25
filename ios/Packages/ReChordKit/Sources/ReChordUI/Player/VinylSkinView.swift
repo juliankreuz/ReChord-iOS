@@ -496,6 +496,7 @@ public struct VinylSkinView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.nowPlayingSheetController) private var sheetController
     @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @GestureState private var isTonearmDragActive = false
@@ -594,7 +595,7 @@ public struct VinylSkinView: View {
     private func interactiveSwipeNorm(stageWidth: CGFloat) -> Double {
         guard swipeState.isSwiping else { return 0 }
         let travel = max(180.0, Double(stageWidth) * (landscape ? 0.85 : 0.78))
-        return max(-1.0, min(1.0, Double(swipeState.offsetX) / travel))
+        return max(-1.0, min(1.0, Double(swipeState.physicalOffsetX) / travel))
     }
 
     private var adjacentPrewarmKey: String {
@@ -1137,6 +1138,12 @@ public struct VinylSkinView: View {
     ) -> some View {
         let shadowDiameter = platterRadius * 2.28
         let dockEnabled = isActiveDisc && !landscape && !previewOnly
+        let renderedTranslationX = CGFloat(
+            GestureNavigationMath.swiftUIOffsetX(
+                physicalX: transform.translationX,
+                isRTL: layoutDirection == .rightToLeft
+            )
+        )
         ZStack(alignment: .topLeading) {
             // 0. Baked Radial Platter Drop Shadow (softens, widens, and shifts down-right as disc lifts!)
             Circle()
@@ -1159,7 +1166,7 @@ public struct VinylSkinView: View {
                     x: platterCenter.x + 4 + CGFloat(transform.shadowShiftX),
                     y: platterCenter.y + 12 + CGFloat(transform.shadowShiftY)
                 )
-                .offset(x: CGFloat(transform.translationX))
+                .offset(x: renderedTranslationX)
                 .allowsHitTesting(false)
 
             // 1. Solid Disc Body + Pre-Rasterized Grooves + Album Label (pure GPU rotation, lift Y, scale)
@@ -1238,7 +1245,7 @@ public struct VinylSkinView: View {
             .frame(width: platterRadius * 2, height: platterRadius * 2)
             .scaleEffect(CGFloat(transform.scale))
             .position(platterCenter)
-            .offset(x: CGFloat(transform.translationX), y: CGFloat(transform.translationY))
+            .offset(x: renderedTranslationX, y: CGFloat(transform.translationY))
         }
     }
 

@@ -133,7 +133,8 @@ public enum JellyfinConfig: Sendable {
         originOf(url.absoluteString)
     }
 
-    /// True when `raw` is a valid HTTP/HTTPS Jellyfin base URL with no embedded userinfo, query, or fragment.
+    /// True when `raw` is a valid HTTP/HTTPS Jellyfin base URL with no embedded userinfo, query, or fragment
+    /// and allowed by `CleartextGuard` (HTTPS or private/LAN/Tailscale/loopback HTTP).
     public static func hasValidServerURL(_ raw: String) -> Bool {
         let normalized = normalizeURL(raw)
         guard let components = URLComponents(string: normalized),
@@ -142,7 +143,9 @@ public enum JellyfinConfig: Sendable {
               components.user == nil,
               components.password == nil,
               components.query == nil,
-              components.fragment == nil else {
+              components.fragment == nil,
+              let url = components.url,
+              CleartextGuard.isAllowed(url) else {
             return false
         }
         return hostPortOf(normalized) != nil
@@ -843,7 +846,7 @@ public actor JellyfinClient {
             throw JellyfinError.invalidServerURL
         }
         let normalized = JellyfinConfig.normalizeURL(raw)
-        if let url = URL(string: normalized), !CleartextGuard.isAllowed(url) {
+        guard let url = URL(string: normalized), CleartextGuard.isAllowed(url) else {
             throw JellyfinError.invalidServerURL
         }
         return normalized
@@ -1345,6 +1348,7 @@ public final class JellyfinStore {
               let itemId = JellyfinConfig.itemIdOf(song.videoId),
               isConfigured,
               let url = JellyfinConfig.streamURL(baseURL: serverURL, itemId: itemId, container: song.codecName),
+              CleartextGuard.isAllowed(url),
               let token = auth.tokenFor(url: url) else {
             return nil
         }

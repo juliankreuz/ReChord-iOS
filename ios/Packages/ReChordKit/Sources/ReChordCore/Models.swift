@@ -536,6 +536,18 @@ public enum AudioRouteKind: String, Codable, Sendable, Hashable {
         case .unknown: return "Audio Output"
         }
     }
+
+    /// True when CoreAudio can switch this output's hardware sample-rate clock natively (USB UAC2, wired, HDMI).
+    /// Fixed-clock routes (built-in speaker, Bluetooth, AirPlay, CarPlay) always run at their fixed clock and
+    /// must never undergo audio-session deactivation cycles for native sample-rate matching.
+    public var supportsNativeClockSwitching: Bool {
+        switch self {
+        case .usbDAC, .wiredHeadphones, .hdmi:
+            return true
+        case .speaker, .bluetooth, .airPlay, .carAudio, .unknown:
+            return false
+        }
+    }
 }
 
 /// User-facing audio quality tier aligned with Android `LosslessOrStats` / `NerdStats.kt`.

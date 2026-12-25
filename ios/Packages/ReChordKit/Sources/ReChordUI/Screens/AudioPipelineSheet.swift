@@ -30,6 +30,8 @@ public struct AudioPipelinePopupOverlay: View {
     @GestureState private var isPopupDragAlive = false
     @State private var popupDragAxis: NowPlayingSheetDragAxis = .undecided
     @State private var popupDragOffsetY: CGFloat = 0
+    @State private var isScrollAtTop = true
+    @State private var headerMaxY: CGFloat = 0
 
     public init(
         player: ReChordPlayerEngine,
@@ -81,6 +83,16 @@ public struct AudioPipelinePopupOverlay: View {
                     compactHeight: compactHeight,
                     bodyMaxHeight: bodyMaxHeight,
                     showHardwareToggles: false,
+                    onHeaderMaxYChange: { newMaxY in
+                        if abs(newMaxY - headerMaxY) > 1 {
+                            headerMaxY = newMaxY
+                        }
+                    },
+                    onScrollAtTopChange: { atTop in
+                        if isScrollAtTop != atTop {
+                            isScrollAtTop = atTop
+                        }
+                    },
                     onDone: { dismissAnimated() }
                 )
                 .frame(width: popupWidth)
@@ -95,6 +107,11 @@ public struct AudioPipelinePopupOverlay: View {
                         .onChanged { value in
                             guard !isDismissing else { return }
                             if popupDragAxis == .undecided {
+                                let startedOnHeader = headerMaxY > 0 && value.startLocation.y <= headerMaxY
+                                guard startedOnHeader || isScrollAtTop else {
+                                    popupDragAxis = .rejected
+                                    return
+                                }
                                 let resolved = GestureNavigationMath.resolveVerticalDismissAxis(
                                     dx: Double(value.translation.width),
                                     dy: Double(value.translation.height)
@@ -108,6 +125,7 @@ public struct AudioPipelinePopupOverlay: View {
                         .onEnded { value in
                             let latched = popupDragAxis
                             popupDragAxis = .undecided
+                            guard !isDismissing else { return }
                             guard latched == .dismiss else {
                                 resetPopupDragOffset()
                                 return
@@ -148,6 +166,7 @@ public struct AudioPipelinePopupOverlay: View {
     }
 
     private func resetPopupDragOffset() {
+        guard popupDragOffsetY != 0 else { return }
         if effectiveReduceMotion {
             popupDragOffsetY = 0
         } else {
@@ -229,6 +248,8 @@ private struct AudioPipelineCardContent: View {
     let compactHeight: Bool
     let bodyMaxHeight: CGFloat
     let showHardwareToggles: Bool
+    var onHeaderMaxYChange: ((CGFloat) -> Void)? = nil
+    var onScrollAtTopChange: ((Bool) -> Void)? = nil
     let onDone: () -> Void
 
     @State private var stageCenters: [Int: CGPoint] = [:]
@@ -367,6 +388,11 @@ private struct AudioPipelineCardContent: View {
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)
             .padding(.vertical, compactHeight ? 12 : 18)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.frame(in: .global).maxY
+            } action: { newMaxY in
+                onHeaderMaxYChange?(newMaxY)
+            }
 
             // Scrollable body with animated 5-stage signal bus
             ScrollView(.vertical, showsIndicators: false) {
@@ -412,6 +438,11 @@ private struct AudioPipelineCardContent: View {
                         stageCenters = centers
                     }
                 }
+            }
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentOffset.y + geo.contentInsets.top <= 1.0
+            } action: { _, isAtTop in
+                onScrollAtTopChange?(isAtTop)
             }
             .frame(maxHeight: bodyMaxHeight)
 
@@ -702,7 +733,7 @@ private struct AudioPipelineCardContent: View {
         let volPct = ReChordSafeMath.safeRoundedInt(Double(format.systemOutputVolume) * 100.0, min: 0, max: 100)
         let volumeText: String = {
             if format.routeKind == .usbDAC && volPct > 0 && volPct < 100 {
-                return "\(volPct)% (UAC2 Hardware)"
+                return "\(volPct)% (iOS / UAC2)"
             }
             return "\(volPct)%"
         }()

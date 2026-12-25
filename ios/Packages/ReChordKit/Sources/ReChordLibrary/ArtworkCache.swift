@@ -657,41 +657,141 @@ public actor ArtworkCache {
         }
 
         let generation = purgeGeneration
-        let task = Task.detached(priority: .utility) { () -> CGImage? in
+        enum LocalExtractOutcome: Sendable {
+            case found(CGImage)
+            case confirmedNoArtwork
+            case transientFailure
+        }
+        let task = Task.detached(priority: .utility) { () -> LocalExtractOutcome in
             let scoped = url.startAccessingSecurityScopedResource()
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
             let asset = AVURLAsset(url: url)
-            guard let metadata = try? await asset.load(.commonMetadata) else { return nil }
-            for item in metadata where item.commonKey == .commonKeyArtwork {
-                if Task.isCancelled { return nil }
-                if let data = try? await item.load(.dataValue),
-                   data.count <= Self.maxRemoteArtworkBytes,
-                   let image = Self.downsample(data: data, maxPixelSize: boundedSize) {
-                    return image
+            let metadata: [AVMetadataItem]
+            do {
+                metadata = try await asset.load(.commonMetadata)
+            } catch {
+                return Self.isTransientLocalLoadError(error, filePath: standardizedPath)
+                    ? .transientFailure
+                    : .confirmedNoArtwork
+            }
+            let artworkItems = metadata.filter { $0.commonKey == .commonKeyArtwork }
+            if artworkItems.isEmpty {
+                return .confirmedNoArtwork
+            }
+            var hadTransientLoadError = false
+            for item in artworkItems {
+                if Task.isCancelled { return .transientFailure }
+                do {
+                    if let data = try await item.load(.dataValue),
+                       data.count <= Self.maxRemoteArtworkBytes,
+                       let image = Self.downsample(data: data, maxPixelSize: boundedSize) {
+                        return .found(image)
+                    }
+                } catch {
+                    if Self.isTransientLocalLoadError(error, filePath: standardizedPath) {
+                        hadTransientLoadError = true
+                    }
                 }
             }
-            return nil
+            return hadTransientLoadError ? .transientFailure : .confirmedNoArtwork
         }
 
-        inFlight[key] = task
+        let imageTask = Task.detached(priority: .utility) { () -> CGImage? in
+            let outcome = await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            switch outcome {
+            case .found(let image): return image
+            case .confirmedNoArtwork, .transientFailure: return nil
+            }
+        }
+
+        inFlight[key] = imageTask
         defer {
-            if inFlight[key] == task {
+            if inFlight[key] == imageTask {
                 inFlight[key] = nil
             }
         }
-        let result = await task.value
+        let outcome = await task.value
+        let result: CGImage? = {
+            if case .found(let image) = outcome { return image }
+            return nil
+        }()
 
         if purgeGeneration == generation {
-            if let result {
+            switch outcome {
+            case .found(let image):
                 missingLocalBox.remove(standardizedPath)
-                store(result, forKey: key)
-            } else if !Task.isCancelled && FileManager.default.fileExists(atPath: standardizedPath) {
-                recordMissingLocalArtwork(path: standardizedPath)
+                store(image, forKey: key)
+            case .confirmedNoArtwork:
+                if !Task.isCancelled && FileManager.default.fileExists(atPath: standardizedPath) {
+                    recordMissingLocalArtwork(path: standardizedPath)
+                }
+            case .transientFailure:
+                break
             }
         }
         return result
+    }
+
+    /// Distinguishes transient local-file load failures (cancellation, missing/evicted/unreadable
+    /// file, permission denied, iCloud/POSIX I/O error, media services reset) from permanent
+    /// container-format limitations (e.g. `.dsf`/`.opus`/`.ogg` or files without AVFoundation tags).
+    private static func isTransientLocalLoadError(_ error: Error, filePath: String) -> Bool {
+        if Task.isCancelled || error is CancellationError {
+            return true
+        }
+        guard FileManager.default.isReadableFile(atPath: filePath) else {
+            return true
+        }
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsErr = current, depth < 4 {
+            if nsErr.domain == NSURLErrorDomain {
+                return true
+            }
+            if nsErr.domain == NSCocoaErrorDomain {
+                switch nsErr.code {
+                case NSFileNoSuchFileError,
+                     NSFileReadNoSuchFileError,
+                     NSFileReadNoPermissionError,
+                     NSUserCancelledError,
+                     NSUbiquitousFileUnavailableError,
+                     NSUbiquitousFileNotUploadedDueToQuotaError,
+                     NSUbiquitousFileUbiquityServerNotAvailable:
+                    return true
+                default:
+                    break
+                }
+            }
+            if nsErr.domain == NSPOSIXErrorDomain,
+               let posix = POSIXErrorCode(rawValue: Int32(nsErr.code)) {
+                switch posix {
+                case .EACCES, .EPERM, .ENOENT, .EBUSY, .EAGAIN, .ETIMEDOUT, .EINTR, .EIO:
+                    return true
+                default:
+                    break
+                }
+            }
+            #if os(iOS)
+            if nsErr.domain == AVFoundationErrorDomain,
+               let avCode = AVError.Code(rawValue: nsErr.code) {
+                switch avCode {
+                case .mediaServicesWereReset, .operationInterrupted:
+                    return true
+                default:
+                    break
+                }
+            }
+            #endif
+            current = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
     }
 
     /// Fetches, downsamples, and caches remote artwork (YouTube Music, Googleusercontent, Add-ons) with singleflight.

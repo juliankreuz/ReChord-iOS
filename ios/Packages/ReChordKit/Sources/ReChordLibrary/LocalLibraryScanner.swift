@@ -394,7 +394,9 @@ public actor LocalLibraryScanner {
                             channelCount: baseMeta.channelCount,
                             cueStartSeconds: trackEntry.startSeconds,
                             cueEndSeconds: trackEntry.endSeconds,
-                            dateAdded: baseMeta.dateAdded
+                            dateAdded: baseMeta.dateAdded,
+                            isMqa: baseMeta.isMqa,
+                            mqaOriginalSampleRateHz: baseMeta.mqaOriginalSampleRateHz
                         ))
                     }
                 }

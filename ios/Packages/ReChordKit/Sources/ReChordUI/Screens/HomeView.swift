@@ -22,6 +22,7 @@ public struct HomeView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @Environment(\.rechordHideSystemTabBar) private var hideSystemTabBar
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     @State private var showSignIn = false
     @State private var showReplayYearStory = false
@@ -252,8 +253,15 @@ public struct HomeView: View {
                     }
                 }
                 .onChange(of: scrollToTopToken) { _, _ in
-                    withAnimation(.easeOut(duration: 0.22)) {
+                    let reduceMotion = systemReduceMotion
+                        || player.settings.reduceAnimation
+                        || player.settings.highPerformanceMode
+                    if reduceMotion {
                         proxy.scrollTo("home-top", anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo("home-top", anchor: .top)
+                        }
                     }
                 }
                 .rechordInteractiveBackNavigation(popToRootToken: popToRootToken) {
@@ -322,6 +330,7 @@ public struct HomeView: View {
                     ReplayYearStoryView(yearSummary: summary) {
                         showReplayYearStory = false
                     }
+                    .presentationBackground(.clear)
                 }
             }
             #else

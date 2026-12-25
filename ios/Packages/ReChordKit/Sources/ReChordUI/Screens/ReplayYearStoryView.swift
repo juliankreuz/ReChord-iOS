@@ -100,6 +100,13 @@ public struct ReplayYearStoryView: View {
             travel: 320.0
         )
 
+        let slideSwipeOffsetX = CGFloat(
+            GestureNavigationMath.swiftUIOffsetX(
+                physicalX: Double(horizontalSwipeOffsetX),
+                isRTL: isRTL
+            )
+        )
+
         ZStack {
             Color.black.opacity(pullBackdropOpacity)
                 .ignoresSafeArea()
@@ -140,7 +147,7 @@ public struct ReplayYearStoryView: View {
                         .id(currentSlide)
                         .transition(.opacity.combined(with: .scale(scale: 0.97)))
                         .padding(.horizontal, 24)
-                        .offset(x: systemReduceMotion ? 0 : horizontalSwipeOffsetX)
+                        .offset(x: systemReduceMotion ? 0 : slideSwipeOffsetX)
                         .allowsHitTesting(currentSlide == .summary)
 
                     Spacer(minLength: 24)
@@ -156,7 +163,7 @@ public struct ReplayYearStoryView: View {
             .offset(y: systemReduceMotion ? 0 : max(0, pullDismissOffsetY))
         }
         .simultaneousGesture(
-            DragGesture(minimumDistance: CGFloat(GestureNavigationMath.storyTouchSlop), coordinateSpace: .local)
+            DragGesture(minimumDistance: CGFloat(GestureNavigationMath.storyTouchSlop), coordinateSpace: .global)
                 .updating($isStoryDragAlive) { _, alive, _ in
                     alive = true
                 }
@@ -184,6 +191,7 @@ public struct ReplayYearStoryView: View {
                 .onEnded { value in
                     let latched = storyDragAxis
                     storyDragAxis = .undecided
+                    guard !isDismissingByDrag else { return }
 
                     switch latched {
                     case .verticalDismiss:
@@ -236,6 +244,7 @@ public struct ReplayYearStoryView: View {
     }
 
     private func resetStoryDragOffsets() {
+        guard pullDismissOffsetY != 0 || horizontalSwipeOffsetX != 0 else { return }
         if systemReduceMotion {
             pullDismissOffsetY = 0
             horizontalSwipeOffsetX = 0
