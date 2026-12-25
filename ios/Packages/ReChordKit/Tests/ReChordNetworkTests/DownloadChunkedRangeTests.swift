@@ -458,7 +458,7 @@ extension DownloadReliabilityTests {
     }
 }
 
-private final class ChunkedEdgeCaseURLProtocol: URLProtocol, @unchecked Sendable {
+private final class ChunkedEdgeCaseURLProtocol: URLProtocol {
     private static let handlerLock = Mutex<(@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?>(nil)
 
     static func setHandler(_ block: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?) {
@@ -489,7 +489,7 @@ private final class ChunkedEdgeCaseURLProtocol: URLProtocol, @unchecked Sendable
     override func stopLoading() {}
 }
 
-private final class ChunkedGoogleVideoURLProtocol: URLProtocol, @unchecked Sendable {
+private final class ChunkedGoogleVideoURLProtocol: URLProtocol {
     private static let handlerLock = Mutex<(@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?>(nil)
 
     static func setHandler(_ block: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?) {
@@ -520,7 +520,7 @@ private final class ChunkedGoogleVideoURLProtocol: URLProtocol, @unchecked Senda
     override func stopLoading() {}
 }
 
-private final class ChunkedGoogleVideoRefreshURLProtocol: URLProtocol, @unchecked Sendable {
+private final class ChunkedGoogleVideoRefreshURLProtocol: URLProtocol {
     private static let handlerLock = Mutex<(@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?>(nil)
 
     static func setHandler(_ block: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?) {

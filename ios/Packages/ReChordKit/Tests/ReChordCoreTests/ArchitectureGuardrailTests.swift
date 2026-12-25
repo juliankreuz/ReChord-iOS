@@ -79,7 +79,7 @@ struct ArchitectureGuardrailTests {
             let next: Character? = (i + 1 < count) ? chars[i + 1] : nil
 
             if inLineComment {
-                if c == "\n" {
+                if c.isNewline {
                     inLineComment = false
                     result.append(c)
                 }
@@ -100,7 +100,7 @@ struct ArchitectureGuardrailTests {
                     }
                     i += 2
                     continue
-                } else if c == "\n" {
+                } else if c.isNewline {
                     result.append(c)
                 }
                 i += 1
@@ -114,7 +114,7 @@ struct ArchitectureGuardrailTests {
                     let isInterpolation = chars[i + 1 + top.hashes] == "("
                     for offset in 0..<advance {
                         let ch = chars[i + offset]
-                        result.append(blankStrings && ch != "\n" ? " " : ch)
+                        result.append(blankStrings && !ch.isNewline ? " " : ch)
                     }
                     if isInterpolation {
                         stringStack[stringStack.count - 1].interpParenDepth = 1
@@ -133,7 +133,7 @@ struct ArchitectureGuardrailTests {
                     i += delimLen
                     continue
                 }
-                result.append(blankStrings && c != "\n" ? " " : c)
+                result.append(blankStrings && !c.isNewline ? " " : c)
                 i += 1
                 continue
             }
@@ -172,7 +172,7 @@ struct ArchitectureGuardrailTests {
                 } else if c == ")" {
                     stringStack[stringStack.count - 1].interpParenDepth -= 1
                 }
-                result.append(blankStrings && c != "\n" ? " " : c)
+                result.append(blankStrings && !c.isNewline ? " " : c)
                 i += 1
                 continue
             }
@@ -545,5 +545,8 @@ struct ArchitectureGuardrailTests {
         """#
         let parsed = Self.importedModules(in: sample)
         #expect(parsed == ["Combine", "Foundation", "SwiftUI", "AppKit", "ReChordCore"])
+
+        let crlfSample = "// CRLF comment\r\nimport Combine\r\nlet s = \"\"\"\r\nimport UIKit\r\n\"\"\"\r\nimport Foundation\r\n"
+        #expect(Self.importedModules(in: crlfSample) == ["Combine", "Foundation"])
     }
 }

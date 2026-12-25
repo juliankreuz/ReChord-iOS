@@ -7,7 +7,11 @@ import Testing
 @testable import ReChordCore
 @testable import ReChordNetwork
 
-private final class Batch2PartyMockURLProtocol: URLProtocol, @unchecked Sendable {
+private final class Batch2PartyMockURLProtocol: URLProtocol {
+    private struct WeakBox: @unchecked Sendable {
+        weak var value: URLProtocol?
+    }
+
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
     private static let handlers = Mutex<[String: Handler]>([:])
 
@@ -44,17 +48,18 @@ private final class Batch2PartyMockURLProtocol: URLProtocol, @unchecked Sendable
             return
         }
         let req = request
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+        let box = WeakBox(value: self)
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let proto = box.value else { return }
             do {
                 let (response, data) = try handler(req)
-                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
                 if !data.isEmpty {
-                    self.client?.urlProtocol(self, didLoad: data)
+                    proto.client?.urlProtocol(proto, didLoad: data)
                 }
-                self.client?.urlProtocolDidFinishLoading(self)
+                proto.client?.urlProtocolDidFinishLoading(proto)
             } catch {
-                self.client?.urlProtocol(self, didFailWithError: error)
+                proto.client?.urlProtocol(proto, didFailWithError: error)
             }
         }
     }

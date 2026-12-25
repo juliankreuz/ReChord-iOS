@@ -11,7 +11,11 @@ import Testing
 @testable import ReChordCore
 @testable import ReChordNetwork
 
-private final class Priority1AMockURLProtocol: URLProtocol, @unchecked Sendable {
+private final class Priority1AMockURLProtocol: URLProtocol {
+    private struct WeakBox: @unchecked Sendable {
+        weak var value: URLProtocol?
+    }
+
     typealias Handler = @Sendable (URLRequest) -> (HTTPURLResponse, Data, Error?)
     private static let handlerBox = Mutex<Handler?>(nil)
 
@@ -25,28 +29,29 @@ private final class Priority1AMockURLProtocol: URLProtocol, @unchecked Sendable 
     override func startLoading() {
         let req = request
         let handler = Self.handlerBox.withLock { $0 }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+        let box = WeakBox(value: self)
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let proto = box.value else { return }
             guard let handler else {
-                self.client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+                proto.client?.urlProtocol(proto, didFailWithError: URLError(.resourceUnavailable))
                 return
             }
             let (resp, body, err) = handler(req)
-            self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
             if !body.isEmpty {
                 // Deliver in two chunks so URLSessionDownloadDelegate fires didWriteData progress.
                 let mid = body.count / 2
                 if mid > 0 {
-                    self.client?.urlProtocol(self, didLoad: body.subdata(in: 0..<mid))
-                    self.client?.urlProtocol(self, didLoad: body.subdata(in: mid..<body.count))
+                    proto.client?.urlProtocol(proto, didLoad: body.subdata(in: 0..<mid))
+                    proto.client?.urlProtocol(proto, didLoad: body.subdata(in: mid..<body.count))
                 } else {
-                    self.client?.urlProtocol(self, didLoad: body)
+                    proto.client?.urlProtocol(proto, didLoad: body)
                 }
             }
             if let err {
-                self.client?.urlProtocol(self, didFailWithError: err)
+                proto.client?.urlProtocol(proto, didFailWithError: err)
             } else {
-                self.client?.urlProtocolDidFinishLoading(self)
+                proto.client?.urlProtocolDidFinishLoading(proto)
             }
         }
     }

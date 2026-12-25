@@ -6,7 +6,7 @@ import ReChordCore
 import Testing
 @testable import ReChordNetwork
 
-private final class MockJellyfinURLProtocol: URLProtocol, @unchecked Sendable {
+private final class MockJellyfinURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
 

@@ -58,7 +58,14 @@ BUILD_DIR="${IOS_DIR}/build/testflight"
 ARCHIVE_PATH="${BUILD_DIR}/ReChord.xcarchive"
 EXPORT_PLIST="${BUILD_DIR}/ExportOptions.plist"
 
-export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+  SELECTED_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+  if [[ -n "${SELECTED_DEV_DIR}" && "${SELECTED_DEV_DIR}" == *.app/Contents/Developer && -d "${SELECTED_DEV_DIR}" ]]; then
+    export DEVELOPER_DIR="${SELECTED_DEV_DIR}"
+  else
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+  fi
+fi
 
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}"

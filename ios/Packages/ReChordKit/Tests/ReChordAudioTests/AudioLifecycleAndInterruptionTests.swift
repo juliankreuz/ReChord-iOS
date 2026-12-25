@@ -7,7 +7,11 @@ import Testing
 @testable import ReChordCore
 @testable import ReChordDSP
 
-private final class Wave3MockURLProtocol: URLProtocol, @unchecked Sendable {
+private final class Wave3MockURLProtocol: URLProtocol {
+    private struct WeakBox: @unchecked Sendable {
+        weak var value: URLProtocol?
+    }
+
     typealias Handler = @Sendable (URLRequest) -> (HTTPURLResponse, Data, Error?)
     private static let handlers = Mutex<[String: Handler]>([:])
 
@@ -31,21 +35,22 @@ private final class Wave3MockURLProtocol: URLProtocol, @unchecked Sendable {
         let req = request
         let token = req.value(forHTTPHeaderField: "X-Wave3-Token") ?? ""
         let handler = Self.handlers.withLock { $0[token] }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+        let box = WeakBox(value: self)
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let proto = box.value else { return }
             guard let handler else {
-                self.client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+                proto.client?.urlProtocol(proto, didFailWithError: URLError(.resourceUnavailable))
                 return
             }
             let (resp, body, err) = handler(req)
-            self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
             if !body.isEmpty {
-                self.client?.urlProtocol(self, didLoad: body)
+                proto.client?.urlProtocol(proto, didLoad: body)
             }
             if let err {
-                self.client?.urlProtocol(self, didFailWithError: err)
+                proto.client?.urlProtocol(proto, didFailWithError: err)
             } else {
-                self.client?.urlProtocolDidFinishLoading(self)
+                proto.client?.urlProtocolDidFinishLoading(proto)
             }
         }
     }

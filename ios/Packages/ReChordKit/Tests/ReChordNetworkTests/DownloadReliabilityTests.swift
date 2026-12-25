@@ -9,7 +9,7 @@ import ReChordCore
 import Synchronization
 import Testing
 
-private final class PrimaryFailURLProtocol: URLProtocol, @unchecked Sendable {
+private final class PrimaryFailURLProtocol: URLProtocol {
     nonisolated(unsafe) static var handler: (@Sendable (URLRequest) -> (URLResponse?, Data?, Error?))?
     private static let lock = NSLock()
 
@@ -47,7 +47,7 @@ private final class PrimaryFailURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-private final class ForegroundFallbackURLProtocol: URLProtocol, @unchecked Sendable {
+private final class ForegroundFallbackURLProtocol: URLProtocol {
     nonisolated(unsafe) static var handler: (@Sendable (URLRequest) -> (URLResponse?, Data?, Error?))?
     private static let lock = NSLock()
 

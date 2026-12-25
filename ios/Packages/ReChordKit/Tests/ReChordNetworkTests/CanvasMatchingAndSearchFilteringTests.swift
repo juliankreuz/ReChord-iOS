@@ -575,7 +575,7 @@ struct FiveFixesNetworkTests {
 
     @Test("CanvasRepository retries a blind negative cache hit once albumName arrives")
     func canvasProvisionalNegativeCacheRetriesWithAlbum() async throws {
-        final class StubCanvasURLProtocol: URLProtocol, @unchecked Sendable {
+        final class StubCanvasURLProtocol: URLProtocol {
             nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, Data))?
             override class func canInit(with request: URLRequest) -> Bool { true }
             override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
