@@ -326,6 +326,9 @@ extension AddonClient {
         guard await isURLAllowedWithDNS(url) else {
             throw AddonError.invalidBaseURL
         }
+        if let quietUntil, ContinuousClock.now < quietUntil {
+            throw AddonError.rateLimited
+        }
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
@@ -336,22 +339,38 @@ extension AddonClient {
                 if http.statusCode == 429 {
                     let parsed = Self.parseRetryAfterSeconds(http.value(forHTTPHeaderField: "Retry-After"))
                     let retrySeconds = parsed ?? 15.0
+                    let now = ContinuousClock.now
                     let clampedCooldown = min(Self.maxRetryAfterSeconds, max(5.0, retrySeconds))
-                    let myDeadline = ContinuousClock.now.advanced(by: .seconds(clampedCooldown))
+                    let myDeadline = now.advanced(by: .seconds(clampedCooldown))
                     if let existing = quietUntil {
                         quietUntil = max(existing, myDeadline)
                     } else {
                         quietUntil = myDeadline
                     }
+                    if let parsed, parsed > 0 {
+                        let parsedEligible = now.advanced(by: .seconds(min(Self.maxRetryAfterSeconds, parsed)))
+                        if let existingEligible = retryEligibleAt {
+                            retryEligibleAt = max(existingEligible, parsedEligible)
+                        } else {
+                            retryEligibleAt = parsedEligible
+                        }
+                    }
 
-                    if attempt == 0, let parsed, parsed > 0, parsed <= Self.maxCallWaitSeconds {
+                    if attempt == 0,
+                       let parsed,
+                       parsed > 0,
+                       parsed <= Self.maxCallWaitSeconds,
+                       quietUntil == myDeadline {
                         try await Task.sleep(for: .seconds(parsed))
-                        if let currentQuiet = quietUntil, currentQuiet > myDeadline {
+                        let wakeNow = ContinuousClock.now
+                        if let eligible = retryEligibleAt, wakeNow < eligible {
                             throw AddonError.rateLimited
                         }
-                        if quietUntil == myDeadline {
-                            quietUntil = nil
+                        guard quietUntil == myDeadline else {
+                            throw AddonError.rateLimited
                         }
+                        quietUntil = nil
+                        retryEligibleAt = nil
                         continue
                     }
                     throw AddonError.rateLimited

@@ -138,8 +138,7 @@ extension ReChordPlayerEngine {
                     Task { @MainActor [weak self] in
                         let safeMeasured = ReChordSafeMath.clampedFinite(measuredDuration, min: 0, max: 86_400.0 * 7, default: 0)
                         guard let self, self.activeProgressiveStream === stream, safeMeasured > 0 else { return }
-                        self.clock.duration = safeMeasured
-                        self.updateNowPlayingMetadata()
+                        self.handleMeasuredDurationUpdate(safeMeasured)
                     }
                 },
                 onError: { [weak self] errorMessage in
@@ -396,8 +395,7 @@ extension ReChordPlayerEngine {
                     Task { @MainActor [weak self] in
                         let safeMeasured = ReChordSafeMath.clampedFinite(measuredDuration, min: 0, max: 86_400.0 * 7, default: 0)
                         guard let self, self.activeWebMOpusStream === stream, safeMeasured > 0 else { return }
-                        self.clock.duration = safeMeasured
-                        self.updateNowPlayingMetadata()
+                        self.handleMeasuredDurationUpdate(safeMeasured)
                     }
                 },
                 onError: { [weak self] errorMessage in

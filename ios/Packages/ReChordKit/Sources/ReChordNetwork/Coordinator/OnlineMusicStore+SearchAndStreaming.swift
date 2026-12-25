@@ -240,6 +240,9 @@ extension OnlineMusicStore {
             throw InnerTubeError.unplayable("Qobuz did not return a playable stream for \(song.title).")
 
         case .addon:
+            if isSpeculativePreload {
+                throw InnerTubeError.unplayable("Speculative preload skipped for custom add-ons.")
+            }
             let parts = song.videoId.split(separator: ":", maxSplits: 2)
             if parts.count == 3, let config = addons.first(where: { $0.id == String(parts[1]) }) {
                 return try await clientFor(config).resolveStream(

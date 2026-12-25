@@ -33,7 +33,7 @@ public struct LibraryView: View {
     @State var selectedCollection: BrowseCollection?
     @State var selectedShelfForGrid: BrowseShelf?
     @State var selectedOnDeviceCollection: OnDeviceCollection?
-    @State var selectedLocalArtistGroup: LocalNamedGroup?
+    @State var selectedFavoriteLocalArtist: FavoriteLocalArtist?
     @State var showAllOnDevice = false
     @State var showSignIn = false
     @State var showCreatePlaylist = false
@@ -311,14 +311,21 @@ public struct LibraryView: View {
                     online: online
                 )
             }
-            .navigationDestination(item: $selectedLocalArtistGroup) { group in
+            .navigationDestination(item: $selectedFavoriteLocalArtist) { favorite in
                 LocalCollectionDetailView(
-                    group: group,
+                    group: resolvedLocalArtistGroup(for: favorite),
                     player: player,
                     online: online,
                     actions: nil,
                     onOpenSongInfo: { infoSong = $0 }
                 )
+                .task(id: favorite.browseId) {
+                    if library.isConfigured
+                        && !library.isScanning
+                        && library.snapshot.songs.isEmpty {
+                        library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                    }
+                }
             }
             .confirmationDialog(
                 ReChordL10n.string("delete_playlist", fallback: "Delete playlist"),

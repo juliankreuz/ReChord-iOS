@@ -423,11 +423,7 @@ extension ReChordPlayerEngine {
     func refreshClockImmediately() {
         if usingRemoteTransport {
             let dur = remotePlayer.durationSeconds()
-            if dur > 0 {
-                let changed = abs(dur - clock.duration) >= 0.05
-                clock.duration = dur
-                if changed { updateNowPlayingMetadata() }
-            }
+            handleMeasuredDurationUpdate(dur)
             clock.currentTime = remotePlayer.currentSeconds()
         } else {
             let snap = renderState.playbackSnapshot()
@@ -455,14 +451,7 @@ extension ReChordPlayerEngine {
                 if self.usingRemoteTransport {
                     if !self.isAppForeground { return }
                     let dur = self.remotePlayer.durationSeconds()
-                    if dur > 0 && abs(dur - self.clock.duration) >= 0.05 {
-                        let hadValidDuration = self.clock.duration > 8.0
-                        self.clock.duration = dur
-                        self.updateNowPlayingMetadata()
-                        if !hadValidDuration && dur > 8.0 && self.settings.automixEnabled && self.automixActivePlan == nil {
-                            self.refreshAutomixPlanIfNeeded()
-                        }
-                    }
+                    self.handleMeasuredDurationUpdate(dur)
                     let nextTime = self.remotePlayer.currentSeconds()
                     if abs(nextTime - self.clock.currentTime) >= 0.02 {
                         self.clock.currentTime = nextTime
@@ -495,9 +484,18 @@ extension ReChordPlayerEngine {
                         try? await Task.sleep(for: .milliseconds(100))
                     } else {
                         // Adaptive low-power background polling for local/bit-perfect tracks:
-                        // wakes at 1 Hz mid-track and tightens to 250 ms near end for crisp track handoff.
-                        let remaining = max(0, self.clock.duration - self.clock.currentTime)
-                        let sleepMs = Int(min(1_000.0, max(250.0, remaining * 500.0)))
+                        // wakes at 1 Hz mid-track and tightens to 150-250 ms near mix-out or track end.
+                        let endRemaining = max(0, self.clock.duration - self.clock.currentTime)
+                        let sleepMs: Int
+                        if self.automixLiveStatus != nil {
+                            sleepMs = 150
+                        } else if let mixOut = self.automixActivePlan?.outgoingMixOutSeconds, mixOut > 0 {
+                            let untilMixOut = max(0, mixOut - self.clock.currentTime)
+                            let effectiveRemaining = min(endRemaining, untilMixOut)
+                            sleepMs = Int(min(1_000.0, max(200.0, effectiveRemaining * 500.0)))
+                        } else {
+                            sleepMs = Int(min(1_000.0, max(250.0, endRemaining * 500.0)))
+                        }
                         try? await Task.sleep(for: .milliseconds(sleepMs))
                     }
                 }

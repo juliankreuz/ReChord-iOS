@@ -121,6 +121,11 @@ public enum SmartQueueOrderer {
         return 0.1
     }
 
+    /// Returns true when `raw` parses as a valid Camelot or standard musical key.
+    public static func isValidMusicalKey(_ raw: String) -> Bool {
+        splitKey(raw) != nil
+    }
+
     /// True when two musical keys are harmonically compatible on the Camelot wheel (or either key is unknown).
     public static func areHarmonicallyCompatible(_ left: String, _ right: String) -> Bool {
         guard let (lf, lMinor) = splitKey(left), let (rf, rMinor) = splitKey(right) else { return true }
@@ -135,7 +140,7 @@ public enum SmartQueueOrderer {
         incoming: SmartQueueTrackAnalysis
     ) -> Double {
         let bpmScore: Double
-        if outgoing.bpm > 0 && incoming.bpm > 0 {
+        if outgoing.bpm.isFinite && incoming.bpm.isFinite && outgoing.bpm > 0 && incoming.bpm > 0 {
             let folded = alignTempoOctave(outgoingBpm: outgoing.bpm, incomingBpm: incoming.bpm)
             let relDiff = abs(folded - outgoing.bpm) / outgoing.bpm
             bpmScore = min(max(1.0 - (relDiff / 0.25), 0.0), 1.0)

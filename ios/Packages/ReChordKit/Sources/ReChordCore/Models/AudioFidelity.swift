@@ -184,6 +184,12 @@ public enum AudioFidelity {
             && inputs.inAppSoftwareVolume < 0.995
         if !inputs.inAppSoftwareVolume.isFinite || inputs.inAppSoftwareVolume <= 0.001 {
             deductions.append(Deduction(label: "App output muted", points: 100))
+        } else if softwareAttenuated && inputs.isDoPActive {
+            let pct = max(1, min(99, Int((inputs.inAppSoftwareVolume * 100).rounded())))
+            deductions.append(Deduction(
+                label: "In-app volume below 100% (\(pct)%) · 100% required for DoP",
+                points: volumeAttenuationPoints
+            ))
         }
 
         let usbVolumeAttenuated = inputs.routeKind == .usbDAC

@@ -21,6 +21,7 @@ extension ReChordPlayerEngine {
         activeLocalPlaybackURL = url
         activeLocalMetadata = nil
         isBuffering = true
+        renderState.setPlaying(false)
         restoreUnityOutputVolume()
         if activeSecurityScopedURL != url {
             releaseSecurityScopedResource()
@@ -144,8 +145,8 @@ extension ReChordPlayerEngine {
                     isDolbyAtmos: metadata.isDolbyAtmos
                 )
 
-                self.clock.duration = metadata.trackDuration
                 self.syncDspSettings()
+                self.handleMeasuredDurationUpdate(metadata.trackDuration)
                 self.restartLocalDecode(
                     metadata: metadata,
                     startOffsetSeconds: startOffsetSeconds,

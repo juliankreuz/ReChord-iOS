@@ -85,9 +85,58 @@ extension ReChordPlayerEngine {
             repeatMode: queue.repeatMode,
             unshuffledContextOrder: queue.unshuffledContextOrder
         )
+        refreshAutomixPlanIfNeeded()
     }
 
     // MARK: - AutoMix Planning & Live Mixing Clock
+
+    /// Updates `clock.duration` when a stream/player reports a refined measured duration and
+    /// refreshes `automixActivePlan` whenever the duration crosses the AutoMix minimum or shifts significantly.
+    internal func handleMeasuredDurationUpdate(_ measuredDuration: Double) {
+        let oldDur = clock.duration
+        guard measuredDuration.isFinite, measuredDuration > 0, abs(measuredDuration - oldDur) >= 0.05 else {
+            return
+        }
+        clock.duration = measuredDuration
+        updateNowPlayingMetadata()
+        guard settings.automixEnabled, !isEffectivePurePathActive else {
+            return
+        }
+        if measuredDuration <= 8.0 {
+            if automixActivePlan != nil || upcomingAutomixSummary != nil || automixLiveStatus != nil {
+                refreshAutomixPlanIfNeeded()
+            }
+            return
+        }
+        let crossedThreshold = oldDur <= 8.0
+        let shiftedSignificantly = abs(measuredDuration - oldDur) >= 1.0
+        let grewWhileFading = automixLiveStatus != nil && measuredDuration > oldDur + 1.0
+        if automixActivePlan == nil || crossedThreshold || (shiftedSignificantly && (automixLiveStatus == nil || grewWhileFading)) {
+            refreshAutomixPlanIfNeeded()
+        }
+    }
+
+    /// Returns the active AutoMix attenuation gain (`0.02...1.0`) when `currentTime` is inside the active fade window, or `nil` otherwise.
+    internal func currentAutomixTargetGain(currentTime: Double, duration: Double) -> Float? {
+        guard settings.automixEnabled,
+              !isEffectivePurePathActive,
+              duration > 8.0,
+              let song = currentSong,
+              !sleepTimerEndOfTrack,
+              sleepTimerStopAfterEntryId != song.id,
+              let plan = automixActivePlan else {
+            return nil
+        }
+        let fadeDuration = max(2.0, min(12.0, plan.crossfadeDurationSeconds))
+        let plannedOut = plan.outgoingMixOutSeconds > 0 ? plan.outgoingMixOutSeconds : max(0, duration - fadeDuration)
+        let start = min(max(0, plannedOut), max(0, duration - 1.5))
+        let end = min(duration, start + fadeDuration)
+        guard end > start + 0.5, currentTime >= start else { return nil }
+        let progress = min(max((currentTime - start) / (end - start), 0.0), 1.0)
+        let (outGain, _) = AutoMixPlan.equalPowerGains(progress: progress)
+        let loudnessScale = Float(pow(10.0, min(0.0, plan.outgoingGainDb) / 20.0))
+        return max(0.02, min(1.0, outGain * loudnessScale))
+    }
 
     /// Refreshes the planned AutoMix transition for the active track → next queued track.
     public func refreshAutomixPlanIfNeeded() {
@@ -95,7 +144,9 @@ extension ReChordPlayerEngine {
         automixTask = nil
         if automixLiveStatus != nil {
             automixLiveStatus = nil
-            restoreUnityOutputVolume()
+            if !isSleepTimerFadingOut {
+                restoreUnityOutputVolume()
+            }
         }
         automixActivePlan = nil
         automixTransitionTriggeredForSongId = nil
@@ -104,6 +155,7 @@ extension ReChordPlayerEngine {
               !isEffectivePurePathActive,
               let outgoing = currentSong,
               let nextIdx = queue.nextIndex(manual: false),
+              nextIdx != queue.currentIndex,
               queue.items.indices.contains(nextIdx) else {
             upcomingAutomixSummary = nil
             isAnalyzingAutomix = false
@@ -117,7 +169,7 @@ extension ReChordPlayerEngine {
             return
         }
 
-        let outDuration = max(clock.duration, outgoing.durationSeconds ?? 0)
+        let outDuration = clock.duration > 0 ? clock.duration : (outgoing.durationSeconds ?? 0)
         // Wait until stream/file duration is known before publishing an active mix-out cue;
         // otherwise outgoingMixOutSeconds would collapse to 0s and fade out immediately.
         guard outDuration > 8.0 else {
@@ -146,33 +198,64 @@ extension ReChordPlayerEngine {
 
         // If either local/cached file is unanalyzed, analyze off-main-thread.
         let outFileURL = (cachedOut == nil) ? outgoing.localURL : nil
-        let inFileURL = (cachedIn == nil) ? incoming.localURL : nil
+        let sameTrackAnalysis = outgoing.videoId == incoming.videoId
+        let inFileURL = (cachedIn == nil && !sameTrackAnalysis) ? incoming.localURL : nil
         guard outFileURL != nil || inFileURL != nil else {
             isAnalyzingAutomix = false
             return
         }
 
+        let outCueStart = outgoing.cueStartSeconds
+        let outCueEnd = outgoing.cueEndSeconds
+        let inCueStart = incoming.cueStartSeconds
+        let inCueEnd = incoming.cueEndSeconds
+
         isAnalyzingAutomix = true
         automixTask = Task { @MainActor [weak self] in
-            async let outAnalyzed = Self.analyzeOptionalLocalFileOffMain(outFileURL)
-            async let inAnalyzed = Self.analyzeOptionalLocalFileOffMain(inFileURL)
+            async let outAnalyzed = Self.analyzeOptionalLocalFileOffMain(
+                outFileURL,
+                cueStartSeconds: outCueStart,
+                cueEndSeconds: outCueEnd
+            )
+            async let inAnalyzed = Self.analyzeOptionalLocalFileOffMain(
+                inFileURL,
+                cueStartSeconds: inCueStart,
+                cueEndSeconds: inCueEnd
+            )
             let (outRes, inRes) = await (outAnalyzed, inAnalyzed)
             guard let self, !Task.isCancelled else { return }
             self.automixTask = nil
             self.isAnalyzingAutomix = false
+            let finalOut = outRes ?? cachedOut ?? self.automixAnalysisCache[outgoing.videoId]
+            let finalIn = sameTrackAnalysis
+                ? finalOut
+                : (inRes ?? cachedIn ?? self.automixAnalysisCache[incoming.videoId])
+            let protectedKeys: Set<String> = [outgoing.videoId, incoming.videoId]
+            if let outRes {
+                self.storeAutomixAnalysis(outRes, for: outgoing.videoId, preserving: protectedKeys)
+            }
+            if let inRes {
+                self.storeAutomixAnalysis(inRes, for: incoming.videoId, preserving: protectedKeys)
+            }
+
             guard self.trackLoadGeneration == loadGen,
                   self.settings.automixEnabled,
-                  !self.isEffectivePurePathActive else {
+                  !self.isEffectivePurePathActive,
+                  self.currentSong?.id == outgoing.id,
+                  self.queue.nextSong?.id == incoming.id,
+                  !self.sleepTimerEndOfTrack,
+                  self.sleepTimerStopAfterEntryId != outgoing.id else {
                 return
             }
-            if let outRes { self.storeAutomixAnalysis(outRes, for: outgoing.videoId) }
-            if let inRes { self.storeAutomixAnalysis(inRes, for: incoming.videoId) }
 
+            let freshDuration = self.clock.duration > 0 ? self.clock.duration : (outgoing.durationSeconds ?? 0)
+            guard freshDuration > 8.0 else { return }
+            let freshCrossfade = self.settings.crossfadeSeconds > 0 ? self.settings.crossfadeSeconds : 6.0
             let refined = AutoMixPlanner.planTransition(
-                outgoing: self.automixAnalysisCache[outgoing.videoId],
-                incoming: self.automixAnalysisCache[incoming.videoId],
-                outgoingDurationSeconds: max(self.clock.duration, outDuration),
-                defaultCrossfadeSeconds: defaultCrossfade,
+                outgoing: finalOut,
+                incoming: finalIn,
+                outgoingDurationSeconds: freshDuration,
+                defaultCrossfadeSeconds: freshCrossfade,
                 options: self.settings.automixOptions
             )
             self.automixActivePlan = refined
@@ -185,6 +268,7 @@ extension ReChordPlayerEngine {
 
     /// Updates live AutoMix phase, attenuation-only loudness ramp, and smooth transition handoff on clock ticks.
     internal func updateAutomixClockTick(currentTime: Double, duration: Double) {
+        guard !isSleepTimerFadingOut else { return }
         guard settings.automixEnabled,
               !isEffectivePurePathActive,
               duration > 8.0,
@@ -194,7 +278,9 @@ extension ReChordPlayerEngine {
               let plan = automixActivePlan else {
             if automixLiveStatus != nil {
                 automixLiveStatus = nil
-                restoreUnityOutputVolume()
+                if playbackFadeTask == nil {
+                    restoreUnityOutputVolume()
+                }
             }
             return
         }
@@ -206,7 +292,9 @@ extension ReChordPlayerEngine {
         guard end > start + 0.5, currentTime >= start else {
             if automixLiveStatus != nil {
                 automixLiveStatus = nil
-                restoreUnityOutputVolume()
+                if playbackFadeTask == nil {
+                    restoreUnityOutputVolume()
+                }
             }
             return
         }
@@ -225,33 +313,59 @@ extension ReChordPlayerEngine {
         }
 
         // Smooth equal-power fade-out with attenuation-only loudness leveling (never boosting > 1.0).
-        let (outGain, _) = AutoMixPlan.equalPowerGains(progress: progress)
-        let loudnessScale = Float(pow(10.0, min(0.0, plan.outgoingGainDb) / 20.0))
-        applyPlaybackOutputVolume(max(0.02, min(1.0, outGain * loudnessScale)))
+        // Defer volume writes while the 160 ms resume fade-in is running so the two ramps never fight.
+        if playbackFadeTask == nil {
+            let (outGain, _) = AutoMixPlan.equalPowerGains(progress: progress)
+            let loudnessScale = Float(pow(10.0, min(0.0, plan.outgoingGainDb) / 20.0))
+            applyPlaybackOutputVolume(max(0.02, min(1.0, outGain * loudnessScale)))
+        }
 
         if progress >= 0.96 && automixTransitionTriggeredForSongId != song.id {
             automixTransitionTriggeredForSongId = song.id
             automixLiveStatus = nil
-            restoreUnityOutputVolume()
+            // Keep attenuated volume until `skipNext` silences the outgoing transport (avoids a full-volume burst).
             skipNext(manual: false)
+            if currentSong?.id == song.id && isPlaying && automixLiveStatus == nil {
+                restoreUnityOutputVolume()
+            }
         }
     }
 
-    internal func storeAutomixAnalysis(_ result: TrackAnalysisResult, for videoId: String) {
-        if automixAnalysisCache.count >= 64 {
-            automixAnalysisCache.removeAll(keepingCapacity: true)
+    internal func storeAutomixAnalysis(
+        _ result: TrackAnalysisResult,
+        for videoId: String,
+        preserving protectedKeys: Set<String> = []
+    ) {
+        if automixAnalysisCache[videoId] == nil {
+            while automixAnalysisCache.count >= 64 {
+                if let evictIdx = automixAnalysisCacheOrder.firstIndex(where: { !protectedKeys.contains($0) }) {
+                    let evicted = automixAnalysisCacheOrder.remove(at: evictIdx)
+                    automixAnalysisCache.removeValue(forKey: evicted)
+                } else {
+                    break
+                }
+            }
+            automixAnalysisCacheOrder.append(videoId)
         }
         automixAnalysisCache[videoId] = result
     }
 
-    private nonisolated static func analyzeOptionalLocalFileOffMain(_ url: URL?) async -> TrackAnalysisResult? {
+    private nonisolated static func analyzeOptionalLocalFileOffMain(
+        _ url: URL?,
+        cueStartSeconds: Double?,
+        cueEndSeconds: Double?
+    ) async -> TrackAnalysisResult? {
         guard let url else { return nil }
-        return await analyzeLocalFileOffMain(url)
+        return await analyzeLocalFileOffMain(url, cueStartSeconds: cueStartSeconds, cueEndSeconds: cueEndSeconds)
     }
 
     /// Reads and downsamples mono PCM to `TrackAnalyzer.analysisSampleRate` (11,025 Hz) off the main actor
-    /// and analyzes tempo, key, loudness, and cue points. Cooperates with structured task cancellation.
-    private nonisolated static func analyzeLocalFileOffMain(_ url: URL) async -> TrackAnalysisResult? {
+    /// and analyzes tempo, key, loudness, and cue points. Honors CUE-sheet slice bounds and structured cancellation.
+    private nonisolated static func analyzeLocalFileOffMain(
+        _ url: URL,
+        cueStartSeconds: Double? = nil,
+        cueEndSeconds: Double? = nil
+    ) async -> TrackAnalysisResult? {
         let worker = Task.detached(priority: .utility) { () async -> TrackAnalysisResult? in
             guard !Task.isCancelled, url.isFileURL else { return nil }
             let accessed = url.startAccessingSecurityScopedResource()
@@ -261,10 +375,27 @@ extension ReChordPlayerEngine {
             let sr = format.sampleRate
             guard sr >= 8_000, sr <= 384_000 else { return nil }
 
-            let totalDuration = Double(file.length) / sr
+            let fileLength = file.length
+            let startFrame: AVAudioFramePosition = {
+                guard let cueStart = cueStartSeconds, cueStart.isFinite, cueStart > 0 else { return 0 }
+                return ReChordSafeMath.safeRoundedInt64(cueStart * sr, min: 0, max: fileLength, default: 0)
+            }()
+            let endFrame: AVAudioFramePosition = {
+                guard let cueEnd = cueEndSeconds, cueEnd.isFinite, cueEnd > (cueStartSeconds ?? 0) else {
+                    return fileLength
+                }
+                return ReChordSafeMath.safeRoundedInt64(cueEnd * sr, min: startFrame, max: fileLength, default: fileLength)
+            }()
+            let sliceFrames = max(AVAudioFramePosition(0), endFrame - startFrame)
+            guard sliceFrames > 2_048 else { return nil }
+            if startFrame > 0 {
+                file.framePosition = startFrame
+            }
+
+            let totalDuration = Double(sliceFrames) / sr
             let maxAnalyzeSeconds = 600.0 // 10 min cap (~26 MB at 11,025 Hz Float32 mono)
-            let maxSourceFrames = Int(min(Double(file.length), sr * maxAnalyzeSeconds))
-            let wasTruncated = Double(file.length) > sr * maxAnalyzeSeconds
+            let maxSourceFrames = Int(min(Double(sliceFrames), sr * maxAnalyzeSeconds))
+            let wasTruncated = Double(sliceFrames) > sr * maxAnalyzeSeconds
             guard maxSourceFrames > 2_048 else { return nil }
 
             let targetRate = TrackAnalyzer.analysisSampleRate

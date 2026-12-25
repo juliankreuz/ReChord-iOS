@@ -256,15 +256,12 @@ extension OnlineMusicStore {
 
     /// Parses pasted multi-line bulk import text: trims whitespace, strips inline `#` comments preceded by
     /// whitespace (while preserving URL `#<encoded-addon>` share fragments), and drops blank/comment-only lines.
-    public static func parseBulkAddonURLs(_ rawText: String) -> [String] {
+    nonisolated public static func parseBulkAddonURLs(_ rawText: String) -> [String] {
         rawText
             .components(separatedBy: .newlines)
             .compactMap { rawLine -> String? in
                 let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return nil }
-                if trimmed.hasPrefix("#") {
-                    return AddonUrlCodec.decode(trimmed) != nil ? trimmed : nil
-                }
                 // Strip inline comment `# ...` only when preceded by whitespace so URL `#<encoded>` fragments stay intact.
                 var cleaned = trimmed
                 var idx = cleaned.startIndex
@@ -278,17 +275,21 @@ extension OnlineMusicStore {
                     }
                     idx = cleaned.index(after: idx)
                 }
-                return cleaned.isEmpty ? nil : cleaned
+                guard !cleaned.isEmpty else { return nil }
+                if cleaned.hasPrefix("#") {
+                    return AddonUrlCodec.decode(cleaned) != nil ? cleaned : nil
+                }
+                return cleaned
             }
     }
 
-    static let sensitiveAddonQueryNames: Set<String> = [
+    nonisolated static let sensitiveAddonQueryNames: Set<String> = [
         "token", "access_token", "apikey", "api_key", "key", "auth", "secret", "password", "pass",
     ]
 
     /// Validates that a normalized URL has an allowed http/https origin, rejects embedded userinfo
-    /// and blocked metadata/link-local hosts, and strips sensitive auth query tokens before persistence.
-    public static func validateAddonURL(_ rawURL: String) throws -> String {
+    /// and blocked metadata/link-local hosts, and strips fragments, nested share payloads, and sensitive auth query tokens before persistence.
+    nonisolated public static func validateAddonURL(_ rawURL: String) throws -> String {
         let normalized = AddonClient.normalizeBaseURL(rawURL)
         guard var components = URLComponents(string: normalized),
               let scheme = components.scheme?.lowercased(),
@@ -300,14 +301,28 @@ extension OnlineMusicStore {
               ModuleSandboxPolicy.classifyHost(host) != .alwaysBlocked else {
             throw AddonError.invalidBaseURL
         }
+        components.fragment = nil
         if let items = components.queryItems {
-            let filtered = items.filter { !sensitiveAddonQueryNames.contains($0.name.lowercased()) }
+            let filtered = items.filter { item in
+                let lowerName = item.name.lowercased()
+                if sensitiveAddonQueryNames.contains(lowerName) {
+                    return false
+                }
+                if lowerName == "c", let val = item.value, AddonUrlCodec.decode(val) != nil {
+                    return false
+                }
+                return true
+            }
             components.queryItems = filtered.isEmpty ? nil : filtered
         }
         guard let cleaned = components.string else {
             throw AddonError.invalidBaseURL
         }
-        return AddonClient.normalizeBaseURL(cleaned)
+        let finalURL = AddonClient.stripManifestAndTrailingSlashes(cleaned)
+        guard AddonUrlCodec.decode(finalURL) == nil else {
+            throw AddonError.invalidBaseURL
+        }
+        return finalURL
     }
 
     /// Returns an existing installed add-on sharing the same normalized base URL (case-insensitive).

@@ -170,8 +170,10 @@ public final class ReChordPlayerEngine {
     public internal(set) var upcomingAutomixSummary: AutomixUpcomingSummary? = nil
     public internal(set) var isAnalyzingAutomix: Bool = false
     @ObservationIgnored var automixAnalysisCache: [String: TrackAnalysisResult] = [:]
+    @ObservationIgnored var automixAnalysisCacheOrder: [String] = []
     @ObservationIgnored var automixActivePlan: AutoMixPlan? = nil
     @ObservationIgnored var automixTransitionTriggeredForSongId: String? = nil
+    @ObservationIgnored var isSleepTimerFadingOut: Bool = false
 
     /// Grace window before pausing `AVAudioEngine` and releasing `AVAudioSession` after user pauses
     /// in the foreground (keeps quick bit-perfect USB DAC pause/resume instant with zero re-clock pop).
@@ -387,14 +389,7 @@ public final class ReChordPlayerEngine {
             )
             self.recomputeFidelity()
             let dur = self.remotePlayer.durationSeconds()
-            if dur.isFinite && dur > 0 && abs(dur - self.clock.duration) >= 0.05 {
-                let hadValidDuration = self.clock.duration > 8.0
-                self.clock.duration = dur
-                self.updateNowPlayingMetadata()
-                if !hadValidDuration && dur > 8.0 && self.settings.automixEnabled && self.automixActivePlan == nil {
-                    self.refreshAutomixPlanIfNeeded()
-                }
-            }
+            self.handleMeasuredDurationUpdate(dur)
         }
         remotePlayer.onPlaybackError = { [weak self] message in
             guard let self else { return }

@@ -145,6 +145,7 @@ struct LocalCollectionDetailView: View {
             }
         }
         .onAppear { recomputeSort() }
+        .onChange(of: group.songs) { _, _ in recomputeSort() }
         .onChange(of: player.settings.localSongsSort) { _, _ in recomputeSort() }
         .onChange(of: player.settings.localIgnoreArticles) { _, _ in recomputeSort() }
     }

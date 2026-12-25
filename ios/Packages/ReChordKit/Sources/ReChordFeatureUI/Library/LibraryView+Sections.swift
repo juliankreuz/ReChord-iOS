@@ -248,35 +248,36 @@ extension LibraryView {
 
     // MARK: - 3b. Favorite Local Music Artists Shelf (Offline-safe, Android #136 Parity)
 
+    func resolvedLocalArtistGroup(for fav: FavoriteLocalArtist) -> LocalNamedGroup {
+        let allSongs = library.snapshot.songs
+        let isAlbumArtist = fav.browseId.hasPrefix("albumArtist::")
+            || fav.browseId.hasPrefix("local_album_artist:")
+            || fav.browseId.hasPrefix("local:albumArtist:")
+        let matchingSongs = allSongs.filter { song in
+            let raw = isAlbumArtist
+                ? ((song.albumArtist?.isEmpty == false ? song.albumArtist : nil) ?? song.artist)
+                : song.artist
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = trimmed.isEmpty ? "Unknown Artist" : trimmed
+            return resolvedName.localizedCaseInsensitiveCompare(fav.title) == .orderedSame
+        }
+        let subtitle = matchingSongs.count == 1 ? "1 song" : "\(matchingSongs.count) songs"
+        return LocalNamedGroup(
+            id: fav.browseId,
+            title: fav.title,
+            subtitle: subtitle,
+            songs: matchingSongs,
+            isCircularArtwork: true,
+            placeholderSymbol: isAlbumArtist ? "person.2.fill" : "person.fill",
+            isHiRes: matchingSongs.contains(where: \.isHiRes),
+            isLossless: matchingSongs.contains(where: \.isLossless)
+        )
+    }
+
     var favoriteLocalArtistGroups: [LocalNamedGroup] {
         let favorites = player.settings.favoriteLocalArtists
         guard !favorites.isEmpty else { return [] }
-        let allSongs = library.snapshot.songs
-
-        return favorites.map { fav in
-            let isAlbumArtist = fav.browseId.hasPrefix("albumArtist::")
-                || fav.browseId.hasPrefix("local_album_artist:")
-                || fav.browseId.hasPrefix("local:albumArtist:")
-            let matchingSongs = allSongs.filter { song in
-                let raw = isAlbumArtist
-                    ? ((song.albumArtist?.isEmpty == false ? song.albumArtist : nil) ?? song.artist)
-                    : song.artist
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                let resolvedName = trimmed.isEmpty ? "Unknown Artist" : trimmed
-                return resolvedName.localizedCaseInsensitiveCompare(fav.title) == .orderedSame
-            }
-            let subtitle = matchingSongs.count == 1 ? "1 song" : "\(matchingSongs.count) songs"
-            return LocalNamedGroup(
-                id: fav.browseId,
-                title: fav.title,
-                subtitle: subtitle,
-                songs: matchingSongs,
-                isCircularArtwork: true,
-                placeholderSymbol: isAlbumArtist ? "person.2.fill" : "person.fill",
-                isHiRes: matchingSongs.contains(where: \.isHiRes),
-                isLossless: matchingSongs.contains(where: \.isLossless)
-            )
-        }
+        return favorites.map(resolvedLocalArtistGroup(for:))
     }
 
     var favoriteLocalArtistsShelf: some View {
@@ -291,7 +292,7 @@ extension LibraryView {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(groups) { group in
                         Button {
-                            selectedLocalArtistGroup = group
+                            selectedFavoriteLocalArtist = group.asFavoriteLocalArtist
                         } label: {
                             VStack(alignment: .center, spacing: 6) {
                                 SongArtworkView(

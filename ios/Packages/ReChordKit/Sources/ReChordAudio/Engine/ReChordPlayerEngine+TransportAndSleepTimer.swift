@@ -65,6 +65,10 @@ extension ReChordPlayerEngine {
     /// Gently fades playback output gain to zero when `settings.sleepTimerFadeOut` is enabled,
     /// then pauses and restores unity gain for the next manual Play.
     internal func finishSleepTimerPlayback() async {
+        playbackFadeTask?.cancel()
+        playbackFadeTask = nil
+        isSleepTimerFadingOut = true
+        defer { isSleepTimerFadingOut = false }
         if settings.sleepTimerFadeOut && isPlaying && !isEffectivePurePathActive && !isDirectOutputGraphActive {
             let steps = 20
             let stepDuration = sleepTimerFadeDuration / steps
@@ -317,10 +321,11 @@ extension ReChordPlayerEngine {
             let steps = 8
             let stepDuration = fadeDuration / steps
             for step in 1...steps {
-                if Task.isCancelled || !self.isPlaying || self.trackLoadGeneration != fadeLoadGen {
+                if Task.isCancelled || !self.isPlaying || self.trackLoadGeneration != fadeLoadGen || self.isSleepTimerFadingOut {
                     return
                 }
-                let gain = Float(step) / Float(steps)
+                let targetGain = self.currentAutomixTargetGain(currentTime: self.clock.currentTime, duration: self.clock.duration) ?? 1.0
+                let gain = targetGain * (Float(step) / Float(steps))
                 self.applyPlaybackOutputVolume(gain)
                 do {
                     try await Task.sleep(for: stepDuration)
@@ -328,9 +333,13 @@ extension ReChordPlayerEngine {
                     return
                 }
             }
-            guard !Task.isCancelled, self.isPlaying, self.trackLoadGeneration == fadeLoadGen else { return }
-            self.restoreUnityOutputVolume()
+            guard !Task.isCancelled, self.isPlaying, self.trackLoadGeneration == fadeLoadGen, !self.isSleepTimerFadingOut else { return }
             self.playbackFadeTask = nil
+            if let automixGain = self.currentAutomixTargetGain(currentTime: self.clock.currentTime, duration: self.clock.duration) {
+                self.applyPlaybackOutputVolume(automixGain)
+            } else {
+                self.restoreUnityOutputVolume()
+            }
         }
     }
 

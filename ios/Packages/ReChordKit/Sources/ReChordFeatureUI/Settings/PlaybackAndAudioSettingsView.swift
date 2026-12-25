@@ -453,6 +453,7 @@ struct PlaybackSettingsSubmenu: View {
                                 set: {
                                     player.settings.crossfadeSeconds = $0.rounded()
                                     player.syncDspSettings()
+                                    player.refreshAutomixPlanIfNeeded()
                                 }
                             ),
                             in: 0...12,

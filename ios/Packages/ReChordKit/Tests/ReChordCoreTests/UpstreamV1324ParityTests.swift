@@ -369,4 +369,126 @@ struct UpstreamV1324ParityTests {
         #expect(bluetoothMqa.isMqaPassthrough == false)
         #expect(bluetoothMqa.mqaNeedsUnityVolume == false)
     }
+
+    @Test("AudioFidelity penalizes DoP when in-app software volume is attenuated below unity")
+    func audioFidelityDoPRequiresInAppUnityVolume() {
+        let dopAttenuated = AudioFidelity.assess(AudioFidelity.Inputs(
+            routeKind: .usbDAC,
+            outputPortName: "FiiO KA17",
+            sourceSampleRateHz: 176_400,
+            outputSampleRateHz: 176_400,
+            dspBypassed: true,
+            isDSD: true,
+            isDoPActive: true,
+            systemOutputVolume: 1.0,
+            inAppSoftwareVolume: 0.75,
+            purePathRequested: true
+        ))
+        #expect(dopAttenuated.score < 100)
+        #expect(dopAttenuated.isBitPerfectCandidate == false)
+        #expect(dopAttenuated.verification == .modified)
+        #expect(!dopAttenuated.deductions.isEmpty)
+    }
+
+    @Test("TrackMatcher strips brackets before trailing Title - Artist matching for videos and live targets")
+    func trackMatcherBracketBeforeArtistStrip() {
+        let studioTarget = TrackMatcher.Target(title: "Cruel Summer", artist: "Taylor Swift", durationSeconds: 178)
+        let videoCandidate = TrackMatcher.Candidate(
+            id: "vid_official",
+            title: "Cruel Summer - Taylor Swift (Official Music Video)",
+            artist: "Taylor Swift",
+            durationSeconds: 190
+        )
+        #expect(TrackMatcher.best(candidates: [videoCandidate], target: studioTarget)?.id == "vid_official")
+        #expect(TrackMatcher.bestVideoFallback(candidates: [videoCandidate], target: studioTarget)?.id == "vid_official")
+
+        let liveTarget = TrackMatcher.Target(title: "Cruel Summer (Live)", artist: "Taylor Swift", durationSeconds: 185)
+        let liveCandidate = TrackMatcher.Candidate(
+            id: "live_track",
+            title: "Cruel Summer - Taylor Swift (Live)",
+            artist: "Taylor Swift",
+            durationSeconds: 186
+        )
+        #expect(TrackMatcher.best(candidates: [liveCandidate], target: liveTarget)?.id == "live_track")
+        #expect(TrackMatcher.best(candidates: [liveCandidate], target: studioTarget) == nil)
+    }
+
+    @Test("AddonUrlCodec rejects blank, non-HTTP, and userinfo URLs and falls back from blank url to baseUrl")
+    func addonUrlCodecValidationHardening() {
+        #expect(AddonUrlCodec.encode("") == "")
+        #expect(AddonUrlCodec.encode("   ") == "")
+        #expect(AddonUrlCodec.encodeShareLink("   ") == "")
+        #expect(AddonUrlCodec.encode("file:///etc/passwd") == "")
+        #expect(AddonUrlCodec.encode("https://user:pass@example.com/addon") == "")
+        #expect(AddonUrlCodec.decode(#"{"url":"https://user:pass@example.com/addon"}"#) == nil)
+        #expect(AddonUrlCodec.decode(#"{"url":"","baseUrl":"https://fallback.example.com/v2"}"#) == "https://fallback.example.com/v2")
+    }
+
+    @Test("ReChordBackupCodec preserves existing favoriteLocalArtists on malformed JSON")
+    @MainActor
+    func backupPreservesFavoriteLocalArtistsOnMalformedJson() throws {
+        let suite = "rechord.v1324.backup.malformed.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppSettings(defaults: defaults)
+        let existing = FavoriteLocalArtist(browseId: "artist::Nujabes", title: "Nujabes")
+        settings.favoriteLocalArtists = [existing]
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("rechord_malformed_fav_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let stats = ListeningStatsStore(storageURL: tempDir.appendingPathComponent("stats.json"))
+
+        let corruptedBackup = ReChordBackupFile(
+            versionName: "1.32.4",
+            settings: ["favorite_local_artists_json": .string("{not-valid-json")]
+        )
+        _ = ReChordBackupCodec.apply(corruptedBackup, to: settings, stats: stats)
+        #expect(settings.favoriteLocalArtists == [existing])
+
+        let explicitEmptyBackup = ReChordBackupFile(
+            versionName: "1.32.4",
+            settings: ["favorite_local_artists_json": .string("[]")]
+        )
+        _ = ReChordBackupCodec.apply(explicitEmptyBackup, to: settings, stats: stats)
+        #expect(settings.favoriteLocalArtists.isEmpty)
+    }
+
+    @Test("AutomixLiveStatus and SmartQueueOrderer remain finite on NaN and infinity inputs")
+    func automixAndSmartQueueNonFiniteSafety() {
+        let status = AutomixLiveStatus.resolveFade(
+            progress: .nan,
+            style: .djBlend,
+            preset: .auto,
+            bassSwap: true,
+            bassSwapFraction: .nan,
+            filterActive: false,
+            vocalClash: .nan,
+            loudnessActive: false,
+            outgoingBpm: .nan,
+            incomingBpm: .infinity,
+            harmonicMatch: false
+        )
+        #expect(status.progress.isFinite)
+        #expect(status.progress == 0)
+
+        let loopStatus = AutomixLiveStatus.resolveLoop(
+            mixSeconds: .nan,
+            rampStartSeconds: .nan,
+            swapSeconds: .nan,
+            exitStartSeconds: .nan,
+            releaseSeconds: .nan,
+            outgoingBpm: 120,
+            incomingBpm: 122,
+            harmonicMatch: true
+        )
+        #expect(loopStatus.progress.isFinite)
+
+        let score = SmartQueueOrderer.transitionFlowScore(
+            outgoing: SmartQueueTrackAnalysis(bpm: .infinity),
+            incoming: SmartQueueTrackAnalysis(bpm: .infinity)
+        )
+        #expect(score.isFinite)
+    }
 }

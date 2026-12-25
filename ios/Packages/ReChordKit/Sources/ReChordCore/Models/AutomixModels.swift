@@ -176,7 +176,12 @@ public struct AutomixLiveStatus: Sendable, Equatable {
         self.filterActive = filterActive
         self.loudnessActive = loudnessActive
         self.harmonicMatch = harmonicMatch
-        self.progress = min(max(progress, 0), 1)
+        self.progress = Self.clampFinite(progress, min: 0, max: 1, fallback: 0)
+    }
+
+    private static func clampFinite(_ value: Double, min lo: Double, max hi: Double, fallback: Double) -> Double {
+        guard value.isFinite else { return fallback }
+        return min(max(value, lo), hi)
     }
 
     /// True when both BPMs are known and differ by at least 1 BPM.
@@ -198,8 +203,9 @@ public struct AutomixLiveStatus: Sendable, Equatable {
         incomingBpm: Double,
         harmonicMatch: Bool
     ) -> AutomixLiveStatus {
-        let p = min(max(progress, 0), 1)
-        let clampedSwap = min(max(bassSwapFraction, 0.15), 0.85)
+        let p = clampFinite(progress, min: 0, max: 1, fallback: 0)
+        let clampedSwap = clampFinite(bassSwapFraction, min: 0.15, max: 0.85, fallback: 0.5)
+        let safeVocalClash = vocalClash.isFinite ? vocalClash : 0
         let inBassSwap = bassSwap && abs(p - clampedSwap) <= 0.14
         let beatmatched = style == .djBlend
         let phase: AutomixLivePhase
@@ -207,7 +213,7 @@ public struct AutomixLiveStatus: Sendable, Equatable {
             phase = .swappingBass
         } else if p >= 0.72 {
             phase = .handingOver
-        } else if vocalClash >= 0.35 && p >= 0.2 && p <= 0.72 {
+        } else if safeVocalClash >= 0.35 && p >= 0.2 && p <= 0.72 {
             phase = .clearingVocals
         } else if style == .djFilter || preset == .rise {
             phase = .filterSweep
@@ -244,19 +250,24 @@ public struct AutomixLiveStatus: Sendable, Equatable {
         incomingBpm: Double,
         harmonicMatch: Bool
     ) -> AutomixLiveStatus {
-        let swapWindow = min(max((releaseSeconds - rampStartSeconds) * 0.12, 0.6), 1.8)
-        let inBassSwap = abs(mixSeconds - swapSeconds) <= swapWindow
+        let safeMix = mixSeconds.isFinite ? mixSeconds : 0
+        let safeRampStart = rampStartSeconds.isFinite ? rampStartSeconds : 0
+        let safeSwap = swapSeconds.isFinite ? swapSeconds : 0
+        let safeExitStart = exitStartSeconds.isFinite ? exitStartSeconds : Double.greatestFiniteMagnitude
+        let safeRelease = releaseSeconds.isFinite ? releaseSeconds : 0.001
+        let swapWindow = clampFinite((safeRelease - safeRampStart) * 0.12, min: 0.6, max: 1.8, fallback: 0.6)
+        let inBassSwap = abs(safeMix - safeSwap) <= swapWindow
         let phase: AutomixLivePhase
         if inBassSwap {
             phase = .swappingBass
-        } else if mixSeconds >= exitStartSeconds {
+        } else if safeMix >= safeExitStart {
             phase = .filterSweep
-        } else if mixSeconds >= rampStartSeconds {
+        } else if safeMix >= safeRampStart {
             phase = .rampingTempo
         } else {
             phase = .loopingBeat
         }
-        let duration = max(releaseSeconds, 0.001)
+        let duration = max(safeRelease, 0.001)
         let safeOutBpm = (outgoingBpm.isFinite && outgoingBpm > 0 && outgoingBpm < 10_000) ? Int(outgoingBpm.rounded()) : 0
         let safeInBpm = (incomingBpm.isFinite && incomingBpm > 0 && incomingBpm < 10_000) ? Int(incomingBpm.rounded()) : 0
         return AutomixLiveStatus(
@@ -268,7 +279,7 @@ public struct AutomixLiveStatus: Sendable, Equatable {
             filterActive: phase == .filterSweep,
             loudnessActive: false,
             harmonicMatch: harmonicMatch,
-            progress: min(max(mixSeconds / duration, 0), 1)
+            progress: clampFinite(safeMix / duration, min: 0, max: 1, fallback: 0)
         )
     }
 }

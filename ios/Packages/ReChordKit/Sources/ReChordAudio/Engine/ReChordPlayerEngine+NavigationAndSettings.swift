@@ -74,6 +74,7 @@ extension ReChordPlayerEngine {
         syncSpectrumCaptureState()
         renderState.ring.reset()
         teardownEngine()
+        restoreUnityOutputVolume()
         sessionSupervisor.deactivate()
         isAudioHardwareSuspendedForIdle = true
         releaseSecurityScopedResource()
@@ -265,6 +266,8 @@ extension ReChordPlayerEngine {
             if hadVolumeEffect {
                 restoreUnityOutputVolume()
             }
+        } else if settings.automixEnabled && automixActivePlan == nil && currentSong != nil {
+            refreshAutomixPlanIfNeeded()
         }
         renderState.setSkipSilenceEnabled(settings.skipSilence && !bypass)
         let rgEnabled = settings.replayGainEnabled && settings.replayGainMode != .off

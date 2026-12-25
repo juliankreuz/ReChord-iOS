@@ -48,6 +48,15 @@ struct AutoMixV1324Tests {
         let (deadOut, deadIn) = AutoMixPlanner.computeTransitionLoudnessMatchDb(outgoing: loud, incoming: nearlyEqual)
         #expect(deadOut == 0.0)
         #expect(deadIn == 0.0)
+
+        // Unmeasured 0.0 LUFS sentinel, NaN, and <= -60 LUFS silence return (0.0, 0.0)
+        let sentinel = makeAnalysis(loudnessLufs: 0.0)
+        let nanLufs = makeAnalysis(loudnessLufs: .nan)
+        let silent = makeAnalysis(loudnessLufs: -65.0)
+        #expect(AutoMixPlanner.computeTransitionLoudnessMatchDb(outgoing: sentinel, incoming: quiet) == (0.0, 0.0))
+        #expect(AutoMixPlanner.computeTransitionLoudnessMatchDb(outgoing: loud, incoming: sentinel) == (0.0, 0.0))
+        #expect(AutoMixPlanner.computeTransitionLoudnessMatchDb(outgoing: nanLufs, incoming: quiet) == (0.0, 0.0))
+        #expect(AutoMixPlanner.computeTransitionLoudnessMatchDb(outgoing: loud, incoming: silent) == (0.0, 0.0))
     }
 
     @Test("All 5 AutomixStylePresets shape transition style, filter sweep, and bass swap appropriately")
@@ -96,7 +105,7 @@ struct AutoMixV1324Tests {
             options: AutomixOptions(preset: .smooth, loudnessMatchEnabled: true, harmonicAwareEnabled: true)
         )
         #expect(smooth.stylePreset == .smooth)
-        #expect(smooth.crossfadeDurationSeconds >= 4.0)
+        #expect(smooth.crossfadeDurationSeconds >= 8.0)
 
         let auto = AutoMixPlanner.planTransition(
             outgoing: out,
@@ -108,7 +117,7 @@ struct AutoMixV1324Tests {
         #expect(auto.isBeatMatched == true)
     }
 
-    @Test("Harmonic key clash shortens transition overlap and disables beatmatch when harmonicAwareEnabled")
+    @Test("Harmonic key clash shortens transition overlap (including .smooth and fallback) and rejects unparseable keys")
     func harmonicClashDampening() {
         let cMajor = makeAnalysis(bpm: 124.0, key: "C major", keyConfidence: 0.9)
         let fSharpMajor = makeAnalysis(bpm: 124.0, key: "F# major", keyConfidence: 0.9)
@@ -122,6 +131,37 @@ struct AutoMixV1324Tests {
         #expect(awarePlan.harmonicCompatible == false)
         #expect(awarePlan.crossfadeDurationSeconds <= 4.0)
         #expect(awarePlan.isBeatMatched == false)
+
+        let smoothClash = AutoMixPlanner.planTransition(
+            outgoing: cMajor,
+            incoming: fSharpMajor,
+            outgoingDurationSeconds: 200,
+            options: AutomixOptions(preset: .smooth, loudnessMatchEnabled: true, harmonicAwareEnabled: true)
+        )
+        #expect(smoothClash.crossfadeDurationSeconds <= 4.0)
+
+        // Fallback (low beat confidence) must still shorten overlap on key clash
+        let lowBeatOut = TrackAnalysisResult(bpm: 0, beatConfidence: 0.0, key: "C major", keyConfidence: 0.9)
+        let lowBeatIn = TrackAnalysisResult(bpm: 0, beatConfidence: 0.0, key: "F# major", keyConfidence: 0.9)
+        let fallbackClash = AutoMixPlanner.planTransition(
+            outgoing: lowBeatOut,
+            incoming: lowBeatIn,
+            outgoingDurationSeconds: 200,
+            defaultCrossfadeSeconds: 10.0,
+            options: AutomixOptions(preset: .auto, loudnessMatchEnabled: true, harmonicAwareEnabled: true)
+        )
+        #expect(fallbackClash.crossfadeDurationSeconds <= 4.0)
+
+        // Unparseable/whitespace keys with high confidence must never report harmonicCompatible == true
+        let unknownOut = makeAnalysis(bpm: 124.0, key: "Unknown", keyConfidence: 0.95)
+        let unknownIn = makeAnalysis(bpm: 124.0, key: "   ", keyConfidence: 0.95)
+        let unknownPlan = AutoMixPlanner.planTransition(
+            outgoing: unknownOut,
+            incoming: unknownIn,
+            outgoingDurationSeconds: 200,
+            options: AutomixOptions(preset: .auto, loudnessMatchEnabled: true, harmonicAwareEnabled: true)
+        )
+        #expect(unknownPlan.harmonicCompatible == false)
 
         let ignoredPlan = AutoMixPlanner.planTransition(
             outgoing: cMajor,

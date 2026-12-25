@@ -12,10 +12,11 @@ import Foundation
 public enum AddonUrlCodec {
     private static let sharePrefixes = ["rechord-addon://", "bitchord-addon://"]
 
-    /// Unpadded base64url encoding of `{"url":"<trimmed>"}`.
+    /// Unpadded base64url encoding of `{"url":"<trimmed>"}`, or `""` for invalid/non-HTTP URLs.
     public static func encode(_ baseUrl: String) -> String {
         let trimmed = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let payloadData = try? JSONSerialization.data(withJSONObject: ["url": trimmed], options: []) else {
+        guard isValidHttpURL(trimmed),
+              let payloadData = try? JSONSerialization.data(withJSONObject: ["url": trimmed], options: []) else {
             return ""
         }
         return payloadData.base64EncodedString()
@@ -169,18 +170,29 @@ public enum AddonUrlCodec {
         }
     }
 
+    private static func isValidHttpURL(_ candidate: String) -> Bool {
+        guard !candidate.isEmpty,
+              let parsed = URL(string: candidate),
+              let scheme = parsed.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = parsed.host, !host.isEmpty,
+              parsed.user == nil,
+              parsed.password == nil else {
+            return false
+        }
+        return true
+    }
+
     private static func extractHttpURL(_ jsonText: String) -> String? {
         guard let data = jsonText.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
             return nil
         }
-        let rawCandidate = (obj["url"] as? String) ?? (obj["baseUrl"] as? String)
-        guard let candidate = rawCandidate?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !candidate.isEmpty,
-              let parsed = URL(string: candidate),
-              let scheme = parsed.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
-              let host = parsed.host, !host.isEmpty else {
+        let primary = (obj["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = (obj["baseUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = (primary?.isEmpty == false ? primary : nil)
+            ?? (fallback?.isEmpty == false ? fallback : nil)
+        guard let candidate, isValidHttpURL(candidate) else {
             return nil
         }
         return candidate

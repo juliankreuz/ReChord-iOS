@@ -103,14 +103,19 @@ public struct FavoriteLocalArtist: Codable, Sendable, Equatable, Hashable, Ident
         return text
     }
 
-    /// Decodes a JSON string of favorite local artists, returning an empty array on invalid input.
-    public static func decodeJSONString(_ raw: String?) -> [FavoriteLocalArtist] {
-        guard let raw else { return [] }
+    /// Decodes a JSON string of favorite local artists, returning `nil` when `raw` is missing, blank, or invalid JSON.
+    public static func decodeJSONStringStrict(_ raw: String?) -> [FavoriteLocalArtist]? {
+        guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8),
               let decoded = try? JSONDecoder().decode([FavoriteLocalArtist].self, from: data) else {
-            return []
+            return nil
         }
         return sanitize(decoded)
+    }
+
+    /// Decodes a JSON string of favorite local artists, returning an empty array on invalid input.
+    public static func decodeJSONString(_ raw: String?) -> [FavoriteLocalArtist] {
+        decodeJSONStringStrict(raw) ?? []
     }
 }

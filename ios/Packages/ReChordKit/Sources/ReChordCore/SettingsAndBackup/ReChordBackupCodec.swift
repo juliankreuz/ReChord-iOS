@@ -382,8 +382,9 @@ public enum ReChordBackupCodec {
         if let v = s["showNerdStats"]?.boolValue { settings.showNerdStats = v }
         if let v = s["hapticFeedback"]?.boolValue { settings.hapticFeedback = v }
         if let v = s["appLanguageCode"]?.stringValue { settings.appLanguageCode = v }
-        if let rawFavs = (s["favorite_local_artists_json"] ?? s["favoriteLocalArtists"])?.stringValue {
-            settings.favoriteLocalArtists = FavoriteLocalArtist.decodeJSONString(rawFavs)
+        if let rawFavs = (s["favorite_local_artists_json"] ?? s["favoriteLocalArtists"])?.stringValue,
+           let decodedFavs = FavoriteLocalArtist.decodeJSONStringStrict(rawFavs) {
+            settings.favoriteLocalArtists = decodedFavs
         }
 
         if !file.listening.isEmpty {

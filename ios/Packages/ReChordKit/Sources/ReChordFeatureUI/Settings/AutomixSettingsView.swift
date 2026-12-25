@@ -77,10 +77,10 @@ struct AutomixSettingsView: View {
                             set: { enabled in
                                 player.settings.automixEnabled = enabled
                                 player.syncDspSettings()
-                                player.refreshAutomixPlanIfNeeded()
                                 if enabled {
                                     player.applySmartQueueOrderingIfEligible()
                                 }
+                                player.refreshAutomixPlanIfNeeded()
                             }
                         ),
                         disabled: isBypassedByPurePath,

@@ -431,6 +431,18 @@ public enum TrackMatcher: Sendable {
     public static func parseTitle(_ rawTitle: String, artist: String = "") -> TitleParts {
         var working = normalize(rawTitle)
 
+        var versions = Set<String>()
+        var context = Set<String>()
+
+        // Extract bracketed/parenthesized segments first ("(Official Video)", "[Remix]", "「...」")
+        // so trailing "Title - Artist (Official Music Video)" or "Title - Artist (Live)" can still
+        // classify the aside AND strip the artist segment cleanly.
+        let bracketed = extractBracketedSegments(from: working)
+        working = bracketed.stripped
+        for segment in bracketed.segments {
+            classifyAside(segment, intoVersions: &versions, intoContext: &context)
+        }
+
         // Strip leading "Artist - Title" or trailing "Title - Artist" when artist matches
         if !artist.isEmpty {
             let separators = [" - ", " – ", " — ", " | "]
@@ -449,16 +461,6 @@ public enum TrackMatcher: Sendable {
                     }
                 }
             }
-        }
-
-        var versions = Set<String>()
-        var context = Set<String>()
-
-        // Extract bracketed/parenthesized segments: "(Official Video)", "[Remix]", "「...」"
-        let bracketed = extractBracketedSegments(from: working)
-        working = bracketed.stripped
-        for segment in bracketed.segments {
-            classifyAside(segment, intoVersions: &versions, intoContext: &context)
         }
 
         // Handle dash-separated trailing suffixes like "Song - Acoustic" or "Song - 2023 Remaster"

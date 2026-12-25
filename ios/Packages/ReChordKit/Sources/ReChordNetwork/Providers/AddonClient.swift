@@ -50,6 +50,7 @@ public actor AddonClient {
     private let redirectDelegate: AddonRedirectDelegate?
     var cachedManifest: AddonManifest?
     var quietUntil: ContinuousClock.Instant? = nil
+    var retryEligibleAt: ContinuousClock.Instant? = nil
     var searchCache: [String: (expiresAt: Date, tracks: [AddonTrack])] = [:]
     var searchCacheOrder: [String] = []
     static let maxSearchCacheEntries = 128
@@ -124,15 +125,20 @@ public actor AddonClient {
         return out
     }
 
-    /// Resolves any add-on share code/link/JSON via `AddonUrlCodec`, then strips `/manifest.json` and trailing slashes.
-    public static func normalizeBaseURL(_ raw: String) -> String {
-        var s = AddonUrlCodec.resolve(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Strips `/manifest.json` and trailing slashes without decoding share links.
+    public static func stripManifestAndTrailingSlashes(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasSuffix("/") { s.removeLast() }
         if s.lowercased().hasSuffix("/manifest.json") {
             s = String(s.dropLast("/manifest.json".count))
         }
         while s.hasSuffix("/") { s.removeLast() }
         return s
+    }
+
+    /// Resolves any add-on share code/link/JSON via `AddonUrlCodec`, then strips `/manifest.json` and trailing slashes.
+    public static func normalizeBaseURL(_ raw: String) -> String {
+        stripManifestAndTrailingSlashes(AddonUrlCodec.resolve(raw))
     }
 
     public func fetchManifest(forceRefresh: Bool = false) async throws -> AddonManifest {

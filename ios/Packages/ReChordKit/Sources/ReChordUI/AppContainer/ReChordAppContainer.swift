@@ -200,6 +200,7 @@ public final class ReChordAppContainer {
                   appSettings.preloadNextTrack,
                   nextSong.localURL == nil,
                   nextSong.sourceKind != .local,
+                  nextSong.sourceKind != .addon,
                   nextSong.sourceKind != .webdav,
                   nextSong.sourceKind != .jellyfin else {
                 return

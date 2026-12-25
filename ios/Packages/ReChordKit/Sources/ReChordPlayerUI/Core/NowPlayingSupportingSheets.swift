@@ -426,18 +426,21 @@ public struct AutoMixOverviewSheet: View {
     }
 
     public var body: some View {
+        let purePathBypassed = player.isEffectivePurePathActive
         NavigationStack {
             List {
-                Section(ReChordL10n.string("automix_engine_section", fallback: "Transition Engine")) {
+                Section {
                     LabeledContent(ReChordL10n.string("automix", fallback: "AutoMix")) {
                         Text(
-                            player.settings.automixEnabled
-                                ? ReChordL10n.string("on", fallback: "On")
-                                : ReChordL10n.string("off", fallback: "Off")
+                            purePathBypassed
+                                ? ReChordL10n.string("bypassed", fallback: "Bypassed")
+                                : (player.settings.automixEnabled
+                                    ? ReChordL10n.string("on", fallback: "On")
+                                    : ReChordL10n.string("off", fallback: "Off"))
                         )
                         .foregroundStyle(colors.onSurfaceVariant)
                     }
-                    if player.settings.automixEnabled {
+                    if player.settings.automixEnabled && !purePathBypassed {
                         LabeledContent(ReChordL10n.string("automix_style_title", fallback: "Transition style")) {
                             Text(
                                 ReChordL10n.string(
@@ -449,9 +452,13 @@ public struct AutoMixOverviewSheet: View {
                         }
                     }
                     LabeledContent(ReChordL10n.string("crossfade", fallback: "Crossfade")) {
-                        Text(player.settings.crossfadeSeconds > 0.1
-                             ? String(format: "%.1f s", player.settings.crossfadeSeconds)
-                             : ReChordL10n.string("off", fallback: "Off"))
+                        Text(
+                            purePathBypassed
+                                ? ReChordL10n.string("bypassed", fallback: "Bypassed")
+                                : (player.settings.crossfadeSeconds > 0.1
+                                    ? String(format: "%.1f s", player.settings.crossfadeSeconds)
+                                    : ReChordL10n.string("off", fallback: "Off"))
+                        )
                             .monospacedDigit()
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
@@ -460,13 +467,31 @@ public struct AutoMixOverviewSheet: View {
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
                     LabeledContent(ReChordL10n.string("skip_silence", fallback: "Skip Silence")) {
-                        Text(player.settings.skipSilence ? ReChordL10n.string("on", fallback: "On") : ReChordL10n.string("off", fallback: "Off"))
-                            .foregroundStyle(colors.onSurfaceVariant)
+                        Text(
+                            purePathBypassed
+                                ? ReChordL10n.string("bypassed", fallback: "Bypassed")
+                                : (player.settings.skipSilence
+                                    ? ReChordL10n.string("on", fallback: "On")
+                                    : ReChordL10n.string("off", fallback: "Off"))
+                        )
+                        .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                } header: {
+                    Text(ReChordL10n.string("automix_engine_section", fallback: "Transition Engine"))
+                } footer: {
+                    if purePathBypassed {
+                        Text(
+                            ReChordL10n.string(
+                                "automix_pure_path_footer",
+                                fallback: "AutoMix is bypassed while Pure Path is active to preserve bit-exact output."
+                            )
+                        )
+                        .foregroundStyle(colors.onSurfaceVariant)
                     }
                 }
                 .listRowBackground(colors.surfaceVariant)
 
-                if let live = player.automixLiveStatus {
+                if !purePathBypassed, let live = player.automixLiveStatus {
                     Section(ReChordL10n.string("automix_live_section", fallback: "Active Transition")) {
                         HStack {
                             Spacer()
@@ -476,7 +501,7 @@ public struct AutoMixOverviewSheet: View {
                         .padding(.vertical, 4)
                     }
                     .listRowBackground(colors.surfaceVariant)
-                } else if let upcoming = player.upcomingAutomixSummary {
+                } else if !purePathBypassed, let upcoming = player.upcomingAutomixSummary {
                     Section(ReChordL10n.string("automix_next_transition", fallback: "Next Planned Transition")) {
                         LabeledContent(ReChordL10n.string("up_next", fallback: "Up Next")) {
                             Text(upcoming.incomingTitle)
@@ -530,6 +555,9 @@ public struct AutoMixOverviewSheet: View {
                     } else {
                         ForEach(Array(upcoming.enumerated()), id: \.element.id) { offset, nextSong in
                             let badgeLabel: String = {
+                                if purePathBypassed {
+                                    return ReChordL10n.string("bypassed", fallback: "Bypassed")
+                                }
                                 if offset == 0, let summary = player.upcomingAutomixSummary, summary.incomingSongId == nextSong.videoId {
                                     return ReChordL10n.string(summary.style.localizationKey, fallback: summary.style.fallbackTitle)
                                 }

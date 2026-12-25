@@ -186,7 +186,8 @@ public enum AutoMixPlanner {
         let trustedOutKey = (outgoing?.keyConfidence ?? 0) >= 0.25 ? (outgoing?.key ?? "") : ""
         let trustedInKey = (incoming?.keyConfidence ?? 0) >= 0.25 ? (incoming?.key ?? "") : ""
         let harmonicScore = SmartQueueOrderer.harmonicCompatibilityScore(trustedOutKey, trustedInKey)
-        let bothKeysTrusted = !trustedOutKey.isEmpty && !trustedInKey.isEmpty
+        let bothKeysTrusted = SmartQueueOrderer.isValidMusicalKey(trustedOutKey)
+            && SmartQueueOrderer.isValidMusicalKey(trustedInKey)
         let harmonicCompatible = bothKeysTrusted && SmartQueueOrderer.areHarmonicallyCompatible(trustedOutKey, trustedInKey)
         let keyClash = options.harmonicAwareEnabled && bothKeysTrusted && !harmonicCompatible
 
@@ -208,12 +209,13 @@ public enum AutoMixPlanner {
               out.beatConfidence > 0.2, inc.beatConfidence > 0.2 else {
             let safeOutBpm = (outgoing?.bpm.isFinite == true && (outgoing?.bpm ?? 0) > 0) ? (outgoing?.bpm ?? 0) : 0
             let safeIncBpm = (incoming?.bpm.isFinite == true && (incoming?.bpm ?? 0) > 0) ? (incoming?.bpm ?? 0) : 0
+            let effectiveFallback = keyClash ? min(fallbackCrossfade, 4.0) : fallbackCrossfade
             let base = AutoMixPlan(
                 outgoingBpm: safeOutBpm,
                 incomingBpm: safeIncBpm,
-                outgoingMixOutSeconds: max(0, safeDuration - fallbackCrossfade),
+                outgoingMixOutSeconds: max(0, safeDuration - effectiveFallback),
                 incomingMixInSeconds: 0,
-                crossfadeDurationSeconds: fallbackCrossfade,
+                crossfadeDurationSeconds: effectiveFallback,
                 tempoMatchRatio: 1.0,
                 isBeatMatched: false,
                 transitionStyle: .equalPowerFade,
@@ -227,7 +229,7 @@ public enum AutoMixPlanner {
                 harmonicCompatible: harmonicCompatible,
                 vocalClash: vocalClash
             )
-            return applyPreset(base, options: options, safeDuration: safeDuration)
+            return applyPreset(base, options: options, safeDuration: safeDuration, keyClash: keyClash)
         }
 
         // Handle half-time / double-time BPM equivalents (e.g. 70 BPM vs 140 BPM)
@@ -277,13 +279,14 @@ public enum AutoMixPlanner {
             harmonicCompatible: harmonicCompatible,
             vocalClash: vocalClash
         )
-        return applyPreset(base, options: options, safeDuration: safeDuration)
+        return applyPreset(base, options: options, safeDuration: safeDuration, keyClash: keyClash)
     }
 
     private static func applyPreset(
         _ plan: AutoMixPlan,
         options: AutomixOptions,
-        safeDuration: Double
+        safeDuration: Double,
+        keyClash: Bool
     ) -> AutoMixPlan {
         switch options.preset {
         case .auto:
@@ -329,7 +332,9 @@ public enum AutoMixPlanner {
                 vocalClash: plan.vocalClash
             )
         case .smooth:
-            let longerCrossfade = min(12.0, max(plan.crossfadeDurationSeconds, 8.0))
+            let longerCrossfade = keyClash
+                ? min(plan.crossfadeDurationSeconds, 4.0)
+                : min(12.0, max(plan.crossfadeDurationSeconds, 8.0))
             let adjustedMixOut = safeDuration > 0
                 ? max(0, min(plan.outgoingMixOutSeconds, safeDuration - longerCrossfade))
                 : plan.outgoingMixOutSeconds

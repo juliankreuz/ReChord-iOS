@@ -45,6 +45,7 @@ extension ReChordPlayerEngine {
         automixTask?.cancel()
         automixTask = nil
         automixLiveStatus = nil
+        upcomingAutomixSummary = nil
         automixActivePlan = nil
         automixTransitionTriggeredForSongId = nil
         isAnalyzingAutomix = false
@@ -56,7 +57,6 @@ extension ReChordPlayerEngine {
         activeWebMOpusStream?.cancel()
         activeWebMOpusStream = nil
         activeLocalPlaybackURL = nil
-        restoreUnityOutputVolume()
         // Clear previous track's format immediately so stale quality badges never leak across tracks.
         let currentRoute = sessionSupervisor.currentRoute
         activeFormat = PlaybackAudioFormat(
@@ -86,6 +86,7 @@ extension ReChordPlayerEngine {
                 decodeTask = nil
                 renderState.setPlaying(false)
                 teardownEngine()
+                restoreUnityOutputVolume()
                 isBuffering = true
                 clock.reset(duration: song.durationSeconds ?? 0)
                 updateNowPlayingMetadata()
@@ -121,6 +122,7 @@ extension ReChordPlayerEngine {
                 }
                 return
             }
+            clock.reset(duration: song.durationSeconds ?? 0)
             startDecoding(url: url, song: song, startOffsetSeconds: 0, autoPlay: true)
             schedulePreloadNextIfEligible(loadGeneration: loadGen)
             refreshAutomixPlanIfNeeded()
@@ -130,12 +132,17 @@ extension ReChordPlayerEngine {
             wantsPlayback = false
             isPlaying = false
             isBuffering = false
+            renderState.setPlaying(false)
             remotePlayer.stop()
+            restoreUnityOutputVolume()
             lastError = "Online streaming is disabled in Local Only mode."
             updateNowPlayingMetadata()
             return
         }
         guard let resolver = remoteStreamResolver else {
+            renderState.setPlaying(false)
+            remotePlayer.stop()
+            restoreUnityOutputVolume()
             lastError = "No playable audio source URL for \(song.title)."
             isPlaying = false
             isBuffering = false
@@ -152,6 +159,7 @@ extension ReChordPlayerEngine {
         renderState.setPlaying(false)
         teardownEngine()
         remotePlayer.stop()
+        restoreUnityOutputVolume()
         usingRemoteTransport = true
         activeStreamSourceKind = song.sourceKind
         activeStreamSourceName = nil
@@ -360,6 +368,9 @@ extension ReChordPlayerEngine {
                 loadGeneration: loadGen,
                 seamlessUpgrade: manualRequest ? activeSeamless : true
             )
+            if self.trackLoadGeneration == loadGen && self.settings.automixEnabled && !self.isEffectivePurePathActive {
+                self.refreshAutomixPlanIfNeeded()
+            }
             if self.settings.cacheStreamedAudio && !self.videoDisplayRequested {
                 self.scheduleStreamAudioCachingIfEligible(source: upgraded, videoId: song.videoId, loadGeneration: loadGen)
             }

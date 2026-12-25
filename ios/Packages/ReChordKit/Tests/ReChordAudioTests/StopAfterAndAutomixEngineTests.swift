@@ -141,4 +141,78 @@ struct StopAfterAndAutomixEngineTests {
         await engine.seamlessUpgradeTask?.value
         #expect(resolverCalled == true)
     }
+
+    @Test("AutoMix skips Repeat One, recovers after Pure Path bypass, refreshes on duration shift, and preserves active cache keys")
+    @MainActor
+    func automixStateMachineAndCacheHardening() {
+        let (engine, suite) = makeEngine()
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let s1 = makeSong("am1", title: "Track One")
+        let s2 = makeSong("am2", title: "Track Two")
+        engine.settings.automixEnabled = true
+        engine.queue = QueueEngine.startContext(songs: [s1, s2], startIndex: 0)
+        engine.clock.duration = 180
+
+        // Repeat One must not plan a self-transition
+        engine.queue.repeatMode = .one
+        engine.refreshAutomixPlanIfNeeded()
+        #expect(engine.automixActivePlan == nil)
+        #expect(engine.upcomingAutomixSummary == nil)
+
+        // Normal queue plans transition and updates when measured duration shifts significantly
+        engine.queue.repeatMode = .off
+        engine.refreshAutomixPlanIfNeeded()
+        let initialMixOut = engine.automixActivePlan?.outgoingMixOutSeconds ?? 0
+        #expect(initialMixOut > 160 && initialMixOut < 180)
+
+        engine.handleMeasuredDurationUpdate(260)
+        let updatedMixOut = engine.automixActivePlan?.outgoingMixOutSeconds ?? 0
+        #expect(updatedMixOut > 240)
+
+        // Pure Path clears AutoMix plan; turning Pure Path off recovers it via syncDspSettings()
+        engine.settings.purePathBitPerfect = true
+        engine.syncDspSettings()
+        #expect(engine.automixActivePlan == nil)
+        #expect(engine.upcomingAutomixSummary == nil)
+
+        engine.settings.purePathBitPerfect = false
+        engine.syncDspSettings()
+        #expect(engine.automixActivePlan != nil)
+        #expect(engine.upcomingAutomixSummary != nil)
+
+        // 64-entry cache eviction preserves protected active keys
+        for idx in 0..<64 {
+            engine.storeAutomixAnalysis(
+                TrackAnalysisResult(bpm: 120, beatConfidence: 0.9, key: "C major", keyConfidence: 0.9),
+                for: "filler_\(idx)"
+            )
+        }
+        engine.storeAutomixAnalysis(
+            TrackAnalysisResult(bpm: 124, beatConfidence: 0.9, key: "G major", keyConfidence: 0.9),
+            for: "am1",
+            preserving: ["am1", "am2"]
+        )
+        engine.storeAutomixAnalysis(
+            TrackAnalysisResult(bpm: 124, beatConfidence: 0.9, key: "D major", keyConfidence: 0.9),
+            for: "am2",
+            preserving: ["am1", "am2"]
+        )
+        #expect(engine.automixAnalysisCache["am1"] != nil)
+        #expect(engine.automixAnalysisCache["am2"] != nil)
+
+        // Sleep Timer fade-out prevents updateAutomixClockTick from overwriting gain or triggering skipNext
+        engine.isPlaying = true
+        engine.isSleepTimerFadingOut = true
+        engine.applyPlaybackOutputVolume(0.4)
+        engine.updateAutomixClockTick(currentTime: 259.5, duration: 260)
+        #expect(engine.queue.currentIndex == 0)
+        #expect(abs(engine.currentAppOutputGain - 0.4) < 0.01)
+        engine.isSleepTimerFadingOut = false
+
+        // stop() resets attenuated output gain back to unity
+        engine.applyPlaybackOutputVolume(0.25)
+        engine.stop()
+        #expect(engine.currentAppOutputGain == 1.0)
+    }
 }

@@ -45,7 +45,7 @@ Covers `ReChordCore` persistence, `ReChordLibrary`, and `ReChordNetwork`. Read a
   - Support editable playlist add/remove/rename/delete and 2-step Scotty custom cover upload (`InnerTubeClient.parseScottyBlobId` must strip Google XSSI `)]}'` prefixes before decoding JSON), using `SquareCropSheet` for interactive square cover cropping and refreshing via `OnlineMusicStore.loadLibrary(force: true)`.
 - **Open Add-Ons, Share Codes & `JavaScriptCore` Sandbox (`AddonUrlCodec` / `AddonClient` / `JavaScriptModuleRuntime`):**
   - Enforce `ModuleSandboxPolicy` on all JS-backed add-on executions; fail closed with `ModuleSandboxError` / `AddonError`.
-  - Support `rechord-addon://` share links, `rc1:` share codes, and bare `#<encoded>` fragment lines via `AddonUrlCodec` across single add, bulk import (preserving whitespace-preceded inline `#` comments), and copy-share-link actions.
+  - Support `rechord-addon://` share links, `?c=<encoded>` query links, raw base64/JSON share codes, and bare `#<encoded>` fragment lines via `AddonUrlCodec` across single add, bulk import (preserving whitespace-preceded inline `#` comments), and copy-share-link actions.
   - Honor per-addon HTTP `429` cooldown with monotonic backoff deadlines so rate-limited add-ons fail fast without hammering servers or dropping active cooldowns across actor reentrancy.
   - Preserve `q`-only add-on compatibility (ranking up to 15 candidates with strict live/remix/artist-only filtering in `TrackMatcher`) and structured metadata decoding (`AddonManifest`, `AddonTrack`, `AddonSearchResponse`, `AddonStreamResponse`).
   - Keep bulk add-on import (`BulkAddonImportResult`) resilient—one invalid line must not discard valid add-ons.

@@ -119,7 +119,8 @@ extension LocalMusicView {
     }
 
     func searchGroupRow(_ group: LocalNamedGroup) -> some View {
-        Button {
+        let isFav = group.isLocalArtistGroup && player.settings.isFavoriteLocalArtist(group.id)
+        return Button {
             selectedGroup = group
         } label: {
             HStack(spacing: 12) {
@@ -140,6 +141,11 @@ extension LocalMusicView {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
+                if isFav {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(colors.primary)
+                }
                 if group.isHiRes {
                     QualityBadge(text: "HI-RES", isHiRes: true)
                 } else if group.isLossless {
@@ -152,6 +158,21 @@ extension LocalMusicView {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            if group.isLocalArtistGroup {
+                Button {
+                    ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                    player.settings.toggleFavoriteLocalArtist(group.asFavoriteLocalArtist)
+                } label: {
+                    Label(
+                        isFav
+                            ? ReChordL10n.string("unfavorite_local_artist", fallback: "Remove from favorites")
+                            : ReChordL10n.string("favorite_local_artist", fallback: "Favorite artist"),
+                        systemImage: isFav ? "star.slash" : "star"
+                    )
+                }
+            }
+        }
         .listRowBackground(colors.background)
     }
 

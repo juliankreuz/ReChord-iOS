@@ -3252,7 +3252,7 @@
       }
     },
     "addon_add_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -3752,7 +3752,7 @@
       }
     },
     "addon_bulk_import_hint" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -3877,7 +3877,7 @@
       }
     },
     "addon_bulk_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -4002,7 +4002,7 @@
       }
     },
     "addon_share_link_copied" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -4252,7 +4252,7 @@
       }
     },
     "addon_url_footer" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -4377,7 +4377,7 @@
       }
     },
     "addon_url_header" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -18502,7 +18502,7 @@
       }
     },
     "automix_analyzing" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -18877,7 +18877,7 @@
       }
     },
     "automix_chip_bass_swap" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -19002,7 +19002,7 @@
       }
     },
     "automix_chip_filter" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -19127,7 +19127,7 @@
       }
     },
     "automix_chip_key_match" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -19252,7 +19252,7 @@
       }
     },
     "automix_chip_loudness" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -19502,7 +19502,7 @@
       }
     },
     "automix_duration" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -19752,7 +19752,7 @@
       }
     },
     "automix_engine_section" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -19877,7 +19877,7 @@
       }
     },
     "automix_footer" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -20002,7 +20002,7 @@
       }
     },
     "automix_harmonic_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -20127,7 +20127,7 @@
       }
     },
     "automix_harmonic_title" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -20252,7 +20252,7 @@
       }
     },
     "automix_intelligence_section" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -20377,7 +20377,7 @@
       }
     },
     "automix_live_badge_a11y" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -20502,7 +20502,7 @@
       }
     },
     "automix_live_badge_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -20627,7 +20627,7 @@
       }
     },
     "automix_live_badge_title" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -20752,7 +20752,7 @@
       }
     },
     "automix_live_section" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -20877,7 +20877,7 @@
       }
     },
     "automix_loudness_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -21002,7 +21002,7 @@
       }
     },
     "automix_loudness_title" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -22127,7 +22127,7 @@
       }
     },
     "automix_next_transition" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -22252,7 +22252,7 @@
       }
     },
     "automix_no_upcoming" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -23127,7 +23127,7 @@
       }
     },
     "automix_phase_beatmatching" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -23252,7 +23252,7 @@
       }
     },
     "automix_phase_blending" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -23377,7 +23377,7 @@
       }
     },
     "automix_phase_clearing_vocals" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -23502,7 +23502,7 @@
       }
     },
     "automix_phase_filter_sweep" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -23627,7 +23627,7 @@
       }
     },
     "automix_phase_handing_over" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -23752,7 +23752,7 @@
       }
     },
     "automix_phase_leveling_volume" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -23877,7 +23877,7 @@
       }
     },
     "automix_phase_looping_beat" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -24002,7 +24002,7 @@
       }
     },
     "automix_phase_ramping_tempo" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -24127,7 +24127,7 @@
       }
     },
     "automix_phase_swapping_bass" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -24252,7 +24252,7 @@
       }
     },
     "automix_pure_path_footer" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -24377,7 +24377,7 @@
       }
     },
     "automix_smart_queue_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -24502,7 +24502,7 @@
       }
     },
     "automix_smart_queue_title" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -24752,7 +24752,7 @@
       }
     },
     "automix_style_auto" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -24877,7 +24877,7 @@
       }
     },
     "automix_style_auto_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -25002,7 +25002,7 @@
       }
     },
     "automix_style_club_blend" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -25127,7 +25127,7 @@
       }
     },
     "automix_style_club_blend_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -25252,7 +25252,7 @@
       }
     },
     "automix_style_fade" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -25377,7 +25377,7 @@
       }
     },
     "automix_style_fade_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -25502,7 +25502,7 @@
       }
     },
     "automix_style_rise" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -25627,7 +25627,7 @@
       }
     },
     "automix_style_rise_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -25752,7 +25752,7 @@
       }
     },
     "automix_style_smooth" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -25877,7 +25877,7 @@
       }
     },
     "automix_style_smooth_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -26002,7 +26002,7 @@
       }
     },
     "automix_style_title" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -26127,7 +26127,7 @@
       }
     },
     "automix_subtitle" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -26252,7 +26252,7 @@
       }
     },
     "automix_transition_dj_blend" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -26377,7 +26377,7 @@
       }
     },
     "automix_transition_dj_filter" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -26502,7 +26502,7 @@
       }
     },
     "automix_transition_equal_power_fade" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -26627,7 +26627,7 @@
       }
     },
     "automix_upcoming_queue" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -32877,7 +32877,7 @@
       }
     },
     "bypassed" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -33877,7 +33877,7 @@
       }
     },
     "cancel_stop_after_track" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -41502,7 +41502,7 @@
       }
     },
     "copy_addon_share_link" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -71752,7 +71752,7 @@
       }
     },
     "edit" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -81252,7 +81252,7 @@
       }
     },
     "favorite_local_artist" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -84002,7 +84002,7 @@
       }
     },
     "gapless_playback" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -115752,7 +115752,7 @@
       }
     },
     "local_artists_section" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -160252,7 +160252,7 @@
       }
     },
     "on" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -167752,7 +167752,7 @@
       }
     },
     "pipeline_mqa_inactive" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -167877,7 +167877,7 @@
       }
     },
     "pipeline_mqa_passthrough" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -168002,7 +168002,7 @@
       }
     },
     "pipeline_mqa_passthrough_active" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -168127,7 +168127,7 @@
       }
     },
     "pipeline_mqa_software_volume" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -240627,7 +240627,7 @@
       }
     },
     "stop_after_badge" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -240752,7 +240752,7 @@
       }
     },
     "stop_after_this_track" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -241127,7 +241127,7 @@
       }
     },
     "stopping_after_track" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -254002,7 +254002,7 @@
       }
     },
     "unfavorite_local_artist" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
