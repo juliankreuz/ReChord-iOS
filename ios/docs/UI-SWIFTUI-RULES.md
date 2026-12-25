@@ -17,7 +17,7 @@ Match Android `app/src/main/java/com/music/bitchord/ui/theme/Theme.kt` exactly a
 - **Typography Weight Calibration (`SFProDisplay`):** Match Apple Music's slightly lighter visual hierarchy—titles use Semibold where Material defaults feel Bold, metadata uses Medium/Regular cleanly, and body text stays Regular.
 - **BANNED Colors & Accents:** Never introduce purple, violet, or indigo accents (`#8B5CF6`, `.indigo`, `.purple`), hardcoded purple player `MeshGradient`s, or unstyled stock blue `.tint` on buttons, sliders, toggles, tabs, or badges.
 - **Brand Identity:** Keep **Obsidian Vinyl R** icon/branding consistent year-round (no seasonal/festive overlays).
-- **AutoMix Artwork Gating:** Enable AutoMix artwork transitions only on the **Default** skin when Video Mode and layout previews are inactive (off on Vinyl, Poster, Tape Deck, Speaker, and Video Mode).
+- **AutoMix Artwork Gating:** Enable AutoMix artwork transitions only on the **Default** skin when Video Mode and layout previews are inactive (off on Vinyl, Poster, Tape Deck, Speaker, and Video Mode). Display the tappable monochrome `AutomixStatusBadgeView` (with solid fallback when `reduceDynamicBlur` is active) opening `AutoMixOverviewSheet` across supported skins and landscape layouts when `automixEnabled && automixLiveBadge`.
 
 ## Exact Root Navigation, Unified Top Bar & Tab Bar Order (`AppChromeBars.kt` Parity — Hard)
 - **Online & Local mode:** Bottom tabs MUST be in the exact order: **`Home` · `Library` · `Local` · `Search`**.
@@ -31,26 +31,26 @@ Match Android `app/src/main/java/com/music/bitchord/ui/theme/Theme.kt` exactly a
 
 ## Now Playing 5-Skin, Lyrics Loading & Music Video Parity (Hard)
 Matches `NowPlayingScreen.kt`, `AlternateNowPlaying.kt`, `VinylRecord.kt`, `TapeDeck.kt`, `SpeakerNowPlaying.kt`, and `PlayerControls.kt`:
-- **Shared Chrome:** Minimal top drag handle (`36 × 4.5 pt`, no cluttered top menus or score pills); dynamic artwork-derived dark backdrop (never hardcoded purple; neutral charcoal fallback when no art or `reduceDynamicBlur` is enabled); clean 3-slot bottom bar (`Lyrics` · `Audio Output` · `Queue`); subtle Audio Quality badge opening `AudioPipelineSheet`.
+- **Shared Chrome:** Minimal top drag handle (`36 × 4.5 pt`, no cluttered top menus or score pills); dynamic artwork-derived dark backdrop (never hardcoded purple; neutral charcoal fallback when no art or `reduceDynamicBlur` is enabled); clean 3-slot bottom bar (`Lyrics` · `Audio Output` · `Queue`); subtle Audio Quality badge opening `AudioPipelineSheet`; tappable `AutomixStatusBadgeView` opening `AutoMixOverviewSheet` during active transitions.
 - **Default Skin:** Centered square album art (`12 pt` corner radius, subtle pause scale), left-aligned Title + Artist with circular frosted `Favorite` and `More (⋯)` buttons on the right, ultra-thin borderless progress scrubber (`6 pt` idle → `10 pt` active, elapsed & remaining/total timestamps), clean bare `Previous` / large `Play-Pause` / `Next` transport glyphs, optional thin Volume row (respecting `hideVolumeBar`), and 3-slot bottom row.
 - **Vinyl Skin:** Oversized cropped spinning grooved platter anchored upper-left (`VinylTonearmGeometry` proportions) with all `16` finishes (`VinylFinish`), micro-grooves, specular sheen, center album artwork label (`0.516 × radius`) + spindle hole, upper-right pivoting turntable tonearm (clearing status bar), left-aligned Title / Artist / live lyric line, and a vertical right-side column of circular frosted playback pill controls (`⋯`, `♥`, `⏮`, `▶/⏸`, `⏭`).
-- **Poster Skin:** Edge-to-edge full-bleed top album artwork clipped along the bottom with ReChord's parabolic curved edge, a curved rim progress scrubber with rotated elapsed/remaining timestamps at its endpoints, toggleable outward-radiating curved rim spectrum bars (`posterVisualizer`), live lyric line + Title / Artist on the left, and the vertical right-side transport rail.
+- **Poster Skin:** Edge-to-edge full-bleed top album artwork clipped along the bottom with ReChord's parabolic curved edge, a curved rim progress scrubber with rotated elapsed/remaining timestamps at its endpoints, toggleable outward-radiating curved rim spectrum bars (`posterVisualizer`), `PosterAutoMixOverlay` when live AutoMix is active, live lyric line + Title / Artist on the left, and the vertical right-side transport rail.
 - **Tape Deck Skin:** Open reel-to-reel transport (NOT a boxed cassette card) with two large staggered 3-window metallic reels (`5` finishes in `TapeDeckFinish`: Brushed Silver, Matte Graphite, Champagne Gold, Raw Titanium, Midnight Anodized, plus `tapeDeckWholeReels` option), dynamically wound brown/black magnetic tape packs reflecting playback progress, center album artwork on the reel hub, polished steel guide rollers, optical tape sensor with status LED, magnetic tape head + felt pressure pad + bronze leaf spring, left-aligned Title / Artist, and the vertical right-side transport rail.
 - **Speaker Skin (`SpeakerSkinView.swift`):** Woofer driver rendered with metallic mounting flange, 8 countersunk bolts, rubber surround, 3 cone finishes (`SpeakerConeFinish`: Paper, Woven, Brushed aluminum), 3 color modes (`SpeakerColorMode`: Graphite, Match album art, Custom hex), optional `speakerFullView` ("Show the whole speaker") framing, curved arc scrubber along the outer bezel that clears the top pull handle (`SpeakerDriverGeometry` / `SpeakerArc`), and bass-reactive spring/follower cone excursion (`speakerMoveWithMusic`, `SpeakerSpringPhysics`, `SpeakerFollowerPhysics`, `SpeakerBeatDetector`) honoring `reduceAnimation`, plus full portrait and landscape layouts.
 - **Unified Lyrics Loading Cue:** Across **all 5** Now Playing skins, show the animated pulsing lyrics dots cue (`AnimatedLyricsDots` / `LYRICS_LOADING_SENTINEL` parity) while lyrics load—honoring `reduceAnimation`, RTL, and VoiceOver. Never render static `"..."` text or random loading/intro phrases.
 - **Switch to Music Video (Reliability Rule):** `ReChordPlayerEngine` MUST expose `@Observable`-backed `activeVideoPlayer` and `hasActiveVideoTrack` state so toggling Music Video immediately updates SwiftUI and mounts `MusicVideoPlayerView` with live frames, supporting portrait/landscape square-vs-original aspect ratio (`videoAspectSquare`, `VideoBoxLayoutMath`). See [AUDIO-DSP-RULES.md](AUDIO-DSP-RULES.md) for HLS reuse and MP4 probing rules.
 
 ## Exact Settings Hub & 12-Category Ordering (Hard)
-Matches `SettingsSheet.kt`, `SettingsPrimitives.kt`, and `SettingsChoicePages.kt`:
+Matches `SettingsSheet.kt`, `SettingsPrimitives.kt`, `SettingsChoicePages.kt`, and `AutomixSettingsScreen.kt`:
 - Use ReChord's monochrome inset card grammar (`14 pt` corner radius, `16 pt` horizontal inset, `22 pt` monochrome `onBackground` icons, `0.5 pt` inset dividers, uppercase section headers, clean monochrome switches & chevrons) with live cross-category Settings search at top.
 - Prefix output-specific controls cleanly (`"USB only"`, `"CoreAudio USB"`, `"Headphone jack only"`) and label per-DAC values clearly (`"Saved for this DAC"` where applicable).
 - **Top Hub Sections in Exact Android Order:**
   1. **App Mode** segmented card (`Online & Local` / `Local Only`)
   2. **Account & Integrations** (YouTube Music, Spotify, Discord OAuth2 PKCE + legacy token fallback, ListenBrainz) + **Listen Together**
-  3. **Audio Quality & Sources** (`Sources`, `Direct Source Stream`, `Seamless Quality Upgrade`, `On Wi-Fi` quality picker, `On Mobile Data` quality picker, `Dolby Atmos / Spatial`, `Audio Pipeline`)
+  3. **Audio Quality & Sources** (`Sources` with manifest URL / `rechord-addon://` share link / `rc1:` share code single & bulk import, `Direct Source Stream`, `Seamless Quality Upgrade`, `On Wi-Fi` quality picker, `On Mobile Data` quality picker, `Dolby Atmos / Spatial`, `Audio Pipeline`)
   4. **All 12 Settings Categories in Exact `SettingsCategory` Order** (hide `Downloads` and `Content Preferences` in `Local Only` mode):
      1. `Downloads`
-     2. `Playback`
+     2. `Playback` (includes dedicated monochrome `AutomixSettingsView` subpage with 5 curve previews, loudness/harmonic/smart-queue toggles, and live badge preview)
      3. `Content Preferences`
      4. `Appearance`
      5. `Performance`
@@ -61,7 +61,7 @@ Matches `SettingsSheet.kt`, `SettingsPrimitives.kt`, and `SettingsChoicePages.kt
      10. `Diagnostics`
      11. `Language`
      12. `Credits`
-  5. **Colophon:** Preserve `ReChordVersion.displayLabel` (`ReChord Unofficial 1.32.3`) and `https://github.com/juliankreuz/ReChord-iOS`.
+  5. **Colophon:** Preserve `ReChordVersion.displayLabel` (`ReChord Unofficial 1.32.4`) and `https://github.com/juliankreuz/ReChord-iOS`.
 
 ## Exact Universal `SongActionsMenu` Ordering (Hard)
 Every song row across Home, Library, Local, Search, Queue, and Now Playing `⋯` MUST expose the unified actions menu matching Android `SongActionsMenu.kt` group order (showing context-applicable items):
@@ -69,14 +69,14 @@ Every song row across Home, Library, Local, Search, Queue, and Now Playing `⋯`
 2. **Player controls (when on Now Playing):** `Now Playing Layout` (+ active Vinyl/Tape/Speaker finish), `Switch to Music Video` / `Switch to Audio`, `Equalizer` (with active preset value), `Audio Pipeline`
 3. **Quick actions:** `Like`, `Dislike` (online), `Share`
 4. **Source & Version actions (when applicable):** `Upgrade Quality` / `Revert to Original`, `Convert to Video` / `Convert to Audio`
-5. **Queue & Library:** `Add to Playlist`, `Remove from Playlist` (when in playlist), `Start Radio`, `Play Next`, `Add to Queue`, `Download` / `Saved to Downloads` (with cancel/retry/delete states), `Upload to WebDAV` (when configured), `Remove from Cache`, `Remove from History` (when in History), `Edit Audio Tags` (local), `Change Artwork` (local), `Remove from Library` / `Delete from Device` (local)
+5. **Queue & Library:** `Add to Playlist`, `Remove from Playlist` (when in playlist), `Start Radio`, `Play Next`, `Add to Queue`, `Stop After This Track` (when playing), `Download` / `Saved to Downloads` (with cancel/retry/delete states), `Upload to WebDAV` (when configured), `Remove from Cache`, `Remove from History` (when in History), `Edit Audio Tags` (local), `Change Artwork` (local), `Remove from Library` / `Delete from Device` (local)
 6. **Navigation & Info:** `Open Album`, `Open Artist`, `Open Folder` (local), `Song Info`
-7. **Now Playing tools:** `Sleep Timer` (`Off`, `End of Track`, `5/10/15/30/45/60 min`, `Custom`, plus `Fade out` toggle), `AutoMix Overview`, `Lyrics Offset`, `Copy Diagnostic Log`
+7. **Now Playing tools:** `Sleep Timer` (`Off`, `End of Track` / `Stop after this track`, `5/10/15/30/45/60 min`, `Custom`, plus `Fade out` toggle), `AutoMix Overview`, `Lyrics Offset`, `Copy Diagnostic Log`
 
 ## Data-Driven Sort Menus & Other Screens Parity
 - **Data-Driven Sort Menus:** Every Sort menu (Online, Library, Local, Downloads, Cache) MUST dynamically show only applicable metadata fields that exist and vary on that page (no dead/constant fields, while preserving any active saved sort). Use **`Name`** (not `"Title"`) on Artists, Album Artists, Subscriptions, Genres, and Folders.
-- **Collection & Hub Screens (`HomeView`, `LibraryView`, `LocalMusicView`, `SearchView`):** Bold display headers, equal monochrome `Play` / `Shuffle` buttons, subtle `0.5 pt` thumbnail borders (`thumbnailBorder`), monochrome inverted active pills, Local Music Hub rows (`Songs`, `Hi-Res`, `Albums`, `Artists`, `Folders`), editable playlist toolbar actions (**Change cover** via `SquareCropSheet`, **Rename playlist**, **Delete playlist**), Downloads multi-select bulk **Add to playlist**, and local detail screens reusing online header/artwork layout grammar.
-- **Sheets & Components (`MiniPlayerAccessory`, `QueueSheet`, `EqualizerSheet`, `AudioPipelineSheet`, `SyncedLyricsView`, `PlaylistPickerSheet`, `SquareCropSheet`):** Interactive 2D Tone Pad canvas + vertical 12-band EQ sliders in `EqualizerSheet`, monochrome `MiniPlayerAccessory` chrome, dark `InlineQueuePaneView` with upward/downward drag-to-reorder, and single-line ellipsis (`lineLimit(1)`) on pill, tab, and action labels.
+- **Collection & Hub Screens (`HomeView`, `LibraryView`, `LocalMusicView`, `SearchView`):** Bold display headers, equal monochrome `Play` / `Shuffle` buttons, subtle `0.5 pt` thumbnail borders (`thumbnailBorder`), monochrome inverted active pills, Library **Favorite Local Artists** shelf (synced with local artist & album artist detail heart toggles), Local Music Hub rows (`Songs`, `Hi-Res`, `Albums`, `Artists`, `Folders`), editable playlist toolbar actions (**Change cover** via `SquareCropSheet`, **Rename playlist**, **Delete playlist**), Downloads multi-select bulk **Add to playlist**, and local detail screens reusing online header/artwork layout grammar.
+- **Sheets & Components (`MiniPlayerAccessory`, `QueueSheet`, `EqualizerSheet`, `AudioPipelineSheet`, `SyncedLyricsView`, `PlaylistPickerSheet`, `SquareCropSheet`):** Interactive 2D Tone Pad canvas + vertical 12-band EQ sliders in `EqualizerSheet`, monochrome `MiniPlayerAccessory` chrome, dark `InlineQueuePaneView` with upward/downward drag-to-reorder and single-line `Stop after this track` pill, and single-line ellipsis (`lineLimit(1)`) on pill, tab, and action labels.
 
 ## Responsive Layouts, Safe Areas, RTL & Accessibility
 - **Portrait & Landscape:** Keep `FloatingBottomBar` and `MiniPlayer` side by side in landscape (capped total bar width matching Android `<= 880 dp` behavior) with an untinted `32 pt` A–Z quick-jump rail on long alphabetical lists.
@@ -97,5 +97,5 @@ Every song row across Home, Library, Local, Search, Queue, and Now Playing `⋯`
 Before reporting iOS UI work done, follow the 3-way Simulator verification in [TESTING-AND-RELEASE.md](TESTING-AND-RELEASE.md): capture **settled** PNG screenshots (never mid-transition) of affected screens, skins, themes, orientations, and toggles; inspect critically for optical alignment, padding waste, overlap, contrast, and real artwork; and confirm clean console logs.
 
 ## Known Code Gaps to Align Later (Tracked Backlog)
-All previously tracked Priority 1 & Priority 2 UI/UX parity items are wired and verified (including full 7-group `SongActionsMenu` / `NowPlayingContextMenu` parity: `Select Songs`, `Upgrade Quality` / `Revert to Original`, `Convert to Video` / `Convert to Audio`, per-row `Remove from Playlist`, `Upload to WebDAV`, `Remove from Cache`, local `Change Artwork`, `Remove from Library`, `Delete from Device`, `Open Folder`, and `AutoMix Overview`; plus side-by-side landscape `FloatingBottomBar` + `MiniPlayer` capped at `<= 880 pt`, untinted `32 pt` A–Z quick-jump rail `AlphabetQuickJumpRail`, and 2-column landscape `TagEditorSheet`).
+All previously tracked Priority 1 & Priority 2 UI/UX parity items (including upstream `v1.32.4` AutoMix settings/live badge, Stop After This Track, Favorite Local Artists, add-on share links/codes, and USB MQA diagnostics) are wired and verified.
 - No open tracked SwiftUI parity gaps remain; add any newly introduced Android features here as upstream evolves.

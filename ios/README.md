@@ -1,6 +1,6 @@
 # ReChord iOS
 
-Native SwiftUI, `AVAudioEngine`, CoreAudio, and C++17 DSP port of ReChord (`v1.32.3`). Licensed under GNU GPL-3.0-or-later (see `LICENSE` and `NOTICE` in the repository root).
+Native SwiftUI, `AVAudioEngine`, CoreAudio, and C++17 DSP port of ReChord (`v1.32.4`). Licensed under GNU GPL-3.0-or-later (see `LICENSE` and `NOTICE` in the repository root).
 
 ## Requirements
 - Xcode with Swift 6.2 tools (`swift-tools-version: 6.2` in `Packages/ReChordKit/Package.swift`).
@@ -13,21 +13,21 @@ Native SwiftUI, `AVAudioEngine`, CoreAudio, and C++17 DSP port of ReChord (`v1.3
 
 | Path | Responsibility |
 | --- | --- |
-| `App/` | Thin SwiftUI app entry (`ReChordApp.swift`), `Info.plist` (Prod `com.music.rechord`) & `Info-Preview.plist` (Preview `com.rechord.preview`), `Localizable.xcstrings` (`2,137` keys × `20` locales), `PrivacyInfo.xcprivacy`, `Assets.xcassets` |
+| `App/` | Thin SwiftUI app entry (`ReChordApp.swift`), `Info.plist` (Prod `com.music.rechord`) & `Info-Preview.plist` (Preview `com.rechord.preview`), `Localizable.xcstrings` (`2,235` keys × `20` locales), `PrivacyInfo.xcprivacy`, `Assets.xcassets` |
 | `Config/` | `Base.xcconfig`, `Prod.xcconfig` & `Preview.xcconfig` for side-by-side Prod/Preview builds without duplicating Xcode targets |
-| `Packages/ReChordKit/Sources/ReChordCore/` | Pure domain models, `ReChordVersion`, `ReChordSafeMath`, `ReChordDeepLink`, `AppSettings`, `SecureDnsConfig`, `StreamFormatProbe`, EQ curves, fidelity scoring, `LibrarySort`, `TrackMatcher`, `ImportedPlaylistStore`, lyrics parser, queue engine, Keychain, Replay stats & backups |
+| `Packages/ReChordKit/Sources/ReChordCore/` | Pure domain models (`AutomixModels`, `FavoriteLocalArtist`, `AudioFidelity`), `ReChordVersion`, `ReChordSafeMath`, `ReChordDeepLink`, `AddonUrlCodec`, `AppSettings`, `SecureDnsConfig`, `StreamFormatProbe`, EQ curves, `LibrarySort`, `TrackMatcher`, `SmartQueueOrderer`, `ImportedPlaylistStore`, lyrics parser, queue engine, Keychain, Replay stats & backups |
 | `Packages/ReChordKit/Sources/ReChordSkinMath/` | Pure Now Playing skin physics, gesture arbitration, and responsive chrome geometry (zero UI/AVFoundation deps) |
 | `Packages/ReChordKit/Sources/ReChordAnalyzerC/` | C++17 offline audio analyzer (`-fno-fast-math`, `-ffp-contract=off`, exact IEEE) |
 | `Packages/ReChordKit/Sources/ReChordLoopMixC/` | C++17 lock-free real-time DSP, ring buffer, 15-slot EQ, LoopMix, DSD decimator (`-fno-fast-math`, `Accelerate`) |
 | `Packages/ReChordKit/Sources/ReChordDSP/` | Swift 6 bridges over `ReChordAnalyzerC` and `ReChordLoopMixC` |
-| `Packages/ReChordKit/Sources/ReChordAudio/` | `AVAudioEngine` dual-deck playback, CoreAudio route supervision, Now Playing bridge, HLS/MP4, remote lossless, and WebM/Opus streaming |
+| `Packages/ReChordKit/Sources/ReChordAudio/` | `AVAudioEngine` dual-deck playback, AutoMix transitions, Stop After This Track, CoreAudio route supervision, Now Playing bridge, HLS/MP4, remote lossless, and WebM/Opus streaming |
 | `Packages/ReChordKit/Sources/ReChordLibrary/` | Local folder scanning, tolerant FLAC parsing, security-scoped bookmarks, `.cue`/`.m3u8`/`.pls`, tag editor, artwork cache |
-| `Packages/ReChordKit/Sources/ReChordNetwork/` | YouTube Music InnerTube (with playlist CRUD, privacy & custom cover upload), multi-service `PlaylistLinkImporter`, JioSaavn, open add-ons (`JavaScriptCore`), lyrics & romanization, Secure DNS (DoH), Discord OAuth2 PKCE, WebDAV, Jellyfin, downloads, Listen Together & scrobbling |
+| `Packages/ReChordKit/Sources/ReChordNetwork/` | YouTube Music InnerTube (with playlist CRUD, privacy & custom cover upload), multi-service `PlaylistLinkImporter`, JioSaavn, open add-ons (`JavaScriptCore`, share links/codes & HTTP 429 cooldown), lyrics & romanization, Secure DNS (DoH), Discord OAuth2 PKCE, WebDAV, Jellyfin, downloads, Listen Together & scrobbling |
 | `Packages/ReChordKit/Sources/ReChordDesignSystem/` | Monochrome + Liquid Glass design tokens, shared components, MiniPlayer, SongActionsMenu, interactive sheet & orientation chrome |
-| `Packages/ReChordKit/Sources/ReChordPlayerUI/` | Now Playing chrome, 5 skins (**Default**, **Vinyl**, **Poster**, **Tape Deck**, **Speaker**), skin appearance editors, synced lyrics & Music Video |
-| `Packages/ReChordKit/Sources/ReChordFeatureUI/` | Home, Library, Local Music, Search, Settings hub & submenus, Listen Together, Replay, account & remote library integrations |
+| `Packages/ReChordKit/Sources/ReChordPlayerUI/` | Now Playing chrome, 5 skins (**Default**, **Vinyl**, **Poster**, **Tape Deck**, **Speaker**), live AutoMix badge & overview, skin appearance editors, synced lyrics & Music Video |
+| `Packages/ReChordKit/Sources/ReChordFeatureUI/` | Home, Library (including Favorite Local Artists), Local Music, Search, Settings hub & submenus (including AutoMix), Listen Together, Replay, account & remote library integrations |
 | `Packages/ReChordKit/Sources/ReChordUI/` | Thin app composition root (`ReChordRootView` + `ReChordAppContainer`) |
-| `Packages/ReChordKit/Tests/` | 5 Swift Testing targets (`429` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`) including automated `ArchitectureGuardrailTests` |
+| `Packages/ReChordKit/Tests/` | 5 Swift Testing targets (`448` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`) including automated `ArchitectureGuardrailTests` |
 | `scripts/` | `build-sidestore-ipa.sh` (unsigned sideload IPA, Prod/Preview), `generate-altstore-source.py` (AltStore/SideStore feed JSON), and `publish-testflight.sh` (App Store Connect upload) |
 | `docs/` | Detailed iOS engineering rules and checklists |
 

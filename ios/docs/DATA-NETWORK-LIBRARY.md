@@ -33,6 +33,7 @@ Covers `ReChordCore` persistence, `ReChordLibrary`, and `ReChordNetwork`. Read a
 - **Supported Files & Document Opening:** Keep `SupportedAudioFiles` aligned with `CFBundleDocumentTypes` in `App/Info.plist` (`public.audio`, FLAC, MP3, M4A, WAV, M3U) and keep `UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace` intact.
 - **Split `.cue` Container Safety (`CueSheetParser`):** Tracks clipped from a single physical image file share one `localURL`. Key overrides, hides, and metadata references by unique track ID—never allow deleting or rewriting the shared backing audio file from a single split `.cue` track. Match `.m3u8`/`.pls` (`PlaylistParser`) entries carefully against raw unsplit songs.
 - **Tag Editing (`AudioTagEditor`):** Fail closed on unsupported or read-only containers; validate writes so failed edits never corrupt the original audio file. Preserve `AudioTagEditorError` surfacing to the user.
+- **Favorite Local Artists (`FavoriteLocalArtist`):** Persist favorite local artists/album artists in `AppSettings` and `ReChordBackupCodec`, normalize Android `local_artist:` / `local_album_artist:` browse IDs via `canonicalBrowseId`, and trigger a local library scan on cold launch when `favoriteLocalArtists` is non-empty so Library cards resolve cleanly.
 - **Multi-Disc & Sorting Parity:** Preserve `LocalIgnoreArticlesMode` and clean disc/track ordering inside `LocalAlbumGroup` and `LocalLibrarySnapshot`.
 
 ## Online Providers, Playlists, Add-Ons & Sandbox (`ReChordNetwork`)
@@ -42,9 +43,11 @@ Covers `ReChordCore` persistence, `ReChordLibrary`, and `ReChordNetwork`. Read a
 - **Playlist Lifecycle, Membership & Custom Covers (`PlaylistMembershipIndex` / `SquareCropSheet`):**
   - Track loaded playlist membership with `PlaylistMembershipIndex` (45 s TTL optimistic pending overlay so duplicate-add warnings and membership checkmarks update immediately across `PlaylistPickerSheet`, `SongActionsMenu`, and bulk Downloads).
   - Support editable playlist add/remove/rename/delete and 2-step Scotty custom cover upload (`InnerTubeClient.parseScottyBlobId` must strip Google XSSI `)]}'` prefixes before decoding JSON), using `SquareCropSheet` for interactive square cover cropping and refreshing via `OnlineMusicStore.loadLibrary(force: true)`.
-- **Open Add-Ons & `JavaScriptCore` Sandbox (`AddonClient` / `JavaScriptModuleRuntime`):**
+- **Open Add-Ons, Share Codes & `JavaScriptCore` Sandbox (`AddonUrlCodec` / `AddonClient` / `JavaScriptModuleRuntime`):**
   - Enforce `ModuleSandboxPolicy` on all JS-backed add-on executions; fail closed with `ModuleSandboxError` / `AddonError`.
-  - Preserve `q`-only add-on compatibility (ranking up to 15 candidates) and structured metadata decoding (`AddonManifest`, `AddonTrack`, `AddonSearchResponse`, `AddonStreamResponse`).
+  - Support `rechord-addon://` share links, `rc1:` share codes, and bare `#<encoded>` fragment lines via `AddonUrlCodec` across single add, bulk import (preserving whitespace-preceded inline `#` comments), and copy-share-link actions.
+  - Honor per-addon HTTP `429` cooldown with monotonic backoff deadlines so rate-limited add-ons fail fast without hammering servers or dropping active cooldowns across actor reentrancy.
+  - Preserve `q`-only add-on compatibility (ranking up to 15 candidates with strict live/remix/artist-only filtering in `TrackMatcher`) and structured metadata decoding (`AddonManifest`, `AddonTrack`, `AddonSearchResponse`, `AddonStreamResponse`).
   - Keep bulk add-on import (`BulkAddonImportResult`) resilient—one invalid line must not discard valid add-ons.
 - **Remote Libraries (`WebDAVClient` / `RemoteLibraryStore` / `JellyfinClient`):**
   - Close/cancel URLSession tasks and file streams cleanly on every error, cancellation, or early-exit path.
@@ -58,6 +61,6 @@ Covers `ReChordCore` persistence, `ReChordLibrary`, and `ReChordNetwork`. Read a
   - Queue failed scrobbles safely (`PendingScrobble`) and handle `ScrobbleSubmissionOutcome` cleanly.
 
 ## Backups & Schema Compatibility (`ReChordBackupCodec`)
-- Preserve cross-platform `ReChordBackupFile` v1 compatibility with Android `BackupFile` (`SCHEMA_VERSION = 1`, `ReChordVersion.backupVersionName`, defaulted optional fields, strict app-key validation, `DEVICE_LOCAL` exclusion, and per-key type-mismatch isolation on import so one bad preference never aborts the whole restore).
+- Preserve cross-platform `ReChordBackupFile` v1 compatibility with Android `BackupFile` (`SCHEMA_VERSION = 1`, `ReChordVersion.backupVersionName`, defaulted optional fields, strict app-key validation, `DEVICE_LOCAL` exclusion, `favoriteLocalArtists` browse-ID normalization, and per-key type-mismatch isolation on import so one bad preference never aborts the whole restore).
 - Never drop or silently overwrite user settings, custom EQ presets (`CustomEqualizerPreset`), or listening stats (`ListeningStatsStore`) on schema migration.
 - Seed new-install defaults safely without clobbering existing user preferences.
