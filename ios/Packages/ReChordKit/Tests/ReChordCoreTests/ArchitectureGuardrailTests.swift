@@ -38,10 +38,17 @@ struct ArchitectureGuardrailTests {
     }
 
     /// Strips `//` line comments and nested `/* ... */` block comments in a single pass while properly
-    /// lexing standard (`"..."`), multiline (`"""..."""`), and raw (`#"..."#`, `#"""..."""#`) Swift strings.
-    /// When `blankStrings` is true, non-newline characters inside string literals are replaced with spaces
-    /// so string contents (such as `"foo; import Combine"`) cannot mimic top-level `import` statements.
+    /// lexing standard (`"..."`), multiline (`"""..."""`), raw (`#"..."#`, `#"""..."""#`), and interpolated
+    /// (`\(...)` / `\#(...)`) Swift strings.
+    /// When `blankStrings` is true, non-newline characters inside string literals and their interpolations
+    /// are replaced with spaces so string contents (such as `"foo; import Combine"`) cannot mimic `import` lines.
     private static func stripSwiftComments(in source: String, blankStrings: Bool = false) -> String {
+        struct StringFrame {
+            let hashes: Int
+            let multiline: Bool
+            var interpParenDepth: Int
+        }
+
         var result = ""
         result.reserveCapacity(source.count)
         let chars = Array(source)
@@ -49,9 +56,7 @@ struct ArchitectureGuardrailTests {
         var i = 0
         var blockDepth = 0
         var inLineComment = false
-        var inString = false
-        var stringHashCount = 0
-        var stringIsMultiline = false
+        var stringStack: [StringFrame] = []
 
         func hasQuotes(at index: Int, count quoteCount: Int) -> Bool {
             guard index + quoteCount <= count else { return false }
@@ -102,25 +107,29 @@ struct ArchitectureGuardrailTests {
                 continue
             }
 
-            if inString {
-                // Handle backslash escape sequence (`\` followed by `stringHashCount` `#` chars + escaped char).
-                if c == "\\" && hasHashes(at: i + 1, count: stringHashCount) && i + 1 + stringHashCount < count {
-                    let advance = 2 + stringHashCount
+            if let top = stringStack.last, top.interpParenDepth == 0 {
+                // Handle backslash escape or string interpolation (`\` + `top.hashes` `#` chars + next char).
+                if c == "\\" && hasHashes(at: i + 1, count: top.hashes) && i + 1 + top.hashes < count {
+                    let advance = 2 + top.hashes
+                    let isInterpolation = chars[i + 1 + top.hashes] == "("
                     for offset in 0..<advance {
                         let ch = chars[i + offset]
                         result.append(blankStrings && ch != "\n" ? " " : ch)
                     }
+                    if isInterpolation {
+                        stringStack[stringStack.count - 1].interpParenDepth = 1
+                    }
                     i += advance
                     continue
                 }
-                // Check closing delimiter (`"""` or `"` followed by `stringHashCount` `#` chars).
-                let quoteCount = stringIsMultiline ? 3 : 1
-                if hasQuotes(at: i, count: quoteCount) && hasHashes(at: i + quoteCount, count: stringHashCount) {
-                    let delimLen = quoteCount + stringHashCount
+                // Check closing delimiter (`"""` or `"` followed by `top.hashes` `#` chars).
+                let quoteCount = top.multiline ? 3 : 1
+                if hasQuotes(at: i, count: quoteCount) && hasHashes(at: i + quoteCount, count: top.hashes) {
+                    let delimLen = quoteCount + top.hashes
                     for offset in 0..<delimLen {
                         result.append(blankStrings ? " " : chars[i + offset])
                     }
-                    inString = false
+                    stringStack.removeLast()
                     i += delimLen
                     continue
                 }
@@ -152,10 +161,19 @@ struct ArchitectureGuardrailTests {
                 for offset in 0..<delimLen {
                     result.append(blankStrings ? " " : chars[i + offset])
                 }
-                inString = true
-                stringHashCount = hashes
-                stringIsMultiline = isMultiline
+                stringStack.append(StringFrame(hashes: hashes, multiline: isMultiline, interpParenDepth: 0))
                 i += delimLen
+                continue
+            }
+
+            if !stringStack.isEmpty {
+                if c == "(" {
+                    stringStack[stringStack.count - 1].interpParenDepth += 1
+                } else if c == ")" {
+                    stringStack[stringStack.count - 1].interpParenDepth -= 1
+                }
+                result.append(blankStrings && c != "\n" ? " " : c)
+                i += 1
                 continue
             }
 
@@ -452,11 +470,17 @@ struct ArchitectureGuardrailTests {
     @Test("Deployment target stays aligned on iOS 18.0 across Package.swift, project.pbxproj, and xcconfig")
     func deploymentTargetAlignedOnIOS18() throws {
         let iosRoot = try Self.iosRootURL()
-        let manifest = try String(
+        let rawManifest = try String(
             contentsOf: iosRoot.appendingPathComponent("Packages/ReChordKit/Package.swift"),
             encoding: .utf8
         )
-        #expect(manifest.contains(".iOS(.v18)"), "Package.swift must declare .iOS(.v18)")
+        let manifest = Self.stripSwiftComments(in: rawManifest, blankStrings: true)
+        let iosPlatformRegex = try NSRegularExpression(pattern: #"\.iOS\(\s*([^)]+)\s*\)"#)
+        let manifestNS = manifest as NSString
+        let iosPlatforms = iosPlatformRegex
+            .matches(in: manifest, range: NSRange(location: 0, length: manifestNS.length))
+            .map { manifestNS.substring(with: $0.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        #expect(iosPlatforms == [".v18"], "Package.swift must declare .iOS(.v18) only (found: \(iosPlatforms))")
 
         let pbxproj = try String(
             contentsOf: iosRoot.appendingPathComponent("ReChord.xcodeproj/project.pbxproj"),
@@ -470,19 +494,17 @@ struct ArchitectureGuardrailTests {
         #expect(values.allSatisfy { $0 == "18.0" }, "Mismatched IPHONEOS_DEPLOYMENT_TARGET values: \(values)")
 
         let xcconfigRegex = try NSRegularExpression(
-            pattern: #"(?m)^\s*IPHONEOS_DEPLOYMENT_TARGET(?:\[[^\]]*\])?\s*=\s*([0-9.]+)(?:\s*//.*)?\s*$"#
+            pattern: #"(?m)^\s*IPHONEOS_DEPLOYMENT_TARGET(?:\[[^\]]*\])?\s*=\s*(.*?)\s*(?://.*)?$"#
         )
         let baseConfig = try String(
             contentsOf: iosRoot.appendingPathComponent("Config/Base.xcconfig"),
             encoding: .utf8
         )
         let baseNS = baseConfig as NSString
-        let baseMatches = xcconfigRegex.matches(in: baseConfig, range: NSRange(location: 0, length: baseNS.length))
-        #expect(baseMatches.count == 1, "Expected IPHONEOS_DEPLOYMENT_TARGET in Config/Base.xcconfig")
-        #expect(
-            baseMatches.map { baseNS.substring(with: $0.range(at: 1)) } == ["18.0"],
-            "Config/Base.xcconfig IPHONEOS_DEPLOYMENT_TARGET must be 18.0"
-        )
+        let baseValues = xcconfigRegex
+            .matches(in: baseConfig, range: NSRange(location: 0, length: baseNS.length))
+            .map { baseNS.substring(with: $0.range(at: 1)).trimmingCharacters(in: .whitespaces) }
+        #expect(baseValues == ["18.0"], "Config/Base.xcconfig IPHONEOS_DEPLOYMENT_TARGET must be 18.0 (found: \(baseValues))")
         for flavorConfig in ["Config/Prod.xcconfig", "Config/Preview.xcconfig"] {
             let text = try String(
                 contentsOf: iosRoot.appendingPathComponent(flavorConfig),
@@ -491,7 +513,7 @@ struct ArchitectureGuardrailTests {
             let flavorNS = text as NSString
             let flavorValues = xcconfigRegex
                 .matches(in: text, range: NSRange(location: 0, length: flavorNS.length))
-                .map { flavorNS.substring(with: $0.range(at: 1)) }
+                .map { flavorNS.substring(with: $0.range(at: 1)).trimmingCharacters(in: .whitespaces) }
             #expect(
                 flavorValues.allSatisfy { $0 == "18.0" },
                 "\(flavorConfig) overrides IPHONEOS_DEPLOYMENT_TARGET to \(flavorValues)"
@@ -499,7 +521,7 @@ struct ArchitectureGuardrailTests {
         }
     }
 
-    @Test("Import parser handles raw/multiline strings, block comments, fileprivate, and semicolon chains")
+    @Test("Import parser handles raw/multiline/interpolated strings, block comments, fileprivate, and semicolon chains")
     func importParserEdgeCases() {
         let sample = #"""
         // Comment with /* opener that must not swallow following imports
@@ -510,6 +532,11 @@ struct ArchitectureGuardrailTests {
         let raw1 = #"say "hi" /* not a comment */"#
         let raw2 = #"trailing backslash\"#
         let fake = "foo; import MediaPlayer"
+        let interpEscapedQuote = "arg=\(value ?? "\"")"
+        let interpCommentOpener = "path=\(fallback ?? "/*")"
+        let interpFakeImport = "note: \(label ?? "foo; import UIKit")"
+        let interpWithComment = "a \(/* " ) */ x)"
+        let rawInterp = #"raw \#("nested")"#
         let multi = """
         say "hi
         import AVKit
