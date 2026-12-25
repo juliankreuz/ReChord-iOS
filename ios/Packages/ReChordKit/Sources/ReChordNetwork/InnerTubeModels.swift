@@ -374,11 +374,18 @@ public struct BrowsePage: Sendable, Equatable {
     public let title: String?
     public let shelves: [BrowseShelf]
     public let continuationToken: String?
+    public let headerThumbnailURL: URL?
 
-    public init(title: String? = nil, shelves: [BrowseShelf] = [], continuationToken: String? = nil) {
+    public init(
+        title: String? = nil,
+        shelves: [BrowseShelf] = [],
+        continuationToken: String? = nil,
+        headerThumbnailURL: URL? = nil
+    ) {
         self.title = title
         self.shelves = shelves
         self.continuationToken = continuationToken
+        self.headerThumbnailURL = headerThumbnailURL
     }
 }
 

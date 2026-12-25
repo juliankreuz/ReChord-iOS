@@ -120,6 +120,7 @@ struct ReChordApp: App {
         let listenTogetherStore = ListenTogetherStore()
         onlineStore.isLocalOnlyMode = (appSettings.appMode == .localOnly)
         onlineStore.hideExplicitContent = appSettings.hideExplicitContent
+        onlineStore.qobuzEnabled = appSettings.qobuzEnabled
 
         // Write FLAC Vorbis / MP3 ID3v2 tags onto newly downloaded tracks before atomic commit,
         // strictly guarded by `AudioTagEditor.canWrite(url:)` so unsupported formats (.m4a/.webm) skip safely.
@@ -494,6 +495,9 @@ struct ReChordApp: App {
                 .onOpenURL { url in
                     handleIncomingURL(url)
                 }
+                .onChange(of: settings.qobuzEnabled) { _, enabled in
+                    online.qobuzEnabled = enabled
+                }
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     switch phase {
                     case .active:
@@ -518,6 +522,7 @@ struct ReChordApp: App {
                     await ArtworkCache.shared.updateDiskCacheLimit(megabytes: settings.maxArtworkCacheMb)
                     await StreamAudioCache.shared.updateMaxMegabytes(settings.maxStreamAudioCacheMb)
                     online.hideExplicitContent = settings.hideExplicitContent
+                    online.qobuzEnabled = settings.qobuzEnabled
                     await online.applyContentLocale(
                         language: settings.contentLanguage,
                         region: settings.contentRegion

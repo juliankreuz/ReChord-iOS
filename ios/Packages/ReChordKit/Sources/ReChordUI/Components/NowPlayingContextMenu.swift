@@ -130,7 +130,7 @@ public struct NowPlayingContextMenuOverlay: View {
     }
 
     private func isOnlineCatalogTrack(_ song: Song) -> Bool {
-        song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon
+        song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon || song.sourceKind == .qobuz
     }
 
     private var shareText: String {

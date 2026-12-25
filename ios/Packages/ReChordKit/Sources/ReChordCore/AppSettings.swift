@@ -374,6 +374,18 @@ public final class AppSettings {
     public var fullBleedArtwork: Bool {
         didSet { defaults.set(fullBleedArtwork, forKey: Keys.fullBleedArtwork) }
     }
+    public var nativeAspectArtwork: Bool {
+        didSet { defaults.set(nativeAspectArtwork, forKey: Keys.nativeAspectArtwork) }
+    }
+    public var fullBleedDetailArtwork: Bool {
+        didSet { defaults.set(fullBleedDetailArtwork, forKey: Keys.fullBleedDetailArtwork) }
+    }
+    public var detailMeshBackground: Bool {
+        didSet { defaults.set(detailMeshBackground, forKey: Keys.detailMeshBackground) }
+    }
+    public var qobuzEnabled: Bool {
+        didSet { defaults.set(qobuzEnabled, forKey: Keys.qobuzEnabled) }
+    }
     public var animatedCoverArt: Bool {
         didSet { defaults.set(animatedCoverArt, forKey: Keys.animatedCoverArt) }
     }
@@ -625,6 +637,10 @@ public final class AppSettings {
         self.tapeDeckReelsLevel = defaults.object(forKey: Keys.tapeDeckReelsLevel) as? Bool ?? false
         self.dynamicArtworkTint = defaults.object(forKey: Keys.dynamicArtworkTint) as? Bool ?? true
         self.fullBleedArtwork = defaults.object(forKey: Keys.fullBleedArtwork) as? Bool ?? true
+        self.nativeAspectArtwork = defaults.object(forKey: Keys.nativeAspectArtwork) as? Bool ?? false
+        self.fullBleedDetailArtwork = defaults.object(forKey: Keys.fullBleedDetailArtwork) as? Bool ?? true
+        self.detailMeshBackground = defaults.object(forKey: Keys.detailMeshBackground) as? Bool ?? true
+        self.qobuzEnabled = defaults.object(forKey: Keys.qobuzEnabled) as? Bool ?? true
         self.animatedCoverArt = defaults.object(forKey: Keys.animatedCoverArt) as? Bool ?? true
         self.posterAnimatedArtwork = defaults.object(forKey: Keys.posterAnimatedArtwork) as? Bool ?? true
         self.canvasOverCellular = defaults.object(forKey: Keys.canvasOverCellular) as? Bool ?? false
@@ -962,6 +978,10 @@ public final class AppSettings {
         static let tapeDeckReelsLevel = "rechord.ui.tapeDeckReelsLevel"
         static let dynamicArtworkTint = "rechord.ui.dynamicArtworkTint"
         static let fullBleedArtwork = "rechord.ui.fullBleedArtwork"
+        static let nativeAspectArtwork = "rechord.ui.nativeAspectArtwork"
+        static let fullBleedDetailArtwork = "rechord.ui.fullBleedDetailArtwork"
+        static let detailMeshBackground = "rechord.ui.detailMeshBackground"
+        static let qobuzEnabled = "rechord.sources.qobuzEnabled"
         static let animatedCoverArt = "rechord.ui.animatedCoverArt"
         static let posterAnimatedArtwork = "rechord.ui.posterAnimatedArtwork"
         static let canvasOverCellular = "rechord.ui.canvasOverCellular"

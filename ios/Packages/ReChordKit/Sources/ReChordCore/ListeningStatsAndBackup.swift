@@ -1273,6 +1273,10 @@ public enum ReChordBackupCodec {
         map["tapeDeckReelsLevel"] = .bool(settings.tapeDeckReelsLevel)
         map["dynamicArtworkTint"] = .bool(settings.dynamicArtworkTint)
         map["fullBleedArtwork"] = .bool(settings.fullBleedArtwork)
+        map["nativeAspectArtwork"] = .bool(settings.nativeAspectArtwork)
+        map["fullBleedDetailArtwork"] = .bool(settings.fullBleedDetailArtwork)
+        map["detailMeshBackground"] = .bool(settings.detailMeshBackground)
+        map["qobuzEnabled"] = .bool(settings.qobuzEnabled)
         map["animatedCoverArt"] = .bool(settings.animatedCoverArt)
         map["posterAnimatedArtwork"] = .bool(settings.posterAnimatedArtwork)
         map["canvasOverCellular"] = .bool(settings.canvasOverCellular)
@@ -1413,6 +1417,10 @@ public enum ReChordBackupCodec {
         if let v = s["tapeDeckReelsLevel"]?.boolValue { settings.tapeDeckReelsLevel = v }
         if let v = s["dynamicArtworkTint"]?.boolValue { settings.dynamicArtworkTint = v }
         if let v = s["fullBleedArtwork"]?.boolValue { settings.fullBleedArtwork = v }
+        if let v = (s["nativeAspectArtwork"] ?? s["native_aspect_artwork"])?.boolValue { settings.nativeAspectArtwork = v }
+        if let v = (s["fullBleedDetailArtwork"] ?? s["full_bleed_detail_artwork"])?.boolValue { settings.fullBleedDetailArtwork = v }
+        if let v = (s["detailMeshBackground"] ?? s["detail_mesh_background"])?.boolValue { settings.detailMeshBackground = v }
+        if let v = (s["qobuzEnabled"] ?? s["qobuz_enabled"])?.boolValue { settings.qobuzEnabled = v }
         if let v = (s["animatedCoverArt"] ?? s["animated_canvas"])?.boolValue { settings.animatedCoverArt = v }
         if let v = (s["posterAnimatedArtwork"] ?? s["poster_animated_artwork"])?.boolValue { settings.posterAnimatedArtwork = v }
         if let v = (s["canvasOverCellular"] ?? s["canvas_over_cellular"])?.boolValue { settings.canvasOverCellular = v }

@@ -40,6 +40,7 @@ public struct SourcesSettingsView: View {
     @State private var editorPresentation: AddonEditorPresentation?
     @State private var showBulkImportSheet = false
     @State private var showJellyfinConnectSheet = false
+    @State private var showQobuzSheet = false
 
     public init(
         online: OnlineMusicStore,
@@ -72,10 +73,14 @@ public struct SourcesSettingsView: View {
                     // Priority-ordered online sources + Add addon + Import addons in bulk
                     ReChordSettingsGroup(
                         header: "Audio Sources & Priority",
-                        footer: "When resolving a track, ReChord checks enabled add-ons from top to bottom before falling back to YouTube Music.",
+                        footer: "When resolving a track, ReChord checks Qobuz (if signed in) and enabled add-ons from top to bottom before falling back to YouTube Music.",
                         topSpacing: 16,
                         colors: colors
                     ) {
+                        qobuzPriorityRow
+
+                        ReChordRowDivider(startInset: 54, colors: colors)
+
                         ForEach(Array(online.addons.enumerated()), id: \.element.id) { index, addon in
                             if index > 0 {
                                 ReChordRowDivider(startInset: 54, colors: colors)
@@ -89,7 +94,7 @@ public struct SourcesSettingsView: View {
 
                         // Fixed YouTube Music built-in row at bottom of ranked priority list
                         HStack(spacing: 12) {
-                            priorityBadge(number: online.addons.count + 1, active: true)
+                            priorityBadge(number: online.addons.count + 2, active: true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("YouTube Music")
                                     .font(.system(size: 16, weight: .medium))
@@ -262,6 +267,81 @@ public struct SourcesSettingsView: View {
             JellyfinConnectSheet(store: jellyfin)
                 .environment(\.rechordThemePreference, themePreference)
         }
+        .sheet(isPresented: $showQobuzSheet) {
+            QobuzSignInSheet(store: online.qobuz) {
+                player.settings.qobuzEnabled = true
+                online.qobuzEnabled = true
+            }
+            .environment(\.rechordThemePreference, themePreference)
+        }
+    }
+
+    private var qobuzPriorityRow: some View {
+        let qobuz = online.qobuz
+        let active = qobuz.isSignedIn && qobuz.canStream && player.settings.qobuzEnabled
+        let subtitle: String = {
+            if !qobuz.isSignedIn {
+                return ReChordL10n.string("qobuz_sign_in_prompt", fallback: "Sign in with your Qobuz account for Hi-Res FLAC")
+            }
+            if !qobuz.canStream {
+                return ReChordL10n.string("qobuz_no_subscription_short", fallback: "No active streaming subscription")
+            }
+            let name = qobuz.displayName.isEmpty ? "Qobuz" : qobuz.displayName
+            if let sub = qobuz.subscriptionLabel, !sub.isEmpty {
+                return "\(name) · \(sub)"
+            }
+            return name
+        }()
+
+        return HStack(spacing: 12) {
+            Button {
+                showQobuzSheet = true
+            } label: {
+                HStack(spacing: 12) {
+                    priorityBadge(number: 1, active: active)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(ReChordL10n.string("qobuz_account_title", fallback: "Qobuz"))
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(colors.onBackground)
+                                .lineLimit(1)
+                            if qobuz.isSignedIn {
+                                Text(qobuz.preferredQuality.shortBadge)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(colors.outline.opacity(0.6), in: Capsule())
+                            }
+                        }
+                        Text(subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Toggle("Enable Qobuz", isOn: Binding(
+                get: { qobuz.isSignedIn && player.settings.qobuzEnabled },
+                set: { newValue in
+                    if newValue && !qobuz.isSignedIn {
+                        showQobuzSheet = true
+                    } else {
+                        player.settings.qobuzEnabled = newValue
+                        online.qobuzEnabled = newValue
+                    }
+                }
+            ))
+            .labelsHidden()
+            .tint(colors.isDark ? Color(white: 0.45) : .black)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .opacity(active || !qobuz.isSignedIn ? 1.0 : 0.58)
     }
 
     private func priorityBadge(number: Int, active: Bool) -> some View {
@@ -280,7 +360,7 @@ public struct SourcesSettingsView: View {
                 editorPresentation = .edit(addon)
             } label: {
                 HStack(spacing: 12) {
-                    priorityBadge(number: index + 1, active: addon.enabled)
+                    priorityBadge(number: index + 2, active: addon.enabled)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(addon.name)

@@ -1285,8 +1285,11 @@ private struct UsbDacAudioSettingsSubmenu: View {
                     ReChordRowDivider(colors: colors)
                     ReChordSettingsToggleRow(
                         icon: "cable.connector",
-                        title: "USB only · Native Sample-Rate Matching",
-                        subtitle: "Match USB DAC hardware clock to track sample rate",
+                        title: ReChordL10n.string("bit_perfect_action_match_dac_rate", fallback: "Match DAC sample rate"),
+                        subtitle: ReChordL10n.string(
+                            "match_dac_sample_rate_subtitle",
+                            fallback: "Match USB DAC hardware clock to track sample rate"
+                        ),
                         isOn: Binding(
                             get: { player.settings.nativeSampleRateMatching },
                             set: { player.settings.nativeSampleRateMatching = $0 }
@@ -1884,6 +1887,50 @@ private struct AppearanceSettingsSubmenu: View {
                         isOn: Binding(
                             get: { player.settings.fullBleedArtwork },
                             set: { player.settings.fullBleedArtwork = $0 }
+                        ),
+                        colors: colors
+                    )
+                    if !player.settings.fullBleedArtwork {
+                        ReChordRowDivider(colors: colors)
+                        ReChordSettingsToggleRow(
+                            icon: "aspectratio",
+                            title: ReChordL10n.string("native_aspect_cover_art", fallback: "Original cover aspect ratio"),
+                            subtitle: ReChordL10n.string(
+                                "native_aspect_cover_art_subtitle",
+                                fallback: "Show non-square artwork in its original shape on the Default layout"
+                            ),
+                            isOn: Binding(
+                                get: { player.settings.nativeAspectArtwork },
+                                set: { player.settings.nativeAspectArtwork = $0 }
+                            ),
+                            colors: colors
+                        )
+                    }
+                    ReChordRowDivider(colors: colors)
+                    ReChordSettingsToggleRow(
+                        icon: "rectangle.portrait.tophalf.inset.filled",
+                        title: ReChordL10n.string("full_screen_detail_cover", fallback: "Full-screen detail cover"),
+                        subtitle: ReChordL10n.string(
+                            "full_screen_detail_cover_subtitle",
+                            fallback: "Stretch cover artwork edge-to-edge on album, artist, and folder pages"
+                        ),
+                        isOn: Binding(
+                            get: { player.settings.fullBleedDetailArtwork },
+                            set: { player.settings.fullBleedDetailArtwork = $0 }
+                        ),
+                        colors: colors
+                    )
+                    ReChordRowDivider(colors: colors)
+                    ReChordSettingsToggleRow(
+                        icon: "circle.hexagongrid.fill",
+                        title: ReChordL10n.string("detail_mesh_background", fallback: "Artwork mesh background"),
+                        subtitle: ReChordL10n.string(
+                            "detail_mesh_background_subtitle",
+                            fallback: "Use Now Playing's multi-color artwork mesh behind album and artist pages"
+                        ),
+                        isOn: Binding(
+                            get: { player.settings.detailMeshBackground },
+                            set: { player.settings.detailMeshBackground = $0 }
                         ),
                         colors: colors
                     )

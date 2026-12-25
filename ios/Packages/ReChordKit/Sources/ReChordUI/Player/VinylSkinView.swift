@@ -489,13 +489,16 @@ public struct VinylSkinView: View {
     public let hapticEnabled: Bool
     public let previewOnly: Bool
     public let onSeek: ((Double) -> Void)?
+    public let onScrubChanged: ((Bool) -> Void)?
     public let onSkipNext: (() -> Void)?
     public let onSkipPrevious: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @GestureState private var isTonearmDragActive = false
+    @State private var scrubGestureToken = UUID()
     @State private var spinDriver = VinylSpinDriver()
     @State private var swapDriver = VinylSwapDriver()
     @State private var isCoasting = false
@@ -532,6 +535,7 @@ public struct VinylSkinView: View {
         hapticEnabled: Bool = true,
         previewOnly: Bool = false,
         onSeek: ((Double) -> Void)? = nil,
+        onScrubChanged: ((Bool) -> Void)? = nil,
         onSkipNext: (() -> Void)? = nil,
         onSkipPrevious: (() -> Void)? = nil
     ) {
@@ -554,6 +558,7 @@ public struct VinylSkinView: View {
         self.hapticEnabled = hapticEnabled
         self.previewOnly = previewOnly
         self.onSeek = onSeek
+        self.onScrubChanged = onScrubChanged
         self.onSkipNext = onSkipNext
         self.onSkipPrevious = onSkipPrevious
     }
@@ -704,13 +709,25 @@ public struct VinylSkinView: View {
                 }
             }
             // Hit-tested tonearm scrub: ONLY claims gestures starting on/near tonearm or stylus!
-            .gesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .local)
+            // Starts at minimumDistance: 0 to reserve tonearm touches synchronously before a fast
+            // simultaneous move frame can trigger sheet pull-down, while deferring seek until 6pt movement.
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
                     .updating($isTonearmDragActive) { _, state, _ in
                         state = true
                     }
                     .onChanged { value in
                         guard !previewOnly, onSeek != nil else { return }
+                        if sheetGestureState?.isSheetDragging == true {
+                            let wasScrubbing = isScrubbing
+                            if isScrubbing || activeScrubClaimed != nil {
+                                activeScrubClaimed = nil
+                                isScrubbing = false
+                                sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                                if wasScrubbing { onScrubChanged?(false) }
+                            }
+                            return
+                        }
                         if activeScrubClaimed == nil {
                             let startPt = SkinPoint(x: Double(value.startLocation.x), y: Double(value.startLocation.y))
                             let hitTonearm = geometry.isInTonearmScrubZone(
@@ -720,32 +737,47 @@ public struct VinylSkinView: View {
                             )
                             activeScrubClaimed = hitTonearm
                             if hitTonearm {
-                                isScrubbing = true
-                                ReChordHaptics.tap(enabled: hapticEnabled)
+                                sheetGestureState?.setChildGestureActive(true, token: scrubGestureToken)
                             }
                         }
                         guard activeScrubClaimed == true else { return }
+                        let moved = hypot(Double(value.translation.width), Double(value.translation.height))
+                        if !isScrubbing {
+                            guard moved >= 6.0 else { return }
+                            isScrubbing = true
+                            onScrubChanged?(true)
+                            ReChordHaptics.tap(enabled: hapticEnabled)
+                        }
                         let pt = SkinPoint(x: Double(value.location.x), y: Double(value.location.y))
                         let nextProgress = geometry.progress(forTouchPoint: pt)
                         scrubProgress = nextProgress
                     }
                     .onEnded { _ in
-                        defer {
-                            activeScrubClaimed = nil
-                        }
-                        guard activeScrubClaimed == true else { return }
-                        let target = scrubProgress * durationSeconds
+                        let wasScrubbing = isScrubbing
+                        activeScrubClaimed = nil
                         isScrubbing = false
+                        sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                        guard wasScrubbing else { return }
+                        let target = scrubProgress * durationSeconds
+                        onScrubChanged?(false)
                         if durationSeconds > 0 {
                             onSeek?(target)
                         }
                     }
             )
             .onChange(of: isTonearmDragActive) { _, active in
-                if !active && (isScrubbing || activeScrubClaimed != nil) {
+                if !active {
+                    let wasScrubbing = isScrubbing
                     activeScrubClaimed = nil
                     isScrubbing = false
+                    sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                    if wasScrubbing {
+                        onScrubChanged?(false)
+                    }
                 }
+            }
+            .onDisappear {
+                sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
             }
             // Horizontal AlternateTrackSwipe works cleanly everywhere outside the tonearm scrub grab!
             .alternateTrackSwipe(
@@ -790,9 +822,12 @@ public struct VinylSkinView: View {
             swapDriver.recordSkipSignal(direction: skipSignalDirection, nonce: newNonce)
         }
         .onChange(of: song?.id) { _, _ in
+            let wasScrubbing = isScrubbing
             swipeState = TrackSwipeState()
             isScrubbing = false
             activeScrubClaimed = nil
+            sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+            if wasScrubbing { onScrubChanged?(false) }
             seekArcPeekTask?.cancel()
             seekArcPeekTask = nil
             seekArcPeekAlpha = 0
@@ -967,7 +1002,8 @@ public struct VinylSkinView: View {
                         platterRadius: platterRadius,
                         labelDiameter: labelDiameter,
                         palette: palette,
-                        cachedDisc: cachedDisc
+                        cachedDisc: cachedDisc,
+                        isActiveDisc: false
                     )
                     .allowsHitTesting(false)
                 } else if frameState.dragNorm > 0.005, let prevTrack = previousSong {
@@ -987,7 +1023,8 @@ public struct VinylSkinView: View {
                         platterRadius: platterRadius,
                         labelDiameter: labelDiameter,
                         palette: palette,
-                        cachedDisc: cachedDisc
+                        cachedDisc: cachedDisc,
+                        isActiveDisc: false
                     )
                     .allowsHitTesting(false)
                 }
@@ -1011,7 +1048,8 @@ public struct VinylSkinView: View {
                     platterRadius: platterRadius,
                     labelDiameter: labelDiameter,
                     palette: palette,
-                    cachedDisc: cachedDisc
+                    cachedDisc: cachedDisc,
+                    isActiveDisc: false
                 )
                 .opacity(frame.outgoingVisible ? 1.0 : 0.0)
                 .allowsHitTesting(false)
@@ -1026,7 +1064,8 @@ public struct VinylSkinView: View {
                 platterRadius: platterRadius,
                 labelDiameter: labelDiameter,
                 palette: palette,
-                cachedDisc: cachedDisc
+                cachedDisc: cachedDisc,
+                isActiveDisc: true
             )
 
             // 3. Seek arc indicator (visible while scrubbing or 3s peek on track start)
@@ -1063,9 +1102,11 @@ public struct VinylSkinView: View {
         platterRadius: CGFloat,
         labelDiameter: CGFloat,
         palette: VinylFinishPalette,
-        cachedDisc: VinylTextureCache.CachedDisc?
+        cachedDisc: VinylTextureCache.CachedDisc?,
+        isActiveDisc: Bool
     ) -> some View {
         let shadowDiameter = platterRadius * 2.28
+        let dockEnabled = isActiveDisc && !landscape && !previewOnly
         ZStack(alignment: .topLeading) {
             // 0. Baked Radial Platter Drop Shadow (softens, widens, and shifts down-right as disc lifts!)
             Circle()
@@ -1105,6 +1146,7 @@ public struct VinylSkinView: View {
                             preferredPixelSize: 1024
                         )
                         .clipShape(Circle())
+                        .nowPlayingDockCustomMaskArtwork(enabled: dockEnabled)
 
                         if let cachedDisc {
                             Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
@@ -1141,6 +1183,7 @@ public struct VinylSkinView: View {
                             preferredPixelSize: 1024
                         )
                         .clipShape(Circle())
+                        .nowPlayingDockCustomMaskArtwork(enabled: dockEnabled)
                         .overlay(
                             Circle()
                                 .strokeBorder(.black.opacity(0.32), lineWidth: 1.2)
@@ -1160,6 +1203,21 @@ public struct VinylSkinView: View {
                     stationaryLightingView(platterRadius: platterRadius, palette: palette)
                         .opacity(transform.sheenAlpha)
                         .allowsHitTesting(false)
+                }
+
+                // Unrotated dock anchor centered on the active platter artwork ONLY (never neighbor/outgoing discs)
+                // so the flying MiniPlayer cover lands dead-center without rotation bounding-box inflation.
+                if isActiveDisc {
+                    let dockDiameter = finish == .pictureDisc ? platterRadius * 2 : labelDiameter
+                    Color.clear
+                        .frame(width: dockDiameter, height: dockDiameter)
+                        .allowsHitTesting(false)
+                        .nowPlayingDockTarget(
+                            cornerRadius: dockDiameter * 0.5,
+                            landsAt: NowPlayingSheetMotionMath.dockReelCoverLandsAt,
+                            usesCustomShapeMask: true,
+                            enabled: dockEnabled
+                        )
                 }
             }
             .frame(width: platterRadius * 2, height: platterRadius * 2)

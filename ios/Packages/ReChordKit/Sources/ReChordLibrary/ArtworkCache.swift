@@ -383,6 +383,52 @@ private final class ArtworkHeaderProviderBox: @unchecked Sendable {
     }
 }
 
+private final class MissingLocalArtworkBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: Set<String> = []
+    private var order: [String] = []
+    private let maxEntries: Int
+
+    init(maxEntries: Int) {
+        self.maxEntries = maxEntries
+    }
+
+    func contains(_ path: String) -> Bool {
+        lock.withLock { paths.contains(path) }
+    }
+
+    var count: Int {
+        lock.withLock { paths.count }
+    }
+
+    func record(_ path: String) {
+        lock.withLock {
+            guard !paths.contains(path) else { return }
+            paths.insert(path)
+            order.append(path)
+            while order.count > maxEntries {
+                let evicted = order.removeFirst()
+                paths.remove(evicted)
+            }
+        }
+    }
+
+    func remove(_ path: String) {
+        lock.withLock {
+            if paths.remove(path) != nil {
+                order.removeAll { $0 == path }
+            }
+        }
+    }
+
+    func removeAll() {
+        lock.withLock {
+            paths.removeAll()
+            order.removeAll()
+        }
+    }
+}
+
 /// Bounded LRU memory + disk-backed cache of downsampled `CGImage` thumbnails for embedded local & remote covers.
 public actor ArtworkCache {
     public typealias RequestHeadersProvider = @Sendable (URL) -> [String: String]
@@ -390,6 +436,7 @@ public actor ArtworkCache {
 
     private nonisolated let ramCache: SendableImageRAMCache
     private nonisolated let headerProviderBox = ArtworkHeaderProviderBox()
+    private nonisolated let missingLocalBox = MissingLocalArtworkBox(maxEntries: ArtworkCache.maxMissingLocalEntries)
     private let redirectGuard: ArtworkRedirectGuard
     private let session: URLSession
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
@@ -397,6 +444,7 @@ public actor ArtworkCache {
     private var tintOrder: [String] = []
     private var purgeGeneration: UInt64 = 0
     private static let maxTintEntries = 256
+    private static let maxMissingLocalEntries = 1_024
     private static let maxRemoteArtworkBytes = 16 * 1024 * 1024
 
     public init(maxBytes: Int = 64 * 1024 * 1024, maxCount: Int = 320, session: URLSession? = nil) {
@@ -450,16 +498,23 @@ public actor ArtworkCache {
 
     /// Lock-free synchronous RAM cache lookup safe to call from `@MainActor` during SwiftUI `body`
     /// evaluation so cached covers appear on Frame 0 with zero placeholder flash.
-    /// Falls back to a larger already-resident bucket (`512` / `1024`) when available.
+    /// Falls back to a larger already-resident bucket (`512` / `1024`) when available, and optionally
+    /// falls back to a smaller already-resident bucket (`512` / `256`, e.g. MiniPlayer cover) when
+    /// `allowSmallerFallback` is `true` so dock transitions paint instantly while `1024px` decodes.
     public nonisolated func cachedThumbnailSync(
         forAudioURL audioURL: URL?,
         remoteURL: URL?,
-        maxPixelSize: Int = 256
+        maxPixelSize: Int = 256,
+        allowSmallerFallback: Bool = false
     ) -> CGImage? {
         let bounded = max(32, maxPixelSize)
         var candidateSizes = [bounded]
         if bounded < 512 { candidateSizes.append(512) }
         if bounded < 1024 { candidateSizes.append(1024) }
+        if allowSmallerFallback {
+            if bounded > 512 { candidateSizes.append(512) }
+            if bounded > 256 { candidateSizes.append(256) }
+        }
 
         if let audioURL {
             for px in candidateSizes {
@@ -502,6 +557,7 @@ public actor ArtworkCache {
         ramCache.removeAllObjects()
         tintCache.removeAll()
         tintOrder.removeAll()
+        missingLocalBox.removeAll()
         session.configuration.urlCache?.removeAllCachedResponses()
     }
 
@@ -527,6 +583,24 @@ public actor ArtworkCache {
         }
         tintCache = tintCache.filter { !$0.key.contains(pathPrefix) }
         tintOrder.removeAll { $0.contains(pathPrefix) }
+        missingLocalBox.remove(pathPrefix)
+    }
+
+    /// Invalidates all negative-cached local no-art entries (e.g. after a local library rescan).
+    public nonisolated func clearMissingLocalCache() {
+        missingLocalBox.removeAll()
+    }
+
+    public nonisolated func isKnownMissingLocalArtwork(for audioURL: URL) -> Bool {
+        missingLocalBox.contains(audioURL.standardizedFileURL.path)
+    }
+
+    public nonisolated var missingLocalArtworkCount: Int {
+        missingLocalBox.count
+    }
+
+    private func recordMissingLocalArtwork(path: String) {
+        missingLocalBox.record(path)
     }
 
     /// Invalidates all cached thumbnail buckets for a remote artwork URL.
@@ -570,9 +644,13 @@ public actor ArtworkCache {
     /// Singleflight deduplication ensures N list cells for the same album trigger only 1 decode.
     public func thumbnail(forAudioURL url: URL, maxPixelSize: Int = 256) async -> CGImage? {
         let boundedSize = max(32, maxPixelSize)
+        let standardizedPath = url.standardizedFileURL.path
         let key = Self.fileCacheKey(for: url, maxPixelSize: boundedSize)
         if let hit = ramCache.object(forKey: key) {
             return hit
+        }
+        if missingLocalBox.contains(standardizedPath) {
+            return nil
         }
         if let existing = inFlight[key] {
             return await existing.value
@@ -605,8 +683,13 @@ public actor ArtworkCache {
         }
         let result = await task.value
 
-        if let result, purgeGeneration == generation {
-            store(result, forKey: key)
+        if purgeGeneration == generation {
+            if let result {
+                missingLocalBox.remove(standardizedPath)
+                store(result, forKey: key)
+            } else if !Task.isCancelled && FileManager.default.fileExists(atPath: standardizedPath) {
+                recordMissingLocalArtwork(path: standardizedPath)
+            }
         }
         return result
     }

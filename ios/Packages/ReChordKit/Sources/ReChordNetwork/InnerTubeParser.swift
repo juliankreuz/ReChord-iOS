@@ -13,8 +13,65 @@ public enum InnerTubeParser {
         collectShelves(in: root, fallbackArtist: pageArtist, into: &shelves)
 
         let title = extractHeaderTitle(root)
+        let headerThumbnailURL = extractHeaderThumbnailURL(root)
         let continuation = findFirstContinuationToken(in: root)
-        return BrowsePage(title: title, shelves: shelves, continuationToken: continuation)
+        return BrowsePage(
+            title: title,
+            shelves: shelves,
+            continuationToken: continuation,
+            headerThumbnailURL: headerThumbnailURL
+        )
+    }
+
+    /// Parses carousel shelves attached to a browse page (for example an album's "Other versions" shelf
+    /// or an artist's discography shelves), supporting both single-column and two-column browse responses.
+    public static func parseBrowseSections(_ root: [String: Any]) -> [BrowseShelf] {
+        let pageArtist = extractPageHeaderArtistCredit(root)
+        var shelves: [BrowseShelf] = []
+        collectCarouselShelves(in: root, fallbackArtist: pageArtist, into: &shelves)
+        return shelves
+    }
+
+    private static func collectCarouselShelves(
+        in node: Any,
+        fallbackArtist: String?,
+        into shelves: inout [BrowseShelf]
+    ) {
+        guard let dict = node as? [String: Any] else {
+            if let array = node as? [Any] {
+                for element in array {
+                    collectCarouselShelves(in: element, fallbackArtist: fallbackArtist, into: &shelves)
+                }
+            }
+            return
+        }
+        if let carousel = dict["musicCarouselShelfRenderer"] as? [String: Any] {
+            let header = carousel["header"] as? [String: Any]
+            let basicHeader = header?["musicCarouselShelfBasicHeaderRenderer"] as? [String: Any]
+            let title = extractShelfTitle(header) ?? ""
+            let subtitle = runsText(basicHeader?["strapline"]) ?? ""
+            let subjectBrowseId = extractSubjectBrowseId(from: basicHeader?["title"])
+            let moreEndpoint = extractMoreEndpoint(from: basicHeader)
+            let contents = carousel["contents"] as? [Any] ?? []
+            let items = contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: fallbackArtist) }
+            let firstIsList = (contents.first as? [String: Any])?["musicResponsiveListItemRenderer"] != nil
+            let layout = inferShelfLayout(title: title, items: items, fromList: firstIsList)
+            if !title.isEmpty && !items.isEmpty {
+                shelves.append(BrowseShelf(
+                    title: title,
+                    subtitle: subtitle,
+                    items: items,
+                    layout: layout,
+                    subjectBrowseId: subjectBrowseId ?? moreEndpoint?.browseId,
+                    moreBrowseId: moreEndpoint?.browseId,
+                    moreParams: moreEndpoint?.params
+                ))
+            }
+            return
+        }
+        for value in dict.values {
+            collectCarouselShelves(in: value, fallbackArtist: fallbackArtist, into: &shelves)
+        }
     }
 
     /// Parses a `FEmusic_home` continuation response (`continuationContents`) into shelves + next token.
@@ -302,6 +359,7 @@ public enum InnerTubeParser {
         if let listShelf = dict["musicShelfRenderer"] as? [String: Any] {
             let title = runsText(listShelf["title"]) ?? "Songs"
             let subjectBrowseId = extractSubjectBrowseId(from: listShelf["title"])
+            let moreEndpoint = extractBrowseEndpoint(listShelf["bottomEndpoint"])
             let contents = listShelf["contents"] as? [Any] ?? []
             let items = contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: fallbackArtist) }
             let layout = inferShelfLayout(title: title, items: items, fromList: true)
@@ -310,7 +368,9 @@ public enum InnerTubeParser {
                     title: title,
                     items: items,
                     layout: layout,
-                    subjectBrowseId: subjectBrowseId
+                    subjectBrowseId: subjectBrowseId ?? moreEndpoint?.browseId,
+                    moreBrowseId: moreEndpoint?.browseId,
+                    moreParams: moreEndpoint?.params
                 ))
             }
             return
@@ -745,15 +805,36 @@ public enum InnerTubeParser {
         return nil
     }
 
-    private static func extractMoreEndpoint(from basicHeader: [String: Any]?) -> (browseId: String, params: String?)? {
-        guard let more = basicHeader?["moreContentButton"] as? [String: Any],
-              let btn = more["buttonRenderer"] as? [String: Any],
-              let nav = btn["navigationEndpoint"] as? [String: Any],
-              let browse = nav["browseEndpoint"] as? [String: Any],
+    private static func extractBrowseEndpoint(_ node: Any?) -> (browseId: String, params: String?)? {
+        guard let dict = node as? [String: Any] else { return nil }
+        let browse = (dict["browseEndpoint"] as? [String: Any])
+            ?? ((dict["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])
+            ?? ((dict["clickCommand"] as? [String: Any])?["browseEndpoint"] as? [String: Any])
+        guard let browse,
               let browseId = browse["browseId"] as? String, !browseId.isEmpty else {
             return nil
         }
         return (browseId, browse["params"] as? String)
+    }
+
+    private static func extractMoreEndpoint(from basicHeader: [String: Any]?) -> (browseId: String, params: String?)? {
+        guard let basicHeader else { return nil }
+        if let more = basicHeader["moreContentButton"] as? [String: Any] {
+            if let endpoint = extractBrowseEndpoint(more["buttonRenderer"]) { return endpoint }
+            if let endpoint = extractBrowseEndpoint(more["musicMoreContentButtonRenderer"]) { return endpoint }
+        }
+        if let title = basicHeader["title"] as? [String: Any],
+           let runs = title["runs"] as? [[String: Any]] {
+            for run in runs {
+                if let endpoint = extractBrowseEndpoint(run) { return endpoint }
+            }
+        }
+        if let endIcons = basicHeader["endIcons"] as? [[String: Any]] {
+            for icon in endIcons {
+                if let endpoint = extractBrowseEndpoint(icon["musicNavigationButtonRenderer"]) { return endpoint }
+            }
+        }
+        return extractBrowseEndpoint(basicHeader)
     }
 
     private static func extractHeaderTitle(_ root: [String: Any]) -> String? {
@@ -761,6 +842,30 @@ public enum InnerTubeParser {
         for renderer in header.values {
             if let dict = renderer as? [String: Any], let title = runsText(dict["title"]), !title.isEmpty {
                 return title
+            }
+        }
+        return nil
+    }
+
+    private static func extractHeaderThumbnailURL(_ root: [String: Any]) -> URL? {
+        if let header = root["header"] as? [String: Any] {
+            for renderer in header.values {
+                if let dict = renderer as? [String: Any] {
+                    if let url = extractBestThumbnailURL(dict["thumbnail"]) {
+                        return url
+                    }
+                    if let url = extractBestThumbnailURL(dict["foregroundThumbnail"]) {
+                        return url
+                    }
+                }
+            }
+        }
+        if let twoCol = findFirstDictionary(forKey: "twoColumnBrowseResultsRenderer", in: root),
+           let tabs = twoCol["tabs"] as? [[String: Any]] {
+            for tab in tabs {
+                if let url = extractBestThumbnailURL(tab["tabRenderer"]) {
+                    return url
+                }
             }
         }
         return nil

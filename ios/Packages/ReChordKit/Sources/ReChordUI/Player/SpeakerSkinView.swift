@@ -623,9 +623,12 @@ public struct SpeakerSkinView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @GestureState private var isArcDragActive: Bool = false
+    @State private var scrubGestureToken = UUID()
     @State private var motionDriver = SpeakerMotionDriver()
     @State private var hasActiveImpulse: Bool = false
+    @State private var activeArcClaimed: Bool? = nil
     @State private var isScrubbingArc: Bool = false
     @State private var scrubPreviewProgress: Double?
     @State private var tapFlashOpacity: Double = 0
@@ -824,30 +827,48 @@ public struct SpeakerSkinView: View {
                     }
                     .onChanged { value in
                         guard !previewOnly else { return }
-                        let pt = SkinPoint(x: value.location.x, y: value.location.y)
-                        if !isScrubbingArc {
+                        if sheetGestureState?.isSheetDragging == true {
+                            activeArcClaimed = false
+                            sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                            if isScrubbingArc {
+                                isScrubbingArc = false
+                                scrubPreviewProgress = nil
+                                onScrubChanged?(false)
+                            }
+                            return
+                        }
+                        if activeArcClaimed == nil {
+                            let startPt = SkinPoint(x: value.startLocation.x, y: value.startLocation.y)
                             let hitTol = max(24.0, geometry.radius * 0.11)
-                            if geometry.isOnArc(pt, tolerance: hitTol) {
+                            if geometry.isOnArc(startPt, tolerance: hitTol) {
+                                activeArcClaimed = true
                                 isScrubbingArc = true
+                                sheetGestureState?.setChildGestureActive(true, token: scrubGestureToken)
                                 onScrubChanged?(true)
                                 if landscapeStyle {
                                     ReChordHaptics.tap(enabled: hapticEnabled)
                                 }
-                            } else if value.translation.width == 0 && value.translation.height == 0 {
-                                // Tap on cone: tactile punch or soft glass flash
-                                let dist = pt.distance(to: geometry.center)
-                                if dist <= geometry.coneRadius && dist >= geometry.capRadius * 0.85 {
-                                    let normX = (pt.x - geometry.center.x) / max(1.0, geometry.coneRadius)
-                                    let normY = (pt.y - geometry.center.y) / max(1.0, geometry.coneRadius)
-                                    triggerConePunch(normX: normX, normY: normY)
+                            } else {
+                                activeArcClaimed = false
+                                if value.translation.width == 0 && value.translation.height == 0 {
+                                    // Tap on cone: tactile punch or soft glass flash
+                                    let dist = startPt.distance(to: geometry.center)
+                                    if dist <= geometry.coneRadius && dist >= geometry.capRadius * 0.85 {
+                                        let normX = (startPt.x - geometry.center.x) / max(1.0, geometry.coneRadius)
+                                        let normY = (startPt.y - geometry.center.y) / max(1.0, geometry.coneRadius)
+                                        triggerConePunch(normX: normX, normY: normY)
+                                    }
                                 }
                             }
                         }
-                        if isScrubbingArc {
+                        if activeArcClaimed == true && isScrubbingArc {
+                            let pt = SkinPoint(x: value.location.x, y: value.location.y)
                             scrubPreviewProgress = geometry.progress(at: pt)
                         }
                     }
                     .onEnded { value in
+                        activeArcClaimed = nil
+                        sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
                         guard !previewOnly else { return }
                         if isScrubbingArc {
                             let pt = SkinPoint(x: value.location.x, y: value.location.y)
@@ -860,7 +881,31 @@ public struct SpeakerSkinView: View {
                     }
             )
             .onChange(of: isArcDragActive) { _, active in
-                if !active && isScrubbingArc {
+                if !active {
+                    activeArcClaimed = nil
+                    sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                    if isScrubbingArc {
+                        isScrubbingArc = false
+                        scrubPreviewProgress = nil
+                        onScrubChanged?(false)
+                    }
+                }
+            }
+            .onChange(of: sheetGestureState?.isSheetDragging ?? false) { _, dragging in
+                if dragging {
+                    activeArcClaimed = isArcDragActive ? false : nil
+                    sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                    if isScrubbingArc {
+                        isScrubbingArc = false
+                        scrubPreviewProgress = nil
+                        onScrubChanged?(false)
+                    }
+                }
+            }
+            .onDisappear {
+                activeArcClaimed = nil
+                sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                if isScrubbingArc {
                     isScrubbingArc = false
                     scrubPreviewProgress = nil
                     onScrubChanged?(false)
@@ -880,6 +925,13 @@ public struct SpeakerSkinView: View {
             lastObservedSong = song
         }
         .onChange(of: song?.id) { _, _ in
+            activeArcClaimed = nil
+            sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+            if isScrubbingArc {
+                isScrubbingArc = false
+                scrubPreviewProgress = nil
+                onScrubChanged?(false)
+            }
             let previous = lastObservedSong
             lastObservedSong = song
             motionDriver.onTrackChanged()
@@ -963,11 +1015,16 @@ private struct SpeakerAnimatedDriverLayer: View {
     let sampleBassEnergy: (() -> Float)?
     let onSettled: @MainActor @Sendable () -> Void
 
+    @Environment(\.nowPlayingSheetController) private var sheetController
+
     private var pauseTimeline: Bool {
         previewOnly || !sceneActive || reduceAnimation || !moveWithMusic || (!isPlaying && !hasActiveImpulse)
     }
 
     var body: some View {
+        let dockEnabled = !landscapeStyle && !previewOnly
+        let hideCapArtworkForDock = dockEnabled && (sheetController?.isDockFlightVisible ?? false)
+
         TimelineView(.animation(paused: pauseTimeline)) { timeline in
             let pixelScale = max(1.0, Double(displayScale))
             let motion = motionDriver.advance(
@@ -1050,7 +1107,8 @@ private struct SpeakerAnimatedDriverLayer: View {
                         landscapeStyle: landscapeStyle,
                         glowAccent: glowAccent,
                         screenNewAlpha: landscapeStyle ? motion.screenNewAlpha : 1.0,
-                        screenOldAlpha: landscapeStyle ? motion.screenOldAlpha : 0.0
+                        screenOldAlpha: landscapeStyle ? motion.screenOldAlpha : 0.0,
+                        hideArtworkForDock: hideCapArtworkForDock
                     )
                     .equatable()
                     .scaleEffect(capRelativeScale)
@@ -1060,6 +1118,20 @@ private struct SpeakerAnimatedDriverLayer: View {
                 .position(x: center.x, y: center.y + joltY)
             }
             .frame(width: stageSize.width, height: stageSize.height)
+        }
+        // Stationary, unscaled dock target outside TimelineView & 60Hz bass scaleEffect so
+        // geometry is measured only on layout changes and previews never hijack the live anchor.
+        .overlay(alignment: .topLeading) {
+            Color.clear
+                .frame(width: capDiameter, height: capDiameter)
+                .nowPlayingDockTarget(
+                    cornerRadius: capDiameter * 0.5,
+                    landsAt: NowPlayingSheetMotionMath.dockReelCoverLandsAt,
+                    usesCustomShapeMask: false,
+                    enabled: dockEnabled
+                )
+                .position(x: center.x, y: center.y)
+                .allowsHitTesting(false)
         }
     }
 
@@ -1085,6 +1157,7 @@ private struct SpeakerCenterCapView: View, Equatable {
     let glowAccent: Color
     let screenNewAlpha: Double
     let screenOldAlpha: Double
+    let hideArtworkForDock: Bool
 
     nonisolated static func == (lhs: SpeakerCenterCapView, rhs: SpeakerCenterCapView) -> Bool {
         lhs.song?.id == rhs.song?.id &&
@@ -1096,6 +1169,7 @@ private struct SpeakerCenterCapView: View, Equatable {
             lhs.tapFlashOpacity == rhs.tapFlashOpacity &&
             lhs.landscapeStyle == rhs.landscapeStyle &&
             lhs.glowAccent == rhs.glowAccent &&
+            lhs.hideArtworkForDock == rhs.hideArtworkForDock &&
             abs(lhs.screenNewAlpha - rhs.screenNewAlpha) < 0.005 &&
             abs(lhs.screenOldAlpha - rhs.screenOldAlpha) < 0.005
     }
@@ -1194,6 +1268,7 @@ private struct SpeakerCenterCapView: View, Equatable {
             }
             .frame(width: capDiameter, height: capDiameter)
             .clipShape(Circle())
+            .opacity(hideArtworkForDock ? 0 : 1)
             .overlay(
                 Circle()
                     .fill(

@@ -175,7 +175,9 @@ public struct AlternateTrackSwipeModifier: ViewModifier {
     public let onSkipPrevious: () -> Void
 
     private let triggerThreshold: CGFloat = 78
+    @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @GestureState private var isDragGestureActive: Bool = false
+    @State private var swipeGestureToken = UUID()
 
     public init(
         enabled: Bool = true,
@@ -201,19 +203,26 @@ public struct AlternateTrackSwipeModifier: ViewModifier {
                         active = true
                     }
                     .onChanged { value in
-                        guard enabled else { return }
+                        guard enabled, !(sheetGestureState?.isSheetDragging ?? false) else {
+                            if swipeState.isSwiping {
+                                resetSwipeState()
+                            }
+                            return
+                        }
                         let dx = value.translation.width
                         let dy = value.translation.height
                         // Require clear horizontal dominance (> 1.35x vertical) so sheet swipe-to-dismiss never conflicts
                         guard abs(dx) > abs(dy) * 1.35 || swipeState.isSwiping else { return }
                         if !swipeState.isSwiping {
                             swipeState.isSwiping = true
+                            sheetGestureState?.setChildGestureActive(true, token: swipeGestureToken)
                         }
                         let damped = dx * 0.82
                         swipeState.offsetX = max(-220, min(220, damped))
                         swipeState.progress = max(-1.0, min(1.0, Double(damped / triggerThreshold)))
                     }
                     .onEnded { value in
+                        sheetGestureState?.setChildGestureActive(false, token: swipeGestureToken)
                         guard swipeState.isSwiping else { return }
                         let predicted = value.predictedEndTranslation.width
                         let actual = value.translation.width
@@ -234,13 +243,33 @@ public struct AlternateTrackSwipeModifier: ViewModifier {
             // SwiftUI DragGesture does not invoke `.onEnded` when cancelled by a parent sheet drag
             // or system interruption; `@GestureState` automatically flips to `false`, preventing stuck swipes.
             .onChange(of: isDragGestureActive) { _, active in
-                if !active && swipeState.isSwiping {
-                    resetSwipeState()
+                if !active {
+                    sheetGestureState?.setChildGestureActive(false, token: swipeGestureToken)
+                    if swipeState.isSwiping {
+                        resetSwipeState()
+                    }
                 }
+            }
+            .onChange(of: swipeState.isSwiping) { _, swiping in
+                if !swiping {
+                    sheetGestureState?.setChildGestureActive(false, token: swipeGestureToken)
+                }
+            }
+            .onChange(of: sheetGestureState?.isSheetDragging ?? false) { _, dragging in
+                if dragging {
+                    sheetGestureState?.setChildGestureActive(false, token: swipeGestureToken)
+                    if swipeState.isSwiping {
+                        resetSwipeState()
+                    }
+                }
+            }
+            .onDisappear {
+                sheetGestureState?.setChildGestureActive(false, token: swipeGestureToken)
             }
     }
 
     private func resetSwipeState() {
+        sheetGestureState?.setChildGestureActive(false, token: swipeGestureToken)
         if reduceMotion {
             swipeState = TrackSwipeState()
         } else {

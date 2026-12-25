@@ -579,11 +579,25 @@ public enum PlaylistLinkImporter: Sendable {
                 let track = tracks[idx]
                 group.addTask {
                     try Task.checkCancellation()
-                    let match = await matchSingleTrack(
-                        track,
-                        language: cleanLang,
-                        innerTube: innerTube
-                    )
+                    let match: Song?
+                    do {
+                        match = try await matchSingleTrack(
+                            track,
+                            language: cleanLang,
+                            innerTube: innerTube
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // Retry once on transient network/search failure before falling back so
+                        // temporary blips don't silently gray out playlist tracks.
+                        try Task.checkCancellation()
+                        match = try? await matchSingleTrack(
+                            track,
+                            language: cleanLang,
+                            innerTube: innerTube
+                        )
+                    }
                     return (idx, match, track)
                 }
             }
@@ -621,19 +635,18 @@ public enum PlaylistLinkImporter: Sendable {
         return (songs, missed)
     }
 
-    private static func matchSingleTrack(
+    /// Matches a single imported track against a caller-supplied search closure, propagating
+    /// search/network errors instead of collapsing transient failures into a permanent miss.
+    public static func matchTrackWith(
         _ track: PlaylistImportTrack,
-        language: String?,
-        innerTube: InnerTubeClient
-    ) async -> Song? {
+        language: String? = nil,
+        search: @Sendable (String) async throws -> [Song]
+    ) async throws -> Song? {
         let baseQuery = [track.title, track.artist].filter { !$0.isEmpty }.joined(separator: " ")
         let query = if let language { "\(baseQuery) \(language)".trimmingCharacters(in: .whitespaces) } else { baseQuery }
         guard !query.isEmpty else { return nil }
 
-        guard let results = try? await innerTube.searchRich(query: query, filter: .songs) else {
-            return nil
-        }
-        let songs = results.songs
+        let songs = try await search(query)
         guard !songs.isEmpty else { return nil }
 
         let target = TrackMatcher.Target(
@@ -670,5 +683,15 @@ public enum PlaylistLinkImporter: Sendable {
             }
         }
         return bestSong(in: nonConflicting) ?? bestOverall
+    }
+
+    private static func matchSingleTrack(
+        _ track: PlaylistImportTrack,
+        language: String?,
+        innerTube: InnerTubeClient
+    ) async throws -> Song? {
+        try await matchTrackWith(track, language: language) { query in
+            try await innerTube.searchRich(query: query, filter: .songs).songs
+        }
     }
 }

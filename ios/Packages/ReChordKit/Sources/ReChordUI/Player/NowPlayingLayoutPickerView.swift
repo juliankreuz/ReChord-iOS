@@ -325,19 +325,37 @@ public struct NowPlayingLayoutPickerView: View {
             .padding(.vertical, 6)
             .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         case .default:
-            HStack(spacing: 10) {
-                Toggle(isOn: Binding(
-                    get: { player.settings.fullBleedArtwork },
-                    set: { player.settings.fullBleedArtwork = $0 }
-                )) {
-                    Text(ReChordL10n.string("full_screen_cover_art", fallback: "Full-screen cover art"))
-                        .font(.system(size: 13, weight: .medium))
+            VStack(spacing: 6) {
+                HStack(spacing: 10) {
+                    Toggle(isOn: Binding(
+                        get: { player.settings.fullBleedArtwork },
+                        set: { player.settings.fullBleedArtwork = $0 }
+                    )) {
+                        Text(ReChordL10n.string("full_screen_cover_art", fallback: "Full-screen cover art"))
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .tint(colors.isDark ? Color(white: 0.45) : .black)
                 }
-                .tint(colors.isDark ? Color(white: 0.45) : .black)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                if !player.settings.fullBleedArtwork {
+                    HStack(spacing: 10) {
+                        Toggle(isOn: Binding(
+                            get: { player.settings.nativeAspectArtwork },
+                            set: { player.settings.nativeAspectArtwork = $0 }
+                        )) {
+                            Text(ReChordL10n.string("native_aspect_cover_art", fallback: "Original cover aspect ratio"))
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .tint(colors.isDark ? Color(white: 0.45) : .black)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
     }
 

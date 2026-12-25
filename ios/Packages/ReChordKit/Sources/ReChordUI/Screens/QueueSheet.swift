@@ -282,7 +282,7 @@ public struct QueueSheet: View {
 
     private func isOnlinePlaylistEligible(_ song: Song) -> Bool {
         guard !song.videoId.isEmpty else { return false }
-        return song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon
+        return song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon || song.sourceKind == .qobuz
     }
 
     private var selectionBottomActionBar: some View {

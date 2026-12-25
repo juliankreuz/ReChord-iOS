@@ -39,7 +39,7 @@ public struct InlineQueuePaneView: View {
 
     private func isOnlinePlaylistEligible(_ song: Song) -> Bool {
         guard !song.videoId.isEmpty else { return false }
-        return song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon
+        return song.isYouTubeTrack || song.sourceKind == .jiosaavn || song.sourceKind == .addon || song.sourceKind == .qobuz
     }
 
     private func enterSelection(with song: Song? = nil) {

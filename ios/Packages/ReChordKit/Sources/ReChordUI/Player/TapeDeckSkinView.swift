@@ -294,12 +294,15 @@ public struct TapeDeckSkinView: View {
     public let hapticEnabled: Bool
     public let previewOnly: Bool
     public let onSeek: ((Double) -> Void)?
+    public let onScrubChanged: ((Bool) -> Void)?
     public let onSkipNext: (() -> Void)?
     public let onSkipPrevious: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @GestureState private var isReelDragActive = false
+    @State private var scrubGestureToken = UUID()
     @State private var spinDriver = TapeSpinDriver()
     @State private var isCoasting = false
     @State private var scrubSession: TapeReelScrubSession? = nil
@@ -328,6 +331,7 @@ public struct TapeDeckSkinView: View {
         hapticEnabled: Bool = true,
         previewOnly: Bool = false,
         onSeek: ((Double) -> Void)? = nil,
+        onScrubChanged: ((Bool) -> Void)? = nil,
         onSkipNext: (() -> Void)? = nil,
         onSkipPrevious: (() -> Void)? = nil
     ) {
@@ -346,6 +350,7 @@ public struct TapeDeckSkinView: View {
         self.hapticEnabled = hapticEnabled
         self.previewOnly = previewOnly
         self.onSeek = onSeek
+        self.onScrubChanged = onScrubChanged
         self.onSkipNext = onSkipNext
         self.onSkipPrevious = onSkipPrevious
     }
@@ -529,13 +534,23 @@ public struct TapeDeckSkinView: View {
             }
             .contentShape(Rectangle())
             // Rotational multi-revolution ReelScrubState with SWIPE_SLOPE = 1.3 arbitration!
-            .gesture(
+            // Uses simultaneousGesture so downward pulls reach the Now Playing sheet cleanly.
+            .simultaneousGesture(
                 DragGesture(minimumDistance: 6, coordinateSpace: .local)
                     .updating($isReelDragActive) { _, state, _ in
                         state = true
                     }
                     .onChanged { value in
                         guard !previewOnly, onSeek != nil else { return }
+                        if sheetGestureState?.isSheetDragging == true {
+                            if scrubSession != nil || gestureClaimedForScrub != nil {
+                                gestureClaimedForScrub = nil
+                                scrubSession = nil
+                                sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                                onScrubChanged?(false)
+                            }
+                            return
+                        }
                         let startPt = SkinPoint(x: Double(value.startLocation.x), y: Double(value.startLocation.y))
                         let locPt = SkinPoint(x: Double(value.location.x), y: Double(value.location.y))
 
@@ -545,8 +560,8 @@ public struct TapeDeckSkinView: View {
                                     x: Double(value.translation.width),
                                     y: Double(value.translation.height)
                                 )
-                                // Wait for a small vector before deciding rotational scrub vs horizontal track swipe
-                                guard delta.length >= 8.0 else { return }
+                                // Decide at 6pt (strictly before parent sheet's 10pt body slop)
+                                guard delta.length >= 6.0 else { return }
                                 let claims = TapeReelScrubSession.turnsReel(
                                     delta: delta,
                                     touchPoint: startPt,
@@ -560,6 +575,8 @@ public struct TapeDeckSkinView: View {
                                         touchPoint: locPt,
                                         startProgress: effectiveProgress
                                     )
+                                    sheetGestureState?.setChildGestureActive(true, token: scrubGestureToken)
+                                    onScrubChanged?(true)
                                     spinDriver.markMotionStarted()
                                     ReChordHaptics.tap(enabled: hapticEnabled)
                                 }
@@ -578,21 +595,31 @@ public struct TapeDeckSkinView: View {
                         )
                     }
                     .onEnded { _ in
-                        defer {
-                            gestureClaimedForScrub = nil
-                            scrubSession = nil
-                        }
-                        guard gestureClaimedForScrub == true, let session = scrubSession else { return }
+                        let wasClaimed = (gestureClaimedForScrub == true)
+                        let finishedSession = scrubSession
+                        gestureClaimedForScrub = nil
+                        scrubSession = nil
+                        sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                        guard wasClaimed, let session = finishedSession else { return }
+                        onScrubChanged?(false)
                         if durationSeconds > 0 {
                             onSeek?(session.currentProgress * durationSeconds)
                         }
                     }
             )
             .onChange(of: isReelDragActive) { _, active in
-                if !active && (scrubSession != nil || gestureClaimedForScrub != nil) {
+                if !active {
+                    let wasScrubbing = (scrubSession != nil)
                     gestureClaimedForScrub = nil
                     scrubSession = nil
+                    sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                    if wasScrubbing {
+                        onScrubChanged?(false)
+                    }
                 }
+            }
+            .onDisappear {
+                sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
             }
             // Horizontal AlternateTrackSwipe works smoothly across the deck when not turning a reel!
             .alternateTrackSwipe(
@@ -631,9 +658,12 @@ public struct TapeDeckSkinView: View {
             let currentId = song?.id
             lastObservedSongId = currentId
 
+            let wasScrubbing = (scrubSession != nil)
             swipeState = TrackSwipeState()
             scrubSession = nil
             gestureClaimedForScrub = nil
+            sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+            if wasScrubbing { onScrubChanged?(false) }
             guard !previewOnly,
                   !effectiveReduceAnimation,
                   let previousId,

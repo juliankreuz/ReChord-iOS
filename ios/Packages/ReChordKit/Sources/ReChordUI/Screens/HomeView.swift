@@ -1479,6 +1479,8 @@ struct BrowseCollectionDetailView: View {
     @State private var songs: [Song] = []
     @State private var sortedSongs: [Song] = []
     @State private var collectionShelves: [BrowseShelf] = []
+    @State private var resolvedHeaderThumbnailURL: URL?
+    @State private var showArtistAllSongs = false
     @State private var nestedCollection: BrowseCollection?
     @State private var sortOption = LibrarySortOption(field: .title, direction: .ascending)
     @State private var availableSortFields: [LibrarySortField] = [.title]
@@ -1618,36 +1620,33 @@ struct BrowseCollectionDetailView: View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 List {
-                    // Centered Apple Music collection header
+                    // Collection hero header (honors Full-screen detail cover & Artwork mesh background)
                     Section {
-                        VStack(spacing: 14) {
-                            SongArtworkView(
-                                remoteURL: collection.thumbnailURL,
-                                size: 210,
-                                cornerRadius: collection.kind == .artist ? 105 : 12,
-                                placeholderSymbol: collection.kind == .artist ? "person.fill" : "music.note.list"
-                            )
-                            .shadow(color: .black.opacity(0.28), radius: 16, y: 8)
-
-                            VStack(spacing: 4) {
-                                Text(effectiveTitle)
-                                    .font(.system(size: 22, weight: .bold))
-                                    .foregroundStyle(colors.onBackground)
+                        DetailHeroHeader(
+                            song: nil,
+                            remoteURL: resolvedHeaderThumbnailURL ?? collection.thumbnailURL,
+                            title: effectiveTitle,
+                            isCircular: collection.kind == .artist,
+                            placeholderSymbol: collection.kind == .artist ? "person.fill" : "music.note.list",
+                            framedSize: 210,
+                            fullBleed: player.settings.fullBleedDetailArtwork,
+                            meshBackground: player.settings.detailMeshBackground,
+                            reduceDynamicBlur: player.settings.reduceDynamicBlur,
+                            colors: colors
+                        ) {
+                            if !collection.subtitle.isEmpty {
+                                Text(collection.subtitle)
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(colors.onSurfaceVariant)
                                     .multilineTextAlignment(.center)
-                                if !collection.subtitle.isEmpty {
-                                    Text(collection.subtitle)
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(colors.onSurfaceVariant)
-                                        .multilineTextAlignment(.center)
-                                }
-                                if let statusBanner {
-                                    Text(statusBanner)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(colors.onSurfaceVariant)
-                                        .padding(.top, 2)
-                                }
                             }
-
+                            if let statusBanner {
+                                Text(statusBanner)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .padding(.top, 2)
+                            }
+                        } actionsContent: {
                             // Equal-width monochrome Play / Shuffle buttons (ReChord Apple Music grammar)
                             HStack(spacing: 12) {
                                 Button {
@@ -1667,8 +1666,7 @@ struct BrowseCollectionDetailView: View {
                                 .disabled(displayedSongs.isEmpty)
                             }
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                     }
@@ -1772,12 +1770,32 @@ struct BrowseCollectionDetailView: View {
                                     }
                                 }
                             } header: {
-                                if !collectionShelves.isEmpty {
-                                    Text(ReChordL10n.string("songs", fallback: "Songs"))
-                                        .font(.system(size: 18, weight: .bold))
-                                        .foregroundStyle(colors.onBackground)
-                                        .textCase(nil)
-                                        .padding(.vertical, 4)
+                                if !collectionShelves.isEmpty || collection.kind == .artist {
+                                    HStack(spacing: 8) {
+                                        Text(ReChordL10n.string("songs", fallback: "Songs"))
+                                            .font(.system(size: 18, weight: .bold))
+                                            .foregroundStyle(colors.onBackground)
+                                        Spacer()
+                                        if collection.kind == .artist {
+                                            Button {
+                                                showArtistAllSongs = true
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    Text(ReChordL10n.string("all_songs", fallback: "All songs"))
+                                                        .font(.system(size: 13, weight: .semibold))
+                                                    Image(systemName: "chevron.right")
+                                                        .font(.system(size: 11, weight: .semibold))
+                                                }
+                                                .foregroundStyle(colors.onBackground)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(colors.surfaceVariant, in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .textCase(nil)
+                                    .padding(.vertical, 4)
                                 }
                             }
                         }
@@ -1968,6 +1986,16 @@ struct BrowseCollectionDetailView: View {
         .navigationDestination(item: $nestedCollection) { nested in
             BrowseCollectionDetailView(collection: nested, player: player, online: online)
         }
+        .navigationDestination(isPresented: $showArtistAllSongs) {
+            ArtistAllSongsView(
+                artistBrowseId: collection.browseId,
+                artistTitle: effectiveTitle,
+                initialSongs: songs,
+                shelves: collectionShelves,
+                player: player,
+                online: online
+            )
+        }
         .sheet(isPresented: $showChangeCover) {
             SquareCropSheet(playlistTitle: effectiveTitle) { jpegData in
                 try await online.uploadOnlinePlaylistCover(
@@ -2033,6 +2061,9 @@ struct BrowseCollectionDetailView: View {
             defer { isLoading = false }
             do {
                 let page = try await online.browseCollection(browseId: collection.browseId)
+                if collection.thumbnailURL == nil, let headerThumb = page.headerThumbnailURL {
+                    resolvedHeaderThumbnailURL = headerThumb
+                }
                 if playlistTitleOverride == nil,
                    let loadedTitle = page.title?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !loadedTitle.isEmpty {

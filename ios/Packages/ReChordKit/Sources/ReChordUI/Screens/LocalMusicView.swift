@@ -2151,36 +2151,32 @@ private struct LocalCollectionDetailView: View {
 
     var body: some View {
         let activeSongs = sortedSongs.isEmpty ? group.songs : sortedSongs
+        let useFullBleed = player.settings.fullBleedDetailArtwork
         List {
             Section {
-                VStack(spacing: 14) {
-                    SongArtworkView(
-                        song: group.songs.first,
-                        size: 168,
-                        cornerRadius: group.isCircularArtwork ? 84 : 14,
-                        placeholderSymbol: group.placeholderSymbol
-                    )
-                    .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
-
-                    VStack(spacing: 4) {
-                        Text(group.title)
-                            .font(.system(size: 21, weight: .bold))
-                            .foregroundStyle(colors.onBackground)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-
-                        HStack(spacing: 6) {
-                            Text(group.subtitle)
-                                .font(.system(size: 13.5))
-                                .foregroundStyle(colors.onSurfaceVariant)
-                            if group.isHiRes {
-                                QualityBadge(text: "HI-RES", isHiRes: true)
-                            } else if group.isLossless {
-                                QualityBadge(text: "LOSSLESS")
-                            }
+                DetailHeroHeader(
+                    song: group.songs.first,
+                    remoteURL: nil,
+                    title: group.title,
+                    isCircular: group.isCircularArtwork,
+                    placeholderSymbol: group.placeholderSymbol,
+                    framedSize: 168,
+                    fullBleed: useFullBleed,
+                    meshBackground: player.settings.detailMeshBackground,
+                    reduceDynamicBlur: player.settings.reduceDynamicBlur,
+                    colors: colors
+                ) {
+                    HStack(spacing: 6) {
+                        Text(group.subtitle)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                        if group.isHiRes {
+                            QualityBadge(text: "HI-RES", isHiRes: true)
+                        } else if group.isLossless {
+                            QualityBadge(text: "LOSSLESS")
                         }
                     }
-
+                } actionsContent: {
                     HStack(spacing: 12) {
                         Button {
                             player.playCollection(activeSongs, startIndex: 0, shuffle: false)
@@ -2198,9 +2194,7 @@ private struct LocalCollectionDetailView: View {
                     }
                     .padding(.top, 4)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 12, trailing: 16))
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
 

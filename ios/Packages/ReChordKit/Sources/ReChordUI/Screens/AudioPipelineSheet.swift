@@ -188,7 +188,8 @@ private struct AudioPipelineCardContent: View {
 
     private var activeSourceName: String {
         if let name = player.activeStreamSourceName, !name.isEmpty {
-            if player.activeStreamSourceKind == .addon && player.currentSong?.sourceKind == .youtube {
+            if (player.activeStreamSourceKind == .addon || player.activeStreamSourceKind == .qobuz)
+                && player.currentSong?.sourceKind == .youtube {
                 return "\(name) (Direct Source)"
             }
             return name
@@ -200,6 +201,7 @@ private struct AudioPipelineCardContent: View {
         case .youtube: return "YouTube Music"
         case .jiosaavn: return "JioSaavn"
         case .addon: return "Open Add-on"
+        case .qobuz: return "Qobuz"
         case .webdav: return "WebDAV"
         case .jellyfin: return "Jellyfin"
         case .smb: return "SMB"
@@ -266,6 +268,9 @@ private struct AudioPipelineCardContent: View {
 
     private var bitExactVerdict: String {
         if assessment.isBitPerfectCandidate {
+            if assessment.isMqaPassthrough {
+                return "Yes (CoreAudio USB MQA Passthrough)"
+            }
             return format.isDoPActive ? "Yes (CoreAudio USB DoP)" : "Yes (CoreAudio USB native rate)"
         }
         if let firstDeduction = assessment.deductions.first {

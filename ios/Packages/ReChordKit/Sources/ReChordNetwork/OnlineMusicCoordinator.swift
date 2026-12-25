@@ -67,6 +67,10 @@ public final class OnlineMusicStore {
     public var isLocalOnlyMode: Bool = false
     /// Mirrored from `AppSettings.hideExplicitContent` to filter explicit tracks across feeds, search, browse, and radio.
     public var hideExplicitContent: Bool = false
+    /// Mirrored from `AppSettings.qobuzEnabled` to gate Qobuz direct-source lossless playback.
+    public var qobuzEnabled: Bool = true
+    /// Shared Qobuz account & stream store.
+    public let qobuz: QobuzStore = .shared
 
     /// Active profile avatar URL for the top-right account button (prefers live `account_menu`, falls back to cached saved profile).
     public var activeAvatarURL: URL? {
@@ -118,6 +122,8 @@ public final class OnlineMusicStore {
     private var accountLoadGeneration: Int = 0
     private var profileSwitchTask: Task<Void, Never>?
     private var moodCategoryCache: [String: [BrowseShelf]] = [:]
+    private var artistDiscographyCache: [String: [Song]] = [:]
+    private static let maxArtistDiscographyCache = 16
     private var hasHydratedSavedSessions: Bool = false
     private var savedSessionsHydrationTask: Task<Void, Never>?
     private var hasModifiedSavedSessionsBeforeHydration: Bool = false
@@ -898,6 +904,185 @@ public final class OnlineMusicStore {
         return filterPageIfNeeded(page)
     }
 
+    /// Collects all unique `MPREb*` album/single release items referenced by an artist page's shelves.
+    public nonisolated static func collectArtistReleases(from shelves: [BrowseShelf]) -> [BrowseCollection] {
+        var seen: Set<String> = []
+        var releases: [BrowseCollection] = []
+        for shelf in shelves {
+            for item in shelf.items {
+                if case .collection(let col) = item,
+                   col.browseId.hasPrefix("MPREb"),
+                   seen.insert(col.browseId).inserted {
+                    releases.append(col)
+                }
+            }
+        }
+        return releases
+    }
+
+    /// Merges base artist songs with tracks hydrated from album/single releases, deduplicating by `videoId`
+    /// and backfilling missing track artwork from the parent release thumbnail.
+    public nonisolated static func mergeDiscographyTracks(
+        baseSongs: [Song],
+        releases: [BrowseCollection],
+        tracksByReleaseId: [String: [Song]]
+    ) -> [Song] {
+        var merged: [Song] = []
+        var seen: Set<String> = []
+        for song in baseSongs where seen.insert(song.videoId).inserted {
+            merged.append(song)
+        }
+        for release in releases {
+            guard let tracks = tracksByReleaseId[release.browseId] else { continue }
+            for track in tracks where seen.insert(track.videoId).inserted {
+                if track.thumbnailURL == nil, let releaseThumb = release.thumbnailURL {
+                    merged.append(Song(
+                        videoId: track.videoId,
+                        title: track.title,
+                        artist: track.artist,
+                        thumbnailURL: releaseThumb,
+                        durationSeconds: track.durationSeconds,
+                        artistId: track.artistId,
+                        artists: track.artists,
+                        albumId: track.albumId ?? release.browseId,
+                        albumName: track.albumName ?? release.title,
+                        albumArtist: track.albumArtist,
+                        genre: track.genre,
+                        trackNumber: track.trackNumber,
+                        discNumber: track.discNumber,
+                        year: track.year,
+                        isVideo: track.isVideo,
+                        isVideoOrigin: track.isVideoOrigin,
+                        isExplicit: track.isExplicit,
+                        setVideoId: track.setVideoId,
+                        queueTier: track.queueTier,
+                        queueEntryId: track.queueEntryId,
+                        radioName: track.radioName,
+                        localURL: track.localURL,
+                        sourceKind: track.sourceKind
+                    ))
+                } else {
+                    merged.append(track)
+                }
+            }
+        }
+        return merged
+    }
+
+    /// Hydrates an artist's full song discography across their `MPREb*` albums/singles (plus any
+    /// discography "See all" shelves) with bounded 4-way concurrency, progressive `onBatch` updates,
+    /// strict `CancellationError` propagation, and bounded cache hygiene (partial failures are never cached).
+    public func hydrateArtistAllSongs(
+        browseId: String,
+        baseSongs: [Song],
+        shelves: [BrowseShelf],
+        onBatch: @escaping @MainActor ([Song]) -> Void
+    ) async -> [Song] {
+        if let cached = artistDiscographyCache[browseId], !cached.isEmpty {
+            let filtered = filterSongsIfNeeded(cached)
+            onBatch(filtered)
+            return filtered
+        }
+
+        // 1. Expand any discography shelf that has a "See all" browse endpoint so full album/single
+        //    catalogs beyond the initial preview carousel are discovered.
+        var expandedShelves = shelves
+        var anyFailed = false
+        for shelf in shelves {
+            guard !Task.isCancelled else { return filterSongsIfNeeded(baseSongs) }
+            let shelfHasReleases = shelf.items.contains { item in
+                if case .collection(let c) = item { return c.browseId.hasPrefix("MPREb") }
+                return false
+            }
+            if shelfHasReleases, let moreId = shelf.moreBrowseId, !moreId.isEmpty {
+                do {
+                    let morePage = try await innerTube.browse(browseId: moreId, params: shelf.moreParams)
+                    expandedShelves.append(contentsOf: morePage.shelves)
+                } catch is CancellationError {
+                    return filterSongsIfNeeded(baseSongs)
+                } catch {
+                    anyFailed = true
+                }
+            }
+        }
+
+        let releases = Self.collectArtistReleases(from: expandedShelves)
+        guard !releases.isEmpty else {
+            return filterSongsIfNeeded(baseSongs)
+        }
+
+        var tracksByReleaseId: [String: [Song]] = [:]
+        var nextIndex = 0
+        let maxConcurrency = 4
+        let client = self.innerTube
+
+        await withTaskGroup(of: (String, Result<[Song], Error>).self) { group in
+            func enqueueNext() {
+                guard nextIndex < releases.count else { return }
+                let release = releases[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    do {
+                        let page = try await client.browse(browseId: release.browseId)
+                        let songs: [Song] = page.shelves.flatMap { shelf in
+                            shelf.items.compactMap { item -> Song? in
+                                if case .song(let s) = item { return s }
+                                return nil
+                            }
+                        }
+                        return (release.browseId, .success(songs))
+                    } catch {
+                        return (release.browseId, .failure(error))
+                    }
+                }
+            }
+
+            for _ in 0..<min(maxConcurrency, releases.count) {
+                enqueueNext()
+            }
+
+            while let (releaseId, result) = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return
+                }
+                switch result {
+                case .success(let fetched):
+                    tracksByReleaseId[releaseId] = fetched
+                    if !fetched.isEmpty {
+                        let merged = Self.mergeDiscographyTracks(
+                            baseSongs: baseSongs,
+                            releases: releases,
+                            tracksByReleaseId: tracksByReleaseId
+                        )
+                        onBatch(filterSongsIfNeeded(merged))
+                    }
+                case .failure(let error):
+                    if error is CancellationError {
+                        group.cancelAll()
+                        return
+                    }
+                    anyFailed = true
+                }
+                enqueueNext()
+            }
+        }
+
+        guard !Task.isCancelled else { return filterSongsIfNeeded(baseSongs) }
+        let finalUnfiltered = Self.mergeDiscographyTracks(
+            baseSongs: baseSongs,
+            releases: releases,
+            tracksByReleaseId: tracksByReleaseId
+        )
+        if !anyFailed && !finalUnfiltered.isEmpty {
+            if artistDiscographyCache.count >= Self.maxArtistDiscographyCache {
+                artistDiscographyCache.removeAll()
+            }
+            artistDiscographyCache[browseId] = finalUnfiltered
+        }
+        return filterSongsIfNeeded(finalUnfiltered)
+    }
+
     /// Loads YouTube Music's signed-in Library feeds (`VLLM` Liked Music, `FEmusic_liked_videos` Songs,
     /// Playlists, Albums, Artists, Subscriptions, Podcasts).
     public func loadLibrary(force: Bool = false) async {
@@ -1543,6 +1728,16 @@ public final class OnlineMusicStore {
             }
             throw InnerTubeError.unplayable("JioSaavn did not return a playable stream for \(song.title).")
 
+        case .qobuz:
+            let preferLossless = qualityTier != "LOW"
+            if let direct = await qobuz.resolveTrackById(
+                song.videoId,
+                requestedTier: preferLossless ? qobuz.preferredQuality : .mp3_320
+            ) {
+                return direct
+            }
+            throw InnerTubeError.unplayable("Qobuz did not return a playable stream for \(song.title).")
+
         case .addon:
             let parts = song.videoId.split(separator: ":", maxSplits: 2)
             if parts.count == 3, let config = addons.first(where: { $0.id == String(parts[1]) }) {
@@ -1561,17 +1756,29 @@ public final class OnlineMusicStore {
             // User-selected music video (when Prefer Music-Only is OFF) stays on its exact video upload
             // instead of being swapped to an audio-only add-on or catalog ATV track (Android parity).
             let keepAsMusicVideo = song.isVideo && !preferAudioOnly
-            // Direct Source Stream: prioritize enabled add-ons for lossless output ahead of YouTube Music Opus
-            // whenever playing an audio track outside a Listen Together party.
-            let activeAddons = addons.filter(\.enabled)
-            if directSourceStream && !inParty && !keepAsMusicVideo && !activeAddons.isEmpty {
-                if let direct = await resolveFromEnabledAddons(
-                    for: song,
-                    addons: activeAddons,
-                    qualityTier: qualityTier,
-                    timeoutSeconds: 18
-                ) {
-                    return direct
+            // Direct Source Stream: prioritize Qobuz (when signed in & enabled), then enabled add-ons,
+            // ahead of YouTube Music Opus whenever playing an audio track outside a Listen Together party.
+            if directSourceStream && !inParty && !keepAsMusicVideo {
+                if qobuzEnabled && qobuz.isSignedIn && qobuz.canStream {
+                    let preferLossless = qualityTier != "LOW"
+                    if let qobuzStream = await qobuz.resolveDirectStream(
+                        for: song,
+                        qobuzEnabled: qobuzEnabled,
+                        preferLossless: preferLossless
+                    ) {
+                        return qobuzStream
+                    }
+                }
+                let activeAddons = addons.filter(\.enabled)
+                if !activeAddons.isEmpty {
+                    if let direct = await resolveFromEnabledAddons(
+                        for: song,
+                        addons: activeAddons,
+                        qualityTier: qualityTier,
+                        timeoutSeconds: 18
+                    ) {
+                        return direct
+                    }
                 }
             }
             return try await resolveYouTubeFallback(
@@ -1741,7 +1948,7 @@ public final class OnlineMusicStore {
         inParty: Bool = false
     ) async -> [Song] {
         guard !isLocalOnlyMode,
-              seed.isYouTubeTrack || seed.sourceKind == .jiosaavn || seed.sourceKind == .addon else {
+              seed.isYouTubeTrack || seed.sourceKind == .jiosaavn || seed.sourceKind == .addon || seed.sourceKind == .qobuz else {
             return []
         }
         let baseline = existingQueue.isEmpty ? [seed] : existingQueue
@@ -1835,7 +2042,8 @@ public final class OnlineMusicStore {
         return BrowsePage(
             title: page.title,
             shelves: filterExplicitShelves(page.shelves, hideExplicit: true),
-            continuationToken: page.continuationToken
+            continuationToken: page.continuationToken,
+            headerThumbnailURL: page.headerThumbnailURL
         )
     }
 
@@ -1861,17 +2069,29 @@ public final class OnlineMusicStore {
         )
     }
 
-    /// Background addon lookup used by Seamless Quality Upgrade mode while YouTube Opus audio is already playing.
-    /// Prioritizes enabled add-ons for lossless output on audio tracks; skips user-selected music videos and parties.
+    /// Background Qobuz / addon lookup used by Seamless Quality Upgrade mode while YouTube Opus audio is already playing.
+    /// Prioritizes Qobuz (when signed in & enabled), then enabled add-ons for lossless output on audio tracks;
+    /// skips user-selected music videos and parties.
     public func resolveAddonUpgrade(
         for song: Song,
         qualityTier: String = "LOSSLESS",
         inParty: Bool = false,
         preferAudioOnly: Bool = false
     ) async -> ResolvedStream? {
-        let activeAddons = addons.filter(\.enabled)
         let keepAsMusicVideo = song.isVideo && !preferAudioOnly
-        guard !isLocalOnlyMode, song.sourceKind == .youtube, !inParty, !keepAsMusicVideo, !activeAddons.isEmpty else { return nil }
+        guard !isLocalOnlyMode, song.sourceKind == .youtube, !inParty, !keepAsMusicVideo else { return nil }
+        if qobuzEnabled && qobuz.isSignedIn && qobuz.canStream {
+            let preferLossless = qualityTier != "LOW"
+            if let qobuzStream = await qobuz.resolveDirectStream(
+                for: song,
+                qobuzEnabled: qobuzEnabled,
+                preferLossless: preferLossless
+            ) {
+                return qobuzStream
+            }
+        }
+        let activeAddons = addons.filter(\.enabled)
+        guard !activeAddons.isEmpty else { return nil }
         return await resolveFromEnabledAddons(
             for: song,
             addons: activeAddons,
@@ -1929,7 +2149,7 @@ public final class OnlineMusicStore {
             guard song.isYouTubeTrack else {
                 throw InnerTubeError.unplayable("This track source cannot be downloaded from online catalogs.")
             }
-        case .jiosaavn, .addon:
+        case .jiosaavn, .addon, .qobuz:
             break
         }
 
@@ -1954,7 +2174,7 @@ public final class OnlineMusicStore {
                     preferAudioOnly: true,
                     ignoreExistingDownload: true
                 )
-            } else if song.sourceKind == .jiosaavn || song.sourceKind == .addon {
+            } else if song.sourceKind == .jiosaavn || song.sourceKind == .addon || song.sourceKind == .qobuz {
                 resolved = try await resolvePlayableStream(
                     for: song,
                     directSourceStream: false,
@@ -1964,7 +2184,7 @@ public final class OnlineMusicStore {
                 )
             } else if quality == .high,
                       (settings?.directSourceStream ?? true),
-                      addons.contains(where: \.enabled) {
+                      (addons.contains(where: \.enabled) || (qobuzEnabled && qobuz.isSignedIn && qobuz.canStream)) {
                 resolved = try await resolvePlayableStream(
                     for: song,
                     directSourceStream: true,
@@ -2355,6 +2575,7 @@ public final class OnlineMusicStore {
     /// Evicts transient stream, add-on, lyrics, mood-browse, and JS runtime caches under memory pressure.
     public func purgeMemoryCaches() async {
         moodCategoryCache.removeAll()
+        artistDiscographyCache.removeAll()
         await streamResolver.clearCache()
         for client in addonClients.values {
             await client.clearCache()

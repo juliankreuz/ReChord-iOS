@@ -495,17 +495,33 @@ struct ThinVolumeRow: View {
     var showTrailingSpeaker: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @State private var controller = SystemVolumeController.shared
-    @GestureState private var isDragging = false
+    @State private var volumeGestureToken = UUID()
+    @State private var isDragging = false
+    @State private var dragLevel: Double = 0
+    @State private var lastDragTranslationX: CGFloat = 0
+    @State private var rejectedAsVertical = false
 
     private var displayedVolume: Double {
         let v = controller.volume
         return v.isFinite ? min(1, max(0, v)) : 0
     }
 
-    private func volumeValue(forLocationX x: CGFloat, width: CGFloat) -> Double {
-        let raw = Double(x / max(1, width))
-        return layoutDirection == .rightToLeft ? (1.0 - raw) : raw
+    private func resetDragState(commit: Bool) {
+        let wasDragging = isDragging
+        let finalLevel = dragLevel
+        isDragging = false
+        rejectedAsVertical = false
+        lastDragTranslationX = 0
+        sheetGestureState?.setChildGestureActive(false, token: volumeGestureToken)
+        if wasDragging {
+            if commit {
+                controller.endDrag(finalValue: finalLevel)
+            } else {
+                controller.cancelDragIfActive()
+            }
+        }
     }
 
     var body: some View {
@@ -540,27 +556,53 @@ struct ThinVolumeRow: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .contentShape(Rectangle())
+                // Relative horizontal drag only: stray taps and vertical swipes never jump volume.
                 .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .updating($isDragging) { _, state, _ in
-                            state = true
-                        }
+                    DragGesture(minimumDistance: 6)
                         .onChanged { value in
-                            let next = volumeValue(forLocationX: value.location.x, width: geo.size.width)
-                            controller.setVolumeFromUser(next)
+                            guard sheetGestureState?.isSheetDragging != true else {
+                                resetDragState(commit: false)
+                                return
+                            }
+                            if !isDragging {
+                                if rejectedAsVertical { return }
+                                let dx = Double(value.translation.width)
+                                let dy = Double(value.translation.height)
+                                if abs(dy) >= DragOnlyVolumeMath.defaultHorizontalSlop && abs(dy) >= abs(dx) {
+                                    rejectedAsVertical = true
+                                    return
+                                }
+                                guard DragOnlyVolumeMath.shouldEngageHorizontalDrag(
+                                    translationX: dx,
+                                    translationY: dy
+                                ) else {
+                                    return
+                                }
+                                isDragging = true
+                                dragLevel = displayedVolume
+                                lastDragTranslationX = value.translation.width
+                                sheetGestureState?.setChildGestureActive(true, token: volumeGestureToken)
+                                ReChordHaptics.tap(enabled: hapticEnabled)
+                                controller.beginDrag()
+                                return
+                            }
+                            let deltaX = value.translation.width - lastDragTranslationX
+                            lastDragTranslationX = value.translation.width
+                            dragLevel = DragOnlyVolumeMath.stepRelativeSlider(
+                                current: dragLevel,
+                                dragDeltaPx: Double(deltaX),
+                                widthPx: Double(geo.size.width),
+                                isRTL: layoutDirection == .rightToLeft
+                            )
+                            controller.setVolumeFromUser(dragLevel)
                         }
-                        .onEnded { value in
-                            let next = volumeValue(forLocationX: value.location.x, width: geo.size.width)
-                            controller.endDrag(finalValue: next)
+                        .onEnded { _ in
+                            let shouldCommit = isDragging && sheetGestureState?.isSheetDragging != true
+                            resetDragState(commit: shouldCommit)
                         }
                 )
-                .onChange(of: isDragging) { wasDragging, nowDragging in
-                    if !wasDragging && nowDragging {
-                        ReChordHaptics.tap(enabled: hapticEnabled)
-                        controller.beginDrag()
-                    } else if wasDragging && !nowDragging {
-                        controller.cancelDragIfActive()
-                    }
+                .onDisappear {
+                    resetDragState(commit: false)
                 }
                 .animation(.easeOut(duration: 0.14), value: isDragging)
             }

@@ -60,6 +60,7 @@ public enum TrackSourceKind: String, Codable, Sendable, Hashable {
     case local
     case youtube
     case jiosaavn
+    case qobuz
     case addon
     case smb
     case webdav
@@ -106,6 +107,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
     public let cueStartSeconds: Double?
     public let cueEndSeconds: Double?
     public let dateAdded: Date?
+    public let isMqa: Bool
+    public let mqaOriginalSampleRateHz: Int?
 
     public init(
         videoId: String,
@@ -140,7 +143,9 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         replayGainAlbumDb: Float? = nil,
         cueStartSeconds: Double? = nil,
         cueEndSeconds: Double? = nil,
-        dateAdded: Date? = nil
+        dateAdded: Date? = nil,
+        isMqa: Bool = false,
+        mqaOriginalSampleRateHz: Int? = nil
     ) {
         self.videoId = videoId
         self.title = title
@@ -175,6 +180,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.cueStartSeconds = cueStartSeconds
         self.cueEndSeconds = cueEndSeconds
         self.dateAdded = dateAdded
+        self.isMqa = isMqa
+        self.mqaOriginalSampleRateHz = mqaOriginalSampleRateHz
     }
 
     /// Returns a copy of this track with updated title/artist metadata while preserving all audio, queue, and local fields.
@@ -217,7 +224,9 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
             replayGainAlbumDb: replayGainAlbumDb,
             cueStartSeconds: cueStartSeconds,
             cueEndSeconds: cueEndSeconds,
-            dateAdded: dateAdded
+            dateAdded: dateAdded,
+            isMqa: isMqa,
+            mqaOriginalSampleRateHz: mqaOriginalSampleRateHz
         )
     }
 
@@ -234,7 +243,7 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         if id.isEmpty || id.contains("/") { return false }
         let nonYouTubePrefixes = [
             "local:", "file://", "smb:", "webdav:", "jellyfin:",
-            "source:", "spotify:", "jiosaavn:", "addon:", "cue::"
+            "source:", "spotify:", "jiosaavn:", "qobuz:", "addon:", "cue::"
         ]
         return !nonYouTubePrefixes.contains { id.hasPrefix($0) }
     }
@@ -285,6 +294,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.cueStartSeconds = rawCueStart.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
         self.cueEndSeconds = rawCueEnd.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
         self.dateAdded = try c.decodeIfPresent(Date.self, forKey: .dateAdded)
+        self.isMqa = (try? c.decodeIfPresent(Bool.self, forKey: .isMqa)) ?? false
+        self.mqaOriginalSampleRateHz = try? c.decodeIfPresent(Int.self, forKey: .mqaOriginalSampleRateHz)
     }
 
     public var isLossless: Bool {
@@ -318,14 +329,15 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
 
     public var technicalBadgeText: String? {
         guard let codec = codecName, !codec.isEmpty else { return nil }
-        var parts = [codec.uppercased()]
+        var parts = [isMqa ? "MQA \(codec.uppercased())" : codec.uppercased()]
         if let bitDepth, bitDepth > 0 {
             parts.append("\(bitDepth)-bit")
         }
-        if let sampleRateHz, sampleRateHz > 0 {
-            let khz = Double(sampleRateHz) / 1000.0
-            if sampleRateHz % 1000 == 0 {
-                parts.append("\(sampleRateHz / 1000) kHz")
+        let effectiveRate = (isMqa ? mqaOriginalSampleRateHz : nil) ?? sampleRateHz
+        if let effectiveRate, effectiveRate > 0 {
+            let khz = Double(effectiveRate) / 1000.0
+            if effectiveRate % 1000 == 0 {
+                parts.append("\(effectiveRate / 1000) kHz")
             } else {
                 parts.append(String(format: "%.1f kHz", khz))
             }

@@ -753,6 +753,9 @@ public actor LocalLibraryScanner {
             }
         }
 
+        var isMqa = false
+        var mqaOriginalSampleRateHz: Int?
+
         // Fallback for FLAC files with leading padding/ID3v2 tags or missing AVAsset Vorbis metadata.
         if url.pathExtension.lowercased() == "flac",
            let flacMeta = TolerantFlacMetadataParser.parse(fileURL: url) {
@@ -769,6 +772,10 @@ public actor LocalLibraryScanner {
             if year == nil { year = flacMeta.year }
             if trackNumber == nil { trackNumber = flacMeta.trackNumber }
             if discNumber == nil { discNumber = flacMeta.discNumber }
+            if flacMeta.isMqa {
+                isMqa = true
+                mqaOriginalSampleRateHz = flacMeta.mqaOriginalSampleRateHz
+            }
         }
 
         if artist == "Unknown Artist", let aa = albumArtist, !aa.isEmpty {
@@ -793,7 +800,9 @@ public actor LocalLibraryScanner {
             sampleRateHz: sampleRateHz,
             bitDepth: bitDepth,
             channelCount: channelCount,
-            dateAdded: dateAdded
+            dateAdded: dateAdded,
+            isMqa: isMqa,
+            mqaOriginalSampleRateHz: mqaOriginalSampleRateHz
         )
     }
 
@@ -1183,6 +1192,7 @@ public final class LocalLibraryStore {
         scanGeneration &+= 1
         let activeGeneration = scanGeneration
         scanTask?.cancel()
+        ArtworkCache.shared.clearMissingLocalCache()
         isScanning = true
         scanProcessedCount = 0
         scanTotalCount = 0
@@ -1390,12 +1400,60 @@ public struct FlacParsedMetadata: Sendable, Equatable {
     public let trackNumber: Int?
     public let discNumber: Int?
     public let firstAudioFrameOffset: Int?
+    public let isMqa: Bool
+    public let mqaOriginalSampleRateHz: Int?
+
+    public init(
+        sampleRateHz: Int?,
+        bitDepth: Int?,
+        channelCount: Int?,
+        durationSeconds: Double?,
+        title: String?,
+        artist: String?,
+        albumName: String?,
+        albumArtist: String?,
+        genre: String?,
+        year: Int?,
+        trackNumber: Int?,
+        discNumber: Int?,
+        firstAudioFrameOffset: Int?,
+        isMqa: Bool = false,
+        mqaOriginalSampleRateHz: Int? = nil
+    ) {
+        self.sampleRateHz = sampleRateHz
+        self.bitDepth = bitDepth
+        self.channelCount = channelCount
+        self.durationSeconds = durationSeconds
+        self.title = title
+        self.artist = artist
+        self.albumName = albumName
+        self.albumArtist = albumArtist
+        self.genre = genre
+        self.year = year
+        self.trackNumber = trackNumber
+        self.discNumber = discNumber
+        self.firstAudioFrameOffset = firstAudioFrameOffset
+        self.isMqa = isMqa
+        self.mqaOriginalSampleRateHz = mqaOriginalSampleRateHz
+    }
 }
 
 public enum TolerantFlacMetadataParser: Sendable {
     private static let maxHeaderScanBytes = 256 * 1024
     private static let maxVorbisBlockBytes = 2 * 1024 * 1024
     private static let flacMagic: [UInt8] = [0x66, 0x4C, 0x61, 0x43] // "fLaC"
+
+    /// Parses MQA identity and original studio sample rate from lowercased Vorbis comments.
+    public static func parseMqaInfo(comments: [String: String]) -> (isMqa: Bool, originalSampleRateHz: Int?) {
+        let lowercased = Dictionary(comments.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
+        let encoder = lowercased["encoder"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mqa = lowercased["mqaencoder"] != nil || encoder.lowercased().hasPrefix("mqaencode")
+        guard mqa else { return (false, nil) }
+        let origRate = lowercased["originalsamplerate"]
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap { $0 > 0 ? $0 : nil }
+        return (true, origRate)
+    }
 
     public static func parse(fileURL: URL) -> FlacParsedMetadata? {
         guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
@@ -1453,6 +1511,8 @@ public enum TolerantFlacMetadataParser: Sendable {
         var year: Int?
         var trackNumber: Int?
         var discNumber: Int?
+        var isMqa = false
+        var mqaOriginalSampleRateHz: Int?
         var metadataBlocksVisited = 0
 
         // Structurally seek past arbitrarily large PICTURE/PADDING blocks without capping at 256 KB.
@@ -1506,6 +1566,11 @@ public enum TolerantFlacMetadataParser: Sendable {
                         let head = rawDisc.split(separator: "/").first.map(String.init) ?? rawDisc
                         if let n = Int(head.trimmingCharacters(in: .whitespaces)), n > 0 { discNumber = n }
                     }
+                    let mqaInfo = parseMqaInfo(comments: comments)
+                    if mqaInfo.isMqa {
+                        isMqa = true
+                        mqaOriginalSampleRateHz = mqaInfo.originalSampleRateHz ?? mqaOriginalSampleRateHz
+                    }
                 }
             }
 
@@ -1538,7 +1603,9 @@ public enum TolerantFlacMetadataParser: Sendable {
             year: year,
             trackNumber: trackNumber,
             discNumber: discNumber,
-            firstAudioFrameOffset: audioFrameOffset
+            firstAudioFrameOffset: audioFrameOffset,
+            isMqa: isMqa,
+            mqaOriginalSampleRateHz: mqaOriginalSampleRateHz
         )
     }
 
@@ -1559,6 +1626,8 @@ public enum TolerantFlacMetadataParser: Sendable {
         var year: Int?
         var trackNumber: Int?
         var discNumber: Int?
+        var isMqa = false
+        var mqaOriginalSampleRateHz: Int?
         var metadataBlocksVisited = 0
 
         while offset + 4 <= bytes.count && metadataBlocksVisited < 64 {
@@ -1613,6 +1682,11 @@ public enum TolerantFlacMetadataParser: Sendable {
                     let head = rawDisc.split(separator: "/").first.map(String.init) ?? rawDisc
                     if let n = Int(head.trimmingCharacters(in: .whitespaces)), n > 0 { discNumber = n }
                 }
+                let mqaInfo = parseMqaInfo(comments: comments)
+                if mqaInfo.isMqa {
+                    isMqa = true
+                    mqaOriginalSampleRateHz = mqaInfo.originalSampleRateHz ?? mqaOriginalSampleRateHz
+                }
             }
 
             offset += blockLength
@@ -1633,7 +1707,9 @@ public enum TolerantFlacMetadataParser: Sendable {
             year: year,
             trackNumber: trackNumber,
             discNumber: discNumber,
-            firstAudioFrameOffset: audioFrameOffset
+            firstAudioFrameOffset: audioFrameOffset,
+            isMqa: isMqa,
+            mqaOriginalSampleRateHz: mqaOriginalSampleRateHz
         )
     }
 

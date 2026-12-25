@@ -48,6 +48,10 @@ public enum AudioFidelity {
         public let systemOutputVolume: Float
         /// True when Pure Path / Bit-Perfect Mode is enabled by the listener.
         public let purePathRequested: Bool
+        /// True when the active stream carries MQA-encoded Vorbis/container metadata.
+        public let isMqa: Bool
+        /// Original studio sample rate in Hz reported by MQA metadata when `isMqa` is true.
+        public let mqaOriginalSampleRateHz: Int?
 
         public init(
             routeKind: AudioRouteKind,
@@ -64,7 +68,9 @@ public enum AudioFidelity {
             isDSD: Bool = false,
             isDoPActive: Bool = false,
             systemOutputVolume: Float = 1.0,
-            purePathRequested: Bool = false
+            purePathRequested: Bool = false,
+            isMqa: Bool = false,
+            mqaOriginalSampleRateHz: Int? = nil
         ) {
             self.routeKind = routeKind
             self.outputPortName = outputPortName
@@ -81,6 +87,8 @@ public enum AudioFidelity {
             self.isDoPActive = isDoPActive
             self.systemOutputVolume = systemOutputVolume
             self.purePathRequested = purePathRequested
+            self.isMqa = isMqa
+            self.mqaOriginalSampleRateHz = mqaOriginalSampleRateHz
         }
     }
 
@@ -94,6 +102,7 @@ public enum AudioFidelity {
         public let verificationDetail: String
         public let outputLabel: String
         public let isBitPerfectCandidate: Bool
+        public let isMqaPassthrough: Bool
     }
 
     private static let bluetoothCodecPoints = 12
@@ -195,12 +204,22 @@ public enum AudioFidelity {
             verification = .unverified
         }
 
+        let isMqaPassthrough = inputs.isMqa && isUSBBitPerfectCandidate
+
         let verificationDetail: String
         switch verification {
         case .nativeRateMatch:
-            verificationDetail = inputs.isDoPActive
-                ? "DoP DSD stream matched to CoreAudio USB DAC at unity gain"
-                : "Native rate matched via CoreAudio USB UAC2 · DSP bypassed"
+            if inputs.isDoPActive {
+                verificationDetail = "DoP DSD stream matched to CoreAudio USB DAC at unity gain"
+            } else if isMqaPassthrough {
+                if let orig = inputs.mqaOriginalSampleRateHz, orig > 0 {
+                    verificationDetail = "MQA passthrough (\(formatRate(orig)) studio master) via CoreAudio USB UAC2 · DSP bypassed"
+                } else {
+                    verificationDetail = "MQA passthrough via CoreAudio USB UAC2 · DSP bypassed"
+                }
+            } else {
+                verificationDetail = "Native rate matched via CoreAudio USB UAC2 · DSP bypassed"
+            }
         case .unverified:
             verificationDetail = "Original quality · Handled by iOS CoreAudio"
         case .modified:
@@ -213,14 +232,20 @@ public enum AudioFidelity {
         } else if !deductions.isEmpty {
             outputLabel = "Modified · \(inputs.routeKind.displayName)"
         } else if isUSBBitPerfectCandidate {
-            outputLabel = inputs.isDoPActive ? "CoreAudio USB (DoP)" : "CoreAudio USB (Bit-Exact)"
+            if inputs.isDoPActive {
+                outputLabel = "CoreAudio USB (DoP)"
+            } else if isMqaPassthrough {
+                outputLabel = "CoreAudio USB (MQA Passthrough)"
+            } else {
+                outputLabel = "CoreAudio USB (Bit-Exact)"
+            }
         } else {
             outputLabel = inputs.routeKind.displayName
         }
 
         let grade: String
         if isUSBBitPerfectCandidate {
-            grade = "Bit-Perfect (CoreAudio)"
+            grade = isMqaPassthrough ? "MQA Passthrough" : "Bit-Perfect (CoreAudio)"
         } else if deductions.isEmpty && ratesKnownAndMatched {
             grade = "Original Quality"
         } else if score == 100 {
@@ -238,7 +263,8 @@ public enum AudioFidelity {
             verification: verification,
             verificationDetail: verificationDetail,
             outputLabel: outputLabel,
-            isBitPerfectCandidate: isUSBBitPerfectCandidate
+            isBitPerfectCandidate: isUSBBitPerfectCandidate,
+            isMqaPassthrough: isMqaPassthrough
         )
     }
 

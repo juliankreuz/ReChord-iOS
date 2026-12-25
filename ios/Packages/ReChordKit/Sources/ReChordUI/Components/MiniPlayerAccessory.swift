@@ -1,23 +1,36 @@
 // ReChordUI — Adaptive MiniPlayer bar.
 // Uses native iOS 26 TabView bottom accessory placement on iOS 26+ and frosted floating bar on iOS 18.
+// Supports tap-to-expand, interactive 1:1 pull-up-to-open with rubber-band bar lift,
+// horizontal swipe-to-skip track, and MiniPlayer artwork dock reporting (Android MiniPlayer.kt parity).
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import ReChordAudio
 import ReChordCore
 import SwiftUI
 
+/// Visual container style for `MiniPlayerAccessory` so rubber-band lift and horizontal track-swipe
+/// nudges move the entire glass pill cleanly (and stay gently bounded inside system iOS 26 capsules).
+public enum MiniPlayerChromeStyle: Equatable {
+    case systemAccessory
+    case legacyRounded
+    case landscapeCapsule(width: CGFloat, outlineColor: Color)
+}
+
 public struct MiniPlayerAccessory: View {
     public let player: ReChordPlayerEngine
     public let compactSideBySide: Bool
+    public let chromeStyle: MiniPlayerChromeStyle
     public let onExpand: () -> Void
 
     public init(
         player: ReChordPlayerEngine,
         compactSideBySide: Bool = false,
+        chromeStyle: MiniPlayerChromeStyle = .systemAccessory,
         onExpand: @escaping () -> Void
     ) {
         self.player = player
         self.compactSideBySide = compactSideBySide
+        self.chromeStyle = chromeStyle
         self.onExpand = onExpand
     }
 
@@ -27,17 +40,30 @@ public struct MiniPlayerAccessory: View {
                 player: player,
                 isInline: false,
                 isLandscapeCompact: true,
+                chromeStyle: chromeStyle,
                 onExpand: onExpand
             )
         } else {
             #if os(iOS)
-            if #available(iOS 26.0, *) {
+            if #available(iOS 26.0, *), chromeStyle == .systemAccessory {
                 LiquidGlassMiniPlayerAccessory(player: player, onExpand: onExpand)
             } else {
-                MiniPlayerAccessoryContent(player: player, isInline: false, isLandscapeCompact: false, onExpand: onExpand)
+                MiniPlayerAccessoryContent(
+                    player: player,
+                    isInline: false,
+                    isLandscapeCompact: false,
+                    chromeStyle: chromeStyle,
+                    onExpand: onExpand
+                )
             }
             #else
-            MiniPlayerAccessoryContent(player: player, isInline: false, isLandscapeCompact: false, onExpand: onExpand)
+            MiniPlayerAccessoryContent(
+                player: player,
+                isInline: false,
+                isLandscapeCompact: false,
+                chromeStyle: chromeStyle,
+                onExpand: onExpand
+            )
             #endif
         }
     }
@@ -56,27 +82,114 @@ private struct LiquidGlassMiniPlayerAccessory: View {
             player: player,
             isInline: placement == .inline,
             isLandscapeCompact: false,
+            chromeStyle: .systemAccessory,
             onExpand: onExpand
         )
     }
 }
 #endif
 
+private struct MiniPlayerChromeModifier: ViewModifier {
+    let style: MiniPlayerChromeStyle
+
+    func body(content: Content) -> some View {
+        switch style {
+        case .systemAccessory:
+            content
+        case .legacyRounded:
+            content
+                .rechordGlassSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+        case .landscapeCapsule(let width, let outlineColor):
+            content
+                .frame(width: width, height: 52)
+                .rechordGlassSurface(in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(outlineColor, lineWidth: 0.75)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+        }
+    }
+}
+
 private struct MiniPlayerAccessoryContent: View {
     let player: ReChordPlayerEngine
     let isInline: Bool
     let isLandscapeCompact: Bool
+    let chromeStyle: MiniPlayerChromeStyle
     let onExpand: () -> Void
+
+    @Environment(\.nowPlayingSheetController) private var sheetController
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    @GestureState private var isMiniDragAlive = false
+    @State private var miniArtToken = UUID()
+    @State private var latestArtRestFrame: CGRect = .zero
+    @State private var latestArtCorner: CGFloat = 8
+    @State private var dragAxis: MiniPlayerDragAxis = .undecided
+    @State private var pullStartTimestamp: TimeInterval = 0
+    @State private var pullLiftOriginY: CGFloat = 0
+    @State private var pullLiftOffset: CGFloat = 0
+    @State private var swipeOffsetX: CGFloat = 0
+
+    private var effectiveReduceMotion: Bool {
+        systemReduceMotion || player.settings.reduceAnimation || player.settings.highPerformanceMode
+    }
+
+    private func reportSavedMiniArtworkIfReady() {
+        guard let sheetController else { return }
+        if player.currentSong != nil, latestArtRestFrame.width > 1, latestArtRestFrame.height > 1 {
+            sheetController.reportMiniArtwork(
+                frame: latestArtRestFrame,
+                cornerRadius: latestArtCorner,
+                token: miniArtToken
+            )
+        } else {
+            sheetController.clearMiniArtwork(token: miniArtToken)
+        }
+    }
+
+    private func boundedPullLift(for pulled: Double) -> CGFloat {
+        let rawLift = NowPlayingSheetMotionMath.miniPlayerPullLift(pulled: pulled)
+        switch chromeStyle {
+        case .systemAccessory:
+            // Keep content comfortably inside the system-owned iOS 26 Liquid Glass capsule (zero clipping).
+            return CGFloat(min(6.0, rawLift * 0.22))
+        case .legacyRounded:
+            return CGFloat(min(22.0, rawLift))
+        case .landscapeCapsule:
+            return CGFloat(min(18.0, rawLift))
+        }
+    }
+
+    private func boundedHorizontalSwipe(for dx: CGFloat) -> CGFloat {
+        let limit: CGFloat = chromeStyle == .systemAccessory ? 14 : 24
+        return max(-limit, min(limit, dx * 0.25))
+    }
 
     var body: some View {
         let artSize: CGFloat = isInline ? 30 : (isLandscapeCompact ? 34 : 40)
         let artCorner: CGFloat = isInline ? 6 : (isLandscapeCompact ? 7 : 8)
+        let hideMiniArt = sheetController?.hidesMiniArtwork == true
+
         HStack(spacing: isInline ? 8 : (isLandscapeCompact ? 10 : 12)) {
             SongArtworkView(
                 song: player.currentSong,
                 size: artSize,
                 cornerRadius: artCorner
             )
+            .opacity(hideMiniArt ? 0 : 1)
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                guard frame.width > 1, frame.height > 1,
+                      frame.origin.x.isFinite, frame.origin.y.isFinite else { return }
+                // Undo transient drag offsets so the recorded dock anchor is always the resting bar frame.
+                latestArtRestFrame = frame.offsetBy(dx: -swipeOffsetX, dy: pullLiftOffset)
+                latestArtCorner = artCorner
+                reportSavedMiniArtworkIfReady()
+            }
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(player.currentSong?.title ?? "Not Playing")
@@ -120,10 +233,142 @@ private struct MiniPlayerAccessoryContent: View {
         }
         .padding(.horizontal, isInline ? 10 : (isLandscapeCompact ? 12 : 14))
         .padding(.vertical, isInline ? 4 : (isLandscapeCompact ? 6 : 6))
+        .modifier(MiniPlayerChromeModifier(style: chromeStyle))
+        .offset(x: swipeOffsetX, y: -pullLiftOffset)
         .contentShape(Rectangle())
         .onTapGesture {
             if player.currentSong != nil {
                 onExpand()
+            }
+        }
+        .simultaneousGesture(miniPlayerDragGesture)
+        .onAppear {
+            reportSavedMiniArtworkIfReady()
+        }
+        .onChange(of: isMiniDragAlive) { _, alive in
+            if !alive && dragAxis != .undecided {
+                settleInterruptedMiniDrag()
+            }
+        }
+        .onChange(of: player.currentSong?.id) { _, _ in
+            reportSavedMiniArtworkIfReady()
+        }
+        .onDisappear {
+            if dragAxis != .undecided {
+                settleInterruptedMiniDrag()
+            }
+            sheetController?.clearMiniArtwork(token: miniArtToken)
+        }
+    }
+
+    private var miniPlayerDragGesture: some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .global)
+            .updating($isMiniDragAlive) { _, state, _ in
+                state = true
+            }
+            .onChanged { value in
+                guard player.currentSong != nil else { return }
+
+                if dragAxis == .undecided {
+                    let canPullUp = sheetController != nil
+                    let resolved = NowPlayingSheetMotionMath.resolveMiniPlayerDragAxis(
+                        dx: Double(value.translation.width),
+                        dy: Double(value.translation.height),
+                        canPullUp: canPullUp
+                    )
+                    guard resolved != .undecided else { return }
+
+                    if resolved == .pullUp {
+                        if let sheetController,
+                           sheetController.beginInteractiveOpen(reduceMotion: effectiveReduceMotion) {
+                            dragAxis = .pullUp
+                            pullStartTimestamp = Date.timeIntervalSinceReferenceDate
+                            pullLiftOriginY = value.translation.height
+                        } else {
+                            dragAxis = .rejected
+                        }
+                    } else {
+                        dragAxis = resolved
+                    }
+                }
+
+                switch dragAxis {
+                case .pullUp:
+                    guard let sheetController else { return }
+                    let postLatchDeltaY = value.translation.height - pullLiftOriginY
+                    sheetController.updateInteractiveOpen(translationY: postLatchDeltaY)
+                    if !effectiveReduceMotion {
+                        let pulledForLift = max(0, Double(-postLatchDeltaY))
+                        pullLiftOffset = boundedPullLift(for: pulledForLift)
+                    }
+                case .trackSwipe:
+                    if !effectiveReduceMotion {
+                        swipeOffsetX = boundedHorizontalSwipe(for: value.translation.width)
+                    }
+                case .undecided, .rejected:
+                    break
+                }
+            }
+            .onEnded { value in
+                let axis = dragAxis
+                dragAxis = .undecided
+
+                switch axis {
+                case .pullUp:
+                    // Measure average velocity strictly across the post-latch interval with a minimum
+                    // distance + duration floor so slow micro-drags never divide pre-slop distance by
+                    // a tiny post-latch interval and falsely fling open.
+                    let postLatchDeltaY = value.translation.height - pullLiftOriginY
+                    let postLatchElapsed = Date.timeIntervalSinceReferenceDate - pullStartTimestamp
+                    let averageVelocityY: CGFloat = (postLatchElapsed >= 0.025 && abs(postLatchDeltaY) >= 12)
+                        ? (postLatchDeltaY / CGFloat(postLatchElapsed))
+                        : 0
+                    let instantVelocityY = value.velocity.height
+                    sheetController?.finishInteractiveOpen(
+                        velocityY: instantVelocityY,
+                        averageVelocityY: averageVelocityY,
+                        reduceMotion: effectiveReduceMotion
+                    )
+                    resetVisualOffsets()
+                case .trackSwipe:
+                    let threshold = CGFloat(NowPlayingSheetMotionMath.miniPlayerTrackSwipeThreshold)
+                    if value.translation.width <= -threshold {
+                        if player.queue.nextSong != nil {
+                            ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                            player.skipNext(manual: true)
+                        }
+                    } else if value.translation.width >= threshold {
+                        ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                        player.skipPrevious()
+                    }
+                    resetVisualOffsets()
+                case .undecided, .rejected:
+                    resetVisualOffsets()
+                }
+            }
+    }
+
+    private func settleInterruptedMiniDrag() {
+        let axis = dragAxis
+        dragAxis = .undecided
+        if axis == .pullUp {
+            sheetController?.finishInteractiveOpen(
+                velocityY: 0,
+                averageVelocityY: 0,
+                reduceMotion: effectiveReduceMotion
+            )
+        }
+        resetVisualOffsets()
+    }
+
+    private func resetVisualOffsets() {
+        if effectiveReduceMotion {
+            pullLiftOffset = 0
+            swipeOffsetX = 0
+        } else {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
+                pullLiftOffset = 0
+                swipeOffsetX = 0
             }
         }
     }

@@ -30,12 +30,15 @@ public struct PosterSkinView: View {
     public let animatedArtworkEnabled: Bool
     public let allowCanvasOverCellular: Bool
     public let onSeek: ((Double) -> Void)?
+    public let onScrubChanged: ((Bool) -> Void)?
     public let onSkipNext: (() -> Void)?
     public let onSkipPrevious: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @GestureState private var isRimDragActive = false
+    @State private var scrubGestureToken = UUID()
     @State private var isScrubbing = false
     @State private var scrubProgress: Double = 0
     @State private var activeRimClaimed: Bool? = nil
@@ -66,6 +69,7 @@ public struct PosterSkinView: View {
         animatedArtworkEnabled: Bool = false,
         allowCanvasOverCellular: Bool = false,
         onSeek: ((Double) -> Void)? = nil,
+        onScrubChanged: ((Bool) -> Void)? = nil,
         onSkipNext: (() -> Void)? = nil,
         onSkipPrevious: (() -> Void)? = nil
     ) {
@@ -87,6 +91,7 @@ public struct PosterSkinView: View {
         self.animatedArtworkEnabled = animatedArtworkEnabled
         self.allowCanvasOverCellular = allowCanvasOverCellular
         self.onSeek = onSeek
+        self.onScrubChanged = onScrubChanged
         self.onSkipNext = onSkipNext
         self.onSkipPrevious = onSkipPrevious
     }
@@ -176,6 +181,11 @@ public struct PosterSkinView: View {
                 }
                 .frame(width: coverWidth, height: coverHeight)
                 .clipShape(clipShape)
+                .nowPlayingDockTarget(
+                    cornerRadius: 0,
+                    usesCustomShapeMask: true,
+                    enabled: !sideways && !previewOnly
+                )
                 .overlay(
                     LinearGradient(
                         colors: [.black.opacity(0.22), .clear, .black.opacity(0.28)],
@@ -222,36 +232,57 @@ public struct PosterSkinView: View {
                 )
             }
             .contentShape(Rectangle())
-            // Rim-restricted scrub gesture: ONLY claims drags starting within POSTER_RIM_TOUCH_TOLERANCE of the curve
-            .gesture(
-                DragGesture(minimumDistance: 4, coordinateSpace: .local)
+            // Rim-restricted scrub gesture: ONLY claims drags starting within POSTER_RIM_TOUCH_TOLERANCE of the curve.
+            // Starts at minimumDistance: 0 to reserve rim touches synchronously before a fast simultaneous move
+            // can trigger sheet pull-down, while deferring seek/expand until 4pt movement so taps do not seek.
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
                     .updating($isRimDragActive) { _, state, _ in
                         state = true
                     }
                     .onChanged { value in
                         guard !previewOnly, onSeek != nil else { return }
+                        if sheetGestureState?.isSheetDragging == true {
+                            let wasScrubbing = isScrubbing
+                            if isScrubbing || activeRimClaimed != nil {
+                                activeRimClaimed = nil
+                                isScrubbing = false
+                                sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                                if wasScrubbing { onScrubChanged?(false) }
+                                animateRimExpand(to: 0.0, spring: false)
+                            }
+                            return
+                        }
                         if activeRimClaimed == nil {
                             let start = SkinPoint(x: Double(value.startLocation.x), y: Double(value.startLocation.y))
                             let proj = rim.projectSeekRim(start)
                             let hitRim = proj.distance <= PosterRimGeometry.touchTolerance
                             activeRimClaimed = hitRim
                             if hitRim {
-                                releaseHoldTask?.cancel()
-                                isScrubbing = true
-                                scrubProgress = remapRimProgress(proj.progress, arcStart: arcStart, arcEnd: arcEnd)
-                                ReChordHaptics.tap(enabled: hapticEnabled)
-                                animateRimExpand(to: 1.0, spring: true)
+                                sheetGestureState?.setChildGestureActive(true, token: scrubGestureToken)
                             }
                         }
                         guard activeRimClaimed == true else { return }
+                        let moved = hypot(Double(value.translation.width), Double(value.translation.height))
+                        if !isScrubbing {
+                            guard moved >= 4.0 else { return }
+                            releaseHoldTask?.cancel()
+                            isScrubbing = true
+                            onScrubChanged?(true)
+                            ReChordHaptics.tap(enabled: hapticEnabled)
+                            animateRimExpand(to: 1.0, spring: true)
+                        }
                         let loc = SkinPoint(x: Double(value.location.x), y: Double(value.location.y))
                         scrubProgress = remapRimProgress(rim.projectSeekRim(loc).progress, arcStart: arcStart, arcEnd: arcEnd)
                     }
                     .onEnded { _ in
-                        defer { activeRimClaimed = nil }
-                        guard activeRimClaimed == true else { return }
-                        let target = scrubProgress * durationSeconds
+                        let wasScrubbing = isScrubbing
+                        activeRimClaimed = nil
                         isScrubbing = false
+                        sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                        guard wasScrubbing else { return }
+                        let target = scrubProgress * durationSeconds
+                        onScrubChanged?(false)
                         if durationSeconds > 0 {
                             onSeek?(target)
                         }
@@ -265,11 +296,19 @@ public struct PosterSkinView: View {
                     }
             )
             .onChange(of: isRimDragActive) { _, active in
-                if !active && (isScrubbing || activeRimClaimed != nil) {
+                if !active {
+                    let wasScrubbing = isScrubbing
                     activeRimClaimed = nil
                     isScrubbing = false
-                    animateRimExpand(to: 0.0, spring: false)
+                    sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                    if wasScrubbing {
+                        onScrubChanged?(false)
+                        animateRimExpand(to: 0.0, spring: false)
+                    }
                 }
+            }
+            .onDisappear {
+                sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
             }
             // Horizontal AlternateTrackSwipe across the poster body
             .alternateTrackSwipe(
@@ -283,9 +322,12 @@ public struct PosterSkinView: View {
         }
         // Exact Android rememberPosterRimExpand: 3s track-start peek
         .task(id: song?.id) {
+            let wasScrubbing = isScrubbing
             swipeState = TrackSwipeState()
             isScrubbing = false
             activeRimClaimed = nil
+            sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+            if wasScrubbing { onScrubChanged?(false) }
             guard !previewOnly, !effectiveReduceAnimation, onSeek != nil else { return }
             releaseHoldTask?.cancel()
             animateRimExpand(to: 1.0, spring: true)

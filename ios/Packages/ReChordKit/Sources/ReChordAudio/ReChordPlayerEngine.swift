@@ -330,7 +330,7 @@ public final class ReChordPlayerEngine {
         remotePlayer.onPlaybackError = { [weak self] message in
             guard let self else { return }
             Self.logger.error("AVPlayer playback error: \(message, privacy: .public)")
-            if self.activeStreamSourceKind == .addon,
+            if (self.activeStreamSourceKind == .addon || self.activeStreamSourceKind == .qobuz),
                !self.hasAttemptedFallbackForCurrentTrack,
                let song = self.currentSong,
                song.sourceKind == .youtube,
@@ -636,7 +636,7 @@ public final class ReChordPlayerEngine {
     public func isTrackUpgraded(_ song: Song) -> Bool {
         if currentSong?.videoId == song.videoId {
             if manualQualityOverrides[song.videoId] == .original { return false }
-            return activeStreamSourceKind == .addon || manualQualityOverrides[song.videoId] == .upgraded
+            return activeStreamSourceKind == .addon || activeStreamSourceKind == .qobuz || manualQualityOverrides[song.videoId] == .upgraded
         }
         return manualQualityOverrides[song.videoId] == .upgraded
     }
@@ -1412,7 +1412,7 @@ public final class ReChordPlayerEngine {
         // End of queue: if Autoplay is enabled (`!dontRepeatSongs`), extend with music-only RDAMVM tracks.
         if !isLocalOnlyMode,
            !settings.dontRepeatSongs,
-           seed.isYouTubeTrack || seed.sourceKind == .jiosaavn || seed.sourceKind == .addon,
+           seed.isYouTubeTrack || seed.sourceKind == .jiosaavn || seed.sourceKind == .addon || seed.sourceKind == .qobuz,
            let refill = autoplayRefillProvider {
             autoplayRefillTask?.cancel()
             let existing = queue.items
@@ -1891,7 +1891,8 @@ public final class ReChordPlayerEngine {
                   !self.isLocalOnlyMode,
                   self.trackLoadGeneration == loadGen,
                   self.currentSong?.videoId == song.videoId,
-                  self.activeStreamSourceKind != .addon else { return }
+                  self.activeStreamSourceKind != .addon,
+                  self.activeStreamSourceKind != .qobuz else { return }
             if manualRequest {
                 // Cancel any still-in-flight YouTube resolve so it cannot overwrite the manual upgrade.
                 self.resolveTask?.cancel()
@@ -2219,8 +2220,8 @@ public final class ReChordPlayerEngine {
             if activeProgressiveStream === stream {
                 activeProgressiveStream = nil
             }
-            // Fall back cleanly to YouTube if an addon lossless stream failed to open/download.
-            if resolved.sourceKind == .addon,
+            // Fall back cleanly to YouTube if a Qobuz or addon lossless stream failed to open/download.
+            if (resolved.sourceKind == .addon || resolved.sourceKind == .qobuz),
                !hasAttemptedFallbackForCurrentTrack,
                song.sourceKind == .youtube,
                let fallbackResolver = remoteFallbackStreamResolver {
@@ -3106,7 +3107,9 @@ public final class ReChordPlayerEngine {
             isDSD: activeFormat.isDSD,
             isDoPActive: activeFormat.isDoPActive,
             systemOutputVolume: activeFormat.systemOutputVolume,
-            purePathRequested: settings.purePathBitPerfect
+            purePathRequested: settings.purePathBitPerfect,
+            isMqa: currentSong?.isMqa ?? false,
+            mqaOriginalSampleRateHz: currentSong?.mqaOriginalSampleRateHz
         )
         fidelityAssessment = AudioFidelity.assess(inputs)
     }

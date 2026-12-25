@@ -44,8 +44,10 @@ public struct ReChordRootView: View {
     }
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     #if os(iOS)
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var nowPlayingSheet = NowPlayingSheetController()
     #endif
     @State private var selectedTab: ReChordTab = .home
     @State private var showNowPlaying = false
@@ -108,9 +110,41 @@ public struct ReChordRootView: View {
         player.settings.reduceDynamicBlur || player.settings.highPerformanceMode
     }
 
+    private var reducePlayerMotion: Bool {
+        systemReduceMotion || player.settings.reduceAnimation || player.settings.highPerformanceMode
+    }
+
+    private var isNowPlayingOpen: Bool {
+        #if os(iOS)
+        nowPlayingSheet.isExpanded
+        #else
+        showNowPlaying
+        #endif
+    }
+
+    private func openNowPlaying() {
+        #if os(iOS)
+        nowPlayingSheet.open(reduceMotion: reducePlayerMotion)
+        #else
+        showNowPlaying = true
+        #endif
+    }
+
+    private func dismissNowPlaying(animated: Bool = true) {
+        #if os(iOS)
+        nowPlayingSheet.close(animated: animated, reduceMotion: reducePlayerMotion)
+        #else
+        showNowPlaying = false
+        #endif
+    }
+
     public var body: some View {
         ZStack {
             rootTabShell
+                #if os(iOS)
+                .environment(\.nowPlayingSheetController, nowPlayingSheet)
+                #endif
+                .accessibilityHidden(isNowPlayingOpen)
 
             if showAccountSelector {
                 AccountProfileSelectorView(
@@ -129,12 +163,42 @@ public struct ReChordRootView: View {
                 )
                 .zIndex(50)
             }
+
+            #if os(iOS)
+            NowPlayingSheetHost(
+                controller: nowPlayingSheet,
+                song: player.currentSong,
+                reduceMotion: reducePlayerMotion
+            ) {
+                NowPlayingView(
+                    player: player,
+                    online: online,
+                    listenTogether: listenTogether,
+                    library: library,
+                    remoteLibraries: remoteLibraries,
+                    sheetController: nowPlayingSheet,
+                    onDismiss: { dismissNowPlaying(animated: true) }
+                )
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .environment(\.rechordSystemColorScheme, systemColorScheme)
+                .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
+                .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
+            }
+            .zIndex(90)
+            #endif
         }
+            #if os(iOS)
+            .statusBarHidden(
+                nowPlayingSheet.isExpanded
+                    && !nowPlayingSheet.isClosing
+                    && player.settings.hideStatusBarInPlayer
+            )
+            #endif
+            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             .tint(colors.primary)
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
             .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
-            .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             .onAppear {
                 let localOnly = player.settings.appMode == .localOnly
                 online.isLocalOnlyMode = localOnly
@@ -184,7 +248,7 @@ public struct ReChordRootView: View {
             .onChange(of: player.settings.keepScreenOnMode) { _, _ in
                 updateIdleTimerPolicy()
             }
-            .onChange(of: showNowPlaying) { _, _ in
+            .onChange(of: isNowPlayingOpen) { _, _ in
                 updateIdleTimerPolicy()
             }
             .sheet(isPresented: $showSettings) {
@@ -232,22 +296,7 @@ public struct ReChordRootView: View {
                     Text(msg)
                 }
             }
-            #if os(iOS)
-            .fullScreenCover(isPresented: $showNowPlaying) {
-                NowPlayingView(
-                    player: player,
-                    online: online,
-                    listenTogether: listenTogether,
-                    library: library,
-                    remoteLibraries: remoteLibraries
-                )
-                    .environment(\.rechordThemePreference, player.settings.preferredTheme)
-                    .environment(\.rechordSystemColorScheme, systemColorScheme)
-                    .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
-                    .environment(\.rechordSquareVideoThumbnails, player.settings.squareVideoThumbnails)
-                    .preferredColorScheme(.dark)
-            }
-            #else
+            #if !os(iOS)
             .sheet(isPresented: $showNowPlaying) {
                 NowPlayingView(
                     player: player,
@@ -333,7 +382,7 @@ public struct ReChordRootView: View {
             showSettings = false
             showAddAccountSheet = false
             activeDeepLinkSheet = nil
-            showNowPlaying = false
+            dismissNowPlaying(animated: false)
             deepLinkAlertTitle = nil
             deepLinkAlertMessage = nil
             switch targetTab {
@@ -413,11 +462,11 @@ public struct ReChordRootView: View {
                 deepLinkAlertTitle = nil
                 deepLinkAlertMessage = nil
                 player.playCollection([song], startIndex: 0)
-                if hadBlockingSheet && !showNowPlaying {
+                if hadBlockingSheet && !isNowPlayingOpen {
                     try? await Task.sleep(for: .milliseconds(350))
                     guard !Task.isCancelled, !isLocalOnly else { return }
                 }
-                showNowPlaying = true
+                openNowPlaying()
             }
         }
     }
@@ -425,13 +474,13 @@ public struct ReChordRootView: View {
     private func presentDeepLinkSheet(_ sheet: DeepLinkSheet) {
         let hadModal = showSettings
             || showAddAccountSheet
-            || showNowPlaying
+            || isNowPlayingOpen
             || activeDeepLinkSheet != nil
             || deepLinkAlertMessage != nil
         showAccountSelector = false
         showSettings = false
         showAddAccountSheet = false
-        showNowPlaying = false
+        dismissNowPlaying(animated: false)
         activeDeepLinkSheet = nil
         deepLinkAlertTitle = nil
         deepLinkAlertMessage = nil
@@ -450,13 +499,13 @@ public struct ReChordRootView: View {
     private func presentDeepLinkAlert(title: String, message: String) {
         let hadPresentation = showSettings
             || showAddAccountSheet
-            || showNowPlaying
+            || isNowPlayingOpen
             || activeDeepLinkSheet != nil
             || deepLinkAlertMessage != nil
         showAccountSelector = false
         showSettings = false
         showAddAccountSheet = false
-        showNowPlaying = false
+        dismissNowPlaying(animated: false)
         activeDeepLinkSheet = nil
         deepLinkAlertTitle = nil
         deepLinkAlertMessage = nil
@@ -479,7 +528,7 @@ public struct ReChordRootView: View {
         let shouldKeepAwake: Bool
         switch player.settings.keepScreenOnMode {
         case .off: shouldKeepAwake = false
-        case .nowPlaying: shouldKeepAwake = showNowPlaying
+        case .nowPlaying: shouldKeepAwake = isNowPlayingOpen
         case .always: shouldKeepAwake = true
         }
         UIApplication.shared.isIdleTimerDisabled = shouldKeepAwake
@@ -541,7 +590,7 @@ public struct ReChordRootView: View {
             .tabBarMinimizeBehavior(.onScrollDown)
             .tabViewBottomAccessory(isEnabled: !useLandscapeBar) {
                 MiniPlayerAccessory(player: player) {
-                    showNowPlaying = true
+                    openNowPlaying()
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -683,11 +732,9 @@ public struct ReChordRootView: View {
     ) -> some View {
         content.safeAreaInset(edge: .bottom, spacing: 0) {
             if includeLegacyMiniPlayer {
-                MiniPlayerAccessory(player: player) {
-                    showNowPlaying = true
+                MiniPlayerAccessory(player: player, chromeStyle: .legacyRounded) {
+                    openNowPlaying()
                 }
-                .rechordGlassSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 6)
             }
@@ -759,16 +806,16 @@ public struct ReChordRootView: View {
             .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
 
             // Right pill: Compact side-by-side MiniPlayer
-            MiniPlayerAccessory(player: player, compactSideBySide: true) {
-                showNowPlaying = true
+            MiniPlayerAccessory(
+                player: player,
+                compactSideBySide: true,
+                chromeStyle: .landscapeCapsule(
+                    width: CGFloat(widths.miniPlayerWidth),
+                    outlineColor: colors.outline.opacity(colors.isAmoled ? 0.65 : 0.3)
+                )
+            ) {
+                openNowPlaying()
             }
-            .frame(width: CGFloat(widths.miniPlayerWidth), height: 52)
-            .rechordGlassSurface(in: Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(colors.outline.opacity(colors.isAmoled ? 0.65 : 0.3), lineWidth: 0.75)
-            )
-            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
         }
         .frame(maxWidth: .infinity)
         .padding(.bottom, 6)

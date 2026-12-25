@@ -39,11 +39,14 @@ public struct NowPlayingView: View {
     public let listenTogether: ListenTogetherStore?
     public let library: LocalLibraryStore?
     public let remoteLibraries: RemoteLibraryStore?
+    public let sheetController: NowPlayingSheetController?
+    public let onDismiss: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.rechordReduceDynamicBlur) private var envReduceDynamicBlur
     @Environment(\.rechordSystemColorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.nowPlayingSheetSafeAreaInsets) private var sheetSafeAreaInsets
 
     @State private var showAudioOutput = false
     @State private var showAudioPipeline = false
@@ -74,7 +77,11 @@ public struct NowPlayingView: View {
     @State private var lyricsStore = LyricsStore()
     @State private var tintSample: ArtworkTintSample = .neutral
     @State private var defaultArtLoaded = false
-    @GestureState private var dragDismissOffset: CGFloat = 0
+    @State private var defaultArtAspect: Double = 1.0
+    @State private var sheetGestureState = NowPlayingSheetGestureState()
+    @GestureState private var isHandleDragAlive = false
+    @GestureState private var isBodyDragAlive = false
+    @State private var fallbackDismissOffset: CGFloat = 0
     @State private var defaultSwipeState = TrackSwipeState()
     @State private var prevNudge: CGFloat = 0
     @State private var nextNudge: CGFloat = 0
@@ -90,13 +97,17 @@ public struct NowPlayingView: View {
         online: OnlineMusicStore? = nil,
         listenTogether: ListenTogetherStore? = nil,
         library: LocalLibraryStore? = nil,
-        remoteLibraries: RemoteLibraryStore? = nil
+        remoteLibraries: RemoteLibraryStore? = nil,
+        sheetController: NowPlayingSheetController? = nil,
+        onDismiss: (() -> Void)? = nil
     ) {
         self.player = player
         self.online = online
         self.listenTogether = listenTogether
         self.library = library
         self.remoteLibraries = remoteLibraries
+        self.sheetController = sheetController
+        self.onDismiss = onDismiss
     }
 
     private var skin: NowPlayingSkin {
@@ -136,7 +147,9 @@ public struct NowPlayingView: View {
 
     private var playbackOriginText: String? {
         guard !player.settings.hideSongStatus, let song = player.currentSong else { return nil }
-        let addonName = (player.activeStreamSourceKind == .addon) ? player.activeStreamSourceName : nil
+        let addonName = (player.activeStreamSourceKind == .addon || player.activeStreamSourceKind == .qobuz)
+            ? player.activeStreamSourceName
+            : nil
         if let album = song.albumName, !album.isEmpty {
             if let addonName, !addonName.isEmpty {
                 return "Playing from \(album) · \(addonName)"
@@ -152,6 +165,7 @@ public struct NowPlayingView: View {
         case .youtube: return "Playing from YouTube Music"
         case .jiosaavn: return "Playing from JioSaavn"
         case .addon: return "Playing from Add-on"
+        case .qobuz: return "Playing from Qobuz"
         case .webdav: return "Playing from WebDAV"
         case .jellyfin: return "Playing from Jellyfin"
         case .smb: return "Playing from SMB"
@@ -160,8 +174,15 @@ public struct NowPlayingView: View {
 
     public var body: some View {
         ZStack(alignment: .top) {
-            backdropLayer
-                .ignoresSafeArea()
+            Color.clear
+                .background {
+                    // Bleed beyond all safe-area edges so translating the sheet downward via `.offset(y:)`
+                    // never shrinks SwiftUI's `.ignoresSafeArea()` backdrop away from the rounded top edge.
+                    backdropLayer
+                        .ignoresSafeArea()
+                        .padding(sheetController != nil ? -120 : 0)
+                }
+                .allowsHitTesting(false)
 
             if showLyrics {
                 lyricsModeLayout
@@ -179,7 +200,15 @@ public struct NowPlayingView: View {
             }
 
             // ReChord top drag handle (36 × 4.5 pt continuous capsule matching Android PlayerChrome.kt)
-            topDragHandle
+            NowPlayingTopDragHandle(
+                sheetController: sheetController,
+                sheetGestureState: sheetGestureState,
+                fallbackDismissOffset: fallbackDismissOffset,
+                reduceMotion: reduceMotion,
+                isBlocked: hasBlockingOverlay,
+                onDismissTap: { dismissPlayer() },
+                dragGesture: handleSheetDragGesture
+            )
 
             // Floating 256pt IosMenu glass context menu (exact Android SongActionsMenu.kt order)
             if showContextMenu {
@@ -222,27 +251,28 @@ public struct NowPlayingView: View {
                 .zIndex(110)
             }
         }
-        .offset(y: max(0, dragDismissOffset))
-        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82), value: dragDismissOffset)
-        .gesture(
-            DragGesture(minimumDistance: 24)
-                .updating($dragDismissOffset) { value, state, _ in
-                    guard !showContextMenu && !showAudioOutput && !showAudioPipeline else { return }
-                    if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) * 1.45 {
-                        state = value.translation.height * 0.62
-                    }
-                }
-                .onEnded { value in
-                    guard !showContextMenu && !showAudioOutput && !showAudioPipeline else { return }
-                    if value.translation.height > 110 {
-                        dismiss()
-                    }
-                }
+        .environment(\.nowPlayingSheetGestureState, sheetGestureState)
+        .contentShape(Rectangle())
+        .offset(y: sheetController == nil ? max(0, fallbackDismissOffset) : 0)
+        .simultaneousGesture(
+            bodySheetDragGesture,
+            isEnabled: !showLyrics && !showQueue && !hasBlockingOverlay
         )
+        .onChange(of: isHandleDragAlive) { _, _ in
+            settleInterruptedSheetDragIfNeeded()
+        }
+        .onChange(of: isBodyDragAlive) { _, _ in
+            settleInterruptedSheetDragIfNeeded()
+        }
         .environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
+        .modifier(StandaloneDarkSchemeModifier(enabled: sheetController == nil))
         #if os(iOS)
-        .statusBarHidden(player.settings.hideStatusBarInPlayer)
+        .modifier(
+            StandaloneStatusBarHiddenModifier(
+                enabled: sheetController == nil,
+                hidden: player.settings.hideStatusBarInPlayer
+            )
+        )
         #endif
         .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showLyrics)
         .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showQueue)
@@ -329,6 +359,7 @@ public struct NowPlayingView: View {
             }
         }
         .onDisappear {
+            sheetGestureState.resetAll()
             player.setVideoDisplayActive(false)
             player.setSpectrumActive(false)
             PlayerOrientationController.shared.reset()
@@ -647,33 +678,211 @@ public struct NowPlayingView: View {
         }
     }
 
-    // MARK: - Top Handle (Android PlayerChrome.kt 36 × 4.5 pt Pill)
+    // MARK: - Interactive Sheet Drag Arbitration (Android PlayerSheetMotion Parity)
 
-    private var topDragHandle: some View {
-        Button {
+    private var hasBlockingOverlay: Bool {
+        showContextMenu || showAudioOutput || showAudioPipeline
+            || showLayoutPicker || showListenTogether || showEqualizer
+            || showSleepTimer || showSongInfo || showLyricsOffsetSheet
+            || showAutoMixOverview || editingTagSong != nil
+            || playlistPickerSong != nil || webdavUploadSong != nil
+            || changeArtworkSong != nil || openFolderRequest != nil
+            || pendingDeleteSong != nil || actionErrorMessage != nil
+            || relatedBrowse != nil || sharePayload != nil
+    }
+
+    private var currentSheetOffsetY: CGFloat {
+        sheetController?.offsetY ?? fallbackDismissOffset
+    }
+
+    private func dismissPlayer(velocityY: CGFloat = 0) {
+        if let sheetController {
+            sheetController.close(
+                animated: !reduceMotion,
+                velocityY: velocityY,
+                reduceMotion: reduceMotion
+            )
+        } else if let onDismiss {
+            onDismiss()
+        } else {
             dismiss()
-        } label: {
-            Capsule(style: .continuous)
-                .fill(.white.opacity(0.28))
-                .frame(width: 36, height: 4.5)
-                .padding(.top, 10)
-                .padding(.bottom, 12)
-                .padding(.horizontal, 48)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Close Now Playing")
+    }
+
+    private var handleSheetDragGesture: some Gesture {
+        DragGesture(
+            minimumDistance: CGFloat(NowPlayingSheetMotionMath.handleTouchSlop),
+            coordinateSpace: .global
+        )
+        .updating($isHandleDragAlive) { _, alive, _ in
+            alive = true
+        }
+        .onChanged { value in
+            handleSheetDragChanged(value, startedOnHandle: true)
+        }
+        .onEnded { value in
+            handleSheetDragEnded(value, startedOnHandle: true)
+        }
+    }
+
+    private var bodySheetDragGesture: some Gesture {
+        DragGesture(
+            minimumDistance: CGFloat(NowPlayingSheetMotionMath.bodyTouchSlop),
+            coordinateSpace: .global
+        )
+        .updating($isBodyDragAlive) { _, alive, _ in
+            alive = true
+        }
+        .onChanged { value in
+            handleSheetDragChanged(value, startedOnHandle: false)
+        }
+        .onEnded { value in
+            handleSheetDragEnded(value, startedOnHandle: false)
+        }
+    }
+
+    private func handleSheetDragChanged(_ value: DragGesture.Value, startedOnHandle: Bool) {
+        guard !hasBlockingOverlay else { return }
+
+        if !startedOnHandle {
+            // Handle drag owns the gesture if started on the pill or compact header.
+            if sheetGestureState.activeDragStartedOnHandle || isHandleDragAlive { return }
+            // Lyrics and Queue panes scroll vertically inside their bodies; only the top handle
+            // and compact header drag down to minimize when those panes are active.
+            if showLyrics || showQueue { return }
+        }
+
+        if sheetGestureState.activeDragAxis == .undecided {
+            if !startedOnHandle && sheetGestureState.hasActiveChildGesture {
+                sheetGestureState.activeDragAxis = .rejected
+                sheetGestureState.activeDragStartedOnHandle = false
+                return
+            }
+
+            let resolved = NowPlayingSheetMotionMath.resolveDragAxis(
+                dx: Double(value.translation.width),
+                dy: Double(value.translation.height),
+                startedOnHandle: startedOnHandle
+            )
+            guard resolved != .undecided else { return }
+
+            sheetGestureState.activeDragAxis = resolved
+            sheetGestureState.activeDragStartedOnHandle = startedOnHandle
+
+            if resolved == .dismiss {
+                let slop = CGFloat(
+                    startedOnHandle
+                        ? NowPlayingSheetMotionMath.handleTouchSlop
+                        : NowPlayingSheetMotionMath.bodyTouchSlop
+                )
+                sheetController?.beginDrag()
+                sheetGestureState.dragOriginOffsetY = currentSheetOffsetY
+                sheetGestureState.dragStartTranslationY = min(value.translation.height, slop)
+                sheetGestureState.isSheetDragging = true
+            } else {
+                return
+            }
+        }
+
+        guard sheetGestureState.activeDragAxis == .dismiss,
+              sheetGestureState.activeDragStartedOnHandle == startedOnHandle else {
+            return
+        }
+
+        let deltaY = value.translation.height - sheetGestureState.dragStartTranslationY
+        let nextOffset = max(0, sheetGestureState.dragOriginOffsetY + deltaY)
+        sheetGestureState.lastDragOffsetY = nextOffset
+
+        if let sheetController {
+            sheetController.updateDrag(offset: nextOffset)
+        } else {
+            fallbackDismissOffset = nextOffset
+        }
+    }
+
+    private func handleSheetDragEnded(_ value: DragGesture.Value, startedOnHandle: Bool) {
+        guard sheetGestureState.activeDragStartedOnHandle == startedOnHandle
+                || sheetGestureState.activeDragAxis == .undecided else {
+            return
+        }
+
+        let wasDismissing = (sheetGestureState.activeDragAxis == .dismiss)
+        let origin = sheetGestureState.dragOriginOffsetY
+        let startTranslation = sheetGestureState.dragStartTranslationY
+
+        sheetGestureState.activeDragAxis = .undecided
+        sheetGestureState.activeDragStartedOnHandle = false
+        sheetGestureState.dragStartTranslationY = 0
+        sheetGestureState.isSheetDragging = false
+
+        guard wasDismissing else { return }
+
+        let finalOffset = max(0, origin + (value.translation.height - startTranslation))
+        let velocityY = value.velocity.height
+        sheetGestureState.lastDragOffsetY = finalOffset
+
+        if let sheetController {
+            sheetController.endDrag(
+                offset: finalOffset,
+                velocityY: velocityY,
+                reduceMotion: reduceMotion
+            )
+        } else {
+            let shouldDismiss = NowPlayingSheetMotionMath.shouldDismiss(
+                offset: Double(finalOffset),
+                velocityY: Double(velocityY),
+                travel: 852
+            )
+            if shouldDismiss {
+                dismissPlayer(velocityY: velocityY)
+            } else if reduceMotion {
+                fallbackDismissOffset = 0
+            } else {
+                withAnimation(.spring(response: 0.42, dampingFraction: 1.0)) {
+                    fallbackDismissOffset = 0
+                }
+            }
+        }
+    }
+
+    private func settleInterruptedSheetDragIfNeeded() {
+        guard !isHandleDragAlive && !isBodyDragAlive else { return }
+        guard sheetGestureState.activeDragAxis != .undecided || sheetGestureState.isSheetDragging else { return }
+
+        let wasDismissing = (sheetGestureState.activeDragAxis == .dismiss) || sheetGestureState.isSheetDragging
+        let lastOffset = sheetGestureState.lastDragOffsetY
+        sheetGestureState.activeDragAxis = .undecided
+        sheetGestureState.activeDragStartedOnHandle = false
+        sheetGestureState.dragStartTranslationY = 0
+        sheetGestureState.isSheetDragging = false
+
+        guard wasDismissing else { return }
+
+        if let sheetController {
+            sheetController.endDrag(
+                offset: lastOffset,
+                velocityY: 0,
+                reduceMotion: reduceMotion
+            )
+        } else if reduceMotion {
+            fallbackDismissOffset = 0
+        } else {
+            withAnimation(.spring(response: 0.42, dampingFraction: 1.0)) {
+                fallbackDismissOffset = 0
+            }
+        }
     }
 
     // MARK: - 1. Default Skin (Portrait + Landscape Parity — Full-Bleed Hero & Framed Square)
 
     private var defaultSkinLayout: some View {
         GeometryReader { geo in
+            let safeAreaInsets = sheetSafeAreaInsets ?? geo.safeAreaInsets
             let isLandscape = geo.size.width > geo.size.height * 1.15
             if isLandscape {
-                defaultLandscapeLayout(size: geo.size, safeAreaInsets: geo.safeAreaInsets)
+                defaultLandscapeLayout(size: geo.size, safeAreaInsets: safeAreaInsets)
             } else {
-                defaultPortraitLayout(size: geo.size)
+                defaultPortraitLayout(size: geo.size, topSafeArea: safeAreaInsets.top)
             }
         }
     }
@@ -712,7 +921,7 @@ public struct NowPlayingView: View {
         .frame(width: side, height: side)
     }
 
-    private func defaultPortraitLayout(size: CGSize) -> some View {
+    private func defaultPortraitLayout(size: CGSize, topSafeArea: CGFloat = 0) -> some View {
         let isFullBleed = player.settings.fullBleedArtwork
         let framedSide = max(180, min(size.width - 24, min(size.height * 0.44, 560)))
         let placeholderSide = max(150, min(size.width - 72, min(size.height * 0.34, 260)))
@@ -753,6 +962,11 @@ public struct NowPlayingView: View {
                 }
                 .frame(width: size.width)
                 .frame(maxHeight: .infinity)
+                .nowPlayingDockTarget(
+                    cornerRadius: 0,
+                    usesCustomShapeMask: true,
+                    enabled: !showLyrics && !showQueue && !showMusicVideo
+                )
                 .overlay(alignment: .top) {
                     LinearGradient(
                         colors: [Color.black.opacity(0.32), .clear],
@@ -762,7 +976,8 @@ public struct NowPlayingView: View {
                     .frame(height: 80)
                     .allowsHitTesting(false)
                 }
-                .ignoresSafeArea(edges: .top)
+                .padding(.top, sheetController != nil ? -topSafeArea : 0)
+                .ignoresSafeArea(edges: sheetController == nil ? .top : [])
                 .offset(x: defaultSwipeState.offsetX * 0.65)
                 .alternateTrackSwipe(
                     enabled: !showContextMenu,
@@ -778,22 +993,42 @@ public struct NowPlayingView: View {
                         .padding(.bottom, 8)
                 }
             } else {
+                let useNativeAspect = player.settings.nativeAspectArtwork
+                let artBox: CGSize = {
+                    if useNativeAspect {
+                        let fitted = NativeCoverAspectMath.fitNativeAspectBox(
+                            maxWidth: Double(framedSide),
+                            maxHeight: Double(framedSide),
+                            aspect: defaultArtAspect
+                        )
+                        return CGSize(width: max(80, fitted.width), height: max(80, fitted.height))
+                    }
+                    return CGSize(width: framedSide, height: framedSide)
+                }()
+
                 Spacer(minLength: 28)
 
-                // Clean framed square art (8 pt TileShape, zero hairline border, shadow ONLY when loaded, 0.86 pause scale)
+                // Clean framed cover art (8 pt TileShape, native aspect ratio when enabled, zero hairline border, shadow ONLY when loaded, 0.86 pause scale)
                 ZStack {
                     if !defaultArtLoaded {
-                        defaultUnloadedArtTile(side: framedSide)
+                        defaultUnloadedArtTile(side: min(artBox.width, artBox.height))
                     }
                     SongArtworkView(
                         song: player.currentSong,
-                        size: framedSide,
+                        size: useNativeAspect ? nil : framedSide,
                         cornerRadius: 8,
                         showsPlaceholderSymbol: false,
                         placeholderColor: .clear,
                         showBorder: false,
                         preservePreviousDuringLoad: true,
-                        onImageLoaded: { defaultArtLoaded = ($0 != nil) }
+                        onImageLoaded: { img in
+                            defaultArtLoaded = (img != nil)
+                            if let img, img.width > 0, img.height > 0 {
+                                defaultArtAspect = Double(img.width) / Double(img.height)
+                            } else if img == nil {
+                                defaultArtAspect = 1.0
+                            }
+                        }
                     )
                     CanvasArtworkOverlay(
                         song: player.currentSong,
@@ -804,16 +1039,24 @@ public struct NowPlayingView: View {
                         preferPortrait: false,
                         reduceAnimation: reduceMotion
                     )
-                    .frame(width: framedSide, height: framedSide)
+                    .frame(width: artBox.width, height: artBox.height)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .frame(width: framedSide, height: framedSide)
+                .frame(width: artBox.width, height: artBox.height)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: artBox)
                 .shadow(
                     color: defaultArtLoaded ? .black.opacity(player.isPlaying ? 0.44 : 0.28) : .clear,
                     radius: defaultArtLoaded ? (player.isPlaying ? 22 : 12) : 0,
                     y: defaultArtLoaded ? (player.isPlaying ? 10 : 6) : 0
                 )
                 .scaleEffect(player.isPlaying ? 1.0 : PosterExpressiveMath.pausedArtScale)
+                .nowPlayingDockTarget(
+                    cornerRadius: 8,
+                    usesCustomShapeMask: false,
+                    targetScale: player.isPlaying ? 1.0 : CGFloat(PosterExpressiveMath.pausedArtScale),
+                    enabled: !showLyrics && !showQueue && !showMusicVideo
+                )
                 .offset(x: defaultSwipeState.offsetX * 0.65)
                 .animation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.78), value: player.isPlaying)
                 .alternateTrackSwipe(
@@ -931,20 +1174,40 @@ public struct NowPlayingView: View {
                         onSkipPrevious: { player.skipPrevious() }
                     )
             } else {
+                let useNativeAspect = player.settings.nativeAspectArtwork
+                let artBox: CGSize = {
+                    if useNativeAspect {
+                        let fitted = NativeCoverAspectMath.fitNativeAspectBox(
+                            maxWidth: Double(artSide),
+                            maxHeight: Double(artSide),
+                            aspect: defaultArtAspect
+                        )
+                        return CGSize(width: max(80, fitted.width), height: max(80, fitted.height))
+                    }
+                    return CGSize(width: artSide, height: artSide)
+                }()
+
                 VStack(spacing: 8) {
                     ZStack {
                         if !defaultArtLoaded {
-                            defaultUnloadedArtTile(side: artSide)
+                            defaultUnloadedArtTile(side: min(artBox.width, artBox.height))
                         }
                         SongArtworkView(
                             song: player.currentSong,
-                            size: artSide,
+                            size: useNativeAspect ? nil : artSide,
                             cornerRadius: 10,
                             showsPlaceholderSymbol: false,
                             placeholderColor: .clear,
                             showBorder: false,
                             preservePreviousDuringLoad: true,
-                            onImageLoaded: { defaultArtLoaded = ($0 != nil) }
+                            onImageLoaded: { img in
+                                defaultArtLoaded = (img != nil)
+                                if let img, img.width > 0, img.height > 0 {
+                                    defaultArtAspect = Double(img.width) / Double(img.height)
+                                } else if img == nil {
+                                    defaultArtAspect = 1.0
+                                }
+                            }
                         )
                         CanvasArtworkOverlay(
                             song: player.currentSong,
@@ -955,10 +1218,12 @@ public struct NowPlayingView: View {
                             preferPortrait: false,
                             reduceAnimation: reduceMotion
                         )
-                        .frame(width: artSide, height: artSide)
+                        .frame(width: artBox.width, height: artBox.height)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .frame(width: artSide, height: artSide)
+                    .frame(width: artBox.width, height: artBox.height)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: artBox)
                     .shadow(
                         color: defaultArtLoaded ? .black.opacity(player.isPlaying ? 0.44 : 0.28) : .clear,
                         radius: defaultArtLoaded ? 20 : 0,
@@ -1215,7 +1480,7 @@ public struct NowPlayingView: View {
     private var alternateSkinLayout: some View {
         GeometryReader { geo in
             let size = geo.size
-            let safeAreaInsets = geo.safeAreaInsets
+            let safeAreaInsets = sheetSafeAreaInsets ?? geo.safeAreaInsets
             let isLandscape = size.width > size.height * 1.15
             let fullHeight = size.height + safeAreaInsets.top + safeAreaInsets.bottom
 
@@ -2006,6 +2271,8 @@ public struct NowPlayingView: View {
             }
         }
         .padding(.top, 28)
+        .contentShape(Rectangle())
+        .simultaneousGesture(handleSheetDragGesture, isEnabled: !hasBlockingOverlay)
     }
 
     // MARK: - 5. Music Video Layout
@@ -2585,7 +2852,9 @@ private struct ThinScrubberRow: View {
     let onTapSleepTimer: () -> Void
     let onToggleDurationMode: () -> Void
 
+    @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @GestureState private var isDragging = false
+    @State private var scrubGestureToken = UUID()
     @State private var dragFraction: Double = 0
     @State private var shimmerPhase: CGFloat = -0.5
 
@@ -2634,22 +2903,37 @@ private struct ThinScrubberRow: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .updating($isDragging) { _, state, _ in
-                            guard duration > 0 else { return }
+                            guard duration > 0, sheetGestureState?.isSheetDragging != true else { return }
                             if !state {
                                 ReChordHaptics.tap(enabled: hapticEnabled)
                             }
                             state = true
                         }
                         .onChanged { value in
-                            guard duration > 0 else { return }
+                            guard duration > 0, sheetGestureState?.isSheetDragging != true else {
+                                sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                                return
+                            }
+                            sheetGestureState?.setChildGestureActive(true, token: scrubGestureToken)
                             dragFraction = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
                         }
                         .onEnded { value in
-                            guard duration > 0 else { return }
+                            sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                            guard duration > 0, sheetGestureState?.isSheetDragging != true else { return }
                             let frac = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
                             player.seek(to: duration * frac)
                         }
                 )
+                .onChange(of: isDragging) { _, nowDragging in
+                    if nowDragging && sheetGestureState?.isSheetDragging != true {
+                        sheetGestureState?.setChildGestureActive(true, token: scrubGestureToken)
+                    } else {
+                        sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                    }
+                }
+                .onDisappear {
+                    sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
+                }
                 .animation(.easeOut(duration: 0.14), value: isDragging)
             }
             .frame(height: 44)
@@ -3001,4 +3285,91 @@ private struct LandscapeStageTrailingClip: Shape {
         )
     }
 }
+
+// MARK: - Isolated Top Drag Handle & Standalone Presentation Modifiers
+
+/// Isolated subview so 120Hz `sheetController.offsetY` updates animate only the top pill
+/// without forcing a full rebuild of `NowPlayingView.body`.
+private struct NowPlayingTopDragHandle<DragG: Gesture>: View {
+    let sheetController: NowPlayingSheetController?
+    let sheetGestureState: NowPlayingSheetGestureState
+    let fallbackDismissOffset: CGFloat
+    let reduceMotion: Bool
+    let isBlocked: Bool
+    let onDismissTap: () -> Void
+    let dragGesture: DragG
+
+    var body: some View {
+        let dragging = (sheetController?.isDragging ?? false) || sheetGestureState.isSheetDragging
+        let offset = Double(sheetController?.offsetY ?? fallbackDismissOffset)
+        let pillWidth = CGFloat(
+            NowPlayingSheetMotionMath.pillWidth(
+                offset: offset,
+                isDragging: dragging,
+                reduceMotion: reduceMotion
+            )
+        )
+        let pillOpacity = NowPlayingSheetMotionMath.pillOpacity(
+            offset: offset,
+            isDragging: dragging,
+            reduceMotion: reduceMotion
+        )
+
+        ZStack(alignment: .top) {
+            Capsule(style: .continuous)
+                .fill(.white.opacity(pillOpacity))
+                .frame(width: pillWidth, height: CGFloat(NowPlayingSheetMotionMath.pillHeight))
+                .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                .padding(.top, 10)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: dragging)
+        }
+        .frame(width: 156, height: 44, alignment: .top)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !isBlocked else { return }
+            onDismissTap()
+        }
+        .highPriorityGesture(dragGesture, isEnabled: !isBlocked)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Close Now Playing")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            guard !isBlocked else { return }
+            onDismissTap()
+        }
+    }
+}
+
+/// Applies `.preferredColorScheme(.dark)` only when `NowPlayingView` is presented standalone
+/// (e.g., macOS sheet) so an in-tree `NowPlayingSheetHost` sibling never overrides `ReChordRootView`'s
+/// Light Mode preference.
+private struct StandaloneDarkSchemeModifier: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.preferredColorScheme(.dark)
+        } else {
+            content
+        }
+    }
+}
+
+#if os(iOS)
+/// Applies `.statusBarHidden` only when `NowPlayingView` is presented standalone so
+/// `ReChordRootView` remains the sole `.statusBarHidden` preference owner on iOS.
+private struct StandaloneStatusBarHiddenModifier: ViewModifier {
+    let enabled: Bool
+    let hidden: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.statusBarHidden(hidden)
+        } else {
+            content
+        }
+    }
+}
+#endif
+
 

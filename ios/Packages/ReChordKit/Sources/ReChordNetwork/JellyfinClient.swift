@@ -159,6 +159,19 @@ public enum JellyfinConfig: Sendable {
         return lOrigin == rOrigin
     }
 
+    /// Whether `savedOrigin` authorizes `url`. Matches exact `scheme://host:port`
+    /// origins and legacy scheme-less `"host:port"` entries saved before v1.32.0.
+    public static func matchesSavedOrigin(_ url: String, savedOrigin: String?) -> Bool {
+        guard let current = originOf(url) else { return false }
+        let saved = savedOrigin?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !saved.isEmpty else { return false }
+        if saved.caseInsensitiveCompare(current) == .orderedSame { return true }
+        if saved.contains("://") { return false }
+        guard let (host, port) = hostPortOf(url) else { return false }
+        let legacy = "\(host):\(port)"
+        return saved.caseInsensitiveCompare(legacy) == .orderedSame
+    }
+
     public static func idFor(itemId: String) -> String {
         "jellyfin:\(itemId.trimmingCharacters(in: .whitespacesAndNewlines))"
     }
@@ -467,8 +480,17 @@ public final class JellyfinRedirectDelegate: NSObject, URLSessionTaskDelegate, @
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         guard let fromURL = task.currentRequest?.url ?? task.originalRequest?.url,
-              let toURL = request.url,
-              JellyfinConfig.isSameOrigin(fromURL, toURL) else {
+              let toURL = request.url else {
+            completionHandler(nil)
+            return
+        }
+        // Reject HTTPS -> HTTP SSL downgrade redirects and public cleartext targets outright.
+        if (fromURL.scheme?.lowercased() == "https" && toURL.scheme?.lowercased() == "http")
+            || !CleartextGuard.isAllowed(toURL) {
+            completionHandler(nil)
+            return
+        }
+        guard JellyfinConfig.isSameOrigin(fromURL, toURL) else {
             var sanitized = request
             sanitized.setValue(nil, forHTTPHeaderField: "X-Emby-Token")
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
@@ -544,7 +566,14 @@ public actor JellyfinClient {
             throw JellyfinError.usernameRequired
         }
 
-        let serverName = try? await ping(baseURL: normalized)
+        let serverName: String?
+        do {
+            serverName = try await ping(baseURL: normalized)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            serverName = nil
+        }
 
         guard let url = URL(string: "\(normalized)/Users/AuthenticateByName") else {
             throw JellyfinError.invalidServerURL
@@ -813,7 +842,11 @@ public actor JellyfinClient {
         guard JellyfinConfig.hasValidServerURL(raw) else {
             throw JellyfinError.invalidServerURL
         }
-        return JellyfinConfig.normalizeURL(raw)
+        let normalized = JellyfinConfig.normalizeURL(raw)
+        if let url = URL(string: normalized), !CleartextGuard.isAllowed(url) {
+            throw JellyfinError.invalidServerURL
+        }
+        return normalized
     }
 
     private func fetchBounded(request: URLRequest, maxBytes: Int) async throws -> (Data, HTTPURLResponse) {
@@ -1083,15 +1116,17 @@ public final class JellyfinStore {
         self.serverName = savedServerName
         self.deviceId = savedDeviceId
 
-        // Bind Keychain token strictly to the saved server's origin.
+        // Bind Keychain token strictly to the saved server's origin (migrating legacy scheme-less origins).
         let currentOrigin = JellyfinConfig.originOf(savedURL)
         let storedOrigin = try? keychain.string(forAccount: self.keychainAccountOrigin)
         let storedToken = try? keychain.string(forAccount: self.keychainAccountToken)
         if let currentOrigin,
-           let storedOrigin,
-           currentOrigin == storedOrigin,
+           JellyfinConfig.matchesSavedOrigin(savedURL, savedOrigin: storedOrigin),
            let storedToken,
            JellyfinAuth.isValidHeaderToken(storedToken) {
+            if storedOrigin?.caseInsensitiveCompare(currentOrigin) != .orderedSame {
+                try? keychain.setString(currentOrigin, forAccount: self.keychainAccountOrigin)
+            }
             self.cachedToken = storedToken
             auth.update(fromURL: savedURL, token: storedToken, userId: savedUserId)
         } else {

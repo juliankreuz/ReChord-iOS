@@ -172,6 +172,13 @@ public struct SongArtworkView: View {
                 onImageLoaded?(nil)
                 return
             }
+            // Fast-path: local file already known to have no embedded/folder artwork -> zero flicker.
+            if remote == nil, let localURL, ArtworkCache.shared.isKnownMissingLocalArtwork(for: localURL) {
+                image = nil
+                loadedKey = key
+                onImageLoaded?(nil)
+                return
+            }
             let loaded = await ArtworkCache.shared.thumbnail(
                 forAudioURL: localURL,
                 remoteURL: remote,
