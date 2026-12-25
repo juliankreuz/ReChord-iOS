@@ -105,7 +105,7 @@ struct ReChordCoreTests {
         #expect(dopReducedVol.verification == .modified)
         #expect(!dopReducedVol.isBitPerfectCandidate)
 
-        // Genuine in-app software volume attenuation deducts regardless of route.
+        // v1.32.4: Non-muted software volume keeps 100/100 score while recording softwareVolumeAttenuated.
         let appSoftwareVol = AudioFidelity.assess(AudioFidelity.Inputs(
             routeKind: .usbDAC,
             outputPortName: "FiiO KA17",
@@ -118,9 +118,10 @@ struct ReChordCoreTests {
             inAppSoftwareVolume: 0.75,
             purePathRequested: true
         ))
-        #expect(appSoftwareVol.score == 96)
-        #expect(appSoftwareVol.verification == .modified)
-        #expect(!appSoftwareVol.isBitPerfectCandidate)
+        #expect(appSoftwareVol.score == 100)
+        #expect(appSoftwareVol.softwareVolumeAttenuated == true)
+        #expect(appSoftwareVol.deductions.isEmpty)
+        #expect(appSoftwareVol.isBitPerfectCandidate)
     }
 
     @Test("Bluetooth wireless + resampling + active EQ applies cumulative deductions")

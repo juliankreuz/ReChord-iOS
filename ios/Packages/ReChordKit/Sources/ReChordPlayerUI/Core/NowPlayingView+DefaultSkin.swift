@@ -235,6 +235,7 @@ extension NowPlayingView {
                     hapticEnabled: hapticsEnabled,
                     onTapQuality: { showAudioPipeline = true },
                     onTapSleepTimer: { showSleepTimer = true },
+                    onTapAutomix: { showAutoMixOverview = true },
                     onToggleDurationMode: {
                         ReChordHaptics.tick(enabled: hapticsEnabled)
                         player.settings.showTotalDuration.toggle()
@@ -410,6 +411,7 @@ extension NowPlayingView {
                     hapticEnabled: hapticsEnabled,
                     onTapQuality: { showAudioPipeline = true },
                     onTapSleepTimer: { showSleepTimer = true },
+                    onTapAutomix: { showAutoMixOverview = true },
                     onToggleDurationMode: {
                         ReChordHaptics.tick(enabled: hapticsEnabled)
                         player.settings.showTotalDuration.toggle()

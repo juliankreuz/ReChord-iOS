@@ -197,6 +197,8 @@ public struct InlineQueuePaneView: View {
                             let index = row.realIndex
                             let song = row.song
                             let isCurrent = index == currentIdx
+                            let isStopAfter = player.isStopAfterTrack(entryId: song.id)
+                            let canStopAfter = currentIdx >= 0 && index >= currentIdx
                             let isRowSelected = selectedEntryIds.contains(selectionKey(for: song))
                             VStack(alignment: .leading, spacing: 4) {
                                 if let header = tierHeader(at: index, items: items, currentIdx: currentIdx) {
@@ -236,6 +238,19 @@ public struct InlineQueuePaneView: View {
                                                     .lineLimit(1)
                                             }
                                             Spacer(minLength: 4)
+                                            if isStopAfter {
+                                                Label(
+                                                    ReChordL10n.string("stop_after_badge", fallback: "Stop after"),
+                                                    systemImage: "stop.circle.fill"
+                                                )
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(.black)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 3)
+                                                .background(Color.white.opacity(0.92), in: Capsule())
+                                            }
                                             if isCurrent {
                                                 Image(systemName: player.isPlaying ? "waveform" : "pause.fill")
                                                     .font(.system(size: 12, weight: .semibold))
@@ -285,6 +300,10 @@ public struct InlineQueuePaneView: View {
                                                 enterSelection(with: song)
                                             }
                                         },
+                                        isStopAfterTrack: isStopAfter,
+                                        onStopAfterTrack: canStopAfter ? {
+                                            player.toggleStopAfterTrack(entryId: song.id, title: song.title)
+                                        } : nil,
                                         onRemoveFromQueue: { player.removeFromQueue(at: index) },
                                         onOpenSongInfo: { onOpenSongInfo(song) }
                                     )
@@ -409,36 +428,119 @@ public struct AutoMixOverviewSheet: View {
     public var body: some View {
         NavigationStack {
             List {
-                Section("Transition Engine") {
-                    LabeledContent("Crossfade") {
+                Section(ReChordL10n.string("automix_engine_section", fallback: "Transition Engine")) {
+                    LabeledContent(ReChordL10n.string("automix", fallback: "AutoMix")) {
+                        Text(
+                            player.settings.automixEnabled
+                                ? ReChordL10n.string("on", fallback: "On")
+                                : ReChordL10n.string("off", fallback: "Off")
+                        )
+                        .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                    if player.settings.automixEnabled {
+                        LabeledContent(ReChordL10n.string("automix_style_title", fallback: "Transition style")) {
+                            Text(
+                                ReChordL10n.string(
+                                    player.settings.automixStylePreset.titleLocalizationKey,
+                                    fallback: player.settings.automixStylePreset.fallbackTitle
+                                )
+                            )
+                            .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                    }
+                    LabeledContent(ReChordL10n.string("crossfade", fallback: "Crossfade")) {
                         Text(player.settings.crossfadeSeconds > 0.1
                              ? String(format: "%.1f s", player.settings.crossfadeSeconds)
-                             : "Off")
+                             : ReChordL10n.string("off", fallback: "Off"))
                             .monospacedDigit()
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
-                    LabeledContent("Gapless Playback") {
-                        Text(player.settings.gaplessPlayback ? "On" : "Off")
+                    LabeledContent(ReChordL10n.string("gapless_playback", fallback: "Gapless Playback")) {
+                        Text(player.settings.gaplessPlayback ? ReChordL10n.string("on", fallback: "On") : ReChordL10n.string("off", fallback: "Off"))
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
-                    LabeledContent("Skip Silence") {
-                        Text(player.settings.skipSilence ? "On" : "Off")
+                    LabeledContent(ReChordL10n.string("skip_silence", fallback: "Skip Silence")) {
+                        Text(player.settings.skipSilence ? ReChordL10n.string("on", fallback: "On") : ReChordL10n.string("off", fallback: "Off"))
                             .foregroundStyle(colors.onSurfaceVariant)
                     }
                 }
                 .listRowBackground(colors.surfaceVariant)
 
-                Section("Upcoming Queue Transitions") {
+                if let live = player.automixLiveStatus {
+                    Section(ReChordL10n.string("automix_live_section", fallback: "Active Transition")) {
+                        HStack {
+                            Spacer()
+                            AutomixStatusBadgeView(status: live, reduceMotion: player.settings.reduceAnimation)
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .listRowBackground(colors.surfaceVariant)
+                } else if let upcoming = player.upcomingAutomixSummary {
+                    Section(ReChordL10n.string("automix_next_transition", fallback: "Next Planned Transition")) {
+                        LabeledContent(ReChordL10n.string("up_next", fallback: "Up Next")) {
+                            Text(upcoming.incomingTitle)
+                                .lineLimit(1)
+                                .foregroundStyle(colors.onBackground)
+                        }
+                        LabeledContent(ReChordL10n.string("automix_style_title", fallback: "Transition style")) {
+                            Text(ReChordL10n.string(upcoming.style.localizationKey, fallback: upcoming.style.fallbackTitle))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                        LabeledContent(ReChordL10n.string("automix_duration", fallback: "Blend duration")) {
+                            Text(String(format: "%.1f s", upcoming.crossfadeDurationSeconds))
+                                .monospacedDigit()
+                                .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                        if upcoming.outgoingBpm > 0, upcoming.incomingBpm > 0 {
+                            LabeledContent("BPM") {
+                                Text("\(Int(upcoming.outgoingBpm.rounded())) → \(Int(upcoming.incomingBpm.rounded()))")
+                                    .monospacedDigit()
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+                        }
+                        if upcoming.harmonicCompatible {
+                            LabeledContent(ReChordL10n.string("automix_harmonic_title", fallback: "Harmonic key-aware mixing")) {
+                                Text(ReChordL10n.string("automix_chip_key_match", fallback: "Key Match"))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+                        }
+                        if player.isAnalyzingAutomix {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(ReChordL10n.string("automix_analyzing", fallback: "Analyzing beat grid & key…"))
+                                    .font(.caption)
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    .listRowBackground(colors.surfaceVariant)
+                }
+
+                Section(ReChordL10n.string("automix_upcoming_queue", fallback: "Upcoming Queue Transitions")) {
                     let currentIdx = player.queue.currentIndex ?? -1
                     let upcoming = currentIdx >= 0 && currentIdx + 1 < player.queue.items.count
                         ? Array(player.queue.items[(currentIdx + 1)..<min(player.queue.items.count, currentIdx + 6)])
                         : []
 
                     if upcoming.isEmpty {
-                        Text("No upcoming tracks in queue.")
+                        Text(ReChordL10n.string("automix_no_upcoming", fallback: "No upcoming tracks in queue."))
                             .foregroundStyle(colors.onSurfaceVariant)
                     } else {
-                        ForEach(upcoming) { nextSong in
+                        ForEach(Array(upcoming.enumerated()), id: \.element.id) { offset, nextSong in
+                            let badgeLabel: String = {
+                                if offset == 0, let summary = player.upcomingAutomixSummary, summary.incomingSongId == nextSong.videoId {
+                                    return ReChordL10n.string(summary.style.localizationKey, fallback: summary.style.fallbackTitle)
+                                }
+                                if player.settings.automixEnabled {
+                                    return ReChordL10n.string(
+                                        player.settings.automixStylePreset.titleLocalizationKey,
+                                        fallback: player.settings.automixStylePreset.fallbackTitle
+                                    )
+                                }
+                                return player.settings.crossfadeSeconds > 0.1 ? "Blend" : "Gapless"
+                            }()
                             HStack(spacing: 12) {
                                 SongArtworkView(song: nextSong, size: 40, cornerRadius: 7)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -452,7 +554,7 @@ public struct AutoMixOverviewSheet: View {
                                         .lineLimit(1)
                                 }
                                 Spacer()
-                                Text(player.settings.crossfadeSeconds > 0.1 ? "Blend" : "Gapless")
+                                Text(badgeLabel)
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(colors.onSurfaceVariant)
                                     .padding(.horizontal, 8)

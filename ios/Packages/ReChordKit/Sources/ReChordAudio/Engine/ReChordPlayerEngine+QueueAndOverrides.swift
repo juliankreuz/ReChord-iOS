@@ -88,6 +88,8 @@ extension ReChordPlayerEngine {
                 updateNowPlayingMetadata()
             }
         }
+        reconcileStopAfterTrackWithQueue()
+        refreshAutomixPlanIfNeeded()
     }
 
     // MARK: - Queue & Transport Controls
@@ -101,6 +103,7 @@ extension ReChordPlayerEngine {
             return
         }
         queue = QueueEngine.buildOneOffQueue(from: queue, tappedSong: song)
+        reconcileStopAfterTrackWithQueue()
         loadAndPlayCurrent()
     }
 
@@ -131,6 +134,8 @@ extension ReChordPlayerEngine {
             shuffle: effectiveShuffle,
             repeatMode: queue.repeatMode
         )
+        applySmartQueueOrderingIfEligible()
+        reconcileStopAfterTrackWithQueue()
         loadAndPlayCurrent()
     }
 
@@ -141,7 +146,11 @@ extension ReChordPlayerEngine {
         }
         let wasEmpty = queue.currentSong == nil
         queue = QueueEngine.playNext(song, in: queue)
-        if wasEmpty { loadAndPlayCurrent() }
+        if wasEmpty {
+            loadAndPlayCurrent()
+        } else {
+            refreshAutomixPlanIfNeeded()
+        }
     }
 
     public func addToQueue(_ song: Song) {
@@ -151,18 +160,25 @@ extension ReChordPlayerEngine {
         }
         let wasEmpty = queue.currentSong == nil
         queue = QueueEngine.addToQueue(song, in: queue)
-        if wasEmpty { loadAndPlayCurrent() }
+        if wasEmpty {
+            loadAndPlayCurrent()
+        } else {
+            refreshAutomixPlanIfNeeded()
+        }
     }
 
     public func removeFromQueue(at index: Int) {
         let removedCurrent = (index == queue.currentIndex)
         queue = QueueEngine.remove(at: index, in: queue)
+        reconcileStopAfterTrackWithQueue()
         if removedCurrent {
             if queue.currentSong != nil {
                 loadAndPlayCurrent()
             } else {
                 stop()
             }
+        } else {
+            refreshAutomixPlanIfNeeded()
         }
     }
 
@@ -188,12 +204,15 @@ extension ReChordPlayerEngine {
         for idx in indices.sorted(by: >) {
             queue = QueueEngine.remove(at: idx, in: queue)
         }
+        reconcileStopAfterTrackWithQueue()
         if removedCurrent {
             if queue.currentSong != nil {
                 loadAndPlayCurrent()
             } else {
                 stop()
             }
+        } else {
+            refreshAutomixPlanIfNeeded()
         }
     }
 
@@ -391,25 +410,33 @@ extension ReChordPlayerEngine {
 
     public func moveQueueItem(from source: Int, to destination: Int) {
         queue = QueueEngine.move(from: source, to: destination, in: queue)
+        reconcileStopAfterTrackWithQueue()
+        refreshAutomixPlanIfNeeded()
     }
 
     public func jumpToQueueIndex(_ index: Int) {
         guard queue.items.indices.contains(index) else { return }
         queue.currentIndex = index
+        reconcileStopAfterTrackWithQueue()
         loadAndPlayCurrent()
     }
 
     public func toggleShuffle() {
         queue = QueueEngine.toggleShuffle(in: queue)
+        reconcileStopAfterTrackWithQueue()
+        refreshAutomixPlanIfNeeded()
     }
 
     public func cycleRepeatMode() {
         queue.repeatMode = queue.repeatMode.next
+        refreshAutomixPlanIfNeeded()
     }
 
     public func clearQueue() {
         guard let current = queue.currentSong else {
             queue = QueueState(items: [], currentIndex: 0, isShuffled: false, repeatMode: queue.repeatMode)
+            reconcileStopAfterTrackWithQueue()
+            refreshAutomixPlanIfNeeded()
             return
         }
         queue = QueueState(
@@ -418,6 +445,8 @@ extension ReChordPlayerEngine {
             isShuffled: false,
             repeatMode: queue.repeatMode
         )
+        reconcileStopAfterTrackWithQueue()
+        refreshAutomixPlanIfNeeded()
     }
 
 }

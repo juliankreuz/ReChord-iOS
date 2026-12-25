@@ -224,6 +224,10 @@ extension NowPlayingView {
                     .padding(.horizontal, 2)
             }
 
+            if player.settings.automixLiveBadge, player.automixLiveStatus != nil {
+                automixLiveBadge
+            }
+
             HStack(spacing: 8) {
                 playbackQualityLabel
                 sleepTimerPill

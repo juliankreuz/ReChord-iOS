@@ -175,7 +175,8 @@ extension OnlineMusicStore {
         qualityTier: String = "LOSSLESS",
         inParty: Bool = false,
         preferAudioOnly: Bool = false,
-        ignoreExistingDownload: Bool = false
+        ignoreExistingDownload: Bool = false,
+        isSpeculativePreload: Bool = false
     ) async throws -> ResolvedStream {
         // 1. Offline downloaded copy always wins for playback (zero network, CoreAudio AVAudioEngine path),
         //    unless explicitly bypassed by re-download resolution.
@@ -253,12 +254,14 @@ extension OnlineMusicStore {
             throw InnerTubeError.unplayable("Track source '\(song.sourceKind.rawValue)' is resolved directly outside YouTube Music.")
 
         default:
-            // User-selected music video (when Prefer Music-Only is OFF) stays on its exact video upload
-            // instead of being swapped to an audio-only add-on or catalog ATV track (Android parity).
+            // User-selected music video (when Prefer Music-Only is OFF) or video-origin upload stays on its
+            // exact video upload instead of being automatically swapped to an audio-only add-on (Android #134 parity).
             let keepAsMusicVideo = song.isVideo && !preferAudioOnly
             // Direct Source Stream: prioritize Qobuz (when signed in & enabled), then enabled add-ons,
             // ahead of YouTube Music Opus whenever playing an audio track outside a Listen Together party.
-            if directSourceStream && !inParty && !keepAsMusicVideo {
+            // Speculative next-track preloads preserve Qobuz look-ahead but skip custom HTTP add-ons so
+            // rate-limited community add-on servers are never hammered by background prefetch bursts.
+            if directSourceStream && !inParty && !keepAsMusicVideo && !song.isVideoOrigin {
                 if qobuzEnabled && qobuz.isSignedIn && qobuz.canStream {
                     let preferLossless = qualityTier != "LOW"
                     if let qobuzStream = await qobuz.resolveDirectStream(
@@ -269,15 +272,17 @@ extension OnlineMusicStore {
                         return qobuzStream
                     }
                 }
-                let activeAddons = addons.filter(\.enabled)
-                if !activeAddons.isEmpty {
-                    if let direct = await resolveFromEnabledAddons(
-                        for: song,
-                        addons: activeAddons,
-                        qualityTier: qualityTier,
-                        timeoutSeconds: 18
-                    ) {
-                        return direct
+                if !isSpeculativePreload {
+                    let activeAddons = addons.filter(\.enabled)
+                    if !activeAddons.isEmpty {
+                        if let direct = await resolveFromEnabledAddons(
+                            for: song,
+                            addons: activeAddons,
+                            qualityTier: qualityTier,
+                            timeoutSeconds: 18
+                        ) {
+                            return direct
+                        }
                     }
                 }
             }

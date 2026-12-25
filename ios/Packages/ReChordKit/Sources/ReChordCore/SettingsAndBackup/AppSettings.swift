@@ -155,6 +155,24 @@ public final class AppSettings {
     public var crossfadeSeconds: Double {
         didSet { defaults.set(crossfadeSeconds, forKey: Keys.crossfadeSeconds) }
     }
+    public var automixEnabled: Bool {
+        didSet { defaults.set(automixEnabled, forKey: Keys.automixEnabled) }
+    }
+    public var automixStylePreset: AutomixStylePreset {
+        didSet { defaults.set(automixStylePreset.rawValue, forKey: Keys.automixStylePreset) }
+    }
+    public var automixLoudnessMatch: Bool {
+        didSet { defaults.set(automixLoudnessMatch, forKey: Keys.automixLoudnessMatch) }
+    }
+    public var automixHarmonicAware: Bool {
+        didSet { defaults.set(automixHarmonicAware, forKey: Keys.automixHarmonicAware) }
+    }
+    public var automixLiveBadge: Bool {
+        didSet { defaults.set(automixLiveBadge, forKey: Keys.automixLiveBadge) }
+    }
+    public var automixSmartQueueOrder: Bool {
+        didSet { defaults.set(automixSmartQueueOrder, forKey: Keys.automixSmartQueueOrder) }
+    }
     public var gaplessPlayback: Bool {
         didSet { defaults.set(gaplessPlayback, forKey: Keys.gaplessPlayback) }
     }
@@ -522,6 +540,9 @@ public final class AppSettings {
     public internal(set) var pinnedPlaylistIds: [String] {
         didSet { saveCodable(pinnedPlaylistIds, forKey: Keys.pinnedPlaylistIds) }
     }
+    public internal(set) var favoriteLocalArtists: [FavoriteLocalArtist] {
+        didSet { saveCodable(favoriteLocalArtists, forKey: Keys.favoriteLocalArtists) }
+    }
 
     /// Optional hook fired whenever the user adds a song to Liked Songs (used for `autoDownloadLiked`).
     @ObservationIgnored
@@ -580,6 +601,12 @@ public final class AppSettings {
         self.replayGainPreampDb = defaults.object(forKey: Keys.replayGainPreampDb) as? Float ?? 0.0
         self.replayGainPreventClipping = defaults.object(forKey: Keys.replayGainPreventClipping) as? Bool ?? true
         self.crossfadeSeconds = defaults.object(forKey: Keys.crossfadeSeconds) as? Double ?? 0.0
+        self.automixEnabled = defaults.object(forKey: Keys.automixEnabled) as? Bool ?? false
+        self.automixStylePreset = defaults.string(forKey: Keys.automixStylePreset).flatMap(AutomixStylePreset.init) ?? .auto
+        self.automixLoudnessMatch = defaults.object(forKey: Keys.automixLoudnessMatch) as? Bool ?? true
+        self.automixHarmonicAware = defaults.object(forKey: Keys.automixHarmonicAware) as? Bool ?? true
+        self.automixLiveBadge = defaults.object(forKey: Keys.automixLiveBadge) as? Bool ?? true
+        self.automixSmartQueueOrder = defaults.object(forKey: Keys.automixSmartQueueOrder) as? Bool ?? false
         self.gaplessPlayback = defaults.object(forKey: Keys.gaplessPlayback) as? Bool ?? true
         self.skipSilence = defaults.object(forKey: Keys.skipSilence) as? Bool ?? false
         self.audioNormalization = defaults.object(forKey: Keys.audioNormalization) as? Bool ?? false
@@ -708,6 +735,8 @@ public final class AppSettings {
         let loadedDisliked: [String] = Self.loadLossyArray(defaults, forKey: Keys.dislikedSongIds, corruptKeys: &corruptKeys) ?? []
         self.dislikedSongIds = Set(loadedDisliked)
         self.pinnedPlaylistIds = Self.loadLossyArray(defaults, forKey: Keys.pinnedPlaylistIds, corruptKeys: &corruptKeys) ?? []
+        let loadedFavoriteArtists: [FavoriteLocalArtist] = Self.loadLossyArray(defaults, forKey: Keys.favoriteLocalArtists, corruptKeys: &corruptKeys) ?? []
+        self.favoriteLocalArtists = FavoriteLocalArtist.sanitize(loadedFavoriteArtists)
         self.lockedCorruptKeys = corruptKeys
     }
 }

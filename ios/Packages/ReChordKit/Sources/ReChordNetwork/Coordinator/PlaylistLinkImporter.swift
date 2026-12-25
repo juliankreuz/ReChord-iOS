@@ -644,26 +644,29 @@ public enum PlaylistLinkImporter: Sendable {
 
     /// Matches a single imported track against a caller-supplied search closure, propagating
     /// search/network errors instead of collapsing transient failures into a permanent miss.
+    /// When the strict `SONGS` search succeeds cleanly with no match and `videoSearch` is provided,
+    /// falls back to YouTube `VIDEOS` search via `TrackMatcher.bestVideoFallback` (Android v1.32.4 parity).
     public static func matchTrackWith(
         _ track: PlaylistImportTrack,
         language: String? = nil,
-        search: @Sendable (String) async throws -> [Song]
+        search: @Sendable (String) async throws -> [Song],
+        videoSearch: (@Sendable (String) async throws -> [Song])? = nil
     ) async throws -> Song? {
-        let baseQuery = [track.title, track.artist].filter { !$0.isEmpty }.joined(separator: " ")
-        let query = if let language { "\(baseQuery) \(language)".trimmingCharacters(in: .whitespaces) } else { baseQuery }
-        guard !query.isEmpty else { return nil }
-
-        let songs = try await search(query)
-        guard !songs.isEmpty else { return nil }
-
         let target = TrackMatcher.Target(
             title: track.title,
             artist: track.artist,
             durationSeconds: track.durationMs.map { $0 / 1000 }
         )
+        let cleanedTitle = TrackMatcher.titleQuery(target)
+        let cleanedArtist = TrackMatcher.primaryArtist(track.artist)
+        let effectiveTitle = cleanedTitle.isEmpty ? track.title.trimmingCharacters(in: .whitespacesAndNewlines) : cleanedTitle
+        let effectiveArtist = cleanedArtist.isEmpty ? track.artist.trimmingCharacters(in: .whitespacesAndNewlines) : cleanedArtist
+        let baseQuery = [effectiveTitle, effectiveArtist].filter { !$0.isEmpty }.joined(separator: " ")
+        let query = if let language { "\(baseQuery) \(language)".trimmingCharacters(in: .whitespaces) } else { baseQuery }
+        guard !query.isEmpty else { return nil }
 
-        func bestSong(in pool: [Song]) -> Song? {
-            let candidates = pool.map { song in
+        func makeCandidates(from pool: [Song]) -> [TrackMatcher.Candidate] {
+            pool.map { song in
                 TrackMatcher.Candidate(
                     id: song.videoId,
                     title: song.title,
@@ -672,24 +675,42 @@ public enum PlaylistLinkImporter: Sendable {
                     durationSeconds: song.durationSeconds.flatMap { ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeRoundedInt($0, min: 1, max: 86_400) : nil }
                 )
             }
-            guard let chosen = TrackMatcher.best(candidates: candidates, target: target) else { return nil }
-            return pool.first { $0.videoId == chosen.id }
         }
 
-        let bestOverall = bestSong(in: songs)
-        guard let language else { return bestOverall }
-
-        let conflicting = knownLanguages.filter { $0.caseInsensitiveCompare(language) != .orderedSame }
-        let nonConflicting = songs.filter { candidate in
-            let meta = "\(candidate.title) \(candidate.artist) \(candidate.albumName ?? "")".lowercased()
-            return !conflicting.contains { other in
-                let lower = other.lowercased()
-                return meta.contains("(\(lower))")
-                    || meta.contains("\(lower) version")
-                    || meta.contains("\(lower) song")
+        func filterNonConflictingLanguage(_ pool: [Song], language: String) -> [Song] {
+            let conflicting = knownLanguages.filter { $0.caseInsensitiveCompare(language) != .orderedSame }
+            return pool.filter { candidate in
+                let meta = "\(candidate.title) \(candidate.artist) \(candidate.albumName ?? "")".lowercased()
+                return !conflicting.contains { other in
+                    let lower = other.lowercased()
+                    return meta.contains("(\(lower))")
+                        || meta.contains("\(lower) version")
+                        || meta.contains("\(lower) song")
+                }
             }
         }
-        return bestSong(in: nonConflicting) ?? bestOverall
+
+        func pickBest(in pool: [Song], matcher: ([TrackMatcher.Candidate], TrackMatcher.Target) -> TrackMatcher.Candidate?) -> Song? {
+            guard !pool.isEmpty else { return nil }
+            let overall = matcher(makeCandidates(from: pool), target).flatMap { chosen in
+                pool.first { $0.videoId == chosen.id }
+            }
+            guard let language else { return overall }
+            let preferredPool = filterNonConflictingLanguage(pool, language: language)
+            let preferred = matcher(makeCandidates(from: preferredPool), target).flatMap { chosen in
+                preferredPool.first { $0.videoId == chosen.id }
+            }
+            return preferred ?? overall
+        }
+
+        let songs = try await search(query)
+        if let matchedSong = pickBest(in: songs, matcher: { TrackMatcher.best(candidates: $0, target: $1) }) {
+            return matchedSong
+        }
+
+        guard let videoSearch else { return nil }
+        let videos = try await videoSearch(query)
+        return pickBest(in: videos, matcher: { TrackMatcher.bestVideoFallback(candidates: $0, target: $1) })
     }
 
     private static func matchSingleTrack(
@@ -697,8 +718,15 @@ public enum PlaylistLinkImporter: Sendable {
         language: String?,
         innerTube: InnerTubeClient
     ) async throws -> Song? {
-        try await matchTrackWith(track, language: language) { query in
-            try await innerTube.searchRich(query: query, filter: .songs).songs
-        }
+        try await matchTrackWith(
+            track,
+            language: language,
+            search: { query in
+                try await innerTube.searchRich(query: query, filter: .songs).songs
+            },
+            videoSearch: { query in
+                try await innerTube.searchRich(query: query, filter: .videos).songs
+            }
+        )
     }
 }

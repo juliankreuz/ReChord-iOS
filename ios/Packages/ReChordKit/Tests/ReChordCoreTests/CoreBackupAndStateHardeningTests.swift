@@ -236,8 +236,10 @@ struct Wave2CoreHardeningTests {
         #expect(fallback.hasSuffix(").flac"))
     }
 
-    @Test("AudioFidelity flags in-app software volume attenuation and MQA non-unity volume on USB DAC, and ADPCM is non-lossless")
+    @Test("AudioFidelity preserves 100/100 score for non-muted volume, flags MQA unity-volume warning, and classifies ADPCM as non-lossless")
     func audioFidelityAndAdpcmClassification() {
+        // v1.32.4 parity (#135): non-muted volume below 100% no longer penalizes Bit-Perfect score,
+        // while keeping softwareVolumeAttenuated diagnostic flag true for Audio Pipeline UI.
         let appScaled = AudioFidelity.Inputs(
             routeKind: .usbDAC,
             outputPortName: "USB DAC",
@@ -251,9 +253,12 @@ struct Wave2CoreHardeningTests {
             purePathRequested: false
         )
         let assessment = AudioFidelity.assess(appScaled)
-        #expect(assessment.isBitPerfectCandidate == false)
-        #expect(assessment.deductions.contains { $0.label.lowercased().contains("volume") })
+        #expect(assessment.score == 100)
+        #expect(assessment.isBitPerfectCandidate == true)
+        #expect(assessment.softwareVolumeAttenuated == true)
+        #expect(assessment.deductions.isEmpty)
 
+        // MQA on USB DAC below 100% keeps 100/100 score, sets mqaNeedsUnityVolume warning, and disables MQA passthrough.
         let mqaScaled = AudioFidelity.Inputs(
             routeKind: .usbDAC,
             outputPortName: "USB DAC",
@@ -267,10 +272,13 @@ struct Wave2CoreHardeningTests {
             isMqa: true
         )
         let mqaAssessment = AudioFidelity.assess(mqaScaled)
-        #expect(mqaAssessment.isBitPerfectCandidate == false)
+        #expect(mqaAssessment.score == 100)
+        #expect(mqaAssessment.isBitPerfectCandidate == true)
         #expect(mqaAssessment.isMqaPassthrough == false)
-        #expect(mqaAssessment.deductions.contains { $0.label.lowercased().contains("mqa") })
+        #expect(mqaAssessment.mqaNeedsUnityVolume == true)
+        #expect(mqaAssessment.deductions.isEmpty)
 
+        // Muted output still deducts -100 -> score 0.
         let muted = AudioFidelity.assess(AudioFidelity.Inputs(
             routeKind: .usbDAC,
             outputPortName: "USB DAC",

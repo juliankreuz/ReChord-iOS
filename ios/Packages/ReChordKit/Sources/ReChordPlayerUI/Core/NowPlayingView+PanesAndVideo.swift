@@ -159,6 +159,7 @@ extension NowPlayingView {
                             hapticEnabled: hapticsEnabled,
                             onTapQuality: { showAudioPipeline = true },
                             onTapSleepTimer: { showSleepTimer = true },
+                            onTapAutomix: { showAutoMixOverview = true },
                             onToggleDurationMode: { player.settings.showTotalDuration.toggle() }
                         )
                         defaultTransportRow(compact: true)
@@ -198,6 +199,7 @@ extension NowPlayingView {
                             hapticEnabled: hapticsEnabled,
                             onTapQuality: { showAudioPipeline = true },
                             onTapSleepTimer: { showSleepTimer = true },
+                            onTapAutomix: { showAutoMixOverview = true },
                             onToggleDurationMode: { player.settings.showTotalDuration.toggle() }
                         )
 

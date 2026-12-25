@@ -222,7 +222,7 @@ extension SettingsView {
 
         // 2. Playback
         let playbackTitle = ReChordL10n.string("playback", fallback: "Playback")
-        if matches(playbackTitle, "Playback", "Pure Path", "USB", "DAC", "DoP", "ReplayGain", "Preamp", "Clipping", "Crossfade", "Gapless", "Skip Silence", "Shuffle", "Fade", "Sleep Timer", "Equalizer", "EQ") {
+        if matches(playbackTitle, "Playback", "Pure Path", "USB", "DAC", "DoP", "ReplayGain", "Preamp", "Clipping", "Crossfade", "Gapless", "Skip Silence", "Shuffle", "Fade", "Sleep Timer", "Equalizer", "EQ", "Automix", "AutoMix", "Beatmatch", "Harmonic", "Smart queue", "Transition style", "Loudness matching") {
             list.append(CategoryRowEntry(id: "playback", view: AnyView(
                 NavigationLink {
                     PlaybackSettingsSubmenu(

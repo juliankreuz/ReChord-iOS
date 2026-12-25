@@ -13,7 +13,8 @@ struct LocalCollectionDetailView: View {
     let group: LocalNamedGroup
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore?
-    let actions: LocalTrackActions
+    let actions: LocalTrackActions?
+    var onOpenSongInfo: ((Song) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -22,6 +23,10 @@ struct LocalCollectionDetailView: View {
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+    }
+
+    private var isFavoriteArtist: Bool {
+        group.isLocalArtistGroup && player.settings.isFavoriteLocalArtist(group.id)
     }
 
     private func recomputeSort() {
@@ -69,6 +74,7 @@ struct LocalCollectionDetailView: View {
                             Label("Play", systemImage: "play.fill")
                         }
                         .buttonStyle(ReChordActionButtonStyle(prominent: true))
+                        .disabled(activeSongs.isEmpty)
 
                         Button {
                             player.playCollection(activeSongs, startIndex: 0, shuffle: true)
@@ -76,6 +82,7 @@ struct LocalCollectionDetailView: View {
                             Label("Shuffle", systemImage: "shuffle")
                         }
                         .buttonStyle(ReChordActionButtonStyle(prominent: false))
+                        .disabled(activeSongs.isEmpty)
                     }
                     .padding(.top, 4)
                 }
@@ -91,7 +98,8 @@ struct LocalCollectionDetailView: View {
                         player: player,
                         online: online,
                         colors: colors,
-                        actions: actions
+                        actions: actions,
+                        onOpenSongInfoFallback: onOpenSongInfo
                     )
                 }
             }
@@ -104,17 +112,35 @@ struct LocalCollectionDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            if group.songs.count > 1 {
-                ToolbarItem(placement: .primaryAction) {
-                    LibrarySortMenuButton(
-                        scope: .songs,
-                        availableFields: availableSortFields,
-                        selection: Binding(
-                            get: { player.settings.localSongsSort },
-                            set: { player.settings.localSongsSort = $0 }
-                        ),
-                        colors: colors
-                    )
+            if group.isLocalArtistGroup || group.songs.count > 1 {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if group.isLocalArtistGroup {
+                        Button {
+                            ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                            player.settings.toggleFavoriteLocalArtist(group.asFavoriteLocalArtist)
+                        } label: {
+                            Image(systemName: isFavoriteArtist ? "star.fill" : "star")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(isFavoriteArtist ? colors.primary : colors.onBackground)
+                        }
+                        .accessibilityLabel(
+                            isFavoriteArtist
+                                ? ReChordL10n.string("unfavorite_local_artist", fallback: "Remove from favorites")
+                                : ReChordL10n.string("favorite_local_artist", fallback: "Favorite artist")
+                        )
+                    }
+
+                    if group.songs.count > 1 {
+                        LibrarySortMenuButton(
+                            scope: .songs,
+                            availableFields: availableSortFields,
+                            selection: Binding(
+                                get: { player.settings.localSongsSort },
+                                set: { player.settings.localSongsSort = $0 }
+                            ),
+                            colors: colors
+                        )
+                    }
                 }
             }
         }

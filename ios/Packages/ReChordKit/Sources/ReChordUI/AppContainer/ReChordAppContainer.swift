@@ -188,7 +188,8 @@ public final class ReChordAppContainer {
                 for: song,
                 qualityTier: tier,
                 inParty: inParty,
-                preferAudioOnly: appSettings.preferAudioOnly
+                preferAudioOnly: appSettings.preferAudioOnly,
+                allowVideo: true
             ) else {
                 return nil
             }
@@ -217,11 +218,19 @@ public final class ReChordAppContainer {
                 directSourceStream: effectiveDirectStream,
                 qualityTier: tier,
                 inParty: inParty,
-                preferAudioOnly: appSettings.preferAudioOnly
+                preferAudioOnly: appSettings.preferAudioOnly,
+                isSpeculativePreload: true
             ) else {
                 return
             }
-            if appSettings.cacheStreamedAudio && !isCellular && !resolved.url.isFileURL {
+            // Avoid poisoning StreamAudioCache with lossy YouTube Opus when Direct Source Stream
+            // + enabled add-ons are active (speculative preloads intentionally skip add-ons to save quota).
+            let skipCacheToPreserveAddonLossless = resolved.sourceKind == .youtube
+                && effectiveDirectStream
+                && onlineStore.addons.contains(where: \.enabled)
+                && !nextSong.isVideoOrigin
+                && !(nextSong.isVideo && !appSettings.preferAudioOnly)
+            if appSettings.cacheStreamedAudio && !isCellular && !resolved.url.isFileURL && !skipCacheToPreserveAddonLossless {
                 await StreamAudioCache.shared.updateMaxMegabytes(appSettings.maxStreamAudioCacheMb)
                 _ = await StreamAudioCache.shared.cacheRemoteStreamIfEligible(
                     source: Self.makeRemoteSource(from: resolved),

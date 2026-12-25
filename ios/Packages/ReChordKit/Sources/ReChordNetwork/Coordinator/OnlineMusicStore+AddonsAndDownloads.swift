@@ -10,9 +10,10 @@ extension OnlineMusicStore {
         for song: Song,
         qualityTier: String = "LOSSLESS",
         inParty: Bool = false,
-        preferAudioOnly: Bool = false
+        preferAudioOnly: Bool = false,
+        allowVideo: Bool = false
     ) async -> ResolvedStream? {
-        let keepAsMusicVideo = song.isVideo && !preferAudioOnly
+        let keepAsMusicVideo = !allowVideo && (song.isVideoOrigin || (song.isVideo && !preferAudioOnly))
         guard !isLocalOnlyMode, song.sourceKind == .youtube, !inParty, !keepAsMusicVideo else { return nil }
         if qobuzEnabled && qobuz.isSignedIn && qobuz.canStream {
             let preferLossless = qualityTier != "LOW"
@@ -253,12 +254,32 @@ extension OnlineMusicStore {
 
     // MARK: - Add-on Management (Single, Bulk Import, Priority Reordering)
 
-    /// Parses pasted multi-line bulk import text: trims whitespace, drops blank lines and `#` comments.
+    /// Parses pasted multi-line bulk import text: trims whitespace, strips inline `#` comments preceded by
+    /// whitespace (while preserving URL `#<encoded-addon>` share fragments), and drops blank/comment-only lines.
     public static func parseBulkAddonURLs(_ rawText: String) -> [String] {
         rawText
             .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+            .compactMap { rawLine -> String? in
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                if trimmed.hasPrefix("#") {
+                    return AddonUrlCodec.decode(trimmed) != nil ? trimmed : nil
+                }
+                // Strip inline comment `# ...` only when preceded by whitespace so URL `#<encoded>` fragments stay intact.
+                var cleaned = trimmed
+                var idx = cleaned.startIndex
+                while idx < cleaned.endIndex {
+                    if cleaned[idx] == "#", idx > cleaned.startIndex {
+                        let prev = cleaned[cleaned.index(before: idx)]
+                        if prev.isWhitespace {
+                            cleaned = String(cleaned[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            break
+                        }
+                    }
+                    idx = cleaned.index(after: idx)
+                }
+                return cleaned.isEmpty ? nil : cleaned
+            }
     }
 
     static let sensitiveAddonQueryNames: Set<String> = [

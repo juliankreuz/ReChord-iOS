@@ -22,6 +22,14 @@ struct LocalNamedGroup: Identifiable, Hashable {
     let placeholderSymbol: String
     let isHiRes: Bool
     let isLossless: Bool
+
+    var isLocalArtistGroup: Bool {
+        FavoriteLocalArtist.isValidArtistBrowseId(id)
+    }
+
+    var asFavoriteLocalArtist: FavoriteLocalArtist {
+        FavoriteLocalArtist(browseId: id, title: title, thumbnailUrl: nil)
+    }
 }
 
 struct LocalFolderOpenRequest: Identifiable {

@@ -49,12 +49,15 @@ public actor AddonClient {
     let session: URLSession
     private let redirectDelegate: AddonRedirectDelegate?
     var cachedManifest: AddonManifest?
-    var quietUntil: Date = .distantPast
+    var quietUntil: ContinuousClock.Instant? = nil
     var searchCache: [String: (expiresAt: Date, tracks: [AddonTrack])] = [:]
     var searchCacheOrder: [String] = []
     static let maxSearchCacheEntries = 128
     static let maxJSONResponseBytes = 4 * 1024 * 1024
     static let maxProbeBytes = 65_536
+    static let maxRetryAfterSeconds: TimeInterval = 60.0
+    static let maxCallWaitSeconds: TimeInterval = 8.0
+    static let maxSearchHintLength = 200
 
     static let allowedStreamHeaderNames: Set<String> = [
         "user-agent", "referer", "origin", "accept", "accept-language", "x-playback-session-id",
@@ -121,9 +124,9 @@ public actor AddonClient {
         return out
     }
 
-    /// Strips `/manifest.json` and trailing slashes from a user-pasted add-on URL.
+    /// Resolves any add-on share code/link/JSON via `AddonUrlCodec`, then strips `/manifest.json` and trailing slashes.
     public static func normalizeBaseURL(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = AddonUrlCodec.resolve(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasSuffix("/") { s.removeLast() }
         if s.lowercased().hasSuffix("/manifest.json") {
             s = String(s.dropLast("/manifest.json".count))
@@ -194,13 +197,11 @@ public actor AddonClient {
             dolbyAtmos: tier.uppercased() == "ATMOS"
         )
         var items = [URLQueryItem(name: "q", value: trimmed)]
-        if manifest?.searchMetadata == true {
-            if let title, !title.isEmpty {
-                items.append(URLQueryItem(name: "title", value: title))
-            }
-            if let artist, !artist.isEmpty {
-                items.append(URLQueryItem(name: "artist", value: artist))
-            }
+        if let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTitle.isEmpty {
+            items.append(URLQueryItem(name: "title", value: String(rawTitle.prefix(Self.maxSearchHintLength))))
+        }
+        if let rawArtist = artist?.trimmingCharacters(in: .whitespacesAndNewlines), !rawArtist.isEmpty {
+            items.append(URLQueryItem(name: "artist", value: String(rawArtist.prefix(Self.maxSearchHintLength))))
         }
         for (key, value) in negotiatedParams where !items.contains(where: { $0.name == key }) {
             items.append(URLQueryItem(name: key, value: value))
@@ -314,7 +315,7 @@ public actor AddonClient {
         addonName: String,
         tier: String = "LOSSLESS"
     ) async -> ResolvedStream? {
-        if Date() < quietUntil { return nil }
+        if let quietUntil, ContinuousClock.now < quietUntil { return nil }
         let queries = TrackMatcher.queries(for: target)
         guard !queries.isEmpty else { return nil }
 

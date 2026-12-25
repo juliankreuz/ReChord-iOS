@@ -108,6 +108,11 @@ public enum TrackMatcher: Sendable {
         return joined.isEmpty ? title.trimmingCharacters(in: .whitespacesAndNewlines) : joined
     }
 
+    /// Parity alias for Android `TrackMatcher.titleQuery(target)`.
+    public static func titleQuery(_ target: Target) -> String {
+        searchableTitle(target.title, artist: target.artist)
+    }
+
     /// The first credited artist for catalogue lookup.
     public static func primaryArtist(_ artist: String) -> String {
         let names = artistNames(artist)
@@ -189,6 +194,127 @@ public enum TrackMatcher: Sendable {
         driftSeconds: Int = 12
     ) -> Candidate? {
         ranked(candidates: candidates, target: target, driftSeconds: driftSeconds).first
+    }
+
+    /// Fallback matcher for YouTube video uploads when YouTube Music's official Songs catalog has no match.
+    ///
+    /// Keeps strict title and version-marker parity (rejecting covers, remixes, live, karaoke, and
+    /// instrumentals unless asked for), while allowing `"Artist - Title"` / `"Title - Artist"` uploads
+    /// on record-label or third-party channels when the title itself credits `target.artist`, and
+    /// tolerating music-video intros/outros up to 90s (`videoDurationLimitSeconds`).
+    public static func bestVideoFallback(
+        candidates: [Candidate],
+        target: Target
+    ) -> Candidate? {
+        let wanted = parseTitle(target.title, artist: target.artist)
+        guard !wanted.core.isEmpty else { return nil }
+        let scored: [(Candidate, Int)] = candidates.compactMap { candidate in
+            guard let pts = videoFallbackScore(candidate: candidate, target: target, wanted: wanted) else {
+                return nil
+            }
+            return (candidate, pts)
+        }
+        return scored.sorted { $0.1 > $1.1 }.first?.0
+    }
+
+    private static func videoFallbackScore(
+        candidate: Candidate,
+        target: Target,
+        wanted: TitleParts
+    ) -> Int? {
+        let gotByChannel = parseTitle(candidate.title, artist: candidate.artist)
+        let gotByTarget = parseTitle(candidate.title, artist: target.artist)
+        let got: TitleParts
+        if titleCoreMatches(wanted, gotByChannel) {
+            got = gotByChannel
+        } else if titleCoreMatches(wanted, gotByTarget) {
+            got = gotByTarget
+        } else {
+            return nil
+        }
+
+        let albumMarks = albumVersionMarkers(candidate.albumName)
+        let effectiveVersions = got.versions
+            .union(albumMarks.intersection(noVocalTakes))
+            .union(albumMarks.intersection(wanted.versions))
+        guard wanted.versions == effectiveVersions else { return nil }
+
+        let channelArtist = hasKnownArtist(target.artist)
+            ? artistScore(wanted: target.artist, got: candidate.artist)
+            : nil
+        let titleArtist = channelArtist == nil
+            && titleCreditsArtist(rawTitle: candidate.title, targetArtist: target.artist, wantedCore: wanted.core)
+        guard channelArtist != nil || titleArtist else { return nil }
+
+        var durationBonus = 0
+        if let expected = target.durationSeconds, expected > 0,
+           let actual = candidate.durationSeconds, actual > 0 {
+            let rawDiff = ReChordSafeMath.saturatingSubtract(Int64(expected), Int64(actual))
+            let diff64 = rawDiff == Int64.min ? Int64.max : abs(rawDiff)
+            if diff64 > Int64(videoDurationLimitSeconds) {
+                return nil
+            }
+            let diff = Int(diff64)
+            if diff <= 3 {
+                durationBonus = 40
+            } else if diff <= 30 {
+                durationBonus = max(0, 20 - diff / 2)
+            } else {
+                durationBonus = 0
+            }
+        }
+
+        let artistPoints: Int
+        if let channelArtist {
+            artistPoints = channelArtist + videoChannelBonus
+        } else {
+            artistPoints = videoTitleArtistBonus
+        }
+
+        var albumBonus = 0
+        if let targetAlbum = cleanAlbumName(target.albumName),
+           let candidateAlbum = cleanAlbumName(candidate.albumName),
+           !targetAlbum.isEmpty, !candidateAlbum.isEmpty {
+            if targetAlbum == candidateAlbum {
+                albumBonus = 15
+            } else if targetAlbum.contains(candidateAlbum) || candidateAlbum.contains(targetAlbum) {
+                albumBonus = 8
+            }
+        }
+
+        let contextBonus = wanted.context.intersection(got.context).isEmpty ? 0 : 10
+        return 100 + artistPoints + durationBonus + albumBonus + contextBonus
+    }
+
+    private static func titleCoreMatches(_ wanted: TitleParts, _ got: TitleParts) -> Bool {
+        guard !got.core.isEmpty else { return false }
+        return wanted.core == got.core
+            || romajiOf(wanted.core) == romajiOf(got.core)
+            || isCrossScriptTranslationMatch(wanted, got)
+    }
+
+    /// Whether a YouTube upload title explicitly credits `targetArtist` in a dash-separated segment
+    /// outside the title itself (e.g. `"Flow G, Hev Abi - Burgis (Official Music Video)"`).
+    private static func titleCreditsArtist(
+        rawTitle: String,
+        targetArtist: String,
+        wantedCore: String
+    ) -> Bool {
+        guard hasKnownArtist(targetArtist) else { return false }
+        let normalized = normalize(rawTitle)
+        guard normalized.range(of: #"\s+[-–—|]+\s+"#, options: .regularExpression) != nil else {
+            return false
+        }
+        let segments = normalized
+            .replacingOccurrences(of: #"\s+[-–—|]+\s+"#, with: "\u{001F}", options: .regularExpression)
+            .components(separatedBy: "\u{001F}")
+        return segments.contains { segment in
+            let cleaned = extractBracketedSegments(from: segment).stripped
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return false }
+            guard parseTitle(cleaned).core != wantedCore else { return false }
+            return sharesArtist(wanted: targetArtist, got: cleaned)
+        }
     }
 
     /// Ranks every qualifying candidate for `target`, highest confidence first.
@@ -305,16 +431,21 @@ public enum TrackMatcher: Sendable {
     public static func parseTitle(_ rawTitle: String, artist: String = "") -> TitleParts {
         var working = normalize(rawTitle)
 
-        // Strip leading "Artist - Title" prefix when artist matches
+        // Strip leading "Artist - Title" or trailing "Title - Artist" when artist matches
         if !artist.isEmpty {
             let separators = [" - ", " – ", " — ", " | "]
             for sep in separators {
                 if let range = working.range(of: sep) {
                     let prefix = String(working[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
                     let remainder = String(working[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    if !prefix.isEmpty, !remainder.isEmpty, sharesArtist(wanted: artist, got: prefix) {
-                        working = remainder
-                        break
+                    if !prefix.isEmpty, !remainder.isEmpty {
+                        if sharesArtist(wanted: artist, got: prefix) && isArtistOnlySegment(prefix, artist: artist) {
+                            working = remainder
+                            break
+                        } else if sharesArtist(wanted: artist, got: remainder) && isArtistOnlySegment(remainder, artist: artist) {
+                            working = prefix
+                            break
+                        }
                     }
                 }
             }
@@ -680,5 +811,23 @@ public enum TrackMatcher: Sendable {
         "official", "full", "hd", "hq", "4k", "mp3", "ost", "soundtrack"
     ]
 
+    private static func isArtistOnlySegment(_ segment: String, artist: String) -> Bool {
+        let rawWords = tokenize(normalize(segment))
+        if rawWords.contains(where: { versionWords.contains($0) }) {
+            return false
+        }
+        let words = rawWords.filter { !artistConnectors.contains($0) && !noiseWords.contains($0) }
+        guard !words.isEmpty else { return false }
+        let creditedWords = Set(tokenize(normalize(artist)).filter { !artistConnectors.contains($0) })
+        return words.allSatisfy { creditedWords.contains($0) }
+    }
+
     private static let joiningWords: Set<String> = ["and"]
+
+    private static let videoDurationLimitSeconds = 90
+    private static let videoChannelBonus = 20
+    private static let videoTitleArtistBonus = 5
+
+    /// Collaboration glue words ignored when checking whether a dash head is the artist credit.
+    private static let artistConnectors: Set<String> = ["x", "and", "feat", "ft", "featuring", "with", "vs"]
 }

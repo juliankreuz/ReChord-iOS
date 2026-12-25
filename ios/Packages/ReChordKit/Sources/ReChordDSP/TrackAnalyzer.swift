@@ -27,6 +27,50 @@ public struct TrackAnalysisResult: Codable, Sendable, Equatable {
     public let downbeats: [Double]
     public let phraseBoundaries: [Double]
 
+    public init(
+        duration: Double = 0,
+        bpm: Double = 0,
+        beatInterval: Double = 0,
+        firstBeat: Double = 0,
+        beatConfidence: Double = 0,
+        key: String = "",
+        keyConfidence: Double = 0,
+        audibleStartTime: Double = 0,
+        mixInTime: Double = 0,
+        mixOutTime: Double = 0,
+        introEndTime: Double = 0,
+        outroStartTime: Double = 0,
+        contentEndTime: Double = 0,
+        loudnessLufs: Double = 0,
+        peakDbfs: Double = 0,
+        dynamicRangeDb: Double = 0,
+        vocalProbability: Double = 0,
+        beats: [Double] = [],
+        downbeats: [Double] = [],
+        phraseBoundaries: [Double] = []
+    ) {
+        self.duration = duration
+        self.bpm = bpm
+        self.beatInterval = beatInterval
+        self.firstBeat = firstBeat
+        self.beatConfidence = beatConfidence
+        self.key = key
+        self.keyConfidence = keyConfidence
+        self.audibleStartTime = audibleStartTime
+        self.mixInTime = mixInTime
+        self.mixOutTime = mixOutTime
+        self.introEndTime = introEndTime
+        self.outroStartTime = outroStartTime
+        self.contentEndTime = contentEndTime
+        self.loudnessLufs = loudnessLufs
+        self.peakDbfs = peakDbfs
+        self.dynamicRangeDb = dynamicRangeDb
+        self.vocalProbability = vocalProbability
+        self.beats = beats
+        self.downbeats = downbeats
+        self.phraseBoundaries = phraseBoundaries
+    }
+
     public static let empty = TrackAnalysisResult(
         duration: 0,
         bpm: 0,

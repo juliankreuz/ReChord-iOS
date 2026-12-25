@@ -328,10 +328,12 @@ public enum LocalIgnoreArticlesMode: String, Codable, Sendable, CaseIterable, Id
     }
 }
 
-/// Sleep timer selection preset matching Android `SongActionsMenu` `SleepTimerPicker`.
+/// Sleep timer selection preset matching Android `SongActionsMenu` `SleepTimerPicker`
+/// and Queue "Stop after this track" (#137).
 public enum SleepTimerPreset: Equatable, Sendable {
     case off
     case endOfTrack
+    case afterQueueEntry(entryId: String, title: String)
     case minutes(Int)
 
     public static let minuteOptions: [Int] = [5, 10, 15, 30, 45, 60]

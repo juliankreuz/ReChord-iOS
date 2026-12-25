@@ -30,7 +30,26 @@ extension NowPlayingView {
 
     @ViewBuilder
     var sleepTimerPill: some View {
-        if let timerLabel = player.sleepTimerStatusLabel {
+        if let stopTitle = player.sleepTimerStopAfterTitle, player.sleepTimerStopAfterEntryId != nil {
+            Button {
+                showSleepTimer = true
+            } label: {
+                Label(
+                    String(
+                        format: ReChordL10n.string("stopping_after_track", fallback: "Stopping after %@"),
+                        stopTitle
+                    ),
+                    systemImage: "stop.circle.fill"
+                )
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.88))
+                .lineLimit(1)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(Color.white.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        } else if let timerLabel = player.sleepTimerStatusLabel {
             Button {
                 showSleepTimer = true
             } label: {
@@ -42,6 +61,22 @@ extension NowPlayingView {
                     .background(Color.white.opacity(0.12), in: Capsule())
             }
             .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    var automixLiveBadge: some View {
+        if player.settings.automixEnabled,
+           player.settings.automixLiveBadge,
+           let status = player.automixLiveStatus {
+            Button {
+                ReChordHaptics.tap(enabled: hapticsEnabled)
+                showAutoMixOverview = true
+            } label: {
+                AutomixStatusBadgeView(status: status, reduceMotion: reduceMotion)
+            }
+            .buttonStyle(.plain)
+            .transition(.scale(scale: 0.92).combined(with: .opacity))
         }
     }
 
@@ -245,6 +280,7 @@ struct ThinScrubberRow: View {
     let hapticEnabled: Bool
     let onTapQuality: () -> Void
     let onTapSleepTimer: () -> Void
+    var onTapAutomix: (() -> Void)? = nil
     let onToggleDurationMode: () -> Void
 
     @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
@@ -368,11 +404,26 @@ struct ThinScrubberRow: View {
                             onTap: onTapQuality
                         )
 
-                        if let timerLabel = player.sleepTimerStatusLabel {
+                        if player.sleepTimerStopAfterEntryId != nil {
+                            Button(action: onTapSleepTimer) {
+                                Label(
+                                    ReChordL10n.string("stop_after_badge", fallback: "Stop after"),
+                                    systemImage: "stop.circle.fill"
+                                )
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Color.white.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        } else if let timerLabel = player.sleepTimerStatusLabel {
                             Button(action: onTapSleepTimer) {
                                 Label(player.sleepTimerEndOfTrack ? "End" : timerLabel, systemImage: "moon.zzz.fill")
                                     .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(.white.opacity(0.84))
+                                    .lineLimit(1)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2.5)
                                     .background(Color.white.opacity(0.12), in: Capsule())
@@ -395,6 +446,25 @@ struct ThinScrubberRow: View {
                 .accessibilityLabel("Toggle remaining or total duration")
             }
             .padding(.top, 2)
+
+            if showQualityLabel,
+               player.settings.automixEnabled,
+               player.settings.automixLiveBadge,
+               let liveStatus = player.automixLiveStatus {
+                Button {
+                    ReChordHaptics.tap(enabled: hapticEnabled)
+                    onTapAutomix?()
+                } label: {
+                    AutomixStatusBadgeView(
+                        status: liveStatus,
+                        reduceMotion: reduceMotion,
+                        compact: true
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
         }
     }
 

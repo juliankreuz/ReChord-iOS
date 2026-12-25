@@ -145,9 +145,16 @@ public final class ReChordPlayerEngine {
     // MARK: - Sleep Timer
     public internal(set) var sleepTimerEndDate: Date? = nil
     public internal(set) var sleepTimerEndOfTrack: Bool = false
+    public internal(set) var sleepTimerStopAfterEntryId: String? = nil
+    public internal(set) var sleepTimerStopAfterTitle: String? = nil
     public internal(set) var sleepTimerRemainingSeconds: Int = 0
-    public var isSleepTimerActive: Bool { sleepTimerEndOfTrack || sleepTimerEndDate != nil }
+    public var isSleepTimerActive: Bool {
+        sleepTimerEndOfTrack || sleepTimerStopAfterEntryId != nil || sleepTimerEndDate != nil
+    }
     public var sleepTimerStatusLabel: String? {
+        if let title = sleepTimerStopAfterTitle, sleepTimerStopAfterEntryId != nil {
+            return "After \(title)"
+        }
         if sleepTimerEndOfTrack { return "End of track" }
         guard sleepTimerEndDate != nil, sleepTimerRemainingSeconds > 0 else { return nil }
         let mins = sleepTimerRemainingSeconds / 60
@@ -157,6 +164,14 @@ public final class ReChordPlayerEngine {
         }
         return "\(secs)s"
     }
+
+    // MARK: - AutoMix Live & Upcoming State (Android #133 Parity)
+    public internal(set) var automixLiveStatus: AutomixLiveStatus? = nil
+    public internal(set) var upcomingAutomixSummary: AutomixUpcomingSummary? = nil
+    public internal(set) var isAnalyzingAutomix: Bool = false
+    @ObservationIgnored var automixAnalysisCache: [String: TrackAnalysisResult] = [:]
+    @ObservationIgnored var automixActivePlan: AutoMixPlan? = nil
+    @ObservationIgnored var automixTransitionTriggeredForSongId: String? = nil
 
     /// Grace window before pausing `AVAudioEngine` and releasing `AVAudioSession` after user pauses
     /// in the foreground (keeps quick bit-perfect USB DAC pause/resume instant with zero re-clock pop).
@@ -211,6 +226,7 @@ public final class ReChordPlayerEngine {
         var playbackFadeTask: Task<Void, Never>?
         var videoResolveTask: Task<Void, Never>?
         var nowPlayingArtworkTask: Task<Void, Never>?
+        var automixTask: Task<Void, Never>?
         var decodeTask: DecodeCancellationToken?
         var clockTask: Task<Void, Never>?
         var idleReleaseTask: Task<Void, Never>?
@@ -303,6 +319,10 @@ public final class ReChordPlayerEngine {
         get { managedHandles.withLock { $0.nowPlayingArtworkTask } }
         set { managedHandles.withLock { $0.nowPlayingArtworkTask = newValue } }
     }
+    var automixTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.automixTask } }
+        set { managedHandles.withLock { $0.automixTask = newValue } }
+    }
     var decodeTask: DecodeCancellationToken? {
         get { managedHandles.withLock { $0.decodeTask } }
         set { managedHandles.withLock { $0.decodeTask = newValue } }
@@ -368,8 +388,12 @@ public final class ReChordPlayerEngine {
             self.recomputeFidelity()
             let dur = self.remotePlayer.durationSeconds()
             if dur.isFinite && dur > 0 && abs(dur - self.clock.duration) >= 0.05 {
+                let hadValidDuration = self.clock.duration > 8.0
                 self.clock.duration = dur
                 self.updateNowPlayingMetadata()
+                if !hadValidDuration && dur > 8.0 && self.settings.automixEnabled && self.automixActivePlan == nil {
+                    self.refreshAutomixPlanIfNeeded()
+                }
             }
         }
         remotePlayer.onPlaybackError = { [weak self] message in
@@ -480,6 +504,7 @@ public final class ReChordPlayerEngine {
         handles.playbackFadeTask?.cancel()
         handles.videoResolveTask?.cancel()
         handles.nowPlayingArtworkTask?.cancel()
+        handles.automixTask?.cancel()
         handles.decodeTask?.cancel()
         handles.clockTask?.cancel()
         handles.idleReleaseTask?.cancel()

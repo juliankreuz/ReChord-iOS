@@ -390,6 +390,8 @@ extension LocalMusicView {
                     ignoreArticles: player.settings.localIgnoreArticles,
                     hapticsEnabled: player.settings.hapticFeedback,
                     showAlphabetIndex: selectedTab != .years,
+                    isFavoriteArtist: { player.settings.isFavoriteLocalArtist($0.id) },
+                    onToggleFavoriteArtist: { player.settings.toggleFavoriteLocalArtist($0.asFavoriteLocalArtist) },
                     onSelectGroup: { selectedGroup = $0 }
                 )
             }

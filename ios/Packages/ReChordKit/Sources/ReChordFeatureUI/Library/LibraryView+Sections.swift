@@ -246,4 +246,102 @@ extension LibraryView {
         }
     }
 
+    // MARK: - 3b. Favorite Local Music Artists Shelf (Offline-safe, Android #136 Parity)
+
+    var favoriteLocalArtistGroups: [LocalNamedGroup] {
+        let favorites = player.settings.favoriteLocalArtists
+        guard !favorites.isEmpty else { return [] }
+        let allSongs = library.snapshot.songs
+
+        return favorites.map { fav in
+            let isAlbumArtist = fav.browseId.hasPrefix("albumArtist::")
+                || fav.browseId.hasPrefix("local_album_artist:")
+                || fav.browseId.hasPrefix("local:albumArtist:")
+            let matchingSongs = allSongs.filter { song in
+                let raw = isAlbumArtist
+                    ? ((song.albumArtist?.isEmpty == false ? song.albumArtist : nil) ?? song.artist)
+                    : song.artist
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedName = trimmed.isEmpty ? "Unknown Artist" : trimmed
+                return resolvedName.localizedCaseInsensitiveCompare(fav.title) == .orderedSame
+            }
+            let subtitle = matchingSongs.count == 1 ? "1 song" : "\(matchingSongs.count) songs"
+            return LocalNamedGroup(
+                id: fav.browseId,
+                title: fav.title,
+                subtitle: subtitle,
+                songs: matchingSongs,
+                isCircularArtwork: true,
+                placeholderSymbol: isAlbumArtist ? "person.2.fill" : "person.fill",
+                isHiRes: matchingSongs.contains(where: \.isHiRes),
+                isLossless: matchingSongs.contains(where: \.isLossless)
+            )
+        }
+    }
+
+    var favoriteLocalArtistsShelf: some View {
+        let groups = favoriteLocalArtistGroups
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(ReChordL10n.string("local_artists_section", fallback: "Local Artists"))
+                .font(.system(size: 22, weight: .bold))
+                .foregroundStyle(colors.onBackground)
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(groups) { group in
+                        Button {
+                            selectedLocalArtistGroup = group
+                        } label: {
+                            VStack(alignment: .center, spacing: 6) {
+                                SongArtworkView(
+                                    song: group.songs.first,
+                                    size: 124,
+                                    cornerRadius: 62,
+                                    placeholderSymbol: group.placeholderSymbol
+                                )
+                                Text(group.title)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(colors.onBackground)
+                                    .lineLimit(1)
+                                    .multilineTextAlignment(.center)
+                                Text(group.subtitle)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 124)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            if !group.songs.isEmpty {
+                                Button {
+                                    player.playCollection(group.songs, startIndex: 0, shuffle: false)
+                                } label: {
+                                    Label("Play", systemImage: "play.fill")
+                                }
+                                Button {
+                                    player.playCollection(group.songs, startIndex: 0, shuffle: true)
+                                } label: {
+                                    Label("Shuffle", systemImage: "shuffle")
+                                }
+                                Divider()
+                            }
+                            Button(role: .destructive) {
+                                ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                                player.settings.toggleFavoriteLocalArtist(group.asFavoriteLocalArtist)
+                            } label: {
+                                Label(
+                                    ReChordL10n.string("unfavorite_local_artist", fallback: "Remove from favorites"),
+                                    systemImage: "star.slash"
+                                )
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
 }

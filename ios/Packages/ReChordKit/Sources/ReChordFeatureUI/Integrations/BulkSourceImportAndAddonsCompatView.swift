@@ -41,7 +41,10 @@ public struct BulkSourceImportSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("Paste one addon URL per line. Blank lines and # comments are ignored. Sources are validated in order and duplicates are skipped automatically.")
+                    Text(ReChordL10n.string(
+                        "addon_bulk_import_hint",
+                        fallback: "Paste one add-on URL, share link, or share code per line. Blank lines and # comments are ignored. Sources are validated in order and duplicates are skipped automatically."
+                    ))
                         .font(.system(size: 13))
                         .foregroundStyle(colors.onSurfaceVariant)
                         .padding(.horizontal, 20)
@@ -50,7 +53,7 @@ public struct BulkSourceImportSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         ZStack(alignment: .topLeading) {
                             if rawURLsText.isEmpty {
-                                Text(verbatim: "https://addon-one.example.com\nhttps://addon-two.example.com")
+                                Text(verbatim: "https://addon-one.example.com\nrechord-addon://eyJ1cmwiOi...")
                                     .font(.system(size: 14, design: .monospaced))
                                     .foregroundStyle(colors.onSurfaceVariant.opacity(0.45))
                                     .padding(.horizontal, 12)

@@ -42,6 +42,13 @@ extension ReChordPlayerEngine {
         playbackFadeTask = nil
         videoResolveTask?.cancel()
         videoResolveTask = nil
+        automixTask?.cancel()
+        automixTask = nil
+        automixLiveStatus = nil
+        automixActivePlan = nil
+        automixTransitionTriggeredForSongId = nil
+        isAnalyzingAutomix = false
+        reconcileStopAfterTrackWithQueue()
         hasAttemptedFallbackForCurrentTrack = false
         isUpgradingQuality = false
         activeProgressiveStream?.cancel()
@@ -110,11 +117,13 @@ extension ReChordPlayerEngine {
                     )
                     guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
+                    self.refreshAutomixPlanIfNeeded()
                 }
                 return
             }
             startDecoding(url: url, song: song, startOffsetSeconds: 0, autoPlay: true)
             schedulePreloadNextIfEligible(loadGeneration: loadGen)
+            refreshAutomixPlanIfNeeded()
             return
         }
         if isLocalOnlyMode && !Self.isLocallyPlayable(song) {
@@ -198,12 +207,14 @@ extension ReChordPlayerEngine {
                     }
                     guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
+                    self.refreshAutomixPlanIfNeeded()
                     if !cached.isLossless,
                        cached.sourceKind == .youtube,
                        self.settings.seamlessQualityUpgrade,
                        !self.settings.directSourceStream,
                        !self.isInListenTogetherParty,
                        !keepAsMusicVideo,
+                       !song.isVideoOrigin,
                        self.manualQualityOverrides[song.videoId] != .original,
                        let upgrader = self.seamlessUpgradeResolver {
                         self.scheduleSeamlessUpgrade(for: song, loadGeneration: loadGen, upgrader: upgrader)
@@ -240,6 +251,7 @@ extension ReChordPlayerEngine {
                     }
                     guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
+                    self.refreshAutomixPlanIfNeeded()
                     return
                 }
                 await self.activateAndPlayRemote(
@@ -255,6 +267,7 @@ extension ReChordPlayerEngine {
                     self.scheduleStreamAudioCachingIfEligible(source: resolved, videoId: song.videoId, loadGeneration: loadGen)
                 }
                 self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
+                self.refreshAutomixPlanIfNeeded()
                 if self.videoDisplayRequested,
                    self.isAppForeground,
                    !self.remotePlayer.hasPendingVideoSource {
@@ -265,6 +278,7 @@ extension ReChordPlayerEngine {
                    !self.settings.directSourceStream,
                    !self.isInListenTogetherParty,
                    !keepAsMusicVideo,
+                   !effectiveSong.isVideoOrigin,
                    self.manualQualityOverrides[song.videoId] != .original,
                    let upgrader = self.seamlessUpgradeResolver {
                     self.scheduleSeamlessUpgrade(for: effectiveSong, loadGeneration: loadGen, upgrader: upgrader)

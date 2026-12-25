@@ -33,6 +33,7 @@ public struct LibraryView: View {
     @State var selectedCollection: BrowseCollection?
     @State var selectedShelfForGrid: BrowseShelf?
     @State var selectedOnDeviceCollection: OnDeviceCollection?
+    @State var selectedLocalArtistGroup: LocalNamedGroup?
     @State var showAllOnDevice = false
     @State var showSignIn = false
     @State var showCreatePlaylist = false
@@ -197,6 +198,12 @@ public struct LibraryView: View {
                                 .padding(.top, 26)
                         }
 
+                        // 3b. Favorite Local Music Artists shelf (offline-safe, Android #136 parity)
+                        if !player.settings.favoriteLocalArtists.isEmpty {
+                            favoriteLocalArtistsShelf
+                                .padding(.top, 26)
+                        }
+
                         // 4. Online YouTube Music Library section (skipped in Local Only mode)
                         if !isLocalOnly {
                             if online.isSignedInToYouTube {
@@ -304,6 +311,15 @@ public struct LibraryView: View {
                     online: online
                 )
             }
+            .navigationDestination(item: $selectedLocalArtistGroup) { group in
+                LocalCollectionDetailView(
+                    group: group,
+                    player: player,
+                    online: online,
+                    actions: nil,
+                    onOpenSongInfo: { infoSong = $0 }
+                )
+            }
             .confirmationDialog(
                 ReChordL10n.string("delete_playlist", fallback: "Delete playlist"),
                 isPresented: Binding(
@@ -369,6 +385,13 @@ public struct LibraryView: View {
                 isSpotifyConnected = await SpotifyAccountStore.shared.isConnected()
                 if !isLocalOnly && online.isSignedInToYouTube {
                     await online.loadLibrary(force: false)
+                }
+                if !player.settings.favoriteLocalArtists.isEmpty
+                    && library.isConfigured
+                    && !library.isScanning
+                    && library.snapshot.songs.isEmpty
+                    && player.settings.autoScanLocalOnLaunch {
+                    library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
                 }
             }
             .onChange(of: online.authRevision) { _, _ in

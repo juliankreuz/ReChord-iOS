@@ -22,12 +22,12 @@ struct V132ParityTests {
 
     // MARK: - Version & Track Source Classification
 
-    @Test("ReChordVersion reports 1.32.3 fallback")
-    func versionIs1323() {
-        #expect(ReChordVersion.fallbackMarketingVersion == "1.32.3")
-        #expect(ReChordVersion.marketingVersion == "1.32.3")
-        #expect(ReChordVersion.userAgent == "ReChord/v1.32.3")
-        #expect(ReChordVersion.backupVersionName == "1.32.3-ios")
+    @Test("ReChordVersion reports 1.32.4 fallback")
+    func versionIs1324() {
+        #expect(ReChordVersion.fallbackMarketingVersion == "1.32.4")
+        #expect(ReChordVersion.marketingVersion == "1.32.4")
+        #expect(ReChordVersion.userAgent == "ReChord/v1.32.4")
+        #expect(ReChordVersion.backupVersionName == "1.32.4-ios")
     }
 
     @Test("Song.isYouTubeTrack distinguishes YouTube tracks from Jellyfin/WebDAV/SMB/local sources")

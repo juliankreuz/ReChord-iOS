@@ -39,6 +39,8 @@ public struct SourcesSettingsView: View {
     @State private var showBulkImportSheet = false
     @State private var showJellyfinConnectSheet = false
     @State private var showQobuzSheet = false
+    @State private var copiedNotice: String?
+    @State private var copiedNoticeTask: Task<Void, Never>?
 
     public init(
         online: OnlineMusicStore,
@@ -120,7 +122,10 @@ public struct SourcesSettingsView: View {
                             ReChordSettingsRow(
                                 icon: "plus.circle",
                                 title: "Add addon",
-                                subtitle: "Validate and install a single open HTTP manifest URL",
+                                subtitle: ReChordL10n.string(
+                                    "addon_add_subtitle",
+                                    fallback: "Install via manifest URL, share link, or share code"
+                                ),
                                 showChevron: true,
                                 colors: colors
                             )
@@ -135,7 +140,10 @@ public struct SourcesSettingsView: View {
                             ReChordSettingsRow(
                                 icon: "text.badge.plus",
                                 title: "Import addons in bulk",
-                                subtitle: "Paste multiple addon URLs, one per line",
+                                subtitle: ReChordL10n.string(
+                                    "addon_bulk_subtitle",
+                                    fallback: "Paste URLs, share links, or share codes, one per line"
+                                ),
                                 showChevron: true,
                                 colors: colors
                             )
@@ -254,6 +262,24 @@ public struct SourcesSettingsView: View {
             .padding(.bottom, 28)
         }
         .background(colors.background.ignoresSafeArea())
+        .overlay(alignment: .bottom) {
+            if let notice = copiedNotice {
+                Text(notice)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(colors.onPrimary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(colors.primary, in: Capsule())
+                    .shadow(color: .black.opacity(0.24), radius: 8, y: 4)
+                    .padding(.bottom, 20)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .onDisappear {
+            copiedNoticeTask?.cancel()
+            copiedNoticeTask = nil
+            copiedNotice = nil
+        }
         .navigationTitle("Sources")
         .sheet(item: $editorPresentation) { presentation in
             AddonEditorSheet(online: online, existing: presentation.existing)
@@ -430,6 +456,40 @@ public struct SourcesSettingsView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .opacity(addon.enabled ? 1.0 : 0.58)
+        .contextMenu {
+            Button {
+                let shareLink = AddonUrlCodec.encodeShareLink(addon.baseURL)
+                if !shareLink.isEmpty {
+                    copyTextToPasteboard(shareLink)
+                    ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                    showCopiedNotice(ReChordL10n.string("addon_share_link_copied", fallback: "Add-on share link copied"))
+                }
+            } label: {
+                Label(
+                    ReChordL10n.string("copy_addon_share_link", fallback: "Copy share link"),
+                    systemImage: "link"
+                )
+            }
+            Button {
+                editorPresentation = .edit(addon)
+            } label: {
+                Label(ReChordL10n.string("edit", fallback: "Edit"), systemImage: "pencil")
+            }
+        }
+    }
+
+    private func showCopiedNotice(_ message: String) {
+        copiedNoticeTask?.cancel()
+        withAnimation(.easeOut(duration: 0.2)) {
+            copiedNotice = message
+        }
+        copiedNoticeTask = Task {
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) {
+                copiedNotice = nil
+            }
+        }
     }
 }
 
@@ -448,6 +508,7 @@ struct AddonEditorSheet: View {
     @State private var isTesting = false
     @State private var statusError: String?
     @State private var showRemoveConfirm = false
+    @State private var copiedShareLink = false
     @State private var saveTask: Task<Void, Never>?
 
     private let qualityOptions: [(id: String, label: String)] = [
@@ -473,12 +534,15 @@ struct AddonEditorSheet: View {
             ScrollView {
                 VStack(spacing: 0) {
                     ReChordSettingsGroup(
-                        header: "Add-on Manifest URL",
-                        footer: "Enter the base URL or /manifest.json endpoint of an open HTTP ReChord add-on.",
+                        header: ReChordL10n.string("addon_url_header", fallback: "Add-on URL or Share Code"),
+                        footer: ReChordL10n.string(
+                            "addon_url_footer",
+                            fallback: "Enter a manifest URL, rechord-addon:// share link, share code, or JSON payload."
+                        ),
                         topSpacing: 16,
                         colors: colors
                     ) {
-                        TextField("https://addon.example.com", text: $urlInput)
+                        TextField("https://addon.example.com or rechord-addon://…", text: $urlInput)
                             .font(.system(size: 15))
                             .foregroundStyle(colors.onBackground)
                             .autocorrectionDisabled()
@@ -527,8 +591,27 @@ struct AddonEditorSheet: View {
                         }
                     }
 
-                    if existing != nil {
+                    if let existing {
                         ReChordSettingsGroup(header: "Manage", colors: colors) {
+                            Button {
+                                let shareLink = AddonUrlCodec.encodeShareLink(existing.baseURL)
+                                if !shareLink.isEmpty {
+                                    copyTextToPasteboard(shareLink)
+                                    copiedShareLink = true
+                                }
+                            } label: {
+                                ReChordSettingsRow(
+                                    icon: copiedShareLink ? "checkmark" : "link",
+                                    title: copiedShareLink
+                                        ? ReChordL10n.string("addon_share_link_copied", fallback: "Add-on share link copied")
+                                        : ReChordL10n.string("copy_addon_share_link", fallback: "Copy share link"),
+                                    colors: colors
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            ReChordRowDivider(startInset: 16, colors: colors)
+
                             Button {
                                 showRemoveConfirm = true
                             } label: {

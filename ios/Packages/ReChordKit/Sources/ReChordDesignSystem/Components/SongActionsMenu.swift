@@ -107,6 +107,8 @@ public struct SongActionsMenuItems: View {
     public var isVideoModeActive: Bool
     public var onOpenEqualizer: (() -> Void)?
     public var onOpenAudioPipeline: (() -> Void)?
+    public var isStopAfterTrack: Bool
+    public var onStopAfterTrack: (() -> Void)?
     public var onRemoveFromQueue: (() -> Void)?
     public var onRemoveFromHistory: (() -> Void)?
     public var onAddToPlaylist: (() -> Void)?
@@ -137,6 +139,8 @@ public struct SongActionsMenuItems: View {
         isVideoModeActive: Bool = false,
         onOpenEqualizer: (() -> Void)? = nil,
         onOpenAudioPipeline: (() -> Void)? = nil,
+        isStopAfterTrack: Bool = false,
+        onStopAfterTrack: (() -> Void)? = nil,
         onRemoveFromQueue: (() -> Void)? = nil,
         onRemoveFromHistory: (() -> Void)? = nil,
         onAddToPlaylist: (() -> Void)? = nil,
@@ -166,6 +170,8 @@ public struct SongActionsMenuItems: View {
         self.isVideoModeActive = isVideoModeActive
         self.onOpenEqualizer = onOpenEqualizer
         self.onOpenAudioPipeline = onOpenAudioPipeline
+        self.isStopAfterTrack = isStopAfterTrack
+        self.onStopAfterTrack = onStopAfterTrack
         self.onRemoveFromQueue = onRemoveFromQueue
         self.onRemoveFromHistory = onRemoveFromHistory
         self.onAddToPlaylist = onAddToPlaylist
@@ -202,10 +208,20 @@ public struct SongActionsMenuItems: View {
 
     public var body: some View {
         // Group 1: Queue & Selection (matches Android SongActionsMenu.kt L250)
-        if onSelectSongs != nil || onRemoveFromQueue != nil {
+        if onSelectSongs != nil || onStopAfterTrack != nil || onRemoveFromQueue != nil {
             if let onSelectSongs {
                 Button(action: onSelectSongs) {
                     Label(ReChordL10n.string("select_songs", fallback: "Select songs"), systemImage: "checkmark.circle")
+                }
+            }
+            if let onStopAfterTrack {
+                Button(action: onStopAfterTrack) {
+                    Label(
+                        isStopAfterTrack
+                            ? ReChordL10n.string("cancel_stop_after_track", fallback: "Cancel stop after track")
+                            : ReChordL10n.string("stop_after_this_track", fallback: "Stop after this track"),
+                        systemImage: isStopAfterTrack ? "stop.circle.fill" : "stop.circle"
+                    )
                 }
             }
             if let onRemoveFromQueue {
@@ -527,6 +543,8 @@ public struct SongRowOverflowButton: View {
     public let fromQueue: Bool
     public let colors: ReChordColors
     public var onSelectSongs: (() -> Void)?
+    public var isStopAfterTrack: Bool
+    public var onStopAfterTrack: (() -> Void)?
     public var onRemoveFromQueue: (() -> Void)?
     public var onRemoveFromPlaylist: (() -> Void)?
     public var onRemoveFromHistory: (() -> Void)?
@@ -548,6 +566,8 @@ public struct SongRowOverflowButton: View {
         fromQueue: Bool = false,
         colors: ReChordColors,
         onSelectSongs: (() -> Void)? = nil,
+        isStopAfterTrack: Bool = false,
+        onStopAfterTrack: (() -> Void)? = nil,
         onRemoveFromQueue: (() -> Void)? = nil,
         onRemoveFromPlaylist: (() -> Void)? = nil,
         onRemoveFromHistory: (() -> Void)? = nil,
@@ -567,6 +587,8 @@ public struct SongRowOverflowButton: View {
         self.fromQueue = fromQueue
         self.colors = colors
         self.onSelectSongs = onSelectSongs
+        self.isStopAfterTrack = isStopAfterTrack
+        self.onStopAfterTrack = onStopAfterTrack
         self.onRemoveFromQueue = onRemoveFromQueue
         self.onRemoveFromPlaylist = onRemoveFromPlaylist
         self.onRemoveFromHistory = onRemoveFromHistory
@@ -590,6 +612,8 @@ public struct SongRowOverflowButton: View {
                 fromQueue: fromQueue,
                 isNowPlayingContext: false,
                 onSelectSongs: onSelectSongs,
+                isStopAfterTrack: isStopAfterTrack,
+                onStopAfterTrack: onStopAfterTrack,
                 onRemoveFromQueue: onRemoveFromQueue,
                 onRemoveFromHistory: onRemoveFromHistory,
                 onAddToPlaylist: (online != nil && song.sourceKind != .local) ? { showPlaylistPicker = true } : nil,
@@ -645,9 +669,11 @@ public struct SleepTimerSheet: View {
                     if let activeStatus = player.sleepTimerStatusLabel {
                         ReChordSettingsGroup(header: "Active Timer", colors: colors) {
                             ReChordSettingsRow(
-                                icon: "moon.zzz.fill",
-                                title: "Playback pauses in",
-                                value: activeStatus,
+                                icon: player.sleepTimerStopAfterEntryId != nil ? "stop.circle.fill" : "moon.zzz.fill",
+                                title: player.sleepTimerStopAfterEntryId != nil
+                                    ? ReChordL10n.string("stop_after_badge", fallback: "Stop after")
+                                    : "Playback pauses in",
+                                value: player.sleepTimerStopAfterTitle ?? activeStatus,
                                 colors: colors
                             )
                             ReChordRowDivider(colors: colors)

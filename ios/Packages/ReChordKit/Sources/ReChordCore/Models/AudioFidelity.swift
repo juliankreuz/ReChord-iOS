@@ -113,6 +113,11 @@ public enum AudioFidelity {
         public let outputLabel: String
         public let isBitPerfectCandidate: Bool
         public let isMqaPassthrough: Bool
+        /// True when software volume attenuation (< 100%) is active while playing MQA,
+        /// reminding the listener to set volume to 100% for DAC MQA unfolding without penalizing score.
+        public let mqaNeedsUnityVolume: Bool
+        /// True when in-app software volume is attenuated below 100% (not muted).
+        public let softwareVolumeAttenuated: Bool
     }
 
     private static let bluetoothCodecPoints = 12
@@ -174,27 +179,25 @@ public enum AudioFidelity {
             }
         }
 
-        if !inputs.inAppSoftwareVolume.isFinite || inputs.inAppSoftwareVolume < 0.995 {
-            if !inputs.inAppSoftwareVolume.isFinite || inputs.inAppSoftwareVolume <= 0.001 {
-                deductions.append(Deduction(label: "App output muted", points: 100))
-            } else {
-                let pct = max(1, min(99, Int((inputs.inAppSoftwareVolume * 100).rounded())))
-                deductions.append(Deduction(
-                    label: "In-app software volume below 100% (\(pct)%)",
-                    points: volumeAttenuationPoints
-                ))
-            }
+        let softwareAttenuated = inputs.inAppSoftwareVolume.isFinite
+            && inputs.inAppSoftwareVolume > 0.001
+            && inputs.inAppSoftwareVolume < 0.995
+        if !inputs.inAppSoftwareVolume.isFinite || inputs.inAppSoftwareVolume <= 0.001 {
+            deductions.append(Deduction(label: "App output muted", points: 100))
         }
 
+        let usbVolumeAttenuated = inputs.routeKind == .usbDAC
+            && inputs.systemOutputVolume.isFinite
+            && inputs.systemOutputVolume > 0.001
+            && inputs.systemOutputVolume < 0.995
         if inputs.routeKind == .usbDAC {
             let vol = inputs.systemOutputVolume
             if !vol.isFinite || vol <= 0.001 {
                 deductions.append(Deduction(label: "System output muted", points: 100))
-            } else if vol < 0.995 && (inputs.isDoPActive || inputs.isMqa) {
+            } else if vol < 0.995 && inputs.isDoPActive {
                 let pct = max(1, min(99, Int((vol * 100).rounded())))
-                let formatTag = inputs.isDoPActive ? "DoP" : "MQA"
                 deductions.append(Deduction(
-                    label: "USB volume below 100% (\(pct)%) · 100% required for \(formatTag)",
+                    label: "USB volume below 100% (\(pct)%) · 100% required for DoP",
                     points: volumeAttenuationPoints
                 ))
             }
@@ -225,7 +228,8 @@ public enum AudioFidelity {
             verification = .unverified
         }
 
-        let isMqaPassthrough = inputs.isMqa && isUSBBitPerfectCandidate
+        let mqaNeedsUnityVolume = inputs.isMqa && isUSBBitPerfectCandidate && (softwareAttenuated || usbVolumeAttenuated)
+        let isMqaPassthrough = inputs.isMqa && isUSBBitPerfectCandidate && !mqaNeedsUnityVolume
 
         let verificationDetail: String
         switch verification {
@@ -291,7 +295,9 @@ public enum AudioFidelity {
             verificationDetail: verificationDetail,
             outputLabel: outputLabel,
             isBitPerfectCandidate: isUSBBitPerfectCandidate,
-            isMqaPassthrough: isMqaPassthrough
+            isMqaPassthrough: isMqaPassthrough,
+            mqaNeedsUnityVolume: mqaNeedsUnityVolume,
+            softwareVolumeAttenuated: softwareAttenuated
         )
     }
 

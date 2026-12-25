@@ -63,6 +63,8 @@ public struct QueueSheet: View {
                             let index = row.realIndex
                             let song = row.song
                             let isCurrent = index == currentIdx
+                            let isStopAfter = player.isStopAfterTrack(entryId: song.id)
+                            let canStopAfter = currentIdx >= 0 && index >= currentIdx
                             let isRowSelected = selectedEntryIds.contains(song.id)
                             let headerTitle = tierSectionHeader(at: index, items: items, currentIdx: currentIdx)
 
@@ -101,6 +103,19 @@ public struct QueueSheet: View {
                                                     .lineLimit(1)
                                             }
                                             Spacer(minLength: 4)
+                                            if isStopAfter {
+                                                Label(
+                                                    ReChordL10n.string("stop_after_badge", fallback: "Stop after"),
+                                                    systemImage: "stop.circle.fill"
+                                                )
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(colors.onPrimary)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 3)
+                                                .background(colors.primary, in: Capsule())
+                                            }
                                             if song.queueTier.isManualQueue && !isCurrent {
                                                 QualityBadge(text: "Queued")
                                             }
@@ -122,6 +137,10 @@ public struct QueueSheet: View {
                                             fromQueue: true,
                                             colors: colors,
                                             onSelectSongs: { enterSelection(with: song) },
+                                            isStopAfterTrack: isStopAfter,
+                                            onStopAfterTrack: canStopAfter ? {
+                                                player.toggleStopAfterTrack(entryId: song.id, title: song.title)
+                                            } : nil,
                                             onRemoveFromQueue: { player.removeFromQueue(at: index) },
                                             onOpenSongInfo: { infoSong = song }
                                         )
@@ -142,6 +161,10 @@ public struct QueueSheet: View {
                                         online: online,
                                         fromQueue: true,
                                         onSelectSongs: { enterSelection(with: song) },
+                                        isStopAfterTrack: isStopAfter,
+                                        onStopAfterTrack: canStopAfter ? {
+                                            player.toggleStopAfterTrack(entryId: song.id, title: song.title)
+                                        } : nil,
                                         onRemoveFromQueue: { player.removeFromQueue(at: index) },
                                         onAddToPlaylist: (online != nil && isOnlinePlaylistEligible(song)) ? { bulkPlaylistSongs = [song] } : nil,
                                         onOpenSongInfo: { infoSong = song }

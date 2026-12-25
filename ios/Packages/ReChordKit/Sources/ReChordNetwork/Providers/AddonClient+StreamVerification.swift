@@ -294,8 +294,33 @@ extension AddonClient {
 
     static var userAgent: String { ReChordVersion.userAgent }
 
+    /// Parses an HTTP `Retry-After` header value in either delta-seconds or HTTP-date (RFC 1123 / RFC 850 / asctime) form.
+    internal static func parseRetryAfterSeconds(_ raw: String?, now: Date = Date()) -> TimeInterval? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if let seconds = TimeInterval(trimmed), seconds.isFinite {
+            return max(0, seconds)
+        }
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
+        ]
+        for format in formats {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(secondsFromGMT: 0)
+            df.dateFormat = format
+            if let date = df.date(from: trimmed) {
+                return max(0, date.timeIntervalSince(now))
+            }
+        }
+        return nil
+    }
+
     func getJSON<T: Decodable>(url: URL) async throws -> T {
-        if Date() < quietUntil {
+        if let quietUntil, ContinuousClock.now < quietUntil {
             throw AddonError.rateLimited
         }
         guard await isURLAllowedWithDNS(url) else {
@@ -305,17 +330,38 @@ extension AddonClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await readBoundedBytes(for: request, maxBytes: Self.maxJSONResponseBytes, truncateAtLimit: false)
-        if let http = response as? HTTPURLResponse {
-            if http.statusCode == 429 {
-                let retryAfter = (http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)) ?? 15.0
-                quietUntil = Date().addingTimeInterval(min(120, max(5, retryAfter)))
-                throw AddonError.rateLimited
+        for attempt in 0..<2 {
+            let (data, response) = try await readBoundedBytes(for: request, maxBytes: Self.maxJSONResponseBytes, truncateAtLimit: false)
+            if let http = response as? HTTPURLResponse {
+                if http.statusCode == 429 {
+                    let parsed = Self.parseRetryAfterSeconds(http.value(forHTTPHeaderField: "Retry-After"))
+                    let retrySeconds = parsed ?? 15.0
+                    let clampedCooldown = min(Self.maxRetryAfterSeconds, max(5.0, retrySeconds))
+                    let myDeadline = ContinuousClock.now.advanced(by: .seconds(clampedCooldown))
+                    if let existing = quietUntil {
+                        quietUntil = max(existing, myDeadline)
+                    } else {
+                        quietUntil = myDeadline
+                    }
+
+                    if attempt == 0, let parsed, parsed > 0, parsed <= Self.maxCallWaitSeconds {
+                        try await Task.sleep(for: .seconds(parsed))
+                        if let currentQuiet = quietUntil, currentQuiet > myDeadline {
+                            throw AddonError.rateLimited
+                        }
+                        if quietUntil == myDeadline {
+                            quietUntil = nil
+                        }
+                        continue
+                    }
+                    throw AddonError.rateLimited
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    throw AddonError.httpStatus(http.statusCode)
+                }
             }
-            guard (200...299).contains(http.statusCode) else {
-                throw AddonError.httpStatus(http.statusCode)
-            }
+            return try JSONDecoder().decode(T.self, from: data)
         }
-        return try JSONDecoder().decode(T.self, from: data)
+        throw AddonError.rateLimited
     }
 }

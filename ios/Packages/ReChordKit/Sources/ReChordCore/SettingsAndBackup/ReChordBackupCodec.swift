@@ -130,6 +130,12 @@ public enum ReChordBackupCodec {
         map["replayGainEnabled"] = .bool(settings.replayGainEnabled)
         map["replayGainMode"] = .string(settings.replayGainMode.rawValue)
         map["crossfadeSeconds"] = .float(Float(settings.crossfadeSeconds))
+        map["automixEnabled"] = .bool(settings.automixEnabled)
+        map["automixStylePreset"] = .string(settings.automixStylePreset.rawValue)
+        map["automixLoudnessMatch"] = .bool(settings.automixLoudnessMatch)
+        map["automixHarmonicAware"] = .bool(settings.automixHarmonicAware)
+        map["automixLiveBadge"] = .bool(settings.automixLiveBadge)
+        map["automixSmartQueueOrder"] = .bool(settings.automixSmartQueueOrder)
         map["gaplessPlayback"] = .bool(settings.gaplessPlayback)
         map["skipSilence"] = .bool(settings.skipSilence)
         map["audioNormalization"] = .bool(settings.audioNormalization)
@@ -206,6 +212,9 @@ public enum ReChordBackupCodec {
         map["showNerdStats"] = .bool(settings.showNerdStats)
         map["hapticFeedback"] = .bool(settings.hapticFeedback)
         map["appLanguageCode"] = .string(settings.appLanguageCode)
+        if !settings.favoriteLocalArtists.isEmpty {
+            map["favorite_local_artists_json"] = .string(FavoriteLocalArtist.encodeJSONString(settings.favoriteLocalArtists))
+        }
         return ReChordBackupFile(settings: map, listening: stats.buckets)
     }
 
@@ -250,6 +259,22 @@ public enum ReChordBackupCodec {
         if let v = s["replayGainMode"]?.stringValue.flatMap(ReplayGainMode.init) { settings.replayGainMode = v }
         if let v = s["crossfadeSeconds"]?.floatValue, v.isFinite {
             settings.crossfadeSeconds = max(0.0, min(12.0, Double(v)))
+        }
+        if let v = (s["automixEnabled"] ?? s["automix_enabled"])?.boolValue { settings.automixEnabled = v }
+        if let v = (s["automixStylePreset"] ?? s["automix_style_preset"])?.stringValue.flatMap(AutomixStylePreset.init) {
+            settings.automixStylePreset = v
+        }
+        if let v = (s["automixLoudnessMatch"] ?? s["automix_loudness_match"])?.boolValue {
+            settings.automixLoudnessMatch = v
+        }
+        if let v = (s["automixHarmonicAware"] ?? s["automix_harmonic_aware"])?.boolValue {
+            settings.automixHarmonicAware = v
+        }
+        if let v = (s["automixLiveBadge"] ?? s["automix_live_badge"])?.boolValue {
+            settings.automixLiveBadge = v
+        }
+        if let v = (s["automixSmartQueueOrder"] ?? s["automix_smart_queue_order"])?.boolValue {
+            settings.automixSmartQueueOrder = v
         }
         if let v = s["gaplessPlayback"]?.boolValue { settings.gaplessPlayback = v }
         if let v = s["skipSilence"]?.boolValue { settings.skipSilence = v }
@@ -357,6 +382,9 @@ public enum ReChordBackupCodec {
         if let v = s["showNerdStats"]?.boolValue { settings.showNerdStats = v }
         if let v = s["hapticFeedback"]?.boolValue { settings.hapticFeedback = v }
         if let v = s["appLanguageCode"]?.stringValue { settings.appLanguageCode = v }
+        if let rawFavs = (s["favorite_local_artists_json"] ?? s["favoriteLocalArtists"])?.stringValue {
+            settings.favoriteLocalArtists = FavoriteLocalArtist.decodeJSONString(rawFavs)
+        }
 
         if !file.listening.isEmpty {
             switch listeningMode {

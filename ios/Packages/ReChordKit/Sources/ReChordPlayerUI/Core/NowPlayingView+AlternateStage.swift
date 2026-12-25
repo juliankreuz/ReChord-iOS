@@ -127,6 +127,11 @@ extension NowPlayingView {
                             ThinVolumeRow(hapticEnabled: hapticsEnabled)
                         }
 
+                        if player.settings.automixEnabled, player.settings.automixLiveBadge, player.automixLiveStatus != nil {
+                            automixLiveBadge
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
+
                         HStack(spacing: 8) {
                             playbackQualityLabel
                             sleepTimerPill
@@ -222,6 +227,11 @@ extension NowPlayingView {
                         ThinVolumeRow(hapticEnabled: hapticsEnabled)
                     }
 
+                    if player.settings.automixEnabled, player.settings.automixLiveBadge, player.automixLiveStatus != nil {
+                        automixLiveBadge
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+
                     HStack(spacing: 8) {
                         playbackQualityLabel
                         sleepTimerPill
@@ -288,6 +298,8 @@ extension NowPlayingView {
                 animatedArtworkEnabled: canShowAnimatedCoverArt && player.settings.posterAnimatedArtwork,
                 allowCanvasOverCellular: player.settings.canvasOverCellular,
                 isCanvasPausedForTransition: isCanvasPausedForTransition,
+                automixLiveStatus: player.automixLiveStatus,
+                upcomingAutomixSummary: player.upcomingAutomixSummary,
                 onSeek: { player.seek(to: $0) },
                 onSkipNext: { player.skipNext(manual: true) },
                 onSkipPrevious: { player.skipPrevious() }

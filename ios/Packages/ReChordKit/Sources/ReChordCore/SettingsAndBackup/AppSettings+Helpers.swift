@@ -153,6 +153,31 @@ extension AppSettings {
         }
     }
 
+    // MARK: - Favorite Local Music Artists (Android v1.32.4 #135 Parity)
+
+    public func isFavoriteLocalArtist(_ browseId: String) -> Bool {
+        let canonical = FavoriteLocalArtist.canonicalBrowseId(browseId)
+        return favoriteLocalArtists.contains { FavoriteLocalArtist.canonicalBrowseId($0.browseId) == canonical }
+    }
+
+    @discardableResult
+    public func toggleFavoriteLocalArtist(_ artist: FavoriteLocalArtist) -> Bool {
+        let updated = FavoriteLocalArtist.toggled(in: favoriteLocalArtists, artist: artist)
+        if updated != favoriteLocalArtists {
+            favoriteLocalArtists = updated
+        }
+        return isFavoriteLocalArtist(artist.browseId)
+    }
+
+    /// Convenience snapshot of current user-configurable AutoMix options.
+    public var automixOptions: AutomixOptions {
+        AutomixOptions(
+            preset: automixStylePreset,
+            loudnessMatchEnabled: automixLoudnessMatch,
+            harmonicAwareEnabled: automixHarmonicAware
+        )
+    }
+
     func saveCodable<T: Encodable>(_ value: T, forKey key: String) {
         guard !lockedCorruptKeys.contains(key) else { return }
         if let data = try? JSONEncoder().encode(value) {
@@ -237,6 +262,12 @@ extension AppSettings {
         static let replayGainPreampDb = "rechord.audio.replayGainPreampDb"
         static let replayGainPreventClipping = "rechord.audio.replayGainPreventClipping"
         static let crossfadeSeconds = "rechord.audio.crossfadeSeconds"
+        static let automixEnabled = "rechord.audio.automixEnabled"
+        static let automixStylePreset = "rechord.audio.automixStylePreset"
+        static let automixLoudnessMatch = "rechord.audio.automixLoudnessMatch"
+        static let automixHarmonicAware = "rechord.audio.automixHarmonicAware"
+        static let automixLiveBadge = "rechord.audio.automixLiveBadge"
+        static let automixSmartQueueOrder = "rechord.audio.automixSmartQueueOrder"
         static let gaplessPlayback = "rechord.audio.gaplessPlayback"
         static let skipSilence = "rechord.audio.skipSilence"
         static let audioNormalization = "rechord.audio.normalization"
@@ -341,5 +372,6 @@ extension AppSettings {
         static let likedSongs = "rechord.library.likedSongs"
         static let dislikedSongIds = "rechord.library.dislikedSongIds"
         static let pinnedPlaylistIds = "rechord.library.pinnedPlaylistIds"
+        static let favoriteLocalArtists = "rechord.library.favoriteLocalArtists"
     }
 }

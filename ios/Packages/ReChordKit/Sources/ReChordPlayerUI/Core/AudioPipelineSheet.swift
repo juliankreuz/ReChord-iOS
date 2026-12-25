@@ -281,97 +281,18 @@ private struct AudioPipelineCardContent: View {
         return scoreAccent
     }
 
-    private var activeSourceName: String {
-        if let name = player.activeStreamSourceName, !name.isEmpty {
-            if (player.activeStreamSourceKind == .addon || player.activeStreamSourceKind == .qobuz)
-                && player.currentSong?.sourceKind == .youtube {
-                return "\(name) (Direct Source)"
-            }
-            return name
-        }
-        guard let kind = player.activeStreamSourceKind ?? player.currentSong?.sourceKind else { return "—" }
-        switch kind {
-        case .local: return "Local Music"
-        case .download: return "Downloads"
-        case .youtube: return "YouTube Music"
-        case .jiosaavn: return "JioSaavn"
-        case .addon: return "Open Add-on"
-        case .qobuz: return "Qobuz"
-        case .webdav: return "WebDAV"
-        case .jellyfin: return "Jellyfin"
-        case .smb: return "SMB"
-        }
-    }
-
+    private var activeSourceName: String { AudioPipelineFormatter.activeSourceName(player: player) }
     private var deviceDisplayName: String {
-        ReChordAudioOutputLabels.displayName(
-            routeKind: format.routeKind,
-            rawPortName: format.outputPortName
-        )
+        ReChordAudioOutputLabels.displayName(routeKind: format.routeKind, rawPortName: format.outputPortName)
     }
-
-    private var routeTypeLabel: String {
-        switch format.routeKind {
-        case .usbDAC: return "USB"
-        case .wiredHeadphones: return "Wired"
-        case .bluetooth: return "Bluetooth"
-        case .airPlay: return "AirPlay"
-        case .hdmi: return "HDMI"
-        case .carAudio: return "Car Audio"
-        case .speaker: return ReChordAudioOutputLabels.currentFormFactor == .pad ? "iPad Speaker" : "iPhone Speaker"
-        case .unknown: return "Audio Output"
-        }
-    }
-
-    private var channelsText: String {
-        switch format.channelCount {
-        case 1: return ReChordL10n.string("mono", fallback: "Mono")
-        case 2: return ReChordL10n.string("stereo", fallback: "Stereo")
-        case let n where n > 2: return "\(n) (Surround)"
-        default: return "—"
-        }
-    }
-
-    private var pcmDataRateText: String {
-        guard format.isLossless,
-              let rate = format.sourceSampleRateHz, rate > 0 else { return "—" }
-        let bits = format.sourceBitDepth ?? 16
-        let channels = max(1, format.channelCount)
-        let kbps = (rate * bits * channels) / 1000
-        return kbps > 0 ? "\(kbps) kbps" : "—"
-    }
-
-    private var buffersText: String {
-        let dur = route.ioBufferDurationSeconds
-        let rate = Double(format.outputSampleRateHz ?? route.hardwareSampleRateHz)
-        guard dur.isFinite, rate.isFinite, dur > 0, rate > 0 else { return "—" }
-        let frames = ReChordSafeMath.safeRoundedInt(dur * rate, min: 0, max: 1_000_000)
-        let ms = ReChordSafeMath.safeRoundedInt(dur * 1000.0, min: 0, max: 100_000)
-        return "\(ms) ms (\(frames) frames)"
-    }
-
-    private var loudnessGainText: String {
-        let rgOn = player.settings.replayGainEnabled && player.settings.replayGainMode != .off
-        guard rgOn else { return ReChordL10n.string("off", fallback: "Off") }
-        guard let db = player.activeLoudnessGainDb else { return "—" }
-        let formatted = String(format: "%+.1f dB", db)
-        if let src = player.activeLoudnessSource, !src.isEmpty {
-            return "\(formatted) · \(src)"
-        }
-        return formatted
-    }
-
-    private var bitExactVerdict: String {
-        if assessment.isBitPerfectCandidate {
-            if assessment.isMqaPassthrough {
-                return "Yes (CoreAudio USB MQA Passthrough)"
-            }
-            return format.isDoPActive ? "Yes (CoreAudio USB DoP)" : "Yes (CoreAudio USB native rate)"
-        }
-        if let firstDeduction = assessment.deductions.first {
-            return "No — \(firstDeduction.label)"
-        }
-        return assessment.verificationDetail
+    private var routeTypeLabel: String { AudioPipelineFormatter.routeTypeLabel(routeKind: format.routeKind) }
+    private var channelsText: String { AudioPipelineFormatter.channelsText(channelCount: format.channelCount) }
+    private var pcmDataRateText: String { AudioPipelineFormatter.pcmDataRateText(format: format) }
+    private var buffersText: String { AudioPipelineFormatter.buffersText(format: format, route: route) }
+    private var loudnessGainText: String { AudioPipelineFormatter.loudnessGainText(player: player) }
+    private var bitExactVerdict: String { AudioPipelineFormatter.bitExactVerdict(assessment: assessment, format: format) }
+    private var mqaPassthroughStatus: String? {
+        AudioPipelineFormatter.mqaPassthroughStatus(assessment: assessment, isMqa: player.currentSong?.isMqa == true)
     }
 
     var body: some View {
@@ -762,6 +683,12 @@ private struct AudioPipelineCardContent: View {
                 pipelineRow(
                     ReChordL10n.string("pipeline_usb_mode", fallback: "USB mode"),
                     usbModeText
+                )
+            }
+            if let mqaStatus = mqaPassthroughStatus {
+                pipelineRow(
+                    ReChordL10n.string("pipeline_mqa_passthrough", fallback: "MQA Passthrough"),
+                    mqaStatus
                 )
             }
             Text("CoreAudio UAC2 switches USB DAC sample rates natively and controls compatible DAC hardware volume directly. Set the DAC to \"Other Device\" in iOS Headphone Safety for full headroom; DoP & MQA require 100% volume.")

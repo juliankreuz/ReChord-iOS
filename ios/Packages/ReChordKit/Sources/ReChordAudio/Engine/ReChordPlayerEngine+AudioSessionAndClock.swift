@@ -386,7 +386,7 @@ extension ReChordPlayerEngine {
             dspBypassed: bypass,
             equalizerActive: !bypass && settings.eqEnabled && settings.activeEqCurve != .flat,
             replayGainActive: rgActive,
-            crossfadeOrAutomixActive: !bypass && settings.crossfadeSeconds > 0,
+            crossfadeOrAutomixActive: !bypass && (settings.crossfadeSeconds > 0 || settings.automixEnabled),
             playbackRateModified: false,
             isDSD: activeFormat.isDSD,
             isDoPActive: activeFormat.isDoPActive,
@@ -456,8 +456,12 @@ extension ReChordPlayerEngine {
                     if !self.isAppForeground { return }
                     let dur = self.remotePlayer.durationSeconds()
                     if dur > 0 && abs(dur - self.clock.duration) >= 0.05 {
+                        let hadValidDuration = self.clock.duration > 8.0
                         self.clock.duration = dur
                         self.updateNowPlayingMetadata()
+                        if !hadValidDuration && dur > 8.0 && self.settings.automixEnabled && self.automixActivePlan == nil {
+                            self.refreshAutomixPlanIfNeeded()
+                        }
                     }
                     let nextTime = self.remotePlayer.currentSeconds()
                     if abs(nextTime - self.clock.currentTime) >= 0.02 {
@@ -466,6 +470,8 @@ extension ReChordPlayerEngine {
                     if self.videoDisplayRequested && (tickCount % 5 == 0) {
                         self.remotePlayer.syncVideoDriftIfNeeded()
                     }
+                    self.updateAutomixClockTick(currentTime: self.clock.currentTime, duration: self.clock.duration)
+                    guard !Task.isCancelled, self.isPlaying else { return }
                     try? await Task.sleep(for: .milliseconds(100))
                 } else {
                     let snap = self.renderState.playbackSnapshot()
@@ -482,6 +488,8 @@ extension ReChordPlayerEngine {
                             self.skipNext(manual: false)
                             return
                         }
+                        self.updateAutomixClockTick(currentTime: self.clock.currentTime, duration: self.clock.duration)
+                        guard !Task.isCancelled, self.isPlaying else { return }
                     }
                     if self.isAppForeground {
                         try? await Task.sleep(for: .milliseconds(100))

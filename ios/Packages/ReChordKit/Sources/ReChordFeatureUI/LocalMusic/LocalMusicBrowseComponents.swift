@@ -16,19 +16,22 @@ struct LocalTrackRow: View {
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore?
     let colors: ReChordColors
-    let actions: LocalTrackActions
+    let actions: LocalTrackActions?
+    var onOpenSongInfoFallback: ((Song) -> Void)? = nil
     var isSelecting: Bool = false
     var isSelected: Bool = false
     var onToggleSelect: (() -> Void)? = nil
     var onEnterSelect: (() -> Void)? = nil
 
     var body: some View {
-        let canEdit = AudioTagEditor.canEditTags(for: song)
+        let canEdit = actions != nil && AudioTagEditor.canEditTags(for: song)
         let isLocal = song.localURL != nil
-        let canDelete = isLocal && !song.isCueSplitTrack
+        let canDelete = actions != nil && isLocal && !song.isCueSplitTrack
         let uploadHandler: (() -> Void)? = (isLocal && !song.isCueSplitTrack)
-            ? actions.onUploadToWebDAV.map { handler in { handler(song) } }
+            ? actions?.onUploadToWebDAV.map { handler in { handler(song) } }
             : nil
+        let infoHandler: (() -> Void)? = actions.map { a in { a.onOpenSongInfo(song) } }
+            ?? onOpenSongInfoFallback.map { fn in { fn(song) } }
 
         HStack(spacing: 10) {
             Button {
@@ -79,12 +82,12 @@ struct LocalTrackRow: View {
                     colors: colors,
                     onSelectSongs: onEnterSelect,
                     onUploadToWebDAV: uploadHandler,
-                    onEditTags: canEdit ? { actions.onEditTags(song) } : nil,
-                    onChangeArtwork: canEdit ? { actions.onChangeArtwork(song) } : nil,
-                    onRemoveFromLibrary: isLocal ? { actions.onRemoveFromLibrary(song) } : nil,
-                    onDeleteFromDevice: canDelete ? { actions.onDeleteFromDevice(song) } : nil,
-                    onOpenFolder: isLocal ? { actions.onOpenFolder(song) } : nil,
-                    onOpenSongInfo: { actions.onOpenSongInfo(song) }
+                    onEditTags: canEdit ? { actions?.onEditTags(song) } : nil,
+                    onChangeArtwork: canEdit ? { actions?.onChangeArtwork(song) } : nil,
+                    onRemoveFromLibrary: (actions != nil && isLocal) ? { actions?.onRemoveFromLibrary(song) } : nil,
+                    onDeleteFromDevice: canDelete ? { actions?.onDeleteFromDevice(song) } : nil,
+                    onOpenFolder: (actions != nil && isLocal) ? { actions?.onOpenFolder(song) } : nil,
+                    onOpenSongInfo: infoHandler
                 )
             }
         }
@@ -97,12 +100,12 @@ struct LocalTrackRow: View {
                     online: online,
                     onSelectSongs: onEnterSelect,
                     onUploadToWebDAV: uploadHandler,
-                    onEditTags: canEdit ? { actions.onEditTags(song) } : nil,
-                    onChangeArtwork: canEdit ? { actions.onChangeArtwork(song) } : nil,
-                    onRemoveFromLibrary: isLocal ? { actions.onRemoveFromLibrary(song) } : nil,
-                    onDeleteFromDevice: canDelete ? { actions.onDeleteFromDevice(song) } : nil,
-                    onOpenFolder: isLocal ? { actions.onOpenFolder(song) } : nil,
-                    onOpenSongInfo: { actions.onOpenSongInfo(song) }
+                    onEditTags: canEdit ? { actions?.onEditTags(song) } : nil,
+                    onChangeArtwork: canEdit ? { actions?.onChangeArtwork(song) } : nil,
+                    onRemoveFromLibrary: (actions != nil && isLocal) ? { actions?.onRemoveFromLibrary(song) } : nil,
+                    onDeleteFromDevice: canDelete ? { actions?.onDeleteFromDevice(song) } : nil,
+                    onOpenFolder: (actions != nil && isLocal) ? { actions?.onOpenFolder(song) } : nil,
+                    onOpenSongInfo: infoHandler
                 )
             }
         }
@@ -121,6 +124,8 @@ struct LocalCollectionBrowseContent: View {
     var ignoreArticles: LocalIgnoreArticlesMode = .none
     var hapticsEnabled: Bool = true
     var showAlphabetIndex: Bool = true
+    var isFavoriteArtist: ((LocalNamedGroup) -> Bool)? = nil
+    var onToggleFavoriteArtist: ((LocalNamedGroup) -> Void)? = nil
     let onSelectGroup: (LocalNamedGroup) -> Void
 
     private var alphabetIndexModel: AlphabetIndexModel {
@@ -140,18 +145,30 @@ struct LocalCollectionBrowseContent: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 18) {
                     ForEach(groups) { group in
+                        let isFav = group.isLocalArtistGroup && (isFavoriteArtist?(group) ?? false)
                         Button {
                             onSelectGroup(group)
                         } label: {
                             VStack(alignment: group.isCircularArtwork ? .center : .leading, spacing: 6) {
                                 GeometryReader { geo in
                                     let side = geo.size.width
-                                    SongArtworkView(
-                                        song: group.songs.first,
-                                        size: side,
-                                        cornerRadius: group.isCircularArtwork ? side / 2 : 12,
-                                        placeholderSymbol: group.placeholderSymbol
-                                    )
+                                    ZStack(alignment: .bottomTrailing) {
+                                        SongArtworkView(
+                                            song: group.songs.first,
+                                            size: side,
+                                            cornerRadius: group.isCircularArtwork ? side / 2 : 12,
+                                            placeholderSymbol: group.placeholderSymbol
+                                        )
+                                        if isFav {
+                                            Image(systemName: "star.fill")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(colors.onPrimary)
+                                                .frame(width: 22, height: 22)
+                                                .background(colors.primary, in: Circle())
+                                                .overlay(Circle().stroke(colors.background, lineWidth: 2))
+                                                .padding(4)
+                                        }
+                                    }
                                 }
                                 .aspectRatio(1, contentMode: .fit)
 
@@ -168,6 +185,21 @@ struct LocalCollectionBrowseContent: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            if group.isLocalArtistGroup, let onToggleFavoriteArtist {
+                                Button {
+                                    ReChordHaptics.tap(enabled: hapticsEnabled)
+                                    onToggleFavoriteArtist(group)
+                                } label: {
+                                    Label(
+                                        isFav
+                                            ? ReChordL10n.string("unfavorite_local_artist", fallback: "Remove from favorites")
+                                            : ReChordL10n.string("favorite_local_artist", fallback: "Favorite artist"),
+                                        systemImage: isFav ? "star.slash" : "star"
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(16)
@@ -178,6 +210,7 @@ struct LocalCollectionBrowseContent: View {
             ScrollViewReader { proxy in
                 List {
                     ForEach(groups) { group in
+                        let isFav = group.isLocalArtistGroup && (isFavoriteArtist?(group) ?? false)
                         Button {
                             onSelectGroup(group)
                         } label: {
@@ -199,6 +232,11 @@ struct LocalCollectionBrowseContent: View {
                                         .lineLimit(1)
                                 }
                                 Spacer(minLength: 8)
+                                if isFav {
+                                    Image(systemName: "star.fill")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(colors.primary)
+                                }
                                 if group.isHiRes {
                                     QualityBadge(text: "HI-RES", isHiRes: true)
                                 } else if group.isLossless {
@@ -211,6 +249,21 @@ struct LocalCollectionBrowseContent: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            if group.isLocalArtistGroup, let onToggleFavoriteArtist {
+                                Button {
+                                    ReChordHaptics.tap(enabled: hapticsEnabled)
+                                    onToggleFavoriteArtist(group)
+                                } label: {
+                                    Label(
+                                        isFav
+                                            ? ReChordL10n.string("unfavorite_local_artist", fallback: "Remove from favorites")
+                                            : ReChordL10n.string("favorite_local_artist", fallback: "Favorite artist"),
+                                        systemImage: isFav ? "star.slash" : "star"
+                                    )
+                                }
+                            }
+                        }
                         .padding(.trailing, indexModel.isEmpty ? 0 : 22)
                         .listRowBackground(colors.background)
                     }
@@ -391,6 +444,8 @@ struct LocalCategoryGroupsScreen: View {
                     ignoreArticles: player.settings.localIgnoreArticles,
                     hapticsEnabled: player.settings.hapticFeedback,
                     showAlphabetIndex: category != .years,
+                    isFavoriteArtist: { player.settings.isFavoriteLocalArtist($0.id) },
+                    onToggleFavoriteArtist: { player.settings.toggleFavoriteLocalArtist($0.asFavoriteLocalArtist) },
                     onSelectGroup: { selectedGroup = $0 }
                 )
             }

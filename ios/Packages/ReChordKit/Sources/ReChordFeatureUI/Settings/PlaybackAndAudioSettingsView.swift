@@ -373,6 +373,32 @@ struct PlaybackSettingsSubmenu: View {
                     header: ReChordL10n.string("playback_group_transitions", fallback: "Transitions"),
                     colors: colors
                 ) {
+                    NavigationLink {
+                        AutomixSettingsView(player: player)
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "waveform.path.ecg",
+                            title: ReChordL10n.string("automix", fallback: "AutoMix"),
+                            subtitle: player.isEffectivePurePathActive
+                                ? (player.isAutoUsbPurePathActive ? "Auto-bypassed on USB DAC" : "Bypassed while Pure Path is active")
+                                : ReChordL10n.string(
+                                    "automix_subtitle",
+                                    fallback: "Seamless beat-matched and loudness-balanced transitions"
+                                ),
+                            value: player.isEffectivePurePathActive
+                                ? ReChordL10n.string("bypassed", fallback: "Bypassed")
+                                : (player.settings.automixEnabled
+                                    ? ReChordL10n.string(
+                                        player.settings.automixStylePreset.titleLocalizationKey,
+                                        fallback: player.settings.automixStylePreset.fallbackTitle
+                                    )
+                                    : ReChordL10n.string("off", fallback: "Off")),
+                            showChevron: true,
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    ReChordRowDivider(colors: colors)
                     ReChordSettingsToggleRow(
                         icon: "link",
                         title: "Gapless Playback",

@@ -19,15 +19,28 @@ extension ReChordPlayerEngine {
         case .off:
             sleepTimerEndDate = nil
             sleepTimerEndOfTrack = false
+            sleepTimerStopAfterEntryId = nil
+            sleepTimerStopAfterTitle = nil
             sleepTimerRemainingSeconds = 0
         case .endOfTrack:
             sleepTimerEndDate = nil
             sleepTimerEndOfTrack = true
+            sleepTimerStopAfterEntryId = nil
+            sleepTimerStopAfterTitle = nil
             sleepTimerRemainingSeconds = 0
+        case .afterQueueEntry(let entryId, let title):
+            sleepTimerEndDate = nil
+            sleepTimerEndOfTrack = false
+            sleepTimerStopAfterEntryId = entryId
+            sleepTimerStopAfterTitle = title
+            sleepTimerRemainingSeconds = 0
+            reconcileStopAfterTrackWithQueue()
         case .minutes(let mins):
             let clampedMins = min(720, max(1, mins))
             let end = Date().addingTimeInterval(TimeInterval(clampedMins * 60))
             sleepTimerEndOfTrack = false
+            sleepTimerStopAfterEntryId = nil
+            sleepTimerStopAfterTitle = nil
             sleepTimerEndDate = end
             sleepTimerRemainingSeconds = clampedMins * 60
             sleepTimerTask = Task { @MainActor [weak self] in
@@ -46,6 +59,7 @@ extension ReChordPlayerEngine {
                 }
             }
         }
+        refreshAutomixPlanIfNeeded()
     }
 
     /// Gently fades playback output gain to zero when `settings.sleepTimerFadeOut` is enabled,
@@ -115,6 +129,10 @@ extension ReChordPlayerEngine {
             // Stop hardware video decode immediately when screen locks or app leaves foreground.
             remotePlayer.setVideoVisible(false)
             syncSpectrumCaptureState()
+            if usingRemoteTransport && automixLiveStatus != nil {
+                automixLiveStatus = nil
+                restoreUnityOutputVolume()
+            }
             if !isPlaying {
                 // App is paused in background: release audio hardware & session quickly so iOS can suspend.
                 scheduleIdleHardwareRelease(delay: .milliseconds(500))
@@ -229,6 +247,10 @@ extension ReChordPlayerEngine {
         isUpgradingQuality = false
         isBuffering = false
         isPlaying = false
+        if automixLiveStatus != nil {
+            automixLiveStatus = nil
+            restoreUnityOutputVolume()
+        }
         clockTask?.cancel()
         clockTask = nil
 

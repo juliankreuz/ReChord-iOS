@@ -40,6 +40,16 @@ extension ReChordPlayerEngine {
         videoResolveTask = nil
         nowPlayingArtworkTask?.cancel()
         nowPlayingArtworkTask = nil
+        automixTask?.cancel()
+        automixTask = nil
+        automixLiveStatus = nil
+        upcomingAutomixSummary = nil
+        isAnalyzingAutomix = false
+        automixActivePlan = nil
+        automixTransitionTriggeredForSongId = nil
+        sleepTimerEndOfTrack = false
+        sleepTimerStopAfterEntryId = nil
+        sleepTimerStopAfterTitle = nil
         cachedNowPlayingArtworkSongId = nil
         hasAttemptedFallbackForCurrentTrack = false
         isUpgradingQuality = false
@@ -72,13 +82,17 @@ extension ReChordPlayerEngine {
     }
 
     public func skipNext(manual: Bool = true) {
-        if !manual && sleepTimerEndOfTrack {
+        let shouldStopForEntry = sleepTimerStopAfterEntryId != nil && sleepTimerStopAfterEntryId == currentSong?.id
+        if !manual && (sleepTimerEndOfTrack || shouldStopForEntry) {
             sleepTimerEndOfTrack = false
+            sleepTimerStopAfterEntryId = nil
+            sleepTimerStopAfterTitle = nil
             pause()
             return
         }
         if let nextIdx = queue.nextIndex(manual: manual) {
             queue.currentIndex = nextIdx
+            reconcileStopAfterTrackWithQueue()
             loadAndPlayCurrent()
             return
         }
@@ -184,6 +198,7 @@ extension ReChordPlayerEngine {
             return
         }
         queue.currentIndex = prevIdx
+        reconcileStopAfterTrackWithQueue()
         loadAndPlayCurrent()
     }
 
@@ -237,10 +252,19 @@ extension ReChordPlayerEngine {
     /// Syncs EQ, Pure Path (global or USB DAC Auto Pure Path), Skip Silence, ReplayGain, and Loudness Normalization settings atomically.
     public func syncDspSettings() {
         let bypass = isEffectivePurePathActive
-        if bypass && playbackFadeTask != nil {
+        if bypass {
+            let hadVolumeEffect = playbackFadeTask != nil || automixLiveStatus != nil
             playbackFadeTask?.cancel()
             playbackFadeTask = nil
-            restoreUnityOutputVolume()
+            automixTask?.cancel()
+            automixTask = nil
+            isAnalyzingAutomix = false
+            automixActivePlan = nil
+            automixLiveStatus = nil
+            upcomingAutomixSummary = nil
+            if hadVolumeEffect {
+                restoreUnityOutputVolume()
+            }
         }
         renderState.setSkipSilenceEnabled(settings.skipSilence && !bypass)
         let rgEnabled = settings.replayGainEnabled && settings.replayGainMode != .off

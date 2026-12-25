@@ -32,6 +32,8 @@ public struct PosterSkinView: View {
     public let animatedArtworkEnabled: Bool
     public let allowCanvasOverCellular: Bool
     public let isCanvasPausedForTransition: Bool
+    public let automixLiveStatus: AutomixLiveStatus?
+    public let upcomingAutomixSummary: AutomixUpcomingSummary?
     public let onSeek: ((Double) -> Void)?
     public let onScrubChanged: ((Bool) -> Void)?
     public let onSkipNext: (() -> Void)?
@@ -72,6 +74,8 @@ public struct PosterSkinView: View {
         animatedArtworkEnabled: Bool = false,
         allowCanvasOverCellular: Bool = false,
         isCanvasPausedForTransition: Bool = false,
+        automixLiveStatus: AutomixLiveStatus? = nil,
+        upcomingAutomixSummary: AutomixUpcomingSummary? = nil,
         onSeek: ((Double) -> Void)? = nil,
         onScrubChanged: ((Bool) -> Void)? = nil,
         onSkipNext: (() -> Void)? = nil,
@@ -95,6 +99,8 @@ public struct PosterSkinView: View {
         self.animatedArtworkEnabled = animatedArtworkEnabled
         self.allowCanvasOverCellular = allowCanvasOverCellular
         self.isCanvasPausedForTransition = isCanvasPausedForTransition
+        self.automixLiveStatus = automixLiveStatus
+        self.upcomingAutomixSummary = upcomingAutomixSummary
         self.onSeek = onSeek
         self.onScrubChanged = onScrubChanged
         self.onSkipNext = onSkipNext
@@ -238,6 +244,18 @@ public struct PosterSkinView: View {
                     previewOnly: previewOnly,
                     onSeek: onSeek
                 )
+
+                if !previewOnly && (automixLiveStatus != nil || upcomingAutomixSummary != nil) {
+                    PosterAutoMixOverlay(
+                        rim: rim,
+                        arcStart: arcStart,
+                        arcEnd: arcEnd,
+                        durationSeconds: durationSeconds,
+                        upcomingSummary: upcomingAutomixSummary,
+                        liveStatus: automixLiveStatus,
+                        reduceAnimation: effectiveReduceAnimation
+                    )
+                }
             }
             .contentShape(Rectangle())
             // Rim-restricted scrub gesture: ONLY claims drags starting within POSTER_RIM_TOUCH_TOLERANCE of the curve.
