@@ -752,6 +752,7 @@ private fun SettingsGroupScope.DefaultLayoutSearchRows(
     val defaultLabel = nowPlayingLayoutLabel(NowPlayingLayout.DEFAULT)
     val defaultOptions = buildList {
         add(R.string.full_screen_cover_art to listOf("artwork", "cover", "player", "default"))
+        add(R.string.native_aspect_cover_art to listOf("artwork", "cover", "aspect", "ratio", "native", "scale", "square", "player", "default"))
         add(R.string.player_theme to listOf("theme", "player", "default"))
         if (!localOnly) {
             add(R.string.animated_cover_art to listOf("canvas", "video", "spotify", "default"))
@@ -1296,34 +1297,33 @@ internal fun SettingsDiagnosticsSection(
     search: SettingsSearch,
 ) {
     val context = LocalContext.current
-            val exportTitle = stringResource(R.string.export_diagnostic_log)
-            val reportError = stringResource(R.string.diagnostic_report_error)
-            val diagnosticsScope = rememberCoroutineScope()
-            val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-                if (uri != null) diagnosticsScope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        runCatching {
-                            checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).bufferedWriter().use {
-                                it.write(AppDiagnostics.report(context))
-                            }
-                        }
+    val exportTitle = stringResource(R.string.export_diagnostic_log)
+    val reportError = stringResource(R.string.diagnostic_report_error)
+    val diagnosticsScope = rememberCoroutineScope()
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) diagnosticsScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).bufferedWriter().use {
+                        it.write(AppDiagnostics.report(context))
                     }
-                    if (result.isFailure) Toast.makeText(context, reportError, Toast.LENGTH_SHORT).show()
                 }
             }
-            SearchableSettingsGroup(search, header = stringResource(R.string.diagnostics)) {
-                row(exportTitle, "crash", "logs") {
-                    SettingsRow(
-                        icon = SfIcons.Download,
-                        title = exportTitle,
-                        onClick = {
-                            runCatching { export.launch("rechord-diagnostics.txt") }
-                                .onFailure { Toast.makeText(context, reportError, Toast.LENGTH_SHORT).show() }
-                        },
-                    )
-                }
-            }
-
+            if (result.isFailure) Toast.makeText(context, reportError, Toast.LENGTH_SHORT).show()
+        }
+    }
+    SearchableSettingsGroup(search, header = stringResource(R.string.diagnostics)) {
+        row(exportTitle, "crash", "logs", "usb", "dac", "feedback", "trace", "diagnostics") {
+            SettingsRow(
+                icon = SfIcons.Download,
+                title = exportTitle,
+                onClick = {
+                    runCatching { export.launch("rechord-diagnostics.txt") }
+                        .onFailure { Toast.makeText(context, reportError, Toast.LENGTH_SHORT).show() }
+                },
+            )
+        }
+    }
 }
 
 @Composable

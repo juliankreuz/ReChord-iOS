@@ -62,6 +62,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
@@ -101,11 +104,10 @@ import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.components.DacVolumeKeys
 import com.music.bitchord.ui.components.HeldContextMenu
 import com.music.bitchord.ui.components.IosMenuPopover
+import com.music.bitchord.ui.components.LocalOpenAudioSettings
 import com.music.bitchord.ui.components.LongPressOrigin
 import com.music.bitchord.ui.components.MenuAnchor
 import com.music.bitchord.ui.components.QueueActionNoticeHost
-import com.music.bitchord.ui.components.backdrop.backdrops.layerBackdrop
-import com.music.bitchord.ui.components.backdrop.backdrops.snapshotBackdropSource
 import com.music.bitchord.ui.components.horizontalSafeInsets
 import com.music.bitchord.ui.navigation.AppRoute
 import com.music.bitchord.ui.player.LocalPlayerDock
@@ -116,13 +118,13 @@ import com.music.bitchord.ui.player.PlayerDock
 import com.music.bitchord.ui.player.QueueBulkAction
 import com.music.bitchord.ui.player.QueueSongPreview
 import com.music.bitchord.ui.replay.ReplayStoryPage
+import com.music.bitchord.ui.screens.SettingsCategory
 import com.music.bitchord.ui.utils.guardSheetFromContentTouches
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -150,6 +152,23 @@ internal fun AppPortraitNowPlayingSheet(
     songMenuBody: @Composable (Song) -> Unit,
 ) {
     val sheetDensity = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> com.music.bitchord.playback.audio.PosterSpectrumTap.uiForeground = true
+                Lifecycle.Event.ON_STOP -> com.music.bitchord.playback.audio.PosterSpectrumTap.uiForeground = false
+                else -> Unit
+            }
+        }
+        com.music.bitchord.playback.audio.PosterSpectrumTap.uiForeground =
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            com.music.bitchord.playback.audio.PosterSpectrumTap.uiForeground = false
+        }
+    }
     val latestReducePlayerMotion by rememberUpdatedState(reducePlayerMotion)
     val confirmSheetValue: (SheetValue) -> Boolean = { value ->
         if (value == SheetValue.Hidden && !latestReducePlayerMotion) {
@@ -228,22 +247,8 @@ internal fun AppPortraitNowPlayingSheet(
                     shell.playerSheetMotion.laidOut = true
                 },
         ) {
-            val playerMenuUp = shell.chromeModals.songActions != null &&
-                shell.songMenuOrigin == null && shell.menuFromPlayer
-            LaunchedEffect(playerMenuUp, reduceDynamicBlur) {
-                if (!playerMenuUp || reduceDynamicBlur) {
-                    delay(SNAPSHOT_RELEASE_DELAY_MS)
-                    shell.playerBackdrop.release()
-                }
-            }
             Box(
-                when {
-                    reduceDynamicBlur -> Modifier
-                    shell.playerLiveCanvas -> Modifier.layerBackdrop(shell.livePlayerBackdrop)
-                    else -> Modifier.snapshotBackdropSource(shell.playerBackdrop)
-                }.then(
-                    if (reduceDynamicBlur) Modifier else Modifier.hazeSource(playerMenuHaze),
-                ),
+                if (reduceDynamicBlur) Modifier else Modifier.hazeSource(playerMenuHaze),
             ) {
                 CompositionLocalProvider(LocalPlayerDock provides activeDock) {
                     AppNowPlayingContent(
@@ -270,7 +275,7 @@ internal fun AppPortraitNowPlayingSheet(
                 item = shell.chromeModals.songActions?.takeIf { shell.songMenuOrigin == null && shell.menuFromPlayer },
                 anchor = shell.songMenuAnchor,
                 onDismiss = { shell.chromeModals.songActions = null },
-                backdrop = if (shell.playerLiveCanvas) shell.livePlayerBackdrop else shell.playerBackdrop,
+                hazeState = playerMenuHaze,
             ) { song ->
                 songMenuBody(song)
             }
@@ -440,7 +445,16 @@ internal fun AppNowPlayingContent(
         }
     val activeCompanionId = companionVideoId?.takeIf { displayedSong.videoId == player.song?.videoId }
 
-    NowPlayingScreen(
+    CompositionLocalProvider(
+        LocalOpenAudioSettings provides {
+            actions.dismissPlayer()
+            val target = AppRoute.SettingsSection(SettingsCategory.PLAYBACK)
+            if (viewModel.navigator.visibleRoute() != target) {
+                viewModel.navigator.push(target)
+            }
+        },
+    ) {
+        NowPlayingScreen(
         song = displayedSong.withLocalAlbumIdIfNeeded(),
         wantsPlayback = controller?.playWhenReady ?: player.isPlaying,
         companionVideoId = activeCompanionId,
@@ -462,7 +476,6 @@ internal fun AppNowPlayingContent(
         windowWidth = windowWidth,
         windowHeight = windowHeight,
         menuOpen = { shell.chromeModals.songActions != null && shell.menuFromPlayer && shell.songMenuOrigin == null },
-        onLiveCanvasChanged = { shell.playerLiveCanvas = it },
         isPlaying = player.isPlaying,
         isLoading = playPauseBusy,
         position = player.position,
@@ -541,7 +554,6 @@ internal fun AppNowPlayingContent(
             shell.songMenuOrigin = LongPressOrigin.consume()
             shell.songMenuAnchor = MenuAnchor.consume()
             shell.chromeModals.songActions = queueSong
-            if (!AppSettings.reduceDynamicBlur.value && !shell.playerLiveCanvas) shell.playerBackdrop.capture()
         },
         onOpenMenu = {
             shell.menuFromQueue = false
@@ -549,7 +561,6 @@ internal fun AppNowPlayingContent(
             shell.songMenuOrigin = null
             shell.songMenuAnchor = MenuAnchor.consume()
             shell.chromeModals.songActions = song
-            if (!AppSettings.reduceDynamicBlur.value && !shell.playerLiveCanvas) shell.playerBackdrop.capture()
         },
         onOpenAlbum = { id ->
             actions.dismissPlayer()
@@ -589,7 +600,8 @@ internal fun AppNowPlayingContent(
         onClearAppendQueue = {
             controller?.let { c -> scope.launch { c.clearUserQueueWithUndo(QueueTier.APPEND_QUEUE) } }
         },
-    )
+        )
+    }
 }
 
 private fun rememberDisplayedPlayerSong(song: Song, shell: AppShellState): Song {

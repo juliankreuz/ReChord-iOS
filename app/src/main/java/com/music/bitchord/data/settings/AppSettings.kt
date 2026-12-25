@@ -1,5 +1,6 @@
 package com.music.bitchord.data.settings
 
+import com.music.bitchord.data.jellyfin.updateFromUrl
 import com.music.bitchord.data.webdav.update
 import com.music.bitchord.ui.components.VideoThumbnails
 import android.content.Context
@@ -94,11 +95,62 @@ enum class OutputPcmMode(val label: String) {
  */
 /** Preferred output driver for wired headphone / DAP built-in jacks. */
 enum class WiredHiResDriver {
-    /** Automatically uses AAudio Exclusive or Direct Hi-Res PCM when supported. */
+    /** Automatically uses AAudio Exclusive or Direct PCM when supported. */
     AUTO,
+
+    /** Android 10+: skips AAudio Exclusive and opens Direct PCM directly (LG Quad DAC / FiiO DAPs). */
+    DIRECT_PCM,
 
     /** Skips exclusive/direct and uses standard AudioTrack with full 32-bit float precision. */
     STANDARD_AUDIO_TRACK,
+}
+
+/** How ReChord classifies the device's built-in audio output when no explicit wired jack is listed. */
+enum class BuiltInDacMode {
+    /** Automatically detects known speakerless DAPs and standalone built-in DAC buses. */
+    AUTO,
+
+    /** Treats the built-in output as a wired headphone jack (for DAPs whose jack reports as Phone Speaker). */
+    BUILT_IN_DAC,
+
+    /** Always treats the built-in output as a regular speaker when no headphones are plugged in. */
+    PHONE_SPEAKER,
+}
+
+/** How DSF/DFF/DST DSD tracks are delivered when a Direct USB DAC is active. */
+enum class UsbDsdMode {
+    /** Uses Native DSD when the DAC advertises a matching native DSD alternate; else safe 176.4 kHz PCM. */
+    AUTO,
+
+    /** Requests Native DSD; falls back to 176.4 kHz PCM if the DAC rejects the rate. */
+    NATIVE,
+
+    /** Uses DSD over PCM (DoP) for DACs known to decode DoP markers; falls back to PCM if unsupported. */
+    DOP,
+
+    /** Always decimates DSD to 176.4 kHz PCM. */
+    PCM,
+}
+
+/** Which ALSA quirk rules usbdac may apply on Direct USB DACs. */
+enum class UsbCompatibilityMode {
+    /** Safe built-in rules plus proven ALSA delay and UAC1 rate-readback flags. */
+    STANDARD,
+
+    /** Enables all 222 source-backed ALSA quirk rows and legacy native DSD layouts. */
+    EXTENDED,
+}
+
+/** USB isochronous transfer queue profile for Direct USB DACs. */
+enum class UsbBufferProfile {
+    /** 16 ms bus queue, 8 transfers, adaptive depth up to 255 packets. */
+    BALANCED,
+
+    /** Shorter 8 ms bus queue for faster seek/pause response. */
+    LOW_LATENCY,
+
+    /** Fewer, larger transfers (4x4 ms) for lower CPU wakeups and battery use. */
+    LOW_CPU,
 }
 
 enum class BitPerfectMode {
@@ -507,6 +559,9 @@ object AppSettings {
     /** Preferred driver for wired / DAP built-in headphone jacks. */
     val wiredHiResDriver = MutableStateFlow(WiredHiResDriver.AUTO)
 
+    /** Device-local override for built-in headphone jack vs phone speaker detection. */
+    val builtInDacMode = MutableStateFlow(BuiltInDacMode.AUTO)
+
     /** Remembers the user's chosen USB driver across Bit-Perfect Off/On toggles. */
     val usbBitPerfectDriver = MutableStateFlow(defaultBitPerfectMode())
 
@@ -524,6 +579,10 @@ object AppSettings {
      * sample on the exclusive path is ever changed.
      */
     val convertForLimitedDac = MutableStateFlow(true)
+    val usbDsdMode = MutableStateFlow(UsbDsdMode.AUTO)
+    val usbCompatibilityMode = MutableStateFlow(UsbCompatibilityMode.STANDARD)
+    val usbStrictClockVerification = MutableStateFlow(false)
+    val usbBufferProfile = MutableStateFlow(UsbBufferProfile.BALANCED)
 
     /**
      * YouTube's normalization gain, when available. Off by default to preserve
@@ -875,6 +934,12 @@ object AppSettings {
      * [NowPlayingScreen][com.music.bitchord.ui.player.NowPlayingScreen].
      */
     val fullBleedArtwork = MutableStateFlow(true)
+    /**
+     * When [fullBleedArtwork] is off in the Default Now Playing layout, fits
+     * non-square album artwork to its native aspect ratio inside the available
+     * cover area instead of cropping it into a 1:1 square.
+     */
+    val nativeAspectArtwork = MutableStateFlow(false)
 
     /**
      * The album and playlist page's answer to [fullBleedArtwork]: the sleeve
@@ -1053,6 +1118,21 @@ object AppSettings {
     val smbBasePath = MutableStateFlow("")
     val smbUsername = MutableStateFlow("")
     val smbPassword = MutableStateFlow("")
+
+    // ── Jellyfin ──────────────────────────────────────────────────────────
+
+    /**
+     * Remote music library on a Jellyfin server.
+     *
+     * Server URL, username, user ID and a stable per-install device ID live in
+     * plain prefs; the session access token is mirrored out of [AuthStore] so
+     * it stays encrypted at rest and out of backup exports.
+     */
+    val jellyfinUrl = MutableStateFlow("")
+    val jellyfinUsername = MutableStateFlow("")
+    val jellyfinUserId = MutableStateFlow("")
+    val jellyfinToken = MutableStateFlow("")
+    val jellyfinDeviceId = MutableStateFlow("")
 
     /**
      * Browse ids of the playlists pinned to the top of the Library tab, in the
@@ -1415,9 +1495,26 @@ object AppSettings {
         wiredHiResDriver.value = runCatching {
             WiredHiResDriver.valueOf(prefs.getString(KEY_WIRED_HIRES_DRIVER, null) ?: WiredHiResDriver.AUTO.name)
         }.getOrDefault(WiredHiResDriver.AUTO)
+        builtInDacMode.value = runCatching {
+            BuiltInDacMode.valueOf(prefs.getString(KEY_BUILT_IN_DAC_MODE, null) ?: BuiltInDacMode.AUTO.name)
+        }.getOrDefault(BuiltInDacMode.AUTO)
         usbSoftwareVolume.value = prefs.getBoolean("usb_software_volume", false)
         usbAllowFixedVolume.value = prefs.getBoolean(KEY_USB_ALLOW_FIXED_VOLUME, false)
         convertForLimitedDac.value = prefs.getBoolean(KEY_CONVERT_FOR_LIMITED_DAC, true)
+        usbDsdMode.value = runCatching {
+            UsbDsdMode.valueOf(prefs.getString(KEY_USB_DSD_MODE, null) ?: UsbDsdMode.AUTO.name)
+        }.getOrDefault(UsbDsdMode.AUTO)
+        usbCompatibilityMode.value = runCatching {
+            UsbCompatibilityMode.valueOf(
+                prefs.getString(KEY_USB_COMPATIBILITY_MODE, null) ?: UsbCompatibilityMode.STANDARD.name,
+            )
+        }.getOrDefault(UsbCompatibilityMode.STANDARD)
+        usbStrictClockVerification.value = prefs.getBoolean(KEY_USB_STRICT_CLOCK_VERIFICATION, false)
+        usbBufferProfile.value = runCatching {
+            UsbBufferProfile.valueOf(
+                prefs.getString(KEY_USB_BUFFER_PROFILE, null) ?: UsbBufferProfile.BALANCED.name,
+            )
+        }.getOrDefault(UsbBufferProfile.BALANCED)
         loudnessNormalization.value = prefs.getBoolean(KEY_LOUDNESS_NORMALIZATION, false)
         loudnessOffOnSpeaker.value = prefs.getBoolean(KEY_LOUDNESS_OFF_ON_SPEAKER, true)
         replayGainMode.value = prefs.getString(KEY_REPLAYGAIN_MODE, null)
@@ -1572,6 +1669,7 @@ object AppSettings {
         signatureApiEnabled.value = prefs.getBoolean(KEY_SIGNATURE_API_ENABLED, false)
         signatureApiUrl.value = normalizeSignatureApiUrl(prefs.getString(KEY_SIGNATURE_API_URL, "").orEmpty())
         fullBleedArtwork.value = prefs.getBoolean(KEY_FULL_BLEED_ARTWORK, true)
+        nativeAspectArtwork.value = prefs.getBoolean(KEY_NATIVE_ASPECT_ARTWORK, false)
         fullBleedDetailArtwork.value = prefs.getBoolean(KEY_FULL_BLEED_DETAIL_ARTWORK, false)
         detailMeshBackground.value = prefs.getBoolean(KEY_DETAIL_MESH_BACKGROUND, true)
         showTotalDuration.value = prefs.getBoolean(KEY_SHOW_TOTAL_DURATION, false)
@@ -1687,6 +1785,22 @@ object AppSettings {
         smbBasePath.value = prefs.getString(KEY_SMB_BASE_PATH, "").orEmpty()
         smbUsername.value = prefs.getString(KEY_SMB_USERNAME, "").orEmpty()
         smbPassword.value = authStore.smbPassword.orEmpty()
+        jellyfinUrl.value = prefs.getString(KEY_JELLYFIN_URL, "").orEmpty()
+        jellyfinUsername.value = prefs.getString(KEY_JELLYFIN_USERNAME, "").orEmpty()
+        jellyfinUserId.value = prefs.getString(KEY_JELLYFIN_USER_ID, "").orEmpty()
+        val currentOrigin = com.music.bitchord.data.jellyfin.JellyfinConfig.originOf(jellyfinUrl.value)
+        val savedTokenOrigin = authStore.jellyfinTokenOrigin
+        val tokenMatchesOrigin = com.music.bitchord.data.jellyfin.JellyfinConfig
+            .matchesSavedOrigin(jellyfinUrl.value, savedTokenOrigin)
+        if (tokenMatchesOrigin && currentOrigin != null && savedTokenOrigin != null && "://" !in savedTokenOrigin) {
+            authStore.jellyfinTokenOrigin = currentOrigin
+        }
+        jellyfinToken.value = if (tokenMatchesOrigin) authStore.jellyfinToken.orEmpty() else ""
+        jellyfinDeviceId.value = prefs.getString(KEY_JELLYFIN_DEVICE_ID, "").orEmpty().ifBlank {
+            java.util.UUID.randomUUID().toString().also { generated ->
+                prefs.edit().putString(KEY_JELLYFIN_DEVICE_ID, generated).apply()
+            }
+        }
         com.music.bitchord.data.smb.SmbAuth.update(
             smbHost.value,
             smbShare.value,
@@ -1698,6 +1812,11 @@ object AppSettings {
             webdavUrl.value,
             webdavUsername.value,
             webdavPassword.value,
+        )
+        com.music.bitchord.data.jellyfin.JellyfinAuth.updateFromUrl(
+            jellyfinUrl.value,
+            jellyfinToken.value,
+            jellyfinUserId.value,
         )
         pinnedPlaylists.value = readPinnedPlaylists()
         val initialOAuthAccess = authStore.discordOAuthAccessToken.orEmpty()
@@ -2403,6 +2522,11 @@ object AppSettings {
         prefs.edit().putInt(KEY_LYRICS_OFFSET_MS, normalized).apply()
     }
 
+    /** Combined global + per-song lyrics timing offset for [songId], clamped to valid bounds. */
+    fun effectiveLyricsOffsetFor(songId: String): Int =
+        (lyricsOffsetMs.value + (perSongLyricsOffsets.value[songId] ?: 0))
+            .coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+
     /** Blank restores "follow the app language"; see [translationLanguage]. */
     fun setTranslationLanguage(value: String) {
         translationLanguage.value = value
@@ -2556,6 +2680,11 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_FULL_BLEED_ARTWORK, value).apply()
     }
 
+    fun setNativeAspectArtwork(value: Boolean) {
+        nativeAspectArtwork.value = value
+        prefs.edit().putBoolean(KEY_NATIVE_ASPECT_ARTWORK, value).apply()
+    }
+
     fun setFullBleedDetailArtwork(value: Boolean) {
         fullBleedDetailArtwork.value = value
         prefs.edit().putBoolean(KEY_FULL_BLEED_DETAIL_ARTWORK, value).apply()
@@ -2577,6 +2706,7 @@ object AppSettings {
         canvasAutoHide: Boolean,
         tapeDeckHideVolume: Boolean = hideTapeDeckVolumeBar.value,
         speakerHideVolume: Boolean = hideSpeakerVolumeBar.value,
+        nativeAspect: Boolean = nativeAspectArtwork.value,
     ) {
         prefs.edit()
             .putString(KEY_NOW_PLAYING_LAYOUT, layout.name)
@@ -2586,6 +2716,7 @@ object AppSettings {
             .putBoolean(KEY_HIDE_TAPE_DECK_VOLUME_BAR, tapeDeckHideVolume)
             .putBoolean(KEY_HIDE_SPEAKER_VOLUME_BAR, speakerHideVolume)
             .putBoolean(KEY_FULL_BLEED_ARTWORK, fullBleed)
+            .putBoolean(KEY_NATIVE_ASPECT_ARTWORK, nativeAspect)
             .putString(KEY_PLAYER_THEME, theme.name)
             .putBoolean(KEY_CANVAS_OVER_CELLULAR, coverOverCellular)
             .putBoolean(KEY_SPOTIFY_CANVAS_AUTO_HIDE, canvasAutoHide)
@@ -2596,6 +2727,7 @@ object AppSettings {
         hideTapeDeckVolumeBar.value = tapeDeckHideVolume
         hideSpeakerVolumeBar.value = speakerHideVolume
         fullBleedArtwork.value = fullBleed
+        nativeAspectArtwork.value = nativeAspect
         playerTheme.value = theme
         canvasOverCellular.value = coverOverCellular
         spotifyCanvasAutoHide.value = canvasAutoHide
@@ -2796,6 +2928,11 @@ object AppSettings {
         prefs.edit().putString(KEY_WIRED_HIRES_DRIVER, value.name).apply()
     }
 
+    fun setBuiltInDacMode(value: BuiltInDacMode) {
+        builtInDacMode.value = value
+        prefs.edit().putString(KEY_BUILT_IN_DAC_MODE, value.name).apply()
+    }
+
     fun setUsbSoftwareVolume(value: Boolean) {
         usbSoftwareVolume.value = value
         prefs.edit().putBoolean("usb_software_volume", value).apply()
@@ -2809,6 +2946,26 @@ object AppSettings {
     fun setConvertForLimitedDac(value: Boolean) {
         convertForLimitedDac.value = value
         prefs.edit().putBoolean(KEY_CONVERT_FOR_LIMITED_DAC, value).apply()
+    }
+
+    fun setUsbDsdMode(value: UsbDsdMode) {
+        usbDsdMode.value = value
+        prefs.edit().putString(KEY_USB_DSD_MODE, value.name).apply()
+    }
+
+    fun setUsbCompatibilityMode(value: UsbCompatibilityMode) {
+        usbCompatibilityMode.value = value
+        prefs.edit().putString(KEY_USB_COMPATIBILITY_MODE, value.name).apply()
+    }
+
+    fun setUsbStrictClockVerification(value: Boolean) {
+        usbStrictClockVerification.value = value
+        prefs.edit().putBoolean(KEY_USB_STRICT_CLOCK_VERIFICATION, value).apply()
+    }
+
+    fun setUsbBufferProfile(value: UsbBufferProfile) {
+        usbBufferProfile.value = value
+        prefs.edit().putString(KEY_USB_BUFFER_PROFILE, value.name).apply()
     }
 
     fun setLoudnessOffOnSpeaker(value: Boolean) {
@@ -3497,6 +3654,49 @@ object AppSettings {
         )
     }
 
+    fun saveJellyfinSession(url: String, username: String, userId: String, token: String) {
+        val normalizedUrl = url.trim().trimEnd('/')
+        val cleanUser = username.trim()
+        val cleanUserId = userId.trim()
+        jellyfinUrl.value = normalizedUrl
+        jellyfinUsername.value = cleanUser
+        jellyfinUserId.value = cleanUserId
+        jellyfinToken.value = token
+        prefs.edit()
+            .putString(KEY_JELLYFIN_URL, normalizedUrl)
+            .putString(KEY_JELLYFIN_USERNAME, cleanUser)
+            .putString(KEY_JELLYFIN_USER_ID, cleanUserId)
+            .apply()
+        authStore.jellyfinToken = token.ifEmpty { null }
+        authStore.jellyfinTokenOrigin = com.music.bitchord.data.jellyfin.JellyfinConfig
+            .originOf(normalizedUrl)
+        publishJellyfinAuth()
+    }
+
+    fun clearJellyfin() {
+        jellyfinUrl.value = ""
+        jellyfinUsername.value = ""
+        jellyfinUserId.value = ""
+        jellyfinToken.value = ""
+        prefs.edit()
+            .remove(KEY_JELLYFIN_URL)
+            .remove(KEY_JELLYFIN_USERNAME)
+            .remove(KEY_JELLYFIN_USER_ID)
+            .apply()
+        authStore.jellyfinToken = null
+        authStore.jellyfinTokenOrigin = null
+        publishJellyfinAuth()
+    }
+
+    private fun publishJellyfinAuth() {
+        if (!this::prefs.isInitialized || !this::authStore.isInitialized) return
+        com.music.bitchord.data.jellyfin.JellyfinAuth.updateFromUrl(
+            jellyfinUrl.value,
+            jellyfinToken.value,
+            jellyfinUserId.value,
+        )
+    }
+
     private fun readLocalMusicSort(key: String): LocalMusicSort {
         val saved = prefs.getString(key, null)
         return LocalMusicSort.entries.firstOrNull { it.name == saved } ?: LocalMusicSort.TITLE_ASC
@@ -3761,7 +3961,9 @@ object AppSettings {
         "telemetry_retry_after_ms",
         "telemetry_fallback_id",
         KEY_FORCE_DOLBY_ATMOS,
+        KEY_BUILT_IN_DAC_MODE,
         KEY_LOCAL_ALL_FILES_PROMPT_SHOWN,
+        KEY_JELLYFIN_DEVICE_ID,
     )
 
     const val DEFAULT_LOCAL_MIN_DURATION_SEC = 30
@@ -3814,8 +4016,13 @@ object AppSettings {
     private const val KEY_BIT_PERFECT_MODE = "bit_perfect_mode"
     private const val KEY_LAST_USB_DRIVER = "last_usb_bit_perfect_driver"
     private const val KEY_WIRED_HIRES_DRIVER = "wired_hires_driver"
+    private const val KEY_BUILT_IN_DAC_MODE = "built_in_dac_mode"
     private const val KEY_USB_ALLOW_FIXED_VOLUME = "usb_allow_fixed_volume"
     private const val KEY_CONVERT_FOR_LIMITED_DAC = "convert_for_limited_dac"
+    private const val KEY_USB_DSD_MODE = "usb_dsd_mode"
+    private const val KEY_USB_COMPATIBILITY_MODE = "usb_compatibility_mode"
+    private const val KEY_USB_STRICT_CLOCK_VERIFICATION = "usb_strict_clock_verification"
+    private const val KEY_USB_BUFFER_PROFILE = "usb_buffer_profile"
     private const val KEY_LOUDNESS_NORMALIZATION = "loudness_normalization"
     private const val KEY_REPLAYGAIN_MODE = "replaygain_mode"
     private const val KEY_REPLAYGAIN_PREAMP_DB = "replaygain_preamp_db"
@@ -3905,6 +4112,7 @@ object AppSettings {
     private const val KEY_SIGNATURE_API_ENABLED = "signature_api_enabled"
     private const val KEY_SIGNATURE_API_URL = "signature_api_url"
     private const val KEY_FULL_BLEED_ARTWORK = "full_bleed_artwork"
+    private const val KEY_NATIVE_ASPECT_ARTWORK = "native_aspect_artwork"
     private const val KEY_FULL_BLEED_DETAIL_ARTWORK = "full_bleed_detail_artwork"
     private const val KEY_DETAIL_MESH_BACKGROUND = "detail_mesh_background"
     private const val KEY_NOW_PLAYING_LAYOUT = "now_playing_layout"
@@ -3943,6 +4151,10 @@ object AppSettings {
     private const val KEY_SMB_SHARE = "smb_share"
     private const val KEY_SMB_BASE_PATH = "smb_base_path"
     private const val KEY_SMB_USERNAME = "smb_username"
+    private const val KEY_JELLYFIN_URL = "jellyfin_url"
+    private const val KEY_JELLYFIN_USERNAME = "jellyfin_username"
+    private const val KEY_JELLYFIN_USER_ID = "jellyfin_user_id"
+    private const val KEY_JELLYFIN_DEVICE_ID = "jellyfin_device_id"
     private const val KEY_PINNED_PLAYLISTS = "pinned_playlists"
 
     private const val KEY_LISTENBRAINZ_ENABLED = "listenbrainz_enabled"

@@ -229,6 +229,9 @@ object AudioOutputStatus {
     }
 
     val current = MutableStateFlow(Snapshot())
+    @Volatile private var decoderMediaId: String? = null
+    @Volatile private var lastSinkExact: Pair<Boolean, String?>? = null
+    @Volatile private var lastSinkDsp: Triple<String?, String, Boolean>? = null
 
     fun publish(
         manager: AudioManager,
@@ -240,34 +243,15 @@ object AudioOutputStatus {
         bluetoothTelemetry: BluetoothTelemetry? = null,
         systemMixerRateHz: Int? = null,
     ) {
-        val device = preferred ?: manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            .firstOrNull { it.isSink }
+        val allOutputs = runCatching { manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull().orEmpty()
+        val device = if (routeKind == AudioRouting.Kind.OTHER) preferred else (preferred ?: allOutputs.firstOrNull { it.isSink })
         val isUsbDevice = device?.type in setOf(
             AudioDeviceInfo.TYPE_USB_DEVICE,
             AudioDeviceInfo.TYPE_USB_HEADSET,
-            AudioDeviceInfo.TYPE_USB_ACCESSORY,
         )
-        val computedRouteKind = routeKind ?: when {
-            isUsbDevice -> AudioRouting.Kind.USB
-            device?.type in setOf(
-                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                AudioDeviceInfo.TYPE_BLE_HEADSET,
-                AudioDeviceInfo.TYPE_BLE_SPEAKER,
-                AudioDeviceInfo.TYPE_BLE_BROADCAST,
-                AudioDeviceInfo.TYPE_HEARING_AID,
-            ) -> AudioRouting.Kind.BLUETOOTH
-            device?.type in setOf(
-                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                AudioDeviceInfo.TYPE_LINE_ANALOG,
-                AudioDeviceInfo.TYPE_AUX_LINE,
-            ) -> AudioRouting.Kind.WIRED
-            device?.type in setOf(
-                AudioDeviceInfo.TYPE_HDMI,
-                AudioDeviceInfo.TYPE_HDMI_ARC,
-            ) -> AudioRouting.Kind.HDMI
-            else -> AudioRouting.Kind.PHONE
-        }
+        val computedRouteKind = routeKind
+            ?: device?.let { AudioRouting.kindOf(it, allOutputs) }
+            ?: AudioRouting.Kind.PHONE
 
         val bluetoothProfile = when (device?.type) {
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "A2DP"
@@ -302,6 +286,7 @@ object AudioOutputStatus {
         }
 
         val baseSnapshot = current.value.copy(
+            negotiationResult = if (routeKind == AudioRouting.Kind.OTHER && preferred == null) null else current.value.negotiationResult,
             requestedPcmMode = requestedPcmMode,
             deviceName = device?.productName?.toString()?.ifBlank { null } ?: "System default",
             activeDeviceId = device?.id,
@@ -367,23 +352,81 @@ object AudioOutputStatus {
     /**
      * Resets track-specific statistics upon transition to a new track so the previous track's
      * decoder name, encoding, loudness metrics, and exactness flags do not linger across track boundaries.
+     *
+     * When [nextMediaId] has already initialized its decoder or AudioTrack during gapless pre-buffering,
+     * its live decoder/exactness telemetry is preserved instead of wiped to "Checking Output".
      */
-    fun onTrackTransition() {
-        current.value = current.value.copy(
-            decoderName = null,
-            decoderOutputEncoding = null,
-            outputExact = false,
-            outputExactDetail = null,
-            loudnessGainDb = null,
-            loudnessLufs = null,
-            loudnessSource = null,
-            loudnessKind = LoudnessKind.NONE,
-            fallbackReason = FallbackReason.NONE,
-            fallbackDetail = null,
-        )
+    fun onTrackTransition(nextMediaId: String? = null) {
+        val snap = current.value
+        val alreadyPrepared = !nextMediaId.isNullOrBlank() &&
+            (snap.audioTrackMediaId == nextMediaId || decoderMediaId == nextMediaId)
+        current.value = if (alreadyPrepared) {
+            snap.copy(
+                loudnessGainDb = null,
+                loudnessLufs = null,
+                loudnessSource = null,
+                loudnessKind = LoudnessKind.NONE,
+                fallbackReason = FallbackReason.NONE,
+                fallbackDetail = null,
+            )
+        } else {
+            snap.copy(
+                decoderName = null,
+                decoderOutputEncoding = null,
+                outputExact = false,
+                outputExactDetail = null,
+                loudnessGainDb = null,
+                loudnessLufs = null,
+                loudnessSource = null,
+                loudnessKind = LoudnessKind.NONE,
+                fallbackReason = FallbackReason.NONE,
+                fallbackDetail = null,
+            )
+        }
     }
 
-    fun publishDecoder(decoderName: String?) {
+    /**
+     * Restores live decoder and active-sink telemetry when ExoPlayer reuses the open decoder
+     * and AudioTrack across same-format tracks (e.g., consecutive local FLAC tracks), where
+     * `onAudioDecoderInitialized` and `onAudioTrackInitialized` do not fire again.
+     */
+    fun onAudioInputFormat(
+        mediaId: String?,
+        decoderName: String?,
+        decoderReused: Boolean,
+        sampleRateHz: Int?,
+        channelCount: Int?,
+    ) {
+        if (!decoderReused || mediaId.isNullOrBlank()) return
+        val snap = current.value
+        val resolvedDecoder = decoderName?.takeIf { it.isNotBlank() } ?: snap.decoderName
+        if (resolvedDecoder != null) decoderMediaId = mediaId
+        val rateMatches = sampleRateHz != null && sampleRateHz > 0 && snap.actualSampleRateHz == sampleRateHz
+        val channelsMatch = channelCount == null || channelCount <= 0 ||
+            snap.actualChannelCount == null || snap.actualChannelCount == channelCount
+        if (rateMatches && channelsMatch) {
+            val exact = if (snap.outputExactDetail != null) snap.outputExact to snap.outputExactDetail else lastSinkExact
+            val dsp = if (snap.decoderOutputEncoding != null) {
+                Triple(snap.decoderOutputEncoding, snap.dspFormat, snap.dspAvailable)
+            } else {
+                lastSinkDsp
+            }
+            current.value = snap.copy(
+                decoderName = resolvedDecoder,
+                audioTrackMediaId = mediaId,
+                outputExact = exact?.first ?: snap.outputExact,
+                outputExactDetail = exact?.second ?: snap.outputExactDetail,
+                decoderOutputEncoding = dsp?.first ?: snap.decoderOutputEncoding,
+                dspFormat = dsp?.second ?: snap.dspFormat,
+                dspAvailable = dsp?.third ?: snap.dspAvailable,
+            )
+        } else if (resolvedDecoder != null && snap.decoderName == null) {
+            current.value = snap.copy(decoderName = resolvedDecoder)
+        }
+    }
+
+    fun publishDecoder(decoderName: String?, mediaId: String? = null) {
+        decoderMediaId = if (decoderName != null) mediaId else null
         current.value = current.value.copy(decoderName = decoderName)
     }
 
@@ -392,6 +435,7 @@ object AudioOutputStatus {
         dspFormat: String = "Float32",
         dspAvailable: Boolean = true,
     ) {
+        lastSinkDsp = Triple(decoderOutputEncoding, dspFormat, dspAvailable)
         current.value = current.value.copy(
             decoderOutputEncoding = decoderOutputEncoding,
             dspFormat = dspFormat,
@@ -405,6 +449,7 @@ object AudioOutputStatus {
      * `PrecisionAudioSink.isAudible`.
      */
     fun publishOutputExactness(exact: Boolean, detail: String?) {
+        lastSinkExact = exact to detail
         current.value = current.value.copy(
             outputExact = exact,
             outputExactDetail = detail,
@@ -487,6 +532,9 @@ object AudioOutputStatus {
     }
 
     fun reset() {
+        decoderMediaId = null
+        lastSinkExact = null
+        lastSinkDsp = null
         current.value = Snapshot()
     }
 

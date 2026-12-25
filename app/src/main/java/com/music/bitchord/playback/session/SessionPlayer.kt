@@ -77,6 +77,7 @@ internal class SessionPlayer(
     /** Whether an output failure left the player needing to be prepared again. */
     private val stoppedByOutput: (Player) -> Boolean,
     private val onStationPivot: () -> Unit = {},
+    private val onRemoteSpeakerActiveChanged: (Boolean) -> Unit = {},
     private val getSubtitle: () -> String?,
 ) : ForwardingPlayer(player), CastSink {
 
@@ -256,7 +257,11 @@ internal class SessionPlayer(
         else -> super.getDeviceVolume()
     }
 
-    override fun isDeviceMuted(): Boolean = if (cast.active || dac) false else super.isDeviceMuted()
+    override fun isDeviceMuted(): Boolean = when {
+        cast.active -> false
+        dac -> DacVolume.muted.value
+        else -> super.isDeviceMuted()
+    }
 
     override fun setDeviceVolume(volume: Int, flags: Int) {
         when {
@@ -310,12 +315,20 @@ internal class SessionPlayer(
     }
 
     override fun setDeviceMuted(muted: Boolean, flags: Int) {
-        if (!cast.active && !dac) super.setDeviceMuted(muted, flags)
+        when {
+            cast.active -> Unit
+            dac -> if (DacVolume.canMute()) DacVolume.setMuted(muted)
+            else -> super.setDeviceMuted(muted, flags)
+        }
     }
 
     @Suppress("DEPRECATION")
     override fun setDeviceMuted(muted: Boolean) {
-        if (!cast.active && !dac) super.setDeviceMuted(muted)
+        when {
+            cast.active -> Unit
+            dac -> if (DacVolume.canMute()) DacVolume.setMuted(muted)
+            else -> super.setDeviceMuted(muted)
+        }
     }
 
     private fun nudgeReceiverVolume(delta: Float) =
@@ -366,6 +379,7 @@ internal class SessionPlayer(
     }
 
     override fun onRemoteRouteChanged() {
+        onRemoteSpeakerActiveChanged(cast.active)
         onQueueUndoRouteChanged()
         val info = getDeviceInfo()
         listeners.forEach { it.onDeviceInfoChanged(info) }

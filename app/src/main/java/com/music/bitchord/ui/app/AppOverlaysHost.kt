@@ -45,7 +45,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import com.music.bitchord.R
 import com.music.bitchord.auth.DiscordLoginScreen
+import com.music.bitchord.auth.QobuzAuth
+import com.music.bitchord.auth.QobuzLoginScreen
 import com.music.bitchord.auth.SpotifyLoginScreen
+import com.music.bitchord.data.sources.qobuz.QobuzClient
+import com.music.bitchord.ui.screens.QobuzAccountDialog
 import com.music.bitchord.auth.WebSessionMode
 import com.music.bitchord.auth.YtMusicLoginScreen
 import com.music.bitchord.data.AppUpdateChecker
@@ -62,6 +66,7 @@ import com.music.bitchord.data.settings.LibraryViewType
 import com.music.bitchord.data.settings.LocalMusicScanMode
 import com.music.bitchord.data.settings.LocalMusicSort
 import com.music.bitchord.data.settings.SongSort
+import com.music.bitchord.data.jellyfin.JellyfinRepository
 import com.music.bitchord.data.smb.SmbRepository
 import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.data.sources.SourceRegistry
@@ -76,10 +81,12 @@ import com.music.bitchord.ui.AddonBlockedAlert
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.components.AccountProfileSelector
 import com.music.bitchord.ui.components.AppLanguageDialog
+import com.music.bitchord.ui.components.AudioPipelineDialog
 import com.music.bitchord.ui.components.ChoiceAlert
 import com.music.bitchord.ui.components.ConfirmationAlert
 import com.music.bitchord.ui.components.DacVolumeHud
 import com.music.bitchord.ui.components.FieldConfig
+import com.music.bitchord.ui.components.FixedVolumeAlert
 import com.music.bitchord.ui.components.InfoAlert
 import com.music.bitchord.ui.components.ListenBrainzTokenAlert
 import com.music.bitchord.ui.components.LyricsSourcesDialog
@@ -327,6 +334,7 @@ internal fun AppChromeDialogsHost(
         shell = shell,
         viewModel = viewModel,
         playerRaised = playerRaised,
+        isPlaying = controller?.isPlaying == true,
     )
 }
 
@@ -419,13 +427,14 @@ private fun AppUpdateAndSortDialogs(
         val sortKey = browseId?.let {
             com.music.bitchord.ui.screens.detailSortKey(it, activeArtistShelf, isLocalArtistDetail)
         }
+        val isAllArtistSongsShelf = activeArtistShelf?.moreBrowseId == com.music.bitchord.ui.screens.ARTIST_ALL_SONGS_SHELF_ID
         BackHandler { shell.songSortMenuOpen = false }
         FrostedSortMenu(
             hazeState = shell.hazeState,
             selected = songSort,
             songs = detailSongs,
             browseId = browseId,
-            activeArtistShelf = activeArtistShelf,
+            activeArtistShelf = activeArtistShelf.takeUnless { isAllArtistSongsShelf },
             isAlbum = detail?.type == BrowseType.ALBUM,
             isLocalArtist = isLocalArtistDetail,
             isLocalAlbumArtist = LocalGroups.isAlbumArtist(browseId),
@@ -679,6 +688,41 @@ private fun AppServerAndUploadDialogs(shell: AppShellState) {
         )
     }
 
+    if (modals.showJellyfinEditor) {
+        ServerEditorHost(
+            hazeState = shell.hazeState,
+            title = stringResource(R.string.jellyfin),
+            description = stringResource(R.string.jellyfin_description),
+            fields = listOf(
+                FieldConfig(
+                    initial = AppSettings.jellyfinUrl.value,
+                    placeholder = stringResource(R.string.jellyfin_server_url_hint),
+                    keyboardType = KeyboardType.Uri,
+                ),
+                FieldConfig(
+                    initial = AppSettings.jellyfinUsername.value,
+                    placeholder = stringResource(R.string.username),
+                ),
+                FieldConfig(
+                    initial = "",
+                    placeholder = stringResource(R.string.password),
+                    keyboardType = KeyboardType.Password,
+                    isPassword = true,
+                ),
+            ),
+            canSubmit = { it[0].isNotBlank() && it[1].isNotBlank() },
+            testFailedRes = R.string.jellyfin_test_failed,
+            onTest = { (url, username, password) ->
+                JellyfinRepository.testConnection(url.trim(), username.trim(), password)
+            },
+            onSaveSuspend = { (url, username, password) ->
+                JellyfinRepository.signInAndSave(url.trim(), username.trim(), password)
+            },
+            onSave = { modals.showJellyfinEditor = false },
+            onDismiss = { modals.showJellyfinEditor = false },
+        )
+    }
+
     val uploadConflict by WebDavUploads.conflict.collectAsStateWithLifecycle()
     uploadConflict?.let { req ->
         var applyToAll by remember(req) { mutableStateOf(false) }
@@ -703,6 +747,7 @@ private fun AppServerAndUploadDialogs(shell: AppShellState) {
 @Composable
 private fun AppThirdPartyWebAuthOverlays(shell: AppShellState) {
     val modals = shell.chromeModals
+    val qobuzScope = rememberCoroutineScope()
     if (modals.showDiscordLogin) {
         BackHandler { modals.showDiscordLogin = false }
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -777,6 +822,78 @@ private fun AppThirdPartyWebAuthOverlays(shell: AppShellState) {
         BackHandler { modals.showSpotifyCanvasAuth = false }
         SpotifyCanvasAuthScreen(onNavigateUp = { modals.showSpotifyCanvasAuth = false })
     }
+
+    if (modals.showQobuzLogin) {
+        BackHandler { modals.showQobuzLogin = false }
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = { modals.showQobuzLogin = false }) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.close),
+                            tint = MaterialTheme.colorScheme.onBackground,
+                        )
+                    }
+                    Text(
+                        stringResource(R.string.qobuz_sign_in_web),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                }
+                QobuzLoginScreen(
+                    modifier = Modifier
+                        .weight(1f)
+                        .navigationBarsPadding(),
+                    onConnected = { rawToken, capturedAppId ->
+                        modals.showQobuzLogin = false
+                        val token = QobuzClient.normalizeAuthToken(rawToken) ?: return@QobuzLoginScreen
+                        qobuzScope.launch {
+                            val client = QobuzClient()
+                            try {
+                                val user = client.verifySession(
+                                    userAuthToken = token,
+                                    customAppId = capturedAppId,
+                                )
+                                QobuzAuth.saveSession(
+                                    userAuthToken = token,
+                                    userId = user.id.takeIf { it > 0L }?.toString(),
+                                    displayName = user.bestName,
+                                    subscriptionLabel = user.subscriptionLabel,
+                                    canStream = user.canStreamFullTracks,
+                                    appId = capturedAppId,
+                                )
+                                SourceRegistry.onQobuzAuthChanged(signedIn = true)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: com.music.bitchord.data.sources.qobuz.QobuzAuthException) {
+                                com.music.bitchord.data.TrackLog.w("BitChord", "Qobuz web login token rejected: ${e.message}")
+                            } catch (e: Exception) {
+                                com.music.bitchord.data.TrackLog.w("BitChord", "Qobuz web login verify deferred: ${e.message}")
+                                QobuzAuth.saveSession(
+                                    userAuthToken = token,
+                                    userId = null,
+                                    displayName = null,
+                                    subscriptionLabel = null,
+                                    canStream = true,
+                                    appId = capturedAppId,
+                                )
+                                SourceRegistry.onQobuzAuthChanged(signedIn = true)
+                            } finally {
+                                client.release()
+                            }
+                        }
+                    },
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -784,11 +901,19 @@ private fun AppSourceAndSystemDialogs(
     shell: AppShellState,
     viewModel: MainViewModel,
     playerRaised: Boolean,
+    isPlaying: Boolean,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val modals = shell.chromeModals
     val pendingFixedVolumeApproval by BitPerfectOutput.fixedVolumeApprovalRequest.collectAsStateWithLifecycle()
+
+    if (modals.showQobuzAccount) {
+        QobuzAccountDialog(
+            onDismiss = { modals.showQobuzAccount = false },
+            onOpenWebLogin = { modals.showQobuzLogin = true },
+        )
+    }
 
     modals.discordDialog?.let { which ->
         DiscordDialogHost(
@@ -864,46 +989,36 @@ private fun AppSourceAndSystemDialogs(
         )
     }
 
-    modals.confirmBitPerfect?.let { mode ->
-        ConfirmationAlert(
-            hazeState = shell.hazeState,
-            title = stringResource(R.string.bit_perfect_confirm_title),
-            description = stringResource(R.string.bit_perfect_confirm_message),
-            confirmLabel = stringResource(R.string.enable),
-            onConfirm = {
-                if (mode == BitPerfectMode.USB_DIRECT || mode == BitPerfectMode.USB_ANDROID) {
-                    BitPerfectOutput.chooseUsbDriver(context, mode)
-                }
-                AppSettings.setBitPerfectMode(mode)
-                modals.confirmBitPerfect = null
-            },
-            onDismiss = { modals.confirmBitPerfect = null },
-        )
-    }
-
     DriveBackupAlertsHost(
         alerts = modals.driveAlerts,
         hazeState = shell.hazeState,
         onRestoreStarted = { if (viewModel.navigator.visibleRoute() == AppRoute.DriveDevices) viewModel.navigator.pop() },
     )
 
-    if (modals.confirmFixedVolume || pendingFixedVolumeApproval != null) {
-        ConfirmationAlert(
+    if (modals.showAudioPipeline) {
+        BackHandler { modals.showAudioPipeline = false }
+        AudioPipelineDialog(
             hazeState = shell.hazeState,
-            title = stringResource(R.string.usb_allow_fixed_volume_confirm_title),
-            description = buildString {
-                pendingFixedVolumeApproval?.label?.let { append("$it: ") }
-                append(stringResource(R.string.usb_allow_fixed_volume_confirm_message))
-                append(" This approval is saved only for the connected DAC.")
-            },
-            confirmLabel = stringResource(R.string.enable),
-            onConfirm = {
+            onDismiss = { modals.showAudioPipeline = false },
+            isPlaying = isPlaying,
+            onOpenAudioSettings = null,
+        )
+    }
+
+    if (pendingFixedVolumeApproval != null) {
+        BackHandler { BitPerfectOutput.dismissFixedVolumeApproval() }
+        FixedVolumeAlert(
+            hazeState = shell.hazeState,
+            deviceLabel = pendingFixedVolumeApproval?.label,
+            onAllowFixedVolume = {
                 BitPerfectOutput.approveFixedVolume(context)
-                modals.confirmFixedVolume = false
+            },
+            onUseSoftwareVolume = {
+                AppSettings.setUsbSoftwareVolume(true)
+                BitPerfectOutput.dismissFixedVolumeApproval()
             },
             onDismiss = {
                 BitPerfectOutput.dismissFixedVolumeApproval()
-                modals.confirmFixedVolume = false
             },
         )
     }

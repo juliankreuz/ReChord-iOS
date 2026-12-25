@@ -75,7 +75,11 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
     private val main = Handler(Looper.getMainLooper())
 
     private val autoSyncEngine = com.music.bitchord.playback.audio.LyricsAutoSyncEngine(
-        saveOffset = AppSettings::setLyricsOffsetFor,
+        saveOffset = { songId, detectedTotalOffsetMs ->
+            val adjustedPerSong = (detectedTotalOffsetMs - AppSettings.lyricsOffsetMs.value)
+                .coerceIn(AppSettings.MIN_LYRICS_OFFSET_MS, AppSettings.MAX_LYRICS_OFFSET_MS)
+            AppSettings.setLyricsOffsetFor(songId, adjustedPerSong)
+        },
     )
 
     override fun setVisualizerActive(active: Boolean) {
@@ -124,6 +128,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val audioQualityWifi get() = AppSettings.audioQualityWifi
         override val canvasOverCellular get() = AppSettings.canvasOverCellular
         override val fullBleedArtwork get() = AppSettings.fullBleedArtwork
+        override val nativeAspectArtwork get() = AppSettings.nativeAspectArtwork
         override val showTotalDuration get() = AppSettings.showTotalDuration
         override val hideSongStatus get() = AppSettings.hideSongStatus
         override val hideLyricsPreview get() = AppSettings.hideLyricsPreview
@@ -421,14 +426,32 @@ private fun AudioOutputStatus.Snapshot.toOutputFormat(
     dsd: Boolean,
     playingElsewhere: Boolean,
 ): OutputFormatUi {
-    val encoding = if (bitPerfect.active) "${bitPerfect.outputBits}-bit PCM" else AudioOutputStatus.encodingLabel(this)
-    val rate = (if (bitPerfect.active) bitPerfect.sampleRateHz else actualSampleRateHz)?.takeIf { it > 0 }
-    val format = if (rate == null) {
-        encoding
+    val dsdMode = bitPerfect.verification?.dsdMode
+        ?.takeIf { bitPerfect.active && it != com.music.bitchord.playback.audio.bitperfect.DsdTransportMode.NONE }
+    val format = if (dsdMode != null) {
+        val dsdBitRate = bitPerfect.verification?.dsdBitRate ?: bitPerfect.sourceRateHz
+        val dsdShort = com.music.bitchord.playback.audio.bitperfect.usb.UsbdacTelemetry.dsdRateShortLabel(dsdBitRate)
+        val prefix = when (dsdMode) {
+            com.music.bitchord.playback.audio.bitperfect.DsdTransportMode.NATIVE_DSD -> "Native $dsdShort"
+            com.music.bitchord.playback.audio.bitperfect.DsdTransportMode.DOP -> "DoP $dsdShort"
+            com.music.bitchord.playback.audio.bitperfect.DsdTransportMode.NONE -> dsdShort
+        }
+        val mhz = NerdStats.megahertzLabel(dsdBitRate)
+        if (mhz != null) "$prefix · $mhz" else prefix
     } else {
-        "$encoding · ${"%.1f".format(Locale.ROOT, rate / 1000f).removeSuffix(".0")} kHz"
+        val encoding = when {
+            bitPerfect.active && bitPerfect.wireIsFloat -> "32-bit Float"
+            bitPerfect.active -> "${bitPerfect.outputBits}-bit PCM"
+            else -> AudioOutputStatus.encodingLabel(this)
+        }
+        val rate = (if (bitPerfect.active) bitPerfect.sampleRateHz else actualSampleRateHz)?.takeIf { it > 0 }
+        if (rate == null) {
+            encoding
+        } else {
+            "$encoding · ${"%.1f".format(Locale.ROOT, rate / 1000f).removeSuffix(".0")} kHz"
+        }
     }
-    val dacLimited = bitPerfect.active && bitPerfect.dacLimited
+    val dacLimited = bitPerfect.active && bitPerfect.dacLimited && dsdMode == null
     return outputPathUi(routeKind, deviceName, bitPerfect, dsd, playingElsewhere)
         .copy(summary = if (dacLimited) "$format · DAC max" else format)
 }
@@ -491,6 +514,7 @@ private class CastAwareVolume(
             CastController.state.value.casting -> CastController.setVolume(level)
             WearBridge.watchOutput.value.active -> WearBridge.setWatchVolume(level)
             DacVolume.level.value != null -> DacVolume.set(level)
+            BitPerfectOutput.adjustGuardedMediaLevel(level) -> Unit
             else -> system.set(level)
         }
     }
@@ -524,7 +548,7 @@ private class MusicStreamVolume(private val context: Context) : SystemVolume {
                 }
             },
             android.content.IntentFilter(VOLUME_CHANGED_ACTION),
-            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            androidx.core.content.ContextCompat.RECEIVER_EXPORTED,
         )
     }
 

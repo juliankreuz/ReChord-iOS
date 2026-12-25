@@ -29,6 +29,7 @@ import androidx.appcompat.app.AppCompatDelegate
 import com.music.bitchord.ui.player.AndroidPlayerHost
 import com.music.bitchord.ui.player.PlayerPlatform
 import com.music.bitchord.data.canvas.CanvasCache
+import com.music.bitchord.data.jellyfin.JellyfinCoilAuth
 import com.music.bitchord.data.smb.SmbCoverFetcher
 import com.music.bitchord.data.webdav.WebDavCoilAuth
 import com.music.bitchord.data.canvas.SpotifyToken
@@ -115,6 +116,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // so those votes buy nothing — and they kept resetting that request.
         ComposeUiFlags.isAdaptiveRefreshRateEnabled = false
         // The Spotify library and import live in the shared module; the tokens are the WebView's.
+        com.music.bitchord.data.CleartextGuard.allowAllCleartext = (BuildConfig.FLAVOR == "dev")
         SpotifyLibrary.auth = SpotifyLibrary.Auth {
             SpotifyToken.accessToken()?.let { SpotifyLibrary.Tokens(it, SpotifyToken.clientToken()) }
         }
@@ -142,6 +144,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // threads racing to create it. Joined before onCreate returns, so
         // nothing that runs after startup can see any of them half open.
         val backgroundInit = thread(name = "startup-init") {
+            com.music.bitchord.auth.QobuzAuth.init(this)
             SourceRegistry.init(this)
             AndroidStreamHooks.initInnerTubeX(this)
             // Its own directory: canvas clips are looping video, not audio, and
@@ -178,6 +181,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             CoroutineScope(Dispatchers.IO).launch { Innertube.ensureSessionScope() }
         }
         AppSettings.init(this, authStore)
+        com.music.bitchord.playback.audio.bitperfect.route.DeviceProfiles.init(this)
         if (!AppSettings.reduceDynamicBlur.value) {
             com.music.bitchord.ui.components.backdrop.GlassShaderWarmup.warmUp()
         }
@@ -258,6 +262,8 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
                         .build(),
                 )
             }
+            .addNetworkInterceptor(com.music.bitchord.data.CleartextGuard.interceptor)
+            .addNetworkInterceptor(com.music.bitchord.data.Http.jellyfinRedirectGuard)
             .build()
     }
 
@@ -331,6 +337,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         com.music.bitchord.data.PlaylistMembershipIndex.trimMemory()
         com.music.bitchord.data.spotify.SpotifySnapshotCache.trimMemory()
         com.music.bitchord.data.YtMusicRepository.trimMemory()
+        SourceRegistry.trimMemory()
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =
@@ -341,6 +348,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             // the header is attached per request instead. See WebDavCoilAuth.
             .components {
                 add(WebDavCoilAuth())
+                add(JellyfinCoilAuth())
                 // A larger YouTube cover than the video has 404s; this
                 // falls back to the size every video has.
                 add(YouTubeThumbnailFallback())

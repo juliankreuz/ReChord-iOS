@@ -1,5 +1,7 @@
 package com.music.bitchord.playback
 
+import com.music.bitchord.data.model.isYouTubeVideoId
+
 import android.content.Context
 import android.media.MediaDataSource
 import android.net.ConnectivityManager
@@ -545,9 +547,15 @@ object AudioCache {
             .filter { it != preferred }
         if (isOffline()) {
             val jioEnabled = isJioSaavnEnabled()
+            val qobuzEnabled = isQobuzEnabled()
             val addonEnabled = hasEnabledAddon()
             return siblings.firstOrNull { key ->
-                isComplete(key) && isAllowedCachedOrigin(cachedOriginOf(key), jioEnabled, allowOther = addonEnabled)
+                isComplete(key) && isAllowedCachedOrigin(
+                    origin = cachedOriginOf(key),
+                    jioSaavnEnabled = jioEnabled,
+                    allowOther = addonEnabled,
+                    qobuzEnabled = qobuzEnabled,
+                )
             }
         }
         if (preferred != videoId) return null
@@ -558,14 +566,19 @@ object AudioCache {
         origin: Origin?,
         jioSaavnEnabled: Boolean,
         allowOther: Boolean,
+        qobuzEnabled: Boolean = false,
     ): Boolean = when (origin) {
         Origin.JIOSAAVN -> jioSaavnEnabled
+        Origin.QOBUZ -> qobuzEnabled
         Origin.OTHER -> allowOther
         Origin.YOUTUBE, null -> true
     }
 
     private fun isJioSaavnEnabled(): Boolean =
         SourceRegistry.configs.value.any { it.kind == SourceKind.JIOSAAVN && it.enabled }
+
+    private fun isQobuzEnabled(): Boolean =
+        SourceRegistry.configs.value.any { it.kind == SourceKind.QOBUZ && it.enabled && it.isComplete }
 
     private fun hasEnabledAddon(): Boolean =
         SourceRegistry.configs.value.any { it.kind == SourceKind.ADDON && it.enabled }
@@ -682,7 +695,7 @@ object AudioCache {
      * while the track plays from JioSaavn or an addon, and not for read-ahead
      * of a track the queue never reached.
      */
-    enum class Origin { YOUTUBE, JIOSAAVN, OTHER }
+    enum class Origin { YOUTUBE, JIOSAAVN, QOBUZ, OTHER }
 
     /** One track in the Cached songs folder. */
     data class CachedSong(
@@ -854,6 +867,7 @@ object AudioCache {
         val host = runCatching { Uri.parse(servedUrl).host }.getOrNull()?.lowercase(Locale.ROOT).orEmpty()
         if (host.endsWith("googlevideo.com") || host.endsWith("youtube.com")) return Origin.YOUTUBE
         if (host.endsWith("saavncdn.com") || host.endsWith("jiosaavn.com")) return Origin.JIOSAAVN
+        if (host.contains("qobuz")) return Origin.QOBUZ
         val upgrade = QualityUpgrade.forcedStream(uri)
         val configId = when {
             upgrade != null -> upgrade.sourceConfigId
@@ -861,7 +875,11 @@ object AudioCache {
             else -> StreamChoice.of(mediaId)?.sourceConfigId
         }
         val kind = configId?.let { SourceRegistry.config(it)?.kind }
-        return if (kind == SourceKind.JIOSAAVN) Origin.JIOSAAVN else Origin.OTHER
+        return when (kind) {
+            SourceKind.JIOSAAVN -> Origin.JIOSAAVN
+            SourceKind.QOBUZ -> Origin.QOBUZ
+            else -> Origin.OTHER
+        }
     }
 
     /** Writes what the folder shows about a track into [mutations]. */
@@ -1277,6 +1295,7 @@ object AudioCache {
         get() = when (this) {
             Origin.YOUTUBE -> SourceKind.YOUTUBE.label
             Origin.JIOSAAVN -> SourceKind.JIOSAAVN.label
+            Origin.QOBUZ -> SourceKind.QOBUZ.label
             Origin.OTHER -> "Addon"
         }
 
@@ -1601,7 +1620,7 @@ object AudioCache {
         // read-ahead for those is a separate job, and their servers are
         // typically a good deal closer than googlevideo anyway.
         //
-        val videoIds = mediaIds.filter { SourceRegistry.parseTrackKey(it) == null }
+        val videoIds = mediaIds.filter { SourceRegistry.parseTrackKey(it) == null && it.isYouTubeVideoId() }
             // A track already on disk needs no reading ahead, and read-ahead
             // speaks only to googlevideo: warming one would spend mobile data
             // fetching a second copy of a file the listener deliberately saved,
@@ -1795,7 +1814,9 @@ object AudioCache {
         val id = upcoming.mediaId
         // A source-backed row resolves through its own source when opened, and
         // a downloaded or reverted track never reads this entry at all.
-        if (SourceRegistry.parseTrackKey(id) != null || id in Downloads.saved.value || OriginalVersion.isPinned(id) ||
+        if (SourceRegistry.parseTrackKey(id) != null ||
+            !id.isYouTubeVideoId() ||
+            id in Downloads.saved.value || OriginalVersion.isPinned(id) ||
             StreamChoice.substitutesRefused(id)) {
             directJob = null
             return

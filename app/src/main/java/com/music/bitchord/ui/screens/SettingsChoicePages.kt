@@ -286,13 +286,9 @@ private fun HomeSectionSwitches(title: String, sections: Map<String, String>, ov
 /** The main page's list of categories: a glyph and a name each, and a chevron into it. */
 @Composable
 internal fun SettingsCategoryList(localOnly: Boolean = false, onOpen: (SettingsCategory) -> Unit) {
-    val visibleCategories = if (localOnly) {
-        SettingsCategory.entries.filterNot {
-            it == SettingsCategory.DOWNLOADS ||
-                it == SettingsCategory.CONTENT_PREFERENCES
-        }
-    } else {
-        SettingsCategory.entries
+    val visibleCategories = SettingsCategory.entries.filterNot { category ->
+        category == SettingsCategory.USB_DAC_AUDIO ||
+            (localOnly && (category == SettingsCategory.DOWNLOADS || category == SettingsCategory.CONTENT_PREFERENCES))
     }
     SettingsGroup {
         visibleCategories.forEachIndexed { index, category ->
@@ -473,8 +469,6 @@ internal fun StorageSettingsSection(
 fun SettingsChoicePage(
     choice: SettingsChoiceKind,
     onChosen: () -> Unit,
-    /** Asks before a bit-perfect mode is turned on — see [SettingsScreen]. */
-    onConfirmBitPerfect: (BitPerfectMode) -> Unit,
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
     currentArtwork: String? = null,
@@ -605,6 +599,7 @@ fun SettingsChoicePage(
             }
 
             SettingsChoiceKind.BIT_PERFECT -> {
+                val context = LocalContext.current
                 val selected by AppSettings.bitPerfectMode.collectAsStateWithLifecycle()
                 ChoiceGroup(
                     options = listOf(BitPerfectMode.OFF, BitPerfectMode.USB_ANDROID, BitPerfectMode.USB_DIRECT),
@@ -615,9 +610,10 @@ fun SettingsChoicePage(
                     enabled = { it.isSupported },
                 ) { mode ->
                     onChosen()
-                    // Leaving the mode needs no warning; entering it hands
-                    // volume to the DAC, at full scale.
-                    if (mode == BitPerfectMode.OFF) AppSettings.setBitPerfectMode(mode) else onConfirmBitPerfect(mode)
+                    if (mode == BitPerfectMode.USB_DIRECT || mode == BitPerfectMode.USB_ANDROID) {
+                        BitPerfectOutput.chooseUsbDriver(context, mode)
+                    }
+                    AppSettings.setBitPerfectMode(mode)
                 }
             }
 
@@ -805,6 +801,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.NowPlayingLayoutChoic
     var tapeDeckHide by rememberSaveable { mutableStateOf(AppSettings.hideTapeDeckVolumeBar.value) }
     var speakerHide by rememberSaveable { mutableStateOf(AppSettings.hideSpeakerVolumeBar.value) }
     var fullBleed by rememberSaveable { mutableStateOf(AppSettings.fullBleedArtwork.value) }
+    var nativeAspect by rememberSaveable { mutableStateOf(AppSettings.nativeAspectArtwork.value) }
     var theme by rememberSaveable { mutableStateOf(AppSettings.playerTheme.value) }
     var cellular by rememberSaveable { mutableStateOf(AppSettings.canvasOverCellular.value) }
     var autoHide by rememberSaveable { mutableStateOf(AppSettings.spotifyCanvasAutoHide.value) }
@@ -836,7 +833,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.NowPlayingLayoutChoic
         onApply = {
             AppSettings.applyNowPlayingLayoutSettings(
                 it, defaultHide, vinylHide, posterHide, fullBleed, theme, cellular, autoHide, tapeDeckHide,
-                speakerHide,
+                speakerHide, nativeAspect,
             )
             onChosen()
         },
@@ -846,6 +843,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.NowPlayingLayoutChoic
         artwork = currentArtwork,
         hideVolumeFor = hideVolume,
         defaultArtworkFullBleed = fullBleed,
+        defaultArtworkNativeAspect = nativeAspect,
         defaultPlayerTheme = theme,
         availableHeight = windowHeight,
         options = { skin ->
@@ -937,6 +935,15 @@ private fun androidx.compose.foundation.layout.ColumnScope.NowPlayingLayoutChoic
                             subtitle = stringResource(R.string.full_screen_cover_art_subtitle),
                             trailing = { IosSwitch(checked = fullBleed, onCheckedChange = { fullBleed = it }) },
                             onClick = { fullBleed = !fullBleed },
+                        )
+                    }
+                    if (!fullBleed || !fullBleedArtworkAvailable(windowWidth)) {
+                        SettingsRow(
+                            icon = SfIcons.Appearance,
+                            title = stringResource(R.string.native_aspect_cover_art),
+                            subtitle = stringResource(R.string.native_aspect_cover_art_subtitle),
+                            trailing = { IosSwitch(checked = nativeAspect, onCheckedChange = { nativeAspect = it }) },
+                            onClick = { nativeAspect = !nativeAspect },
                         )
                     }
                     SettingsRow(
