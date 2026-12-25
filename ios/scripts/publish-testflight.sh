@@ -9,7 +9,7 @@ set -euo pipefail
 # Usage:
 #   ./ios/scripts/publish-testflight.sh <TEAM_ID> [BUNDLE_ID] [BUILD_NUMBER]
 # Example:
-#   ./ios/scripts/publish-testflight.sh AB12CD34EF com.rechord.ios 2
+#   ./ios/scripts/publish-testflight.sh AB12CD34EF com.music.rechord 2
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 <APPLE_TEAM_ID> [BUNDLE_ID] [BUILD_NUMBER]" >&2
@@ -27,7 +27,7 @@ DEFAULT_BUILD_NUMBER="$(
 DEFAULT_BUILD_NUMBER="${DEFAULT_BUILD_NUMBER:-2}"
 
 TEAM_ID="$1"
-BUNDLE_ID="${2:-com.rechord.ios}"
+BUNDLE_ID="${2:-com.music.rechord}"
 EXPLICIT_BUILD_NUMBER=0
 if [[ $# -ge 3 && -n "${3}" ]]; then
   BUILD_NUMBER="$3"
