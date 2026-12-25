@@ -7,18 +7,18 @@ Canonical rules for all work under `ios/` (Xcode workspace root). Repo-wide rule
 - **App Shell (`App/`):** Thin `ReChordApp.swift` (`<= 250` lines; composition lives in `ReChordAppContainer`), `Info.plist` (Prod `com.music.rechord`) & `Info-Preview.plist` (Preview `com.rechord.preview`, side-by-side install via `Config/Prod.xcconfig` / `Config/Preview.xcconfig`), `Localizable.xcstrings` (`2,137` keys × `20` locales), `PrivacyInfo.xcprivacy`, `Assets.xcassets`.
 - **SwiftPM Targets (`Packages/ReChordKit/Package.swift` — 12 strictly acyclic targets):**
   - `ReChordCore`: Pure domain models (`Models/`), lyrics parsing (`Lyrics/`), playback/matching (`PlaybackAndMatching/`), security/deep links/DNS (`SecurityAndSystem/`), settings/stats/backups (`SettingsAndBackup/`) — zero UI/AVFoundation/Combine deps.
-  - `ReChordSkinMath`: Pure Now Playing skin physics, gesture arbitration, and responsive chrome geometry (`NowPlayingSkinMath`, `VinylPlatterPhysics`, `PosterRimGeometry`, `TapeReelsGeometry`, `NowPlayingSheetMotionMath`, `LandscapeChromeLayoutMath`, `GestureNavigationMath`) — depends only on `ReChordCore`, zero UI/AVFoundation/Combine deps.
+  - `ReChordSkinMath`: Pure Now Playing skin physics, gesture arbitration, and responsive chrome geometry (`VideoBoxLayoutMath`, `VinylPlatterPhysics`, `PosterRimGeometry`, `TapeReelsGeometry`, `SpeakerDriverGeometry`, `NowPlayingSheetMotionMath`, `LandscapeChromeLayoutMath`, `GestureNavigationMath`) — depends only on `ReChordCore`, zero UI/AVFoundation/Combine deps.
   - `ReChordAnalyzerC`: C++17 offline audio analyzer (`rechord_analyzer.h`, IEEE-exact `-fno-fast-math`, `-ffp-contract=off`).
   - `ReChordLoopMixC`: C++17 lock-free real-time DSP, SPSC ring buffer, 15-slot SVF EQ, LoopMix, DSD decimator (`rechord_dsp_rt.h`, `-fno-fast-math`, `Accelerate`).
   - `ReChordDSP`: Swift 6 wrappers (`RealtimeDsp`, `AutoMixEngine`, `DsdEngine`, `TrackAnalyzer`).
   - `ReChordAudio`: `Engine/` (`ReChordPlayerEngine` split across focused extensions, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState`, `SkipSilenceProcessor`) and `Streaming/` (`RemoteStreamPlayer`, `ProgressiveLosslessStream`, `ProgressiveWebMOpusStream`, `CoreAudioOpusDecoder`, `WebMOpusDemuxer`, `StreamAudioCache`).
-  - `ReChordLibrary`: `Scanner/` (`LocalLibraryScanner`, `CueSheetParser`, `PlaylistParser`, `TolerantFlacMetadataParser`), `Tagging/` (`AudioTagEditor`), `Artwork/` (`ArtworkCache`, `ArtworkPaletteExtractor`).
-  - `ReChordNetwork`: `InnerTube/`, `Providers/` (`JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`, `StreamResolver`), `Coordinator/` (`OnlineMusicCoordinator`, `PlaylistLinkImporter`, `PlaylistMembershipIndex`), `LyricsAndCanvas/`, `Downloads/`, `RemoteLibraries/` (`WebDAV`, `Jellyfin`), `Security/` (`SecureDnsManager`), `Social/` (`DiscordOAuthClient`, `ListenBrainz`, `ListenTogether`).
+  - `ReChordLibrary`: `Scanner/` (`LocalLibraryScanner`, `CueSheetParser`, `PlaylistParser`, `TolerantFlacMetadataParser`), `Metadata/` (`AudioTagEditor`), `Artwork/` (`ArtworkCache`, `ArtworkPaletteExtractor`).
+  - `ReChordNetwork`: `YouTube/`, `Providers/` (`JioSaavnClient`, `AddonClient`, `JavaScriptModuleRuntime`), `Coordinator/` (`OnlineMusicStore`, `StreamResolver`, `PlaylistLinkImporter`, `PlaylistMembershipIndex`), `LyricsAndCanvas/`, `Downloads/`, `SelfHosted/` (`WebDAV`, `Jellyfin`), `Transport/` (`SecureDnsManager`), `Social/` (`DiscordOAuthClient`, `ListenBrainz`, `ListenTogether`).
   - `ReChordDesignSystem`: `Theme/`, `Components/`, and `Chrome/` (`NowPlayingSheetController`, `NowPlayingSheetGestureAndDock`, `PlayerOrientationController`) — zero `ReChordDSP` or Player/Feature dependencies.
-  - `ReChordPlayerUI`: `Core/` (`NowPlayingView` + extensions, `NowPlayingSheetHost`, `AudioOutputSheet`, `AudioPipelineSheet`, `EqualizerSheet`, `QueueSheet`), `LyricsAndVideo/` (`SyncedLyricsView`, `MusicVideoPlayerView`, `CanvasArtworkOverlay`), `Skins/` (`Vinyl`, `Poster`, `TapeDeck`, `Speaker`, `Shared`).
+  - `ReChordPlayerUI`: `Core/` (`NowPlayingView` + extensions, `NowPlayingSheetHost`, `AudioOutputSheet`, `AudioPipelineSheet`, `EqualizerSheet`, `QueueSheet`), `LyricsAndVideo/` (`SyncedLyricsView`, `MusicVideoPlayerView`, `CanvasArtworkPlayerView`), `Skins/` (`Vinyl`, `Poster`, `TapeDeck`, `Speaker`, `Shared`).
   - `ReChordFeatureUI`: `Home/`, `Library/`, `LocalMusic/`, `Search/`, `Settings/`, `Integrations/`, `Replay/`.
   - `ReChordUI`: Thin composition root (`ReChordRootView.swift` + `AppContainer/ReChordAppContainer.swift`) wiring `ReChordDesignSystem`, `ReChordPlayerUI`, and `ReChordFeatureUI`.
-- **Tests (`Packages/ReChordKit/Tests/`):** Swift Testing (`import Testing`, `428` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`), including automated `ArchitectureGuardrailTests` and 20-locale `LocalizableCatalogTests`.
+- **Tests (`Packages/ReChordKit/Tests/`):** Swift Testing (`import Testing`, `429` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`), including automated `ArchitectureGuardrailTests` and 20-locale `LocalizableCatalogTests`.
 
 ## Preferred Build & Verification Commands
 Inside Xcode, prefer `xcode-tools` MCP tools (`XcodeRead`, `XcodeWrite`, `XcodeGrep`, `XcodeGlob`, `XcodeRefreshCodeIssuesInFile`, `BuildProject`, `DocumentationSearch`, `RunSomeTests`, `RunAllTests`) before shell commands.
@@ -26,7 +26,7 @@ Inside Xcode, prefer `xcode-tools` MCP tools (`XcodeRead`, `XcodeWrite`, `XcodeG
 - **Full app build:** `BuildProject` (scheme `ReChord`)
 - **Latest Apple API lookup:** `DocumentationSearch` (always check before using Liquid Glass, `FoundationModels`, or new SwiftUI APIs)
 - **CLI SwiftPM tests:** `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path Packages/ReChordKit`
-- **Sideload IPA (unsigned Release, Prod or Preview):** `./scripts/build-sidestore-ipa.sh` (`RECHORD_FLAVOR=preview` for `com.rechord.preview`)
+- **Sideload IPA (unsigned Release, Prod or Preview):** `./scripts/build-sidestore-ipa.sh` (`--channel preview` for `com.rechord.preview`)
 - **TestFlight upload:** `./scripts/publish-testflight.sh <TEAM_ID> [BUNDLE_ID] [BUILD_NUMBER]`
 
 ## Working Rules
@@ -48,7 +48,7 @@ Inside Xcode, prefer `xcode-tools` MCP tools (`XcodeRead`, `XcodeWrite`, `XcodeG
 - **Strict C++ Math Flags:** Keep `-fno-fast-math` on `ReChordAnalyzerC` (`-ffp-contract=off`) and `ReChordLoopMixC` (exact IEEE). Do not add `-ffast-math` to analysis or DSD code.
 - **Secrets & User Data:** Never hardcode credentials, tokens, or private base URLs. Store secrets only in `KeychainStore`. Never break `ReChordBackupCodec` v1 compatibility or discard user bookmarks/downloads/settings.
 - **Localization:** Whenever adding or renaming user-facing strings, update `App/Localizable.xcstrings` for all `20` locales (`de`, `en`, `es`, `fr`, `he`, `hi`, `id`, `it`, `ja`, `ko`, `pl`, `pt`, `ru`, `th`, `tr`, `vi`, `zh-HK`, `zh-Hans`, `zh-Hant`, `zh-TW`). Verified across all 4 UI targets + `App/` by `LocalizableCatalogTests`.
-- **Deployment Target:** `ReChord.xcodeproj/project.pbxproj` (project + app target Debug/Release) and `Package.swift` are aligned on **iOS 18.0** (`.iOS(.v18)` / `.macOS(.v15)`). Guard any post-iOS 18 APIs with `#available` / `@available` checks.
+- **Deployment Target:** `ReChord.xcodeproj/project.pbxproj` (project + app target Debug/Release), `Config/Base.xcconfig`, and `Package.swift` are aligned on **iOS 18.0** (`.iOS(.v18)` / `.macOS(.v15)`). Guard any post-iOS 18 APIs with `#available` / `@available` checks.
 
 ## Documentation Map
 Read the matching doc before editing files in its area:

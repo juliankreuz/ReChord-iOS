@@ -1,20 +1,20 @@
 # ReChord iOS
 
-Native SwiftUI, `AVAudioEngine`, CoreAudio, and C++17 DSP port of ReChord (`v1.32.0`). Licensed under GNU GPL-3.0-or-later (see `LICENSE` and `NOTICE` in the repository root).
+Native SwiftUI, `AVAudioEngine`, CoreAudio, and C++17 DSP port of ReChord (`v1.32.3`). Licensed under GNU GPL-3.0-or-later (see `LICENSE` and `NOTICE` in the repository root).
 
 ## Requirements
 - Xcode with Swift 6.2 tools (`swift-tools-version: 6.2` in `Packages/ReChordKit/Package.swift`).
 - macOS 15+ (for running SwiftPM unit tests locally) and iOS 18+ SDK.
 - Optional: Apple Developer Program account for TestFlight uploads (free Apple ID sideloading works via SideStore/AltStore).
 
-> **Deployment target:** `ReChord.xcodeproj/project.pbxproj` (project + app target Debug/Release) and `ReChordKit/Package.swift` are aligned on **iOS 18.0** (`.iOS(.v18)` / `.macOS(.v15)`).
+> **Deployment target:** `ReChord.xcodeproj/project.pbxproj` (project + app target Debug/Release), `Config/Base.xcconfig`, and `ReChordKit/Package.swift` are aligned on **iOS 18.0** (`.iOS(.v18)` / `.macOS(.v15)`).
 
 ## Project Layout
 
 | Path | Responsibility |
 | --- | --- |
 | `App/` | Thin SwiftUI app entry (`ReChordApp.swift`), `Info.plist` (Prod `com.music.rechord`) & `Info-Preview.plist` (Preview `com.rechord.preview`), `Localizable.xcstrings` (`2,137` keys × `20` locales), `PrivacyInfo.xcprivacy`, `Assets.xcassets` |
-| `Config/` | `Prod.xcconfig` & `Preview.xcconfig` for side-by-side Prod/Preview builds without duplicating Xcode targets |
+| `Config/` | `Base.xcconfig`, `Prod.xcconfig` & `Preview.xcconfig` for side-by-side Prod/Preview builds without duplicating Xcode targets |
 | `Packages/ReChordKit/Sources/ReChordCore/` | Pure domain models, `ReChordVersion`, `ReChordSafeMath`, `ReChordDeepLink`, `AppSettings`, `SecureDnsConfig`, `StreamFormatProbe`, EQ curves, fidelity scoring, `LibrarySort`, `TrackMatcher`, `ImportedPlaylistStore`, lyrics parser, queue engine, Keychain, Replay stats & backups |
 | `Packages/ReChordKit/Sources/ReChordSkinMath/` | Pure Now Playing skin physics, gesture arbitration, and responsive chrome geometry (zero UI/AVFoundation deps) |
 | `Packages/ReChordKit/Sources/ReChordAnalyzerC/` | C++17 offline audio analyzer (`-fno-fast-math`, `-ffp-contract=off`, exact IEEE) |
@@ -27,8 +27,8 @@ Native SwiftUI, `AVAudioEngine`, CoreAudio, and C++17 DSP port of ReChord (`v1.3
 | `Packages/ReChordKit/Sources/ReChordPlayerUI/` | Now Playing chrome, 5 skins (**Default**, **Vinyl**, **Poster**, **Tape Deck**, **Speaker**), skin appearance editors, synced lyrics & Music Video |
 | `Packages/ReChordKit/Sources/ReChordFeatureUI/` | Home, Library, Local Music, Search, Settings hub & submenus, Listen Together, Replay, account & remote library integrations |
 | `Packages/ReChordKit/Sources/ReChordUI/` | Thin app composition root (`ReChordRootView` + `ReChordAppContainer`) |
-| `Packages/ReChordKit/Tests/` | 5 Swift Testing targets (`428` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`) including automated `ArchitectureGuardrailTests` |
-| `scripts/` | `build-sidestore-ipa.sh` (unsigned sideload IPA, Prod/Preview), `generate-altstore-source.sh` (AltStore/SideStore feed JSON), and `publish-testflight.sh` (App Store Connect upload) |
+| `Packages/ReChordKit/Tests/` | 5 Swift Testing targets (`429` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`) including automated `ArchitectureGuardrailTests` |
+| `scripts/` | `build-sidestore-ipa.sh` (unsigned sideload IPA, Prod/Preview), `generate-altstore-source.py` (AltStore/SideStore feed JSON), and `publish-testflight.sh` (App Store Connect upload) |
 | `docs/` | Detailed iOS engineering rules and checklists |
 
 ## Building & Testing
@@ -53,7 +53,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-pa
 ./scripts/build-sidestore-ipa.sh
 
 # Side-by-side Preview (com.rechord.preview)
-RECHORD_FLAVOR=preview ./scripts/build-sidestore-ipa.sh
+./scripts/build-sidestore-ipa.sh --channel preview
 ```
 Produces an unsigned Release `arm64` IPA (single App ID, no paid-only entitlements, strips stale signatures and checks `Info.plist` + `CFBundleIcons` + absence of `debug.dylib`).
 

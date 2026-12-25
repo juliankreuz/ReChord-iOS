@@ -61,7 +61,7 @@ Matches `SettingsSheet.kt`, `SettingsPrimitives.kt`, and `SettingsChoicePages.kt
      10. `Diagnostics`
      11. `Language`
      12. `Credits`
-  5. **Colophon:** Preserve `ReChordVersion.displayLabel` (`ReChord Unofficial 1.31.0`) and `https://github.com/juliankreuz/ReChord-iOS`.
+  5. **Colophon:** Preserve `ReChordVersion.displayLabel` (`ReChord Unofficial 1.32.3`) and `https://github.com/juliankreuz/ReChord-iOS`.
 
 ## Exact Universal `SongActionsMenu` Ordering (Hard)
 Every song row across Home, Library, Local, Search, Queue, and Now Playing `⋯` MUST expose the unified actions menu matching Android `SongActionsMenu.kt` group order (showing context-applicable items):

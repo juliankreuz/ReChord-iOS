@@ -25,7 +25,7 @@ public final class ReChordAppContainer {
     public let jellyfinStore: JellyfinStore
     public let listenTogether: ListenTogetherStore
 
-    public var incomingDeepLink: ReChordDeepLinkRequest?
+    public private(set) var incomingDeepLink: ReChordDeepLinkRequest?
     private var hasActivatedScene = false
     private var didRunPostLaunchBootstrap = false
 

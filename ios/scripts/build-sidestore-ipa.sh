@@ -82,7 +82,14 @@ RAW_OUTPUT="${CUSTOM_OUTPUT:-${BUILD_DIR}/${DEFAULT_IPA_NAME}}"
 mkdir -p "$(dirname "${RAW_OUTPUT}")"
 OUTPUT_IPA="$(cd "$(dirname "${RAW_OUTPUT}")" && pwd)/$(basename "${RAW_OUTPUT}")"
 
-export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+  SELECTED_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+  if [[ -n "${SELECTED_DEV_DIR}" && "${SELECTED_DEV_DIR}" == *.app/Contents/Developer && -d "${SELECTED_DEV_DIR}" ]]; then
+    export DEVELOPER_DIR="${SELECTED_DEV_DIR}"
+  else
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+  fi
+fi
 
 echo "==> Building ReChord [channel=${CHANNEL}, bundleId=${BUNDLE_ID}] (Release, arm64 iphoneos, unsigned for sideloading)..."
 rm -rf "${STAGE_DIR}" "${OUTPUT_IPA}"

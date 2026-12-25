@@ -3,11 +3,11 @@
 Standard verification order, review policy, Simulator checks, and distribution workflow for `ios/`. Read alongside [AGENTS.md](../AGENTS.md) and repo-root [../.agents/workflows/neon-review.md](../../.agents/workflows/neon-review.md).
 
 ## Test Stack (`Packages/ReChordKit/Tests/`)
-All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, under `1,000` lines per file, and free of flaky network dependencies (`428` tests across `5` targets).
+All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, under `1,000` lines per file, and free of flaky network dependencies (`429` tests across `5` targets).
 
 | Test Target | Test Files & Coverage |
 | --- | --- |
-| `ReChordCoreTests` | `ArchitectureGuardrailTests` (line caps, acyclic target imports, pure-module isolation, zero Combine, `-fno-fast-math`, iOS 18.0 alignment), `LocalizableCatalogTests` (`2,137` keys × `20` locales across all 4 UI targets + `App`, format-specifier parity), `ReChordVersionTests` (version, channel, Prod/Preview `Info.plist` parity), `ReChordCoreTests` + `ReChordCoreTests+SkinGeometry` + `ReChordCoreTests+FormatProbeAndHistory`, `AccountAndAudioFidelityParityTests`, `AudioOutputAndTapePreviewTests`, `CanvasArtworkAndOneOffQueueTests`, `CoreBackupAndStateHardeningTests`, `CoreCrashAndBoundsHardeningTests`, `CorePlaybackSettingsParityTests`, `DeepLinkParserSecurityTests`, `GestureNavigationMathTests`, `LandscapeSkinsAndVideoQueueTests`, `LibraryParityTests`, `LyricsTranslationAndSortParityTests`, `NowPlayingSheetMotionTests`, `ResponsiveChromeAndQuickJumpTests`, `SpeakerAndPosterGeometryTests`, `SpeakerSkinAndSecureDnsParityTests`, `TapeDeckAndDownloadsTests` |
+| `ReChordCoreTests` | `ArchitectureGuardrailTests` (line caps, acyclic target imports, pure-module isolation, zero Combine, `-fno-fast-math`, iOS 18.0 alignment across `Package.swift`/`pbxproj`/`xcconfig`), `LocalizableCatalogTests` (`2,137` keys × `20` locales across all 4 UI targets + `App`, format-specifier parity), `ReChordVersionTests` (version, channel, Prod/Preview `Info.plist` parity), `ReChordCoreTests` + `ReChordCoreTests+SkinGeometry` + `ReChordCoreTests+FormatProbeAndHistory`, `AccountAndAudioFidelityParityTests`, `AudioOutputAndTapePreviewTests`, `CanvasArtworkAndOneOffQueueTests`, `CoreBackupAndStateHardeningTests`, `CoreCrashAndBoundsHardeningTests`, `CorePlaybackSettingsParityTests`, `DeepLinkParserSecurityTests`, `GestureNavigationMathTests`, `LandscapeSkinsAndVideoQueueTests`, `LibraryParityTests`, `LyricsTranslationAndSortParityTests`, `NowPlayingSheetMotionTests`, `ResponsiveChromeAndQuickJumpTests`, `SpeakerAndPosterGeometryTests`, `SpeakerSkinAndSecureDnsParityTests`, `TapeDeckAndDownloadsTests` |
 | `ReChordDSPTests` | `ReChordDSPTests` (`RealtimeDsp`, `TrackAnalyzer`), `DsdAndAutoMixEngineTests` (`DsdEngine`, `AutoMixEngine`), `DspRealtimeSafetyHardeningTests` |
 | `ReChordLibraryTests` | `ReChordLibraryTests` (`CueSheetParser`, `PlaylistParser`, `LocalLibraryScanner`, `ArtworkCache`), `ArtworkCacheContainmentTests`, `DynamicPaletteTests`, `LibraryAndTagEditorHardeningTests`, `LibraryTagAndArtworkParityTests`, `LocalArtworkWriterAndActionsTests`, `TagEditorTests` (`AudioTagEditor`), `TolerantFlacParserTests` |
 | `ReChordAudioTests` | `ReChordAudioTests` (`ReChordPlayerEngine`, `AudioSessionSupervisor`, `NowPlayingBridge`, `PlaybackRenderState`, `RemoteStreamPlayer`), `AudioAndOpusCrashHardeningTests`, `AudioEngineSkipSilenceAndCacheTests`, `AudioLifecycleAndInterruptionTests`, `AudioQueueActionsAndSnapshotTests`, `BitPerfectUsbDacTests`, `DownloadedWebMPlaybackTests`, `LocalOnlyAndLifecycleTests`, `OneOffPlaybackAndBackfillTests`, `WebMOpusStreamerTests` |
@@ -49,7 +49,7 @@ Run:
 ./scripts/build-sidestore-ipa.sh
 
 # Side-by-side Preview (com.rechord.preview)
-RECHORD_FLAVOR=preview ./scripts/build-sidestore-ipa.sh
+./scripts/build-sidestore-ipa.sh --channel preview
 ```
 Verify before distributing the IPA:
 - Built with `Release`, `arm64`, `CODE_SIGNING_ALLOWED=NO`, `ENABLE_DEBUG_DYLIB=NO`.
@@ -57,7 +57,7 @@ Verify before distributing the IPA:
 - No `debug.dylib` linked in `ReChord`.
 - No unintended `PlugIns/` extensions (preserves single-App-ID free sideloading).
 - `_CodeSignature` and `embedded.mobileprovision` are stripped cleanly.
-- AltStore / SideStore feed JSON can be generated via `./scripts/generate-altstore-source.sh`.
+- AltStore / SideStore feed JSON can be generated via `./scripts/generate-altstore-source.py`.
 
 ### TestFlight / App Store Connect
 Run:
@@ -65,8 +65,8 @@ Run:
 ./scripts/publish-testflight.sh <APPLE_TEAM_ID> [BUNDLE_ID] [BUILD_NUMBER]
 ```
 Verify before uploading:
-- `MARKETING_VERSION` (`1.32.0`) and `CURRENT_PROJECT_VERSION` are bumped appropriately and match `ReChordVersion`.
-- Intended `IPHONEOS_DEPLOYMENT_TARGET` (`18.0`) is confirmed across project and app targets.
+- `MARKETING_VERSION` (`1.32.3`) and `CURRENT_PROJECT_VERSION` are bumped appropriately and match `ReChordVersion`.
+- Intended `IPHONEOS_DEPLOYMENT_TARGET` (`18.0`) is confirmed across project, app targets, and `Config/Base.xcconfig`.
 - `App/PrivacyInfo.xcprivacy`, `App/Info.plist` (including `rechord-auth` and `rechord` URL schemes), and `ITSAppUsesNonExemptEncryption` match the shipped features.
 - Release notes follow the plain-English, customer-first standard in repo-root [../docs/RECHORD-STANDARDS.md](../../docs/RECHORD-STANDARDS.md).
 

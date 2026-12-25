@@ -118,7 +118,7 @@ public final class DownloadStore {
     private let injectedSession: URLSession?
     private let managedResources = Mutex(ManagedResources())
     /// Optional off-main-thread tag writer hook invoked on the staged file before atomic commit
-    /// (wired by `App/ReChordApp.swift` using `AudioTagEditor`, guarded by `AudioTagEditor.canWrite`).
+    /// (wired by `ReChordAppContainer.swift` using `AudioTagEditor`, guarded by `AudioTagEditor.canWrite`).
     public var postDownloadTagHandler: (@Sendable (URL, Song) async -> Void)?
     private var taskTokens: [String: UUID] = [:]
     private var preparingTokens: [String: UUID] = [:]

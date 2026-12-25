@@ -16,7 +16,7 @@ Covers `ReChordCore` persistence, `ReChordLibrary`, and `ReChordNetwork`. Read a
 - **Secure DNS (DNS-over-HTTPS — `SecureDnsConfig` / `SecureDnsManager`):**
   - Configure encrypted DNS natively via Apple `Network.framework` (`NWParameters.PrivacyContext.default`) without requiring a VPN profile or Network Extension.
   - Validate custom DoH URLs strictly via `SecureDnsConfig.normalizeCustomURL(_:)` (HTTPS only, no embedded credentials) and preserve LAN/local-address bypass (`shouldBypassSecureDns(host:customDoHHost:)`).
-  - Apply saved Secure DNS configuration at app launch in `App/ReChordApp.swift` and immediately on provider change in **Settings → Miscellaneous → Secure DNS**.
+  - Apply saved Secure DNS configuration at app launch in `ReChordAppContainer.runPostLaunchBootstrapIfNeeded()` (`ReChordUI/AppContainer/ReChordAppContainer.swift`) and immediately on provider change in **Settings → Miscellaneous → Secure DNS**.
 - **Single-App-ID Deep Links (`ReChordDeepLink` / `rechord://`):**
   - Register `rechord://` in `App/Info.plist` alongside `rechord-auth://` (zero App Extensions).
   - Parse strictly and fail closed in `ReChordDeepLink.parse(_:)`: validate 6-char alphanumeric party codes, safe track/collection identifiers (no `..` or extra path segments), and `http(s)` import URLs without embedded credentials.

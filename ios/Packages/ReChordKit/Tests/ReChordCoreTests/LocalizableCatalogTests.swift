@@ -124,8 +124,18 @@ struct LocalizableCatalogTests {
         var referencedKeys: Set<String> = []
         let fm = FileManager.default
         for dir in searchRoots {
-            guard let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: nil) else { continue }
+            var isDirectory: ObjCBool = false
+            #expect(
+                fm.fileExists(atPath: dir.path, isDirectory: &isDirectory) && isDirectory.boolValue,
+                "Expected localization scan directory to exist: \(dir.lastPathComponent)"
+            )
+            guard let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: nil) else {
+                Issue.record("Could not enumerate localization scan directory: \(dir.lastPathComponent)")
+                continue
+            }
+            var swiftFileCount = 0
             for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+                swiftFileCount += 1
                 let source = try String(contentsOf: fileURL, encoding: .utf8)
                 let ns = source as NSString
                 for match in regex.matches(in: source, range: NSRange(location: 0, length: ns.length)) {
@@ -133,6 +143,7 @@ struct LocalizableCatalogTests {
                     referencedKeys.insert(key)
                 }
             }
+            #expect(swiftFileCount > 0, "Expected Swift files inside \(dir.lastPathComponent)")
         }
 
         #expect(referencedKeys.count >= 300)

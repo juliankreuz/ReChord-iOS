@@ -37,29 +37,205 @@ struct ArchitectureGuardrailTests {
         return result.sorted { $0.path < $1.path }
     }
 
-    /// Extracts top-level `import <Module>` names while stripping `/* ... */` block comments and `//` line comments.
+    /// Strips `//` line comments and nested `/* ... */` block comments in a single pass while properly
+    /// lexing standard (`"..."`), multiline (`"""..."""`), and raw (`#"..."#`, `#"""..."""#`) Swift strings.
+    /// When `blankStrings` is true, non-newline characters inside string literals are replaced with spaces
+    /// so string contents (such as `"foo; import Combine"`) cannot mimic top-level `import` statements.
+    private static func stripSwiftComments(in source: String, blankStrings: Bool = false) -> String {
+        var result = ""
+        result.reserveCapacity(source.count)
+        let chars = Array(source)
+        let count = chars.count
+        var i = 0
+        var blockDepth = 0
+        var inLineComment = false
+        var inString = false
+        var stringHashCount = 0
+        var stringIsMultiline = false
+
+        func hasQuotes(at index: Int, count quoteCount: Int) -> Bool {
+            guard index + quoteCount <= count else { return false }
+            for offset in 0..<quoteCount where chars[index + offset] != "\"" {
+                return false
+            }
+            return true
+        }
+
+        func hasHashes(at index: Int, count hashCount: Int) -> Bool {
+            guard index + hashCount <= count else { return false }
+            for offset in 0..<hashCount where chars[index + offset] != "#" {
+                return false
+            }
+            return true
+        }
+
+        while i < count {
+            let c = chars[i]
+            let next: Character? = (i + 1 < count) ? chars[i + 1] : nil
+
+            if inLineComment {
+                if c == "\n" {
+                    inLineComment = false
+                    result.append(c)
+                }
+                i += 1
+                continue
+            }
+
+            if blockDepth > 0 {
+                if c == "/" && next == "*" {
+                    blockDepth += 1
+                    i += 2
+                    continue
+                } else if c == "*" && next == "/" {
+                    blockDepth -= 1
+                    if blockDepth == 0 {
+                        // Separate adjacent tokens (e.g. `import/*c*/Combine`).
+                        result.append(" ")
+                    }
+                    i += 2
+                    continue
+                } else if c == "\n" {
+                    result.append(c)
+                }
+                i += 1
+                continue
+            }
+
+            if inString {
+                // Handle backslash escape sequence (`\` followed by `stringHashCount` `#` chars + escaped char).
+                if c == "\\" && hasHashes(at: i + 1, count: stringHashCount) && i + 1 + stringHashCount < count {
+                    let advance = 2 + stringHashCount
+                    for offset in 0..<advance {
+                        let ch = chars[i + offset]
+                        result.append(blankStrings && ch != "\n" ? " " : ch)
+                    }
+                    i += advance
+                    continue
+                }
+                // Check closing delimiter (`"""` or `"` followed by `stringHashCount` `#` chars).
+                let quoteCount = stringIsMultiline ? 3 : 1
+                if hasQuotes(at: i, count: quoteCount) && hasHashes(at: i + quoteCount, count: stringHashCount) {
+                    let delimLen = quoteCount + stringHashCount
+                    for offset in 0..<delimLen {
+                        result.append(blankStrings ? " " : chars[i + offset])
+                    }
+                    inString = false
+                    i += delimLen
+                    continue
+                }
+                result.append(blankStrings && c != "\n" ? " " : c)
+                i += 1
+                continue
+            }
+
+            if c == "/" && next == "/" {
+                inLineComment = true
+                i += 2
+                continue
+            }
+            if c == "/" && next == "*" {
+                blockDepth = 1
+                i += 2
+                continue
+            }
+
+            // Detect raw or standard string literal opening: zero or more `#` followed by `"""` or `"`.
+            var hashes = 0
+            while i + hashes < count && chars[i + hashes] == "#" {
+                hashes += 1
+            }
+            if i + hashes < count && chars[i + hashes] == "\"" {
+                let isMultiline = hasQuotes(at: i + hashes, count: 3)
+                let quoteCount = isMultiline ? 3 : 1
+                let delimLen = hashes + quoteCount
+                for offset in 0..<delimLen {
+                    result.append(blankStrings ? " " : chars[i + offset])
+                }
+                inString = true
+                stringHashCount = hashes
+                stringIsMultiline = isMultiline
+                i += delimLen
+                continue
+            }
+
+            result.append(c)
+            i += 1
+        }
+        return result
+    }
+
+    /// Extracts top-level `import <Module>` names after single-pass comment stripping & string blanking,
+    /// supporting SE-0409 modifiers and `;`-chained statements.
     private static func importedModules(in source: String) -> Set<String> {
-        let strippedBlockComments = source.replacingOccurrences(
-            of: #"/\*[\s\S]*?\*/"#,
-            with: "",
-            options: .regularExpression
-        )
+        let stripped = stripSwiftComments(in: source, blankStrings: true)
         var modules: Set<String> = []
-        for rawLine in strippedBlockComments.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.hasPrefix("//") else { continue }
-            // Match `import Module`, `@testable import Module`, `@_exported import Module`, `public import Module`
-            if let range = line.range(
-                of: #"^(?:@[A-Za-z_]+\s+|public\s+|internal\s+|private\s+|package\s+)*import\s+(?:typealias\s+|struct\s+|class\s+|enum\s+|protocol\s+|let\s+|var\s+|func\s+)?([A-Za-z_][A-Za-z0-9_]*)"#,
-                options: .regularExpression
-            ) {
-                let matched = String(line[range])
-                if let moduleName = matched.split(whereSeparator: { $0.isWhitespace }).last {
-                    modules.insert(String(moduleName))
+        let pattern = #"^(?:@[A-Za-z_]+\s+|public\s+|internal\s+|private\s+|fileprivate\s+|package\s+)*import\s+(?:typealias\s+|struct\s+|class\s+|enum\s+|protocol\s+|let\s+|var\s+|func\s+)?([A-Za-z_][A-Za-z0-9_]*)"#
+        for rawLine in stripped.components(separatedBy: .newlines) {
+            for statement in rawLine.split(separator: ";") {
+                let line = statement.trimmingCharacters(in: .whitespaces)
+                if let range = line.range(of: pattern, options: .regularExpression) {
+                    let matched = String(line[range])
+                    if let moduleName = matched.split(whereSeparator: { $0.isWhitespace }).last {
+                        modules.insert(String(moduleName))
+                    }
                 }
             }
         }
         return modules
+    }
+
+    /// Scans forward over `.target(...)` declarations in comment-stripped `Package.swift` text and returns
+    /// the balanced block whose leading `name:` argument matches `targetName`.
+    private static func targetBlock(named targetName: String, in strippedManifest: String) -> String? {
+        let escapedName = NSRegularExpression.escapedPattern(for: targetName)
+        let headerPattern = #"^\.target\(\s*name:\s*""# + escapedName + #"""#
+        var searchStart = strippedManifest.startIndex
+
+        while let callRange = strippedManifest.range(
+            of: ".target(",
+            range: searchStart..<strippedManifest.endIndex
+        ) {
+            let blockStart = callRange.lowerBound
+            var depth = 0
+            var inString = false
+            var idx = blockStart
+            var blockEnd: String.Index?
+
+            while idx < strippedManifest.endIndex {
+                let c = strippedManifest[idx]
+                let nextIdx = strippedManifest.index(after: idx)
+                if inString {
+                    if c == "\\" && nextIdx < strippedManifest.endIndex {
+                        idx = strippedManifest.index(after: nextIdx)
+                        continue
+                    } else if c == "\"" {
+                        inString = false
+                    }
+                } else {
+                    if c == "\"" {
+                        inString = true
+                    } else if c == "(" {
+                        depth += 1
+                    } else if c == ")" {
+                        depth -= 1
+                        if depth == 0 {
+                            blockEnd = idx
+                            break
+                        }
+                    }
+                }
+                idx = nextIdx
+            }
+
+            guard let blockEnd else { break }
+            let block = String(strippedManifest[blockStart...blockEnd])
+            if block.range(of: headerPattern, options: .regularExpression) != nil {
+                return block
+            }
+            searchStart = strippedManifest.index(after: blockEnd)
+        }
+        return nil
     }
 
     private static func lineCount(of fileURL: URL) throws -> Int {
@@ -187,6 +363,21 @@ struct ArchitectureGuardrailTests {
             ],
         ]
 
+        let discoveredDirs = Set(
+            try FileManager.default.contentsOfDirectory(
+                at: sourcesRoot,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .map(\.lastPathComponent)
+        )
+        let expectedDirs = Set(allowedReChordImports.keys).union(["ReChordAnalyzerC", "ReChordLoopMixC"])
+        #expect(
+            discoveredDirs == expectedDirs,
+            "Sources/ targets diverged from architecture guardrail matrix (discovered: \(discoveredDirs.sorted()), expected: \(expectedDirs.sorted()))"
+        )
+
         var violations: [String] = []
         for (target, allowed) in allowedReChordImports.sorted(by: { $0.key < $1.key }) {
             let files = try Self.swiftFiles(under: sourcesRoot.appendingPathComponent(target))
@@ -224,20 +415,41 @@ struct ArchitectureGuardrailTests {
         #expect(violations.isEmpty, "Unexpected Combine imports: \(violations)")
     }
 
-    @Test("C++ DSP & analyzer targets keep -fno-fast-math and forbid -ffast-math")
+    @Test("C++ DSP & analyzer targets keep -fno-fast-math and forbid fast-math flags")
     func cppTargetsPreserveNoFastMath() throws {
         let iosRoot = try Self.iosRootURL()
-        let manifest = try String(
+        let rawManifest = try String(
             contentsOf: iosRoot.appendingPathComponent("Packages/ReChordKit/Package.swift"),
             encoding: .utf8
         )
-        let noFastMathCount = manifest.components(separatedBy: "\"-fno-fast-math\"").count - 1
-        #expect(noFastMathCount >= 2, "Expected -fno-fast-math on both ReChordAnalyzerC and ReChordLoopMixC")
-        #expect(!manifest.contains("\"-ffast-math\""), "Found forbidden -ffast-math flag in Package.swift")
-        #expect(manifest.contains("\"-ffp-contract=off\""), "Expected -ffp-contract=off on ReChordAnalyzerC")
+        let manifest = Self.stripSwiftComments(in: rawManifest)
+
+        let analyzerBlock = try #require(
+            Self.targetBlock(named: "ReChordAnalyzerC", in: manifest),
+            "Could not locate ReChordAnalyzerC target block in Package.swift"
+        )
+        let loopMixBlock = try #require(
+            Self.targetBlock(named: "ReChordLoopMixC", in: manifest),
+            "Could not locate ReChordLoopMixC target block in Package.swift"
+        )
+
+        #expect(analyzerBlock.contains("\"-fno-fast-math\""), "ReChordAnalyzerC must keep -fno-fast-math")
+        #expect(analyzerBlock.contains("\"-ffp-contract=off\""), "ReChordAnalyzerC must keep -ffp-contract=off")
+        #expect(loopMixBlock.contains("\"-fno-fast-math\""), "ReChordLoopMixC must keep -fno-fast-math")
+
+        let forbiddenFlags = [
+            "\"-ffast-math\"",
+            "\"-Ofast\"",
+            "\"-funsafe-math-optimizations\"",
+            "\"-ffinite-math-only\"",
+            "\"-ffp-contract=fast\"",
+        ]
+        for flag in forbiddenFlags {
+            #expect(!manifest.contains(flag), "Found forbidden fast-math flag \(flag) in Package.swift")
+        }
     }
 
-    @Test("Deployment target stays aligned on iOS 18.0 across Package.swift and project.pbxproj")
+    @Test("Deployment target stays aligned on iOS 18.0 across Package.swift, project.pbxproj, and xcconfig")
     func deploymentTargetAlignedOnIOS18() throws {
         let iosRoot = try Self.iosRootURL()
         let manifest = try String(
@@ -256,5 +468,55 @@ struct ArchitectureGuardrailTests {
         #expect(matches.count >= 4, "Expected project + app target Debug/Release deployment targets")
         let values = matches.map { ns.substring(with: $0.range(at: 1)) }
         #expect(values.allSatisfy { $0 == "18.0" }, "Mismatched IPHONEOS_DEPLOYMENT_TARGET values: \(values)")
+
+        let xcconfigRegex = try NSRegularExpression(
+            pattern: #"(?m)^\s*IPHONEOS_DEPLOYMENT_TARGET(?:\[[^\]]*\])?\s*=\s*([0-9.]+)(?:\s*//.*)?\s*$"#
+        )
+        let baseConfig = try String(
+            contentsOf: iosRoot.appendingPathComponent("Config/Base.xcconfig"),
+            encoding: .utf8
+        )
+        let baseNS = baseConfig as NSString
+        let baseMatches = xcconfigRegex.matches(in: baseConfig, range: NSRange(location: 0, length: baseNS.length))
+        #expect(baseMatches.count == 1, "Expected IPHONEOS_DEPLOYMENT_TARGET in Config/Base.xcconfig")
+        #expect(
+            baseMatches.map { baseNS.substring(with: $0.range(at: 1)) } == ["18.0"],
+            "Config/Base.xcconfig IPHONEOS_DEPLOYMENT_TARGET must be 18.0"
+        )
+        for flavorConfig in ["Config/Prod.xcconfig", "Config/Preview.xcconfig"] {
+            let text = try String(
+                contentsOf: iosRoot.appendingPathComponent(flavorConfig),
+                encoding: .utf8
+            )
+            let flavorNS = text as NSString
+            let flavorValues = xcconfigRegex
+                .matches(in: text, range: NSRange(location: 0, length: flavorNS.length))
+                .map { flavorNS.substring(with: $0.range(at: 1)) }
+            #expect(
+                flavorValues.allSatisfy { $0 == "18.0" },
+                "\(flavorConfig) overrides IPHONEOS_DEPLOYMENT_TARGET to \(flavorValues)"
+            )
+        }
+    }
+
+    @Test("Import parser handles raw/multiline strings, block comments, fileprivate, and semicolon chains")
+    func importParserEdgeCases() {
+        let sample = #"""
+        // Comment with /* opener that must not swallow following imports
+        fileprivate import Combine
+        import Foundation; import SwiftUI
+        import/*comment*/AppKit
+        /* block comment with import UIKit and /* nested import AVFoundation */ */
+        let raw1 = #"say "hi" /* not a comment */"#
+        let raw2 = #"trailing backslash\"#
+        let fake = "foo; import MediaPlayer"
+        let multi = """
+        say "hi
+        import AVKit
+        """
+        @testable import ReChordCore
+        """#
+        let parsed = Self.importedModules(in: sample)
+        #expect(parsed == ["Combine", "Foundation", "SwiftUI", "AppKit", "ReChordCore"])
     }
 }

@@ -246,7 +246,7 @@ public struct NowPlayingView: View {
                     listenTogether: listenTogether,
                     reduceMotion: reduceMotion,
                     reduceDynamicBlur: reduceBlur,
-                    onOpenListenTogether: listenTogether != nil ? { showListenTogether = true } : nil,
+                    onOpenListenTogether: (listenTogether != nil && makeListenTogetherSheet != nil) ? { showListenTogether = true } : nil,
                     onOpenAudioPipeline: { showAudioPipeline = true },
                     onDismiss: { showAudioOutput = false }
                 )
@@ -589,7 +589,7 @@ public struct NowPlayingView: View {
             onUploadToWebDAV: (hasWebDAVServer && isLocalTrack && song?.isCueSplitTrack == false)
                 ? { if let song { webdavUploadSong = song } }
                 : nil,
-            onEditTags: canEditLocal ? { if let song { editingTagSong = song } } : nil,
+            onEditTags: (canEditLocal && makeTagEditorSheet != nil) ? { if let song { editingTagSong = song } } : nil,
             onChangeArtwork: canEditLocal ? { if let song { changeArtworkSong = song } } : nil,
             onRemoveFromLibrary: (library != nil && isLocalTrack) ? {
                 if let song, let library {
