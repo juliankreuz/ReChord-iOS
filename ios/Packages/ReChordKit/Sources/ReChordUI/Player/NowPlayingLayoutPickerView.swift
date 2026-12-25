@@ -177,6 +177,7 @@ public struct NowPlayingLayoutPickerView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(colors.background.ignoresSafeArea())
         }
+        .presentationDragIndicator(.visible)
         .sheet(isPresented: $showVinylEditor) {
             NavigationStack {
                 VinylAppearanceEditorView(
@@ -184,9 +185,11 @@ public struct NowPlayingLayoutPickerView: View {
                     song: player.currentSong,
                     tintSample: tintSample
                 )
+                .rechordInteractiveBackNavigation()
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showTapeEditor) {
             NavigationStack {
@@ -195,9 +198,11 @@ public struct NowPlayingLayoutPickerView: View {
                     song: player.currentSong,
                     tintSample: tintSample
                 )
+                .rechordInteractiveBackNavigation()
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSpeakerEditor) {
             NavigationStack {
@@ -206,9 +211,11 @@ public struct NowPlayingLayoutPickerView: View {
                     song: player.currentSong,
                     tintSample: effectiveTintSample
                 )
+                .rechordInteractiveBackNavigation()
             }
             .environment(\.rechordThemePreference, player.settings.preferredTheme)
             .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
+            .presentationDragIndicator(.visible)
         }
         .task(id: player.currentSong?.id) {
             guard tintSample == .neutral, let song = player.currentSong else {

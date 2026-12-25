@@ -17,6 +17,7 @@ public struct HomeView: View {
     public let onOpenSettings: (() -> Void)?
     public let onOpenAccountMenu: (() -> Void)?
     public let onSwipeProfile: ((Bool) -> Bool)?
+    public let popToRootToken: Int
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -30,6 +31,7 @@ public struct HomeView: View {
     @State private var showRadioPage = false
     @State private var showAllMoodsPage = false
     @State private var infoSong: Song?
+    @State private var scrollToTopToken = 0
 
     public init(
         player: ReChordPlayerEngine,
@@ -38,7 +40,8 @@ public struct HomeView: View {
         stats: ListeningStatsStore? = nil,
         onOpenSettings: (() -> Void)? = nil,
         onOpenAccountMenu: (() -> Void)? = nil,
-        onSwipeProfile: ((Bool) -> Bool)? = nil
+        onSwipeProfile: ((Bool) -> Bool)? = nil,
+        popToRootToken: Int = 0
     ) {
         self.player = player
         self.library = library
@@ -47,6 +50,7 @@ public struct HomeView: View {
         self.onOpenSettings = onOpenSettings
         self.onOpenAccountMenu = onOpenAccountMenu
         self.onSwipeProfile = onSwipeProfile
+        self.popToRootToken = popToRootToken
     }
 
     private var colors: ReChordColors {
@@ -246,6 +250,14 @@ public struct HomeView: View {
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo("home-top", anchor: .top)
                     }
+                }
+                .onChange(of: scrollToTopToken) { _, _ in
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo("home-top", anchor: .top)
+                    }
+                }
+                .rechordInteractiveBackNavigation(popToRootToken: popToRootToken) {
+                    scrollToTopToken &+= 1
                 }
             }
             .background(colors.background.ignoresSafeArea())

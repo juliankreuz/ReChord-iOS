@@ -23,7 +23,9 @@ public struct AudioOutputDrawerOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @State private var appeared = false
     @State private var isDismissing = false
-    @GestureState private var dragOffset: CGFloat = 0
+    @GestureState private var isDrawerDragAlive = false
+    @State private var drawerDragAxis: NowPlayingSheetDragAxis = .undecided
+    @State private var dragOffset: CGFloat = 0
 
     public init(
         player: ReChordPlayerEngine,
@@ -101,10 +103,17 @@ public struct AudioOutputDrawerOverlay: View {
         GeometryReader { geo in
             let maxDrawerWidth = min(geo.size.width, 520)
             let maxDrawerHeight = max(240, geo.size.height - geo.safeAreaInsets.top - 24)
+            let liveScrimOpacity = appeared
+                ? GestureNavigationMath.scrimOpacity(
+                    baseOpacity: 0.45,
+                    offset: Double(dragOffset),
+                    travel: 280.0
+                )
+                : 0.0
 
             ZStack(alignment: .bottom) {
                 // Scrim backdrop
-                Color.black.opacity(appeared ? 0.45 : 0.0)
+                Color.black.opacity(liveScrimOpacity)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -117,23 +126,51 @@ public struct AudioOutputDrawerOverlay: View {
                 drawerContent(bottomSafeInset: geo.safeAreaInsets.bottom, maxHeight: maxDrawerHeight)
                     .frame(width: maxDrawerWidth)
                     .offset(y: appeared ? max(0, dragOffset) : 420)
-                    .animation(
-                        effectiveReduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
-                        value: dragOffset
-                    )
-                    .gesture(
-                        DragGesture(minimumDistance: 10)
-                            .updating($dragOffset) { value, state, _ in
-                                state = max(0, value.translation.height)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: CGFloat(GestureNavigationMath.verticalDismissTouchSlop), coordinateSpace: .global)
+                            .updating($isDrawerDragAlive) { _, alive, _ in
+                                alive = true
+                            }
+                            .onChanged { value in
+                                guard !isDismissing else { return }
+                                if drawerDragAxis == .undecided {
+                                    let resolved = GestureNavigationMath.resolveVerticalDismissAxis(
+                                        dx: Double(value.translation.width),
+                                        dy: Double(value.translation.height)
+                                    )
+                                    guard resolved != .undecided else { return }
+                                    drawerDragAxis = resolved
+                                }
+                                guard drawerDragAxis == .dismiss else { return }
+                                dragOffset = max(0, value.translation.height)
                             }
                             .onEnded { value in
-                                if value.translation.height > 90 || value.predictedEndTranslation.height > 160 {
+                                let latched = drawerDragAxis
+                                drawerDragAxis = .undecided
+                                guard latched == .dismiss else {
+                                    resetDrawerDragOffset()
+                                    return
+                                }
+                                if GestureNavigationMath.shouldCommitVerticalDismiss(
+                                    offsetY: max(0, Double(value.translation.height)),
+                                    velocityY: Double(value.velocity.height),
+                                    distanceThreshold: 88.0,
+                                    velocityThreshold: 480.0
+                                ) {
                                     dismissAnimated()
+                                } else {
+                                    resetDrawerDragOffset()
                                 }
                             }
                     )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+        .onChange(of: isDrawerDragAlive) { _, alive in
+            if !alive && !isDismissing && (drawerDragAxis != .undecided || dragOffset != 0) {
+                drawerDragAxis = .undecided
+                resetDrawerDragOffset()
+            }
         }
         .ignoresSafeArea(edges: .bottom)
         .environment(\.colorScheme, .dark)
@@ -456,6 +493,16 @@ public struct AudioOutputDrawerOverlay: View {
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
+    }
+
+    private func resetDrawerDragOffset() {
+        if effectiveReduceMotion {
+            dragOffset = 0
+        } else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                dragOffset = 0
+            }
+        }
     }
 
     private func dismissAnimated(_ after: (() -> Void)? = nil) {

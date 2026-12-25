@@ -70,6 +70,7 @@ public struct QobuzSignInSheet: View {
                 }
                 .padding(16)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(colors.background.ignoresSafeArea())
             .navigationTitle(ReChordL10n.string("qobuz_account_title", fallback: "Qobuz"))
             #if os(iOS)
@@ -89,7 +90,7 @@ public struct QobuzSignInSheet: View {
                 localError = nil
             }
             #if os(iOS)
-            .fullScreenCover(isPresented: $showWebLogin) {
+            .sheet(isPresented: $showWebLogin) {
                 QobuzWebLoginSheet { token, capturedAppId in
                     showWebLogin = false
                     Task {
@@ -105,10 +106,14 @@ public struct QobuzSignInSheet: View {
                     }
                 }
                 .environment(\.rechordThemePreference, themePreference)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
             }
             #endif
+            .rechordInteractiveBackNavigation()
         }
         .tint(colors.primary)
+        .presentationDragIndicator(.visible)
     }
 
     // MARK: - Signed-In Account Management

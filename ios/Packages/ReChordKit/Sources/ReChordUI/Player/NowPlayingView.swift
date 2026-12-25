@@ -403,10 +403,12 @@ public struct NowPlayingView: View {
                             }
                         }
                     }
+                    .rechordInteractiveBackNavigation()
                 }
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
                 .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
+                .presentationDragIndicator(.visible)
             }
         }
         .sheet(isPresented: $showEqualizer) {
@@ -2217,7 +2219,10 @@ public struct NowPlayingView: View {
 
     private var lyricsModeLayout: some View {
         VStack(spacing: 12) {
-            compactPaneHeader
+            compactPaneHeader(onReturnToCover: {
+                ReChordHaptics.tick(enabled: hapticsEnabled)
+                showLyrics = false
+            })
             SyncedLyricsView(player: player, store: lyricsStore, accentColor: dynamicLyricAccent)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             ThinScrubberRow(
@@ -2235,13 +2240,23 @@ public struct NowPlayingView: View {
         }
         .padding(.horizontal, 24)
         .padding(.bottom, 12)
+        .rechordLeadingEdgeBackSwipe(
+            isEnabled: !hasBlockingOverlay,
+            reduceMotion: reduceMotion,
+            hapticEnabled: hapticsEnabled
+        ) {
+            showLyrics = false
+        }
     }
 
     // MARK: - 4. Inline Queue Pane Layout (Android PlayerPane.Queue Parity)
 
     private var inlineQueueModeLayout: some View {
         VStack(spacing: 10) {
-            compactPaneHeader
+            compactPaneHeader(onReturnToCover: {
+                ReChordHaptics.tick(enabled: hapticsEnabled)
+                showQueue = false
+            })
             InlineQueuePaneView(player: player, online: online) { song in
                 infoSongOverride = song
                 showSongInfo = true
@@ -2251,27 +2266,42 @@ public struct NowPlayingView: View {
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 12)
+        .rechordLeadingEdgeBackSwipe(
+            isEnabled: !hasBlockingOverlay,
+            reduceMotion: reduceMotion,
+            hapticEnabled: hapticsEnabled
+        ) {
+            showQueue = false
+        }
     }
 
-    private var compactPaneHeader: some View {
+    private func compactPaneHeader(onReturnToCover: @escaping () -> Void) -> some View {
         HStack(spacing: 12) {
-            SongArtworkView(
-                song: player.currentSong,
-                size: 42,
-                cornerRadius: 8,
-                preservePreviousDuringLoad: true
-            )
-            VStack(alignment: .leading, spacing: 2) {
-                Text(player.currentSong?.title ?? "Not Playing")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text(player.currentSong?.artist ?? "—")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.68))
-                    .lineLimit(1)
+            Button(action: onReturnToCover) {
+                HStack(spacing: 12) {
+                    SongArtworkView(
+                        song: player.currentSong,
+                        size: 42,
+                        cornerRadius: 8,
+                        preservePreviousDuringLoad: true
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(player.currentSong?.title ?? "Not Playing")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text(player.currentSong?.artist ?? "—")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.68))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
             }
-            Spacer()
+            .buttonStyle(.plain)
+            .accessibilityLabel(ReChordL10n.string("back", fallback: "Back"))
+
             circularControlButton(
                 systemImage: "ellipsis",
                 tint: .white,
@@ -2426,6 +2456,15 @@ public struct NowPlayingView: View {
                         player.settings.videoAspectSquare.toggle()
                     }
                 }
+                .offset(x: defaultSwipeState.offsetX * 0.55)
+                .alternateTrackSwipe(
+                    enabled: !hasBlockingOverlay,
+                    reduceMotion: reduceMotion,
+                    hapticEnabled: hapticsEnabled,
+                    state: $defaultSwipeState,
+                    onSkipNext: { player.skipNext(manual: true) },
+                    onSkipPrevious: { player.skipPrevious() }
+                )
 
                 HStack(spacing: 8) {
                     Button {
@@ -2815,6 +2854,7 @@ private struct LyricsOffsetSheet: View {
         }
         .tint(colors.primary)
         .presentationDetents([.height(310)])
+        .presentationDragIndicator(.visible)
         .onAppear {
             store.syncGlobalOffset(ms: settings.globalLyricsOffsetMs)
         }

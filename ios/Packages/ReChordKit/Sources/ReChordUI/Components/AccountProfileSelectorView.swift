@@ -16,8 +16,13 @@ public struct AccountProfileSelectorView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @State private var isManaging: Bool = false
     @State private var pendingSignOutAccount: GoogleAccountSession?
+    @GestureState private var isCardDragAlive: Bool = false
+    @State private var cardDragAxis: FloatingCardDismissAxis = .undecided
+    @State private var cardDragOffset: CGSize = .zero
 
     public init(
         online: OnlineMusicStore,
@@ -39,9 +44,23 @@ public struct AccountProfileSelectorView: View {
         max(1, online.googleAccounts.reduce(0) { $0 + max(1, $1.profiles.count) })
     }
 
+    private func resetCardDragOffset() {
+        if systemReduceMotion {
+            cardDragOffset = .zero
+        } else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                cardDragOffset = .zero
+            }
+        }
+    }
+
     public var body: some View {
+        let isRTL = layoutDirection == .rightToLeft
+        let dragDistance = max(abs(Double(cardDragOffset.width)), abs(Double(cardDragOffset.height)))
+        let dismissProgress = GestureNavigationMath.dismissProgress(offset: dragDistance, travel: 150.0)
+
         ZStack(alignment: .topTrailing) {
-            Color.black.opacity(0.45)
+            Color.black.opacity(max(0, 0.45 * (1.0 - dismissProgress)))
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -53,7 +72,63 @@ public struct AccountProfileSelectorView: View {
             selectorCard
                 .padding(.top, 56)
                 .padding(.horizontal, 16)
+                .offset(systemReduceMotion ? .zero : cardDragOffset)
+                .opacity(max(0.35, 1.0 - dismissProgress * 0.65))
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                        .updating($isCardDragAlive) { _, alive, _ in
+                            alive = true
+                        }
+                        .onChanged { value in
+                            if cardDragAxis == .undecided {
+                                let resolved = GestureNavigationMath.resolveFloatingCardDismissAxis(
+                                    dx: Double(value.translation.width),
+                                    dy: Double(value.translation.height),
+                                    isRTL: isRTL,
+                                    allowUpward: totalProfileRowCount <= 4
+                                )
+                                guard resolved != .undecided else { return }
+                                cardDragAxis = resolved
+                            }
+                            switch cardDragAxis {
+                            case .dismissTrailing:
+                                let dx = isRTL ? min(0, value.translation.width) : max(0, value.translation.width)
+                                cardDragOffset = CGSize(width: dx * 0.72, height: 0)
+                            case .dismissUp:
+                                cardDragOffset = CGSize(width: 0, height: min(0, value.translation.height) * 0.72)
+                            case .undecided, .rejected:
+                                break
+                            }
+                        }
+                        .onEnded { value in
+                            let latched = cardDragAxis
+                            cardDragAxis = .undecided
+                            guard latched == .dismissTrailing || latched == .dismissUp else {
+                                resetCardDragOffset()
+                                return
+                            }
+                            if GestureNavigationMath.shouldCommitFloatingCardDismiss(
+                                axis: latched,
+                                dx: Double(value.translation.width),
+                                dy: Double(value.translation.height),
+                                velocityX: Double(value.velocity.width),
+                                velocityY: Double(value.velocity.height),
+                                isRTL: isRTL
+                            ) {
+                                cardDragOffset = .zero
+                                onDismiss()
+                            } else {
+                                resetCardDragOffset()
+                            }
+                        }
+                )
                 .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
+        }
+        .onChange(of: isCardDragAlive) { _, alive in
+            if !alive && (cardDragAxis != .undecided || cardDragOffset != .zero) {
+                cardDragAxis = .undecided
+                resetCardDragOffset()
+            }
         }
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) {

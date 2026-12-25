@@ -50,6 +50,7 @@ public struct ReChordRootView: View {
     @State private var nowPlayingSheet = NowPlayingSheetController()
     #endif
     @State private var selectedTab: ReChordTab = .home
+    @State private var tabPopToRootTokens: [ReChordTab: Int] = [:]
     @State private var showNowPlaying = false
     @State private var showSettings = false
     @State private var showAccountSelector = false
@@ -327,6 +328,7 @@ public struct ReChordRootView: View {
                     initialInviteServerURL: serverURL,
                     showDoneButton: true
                 )
+                .rechordInteractiveBackNavigation()
             }
         case .importPlaylist(_, let urlString):
             PlaylistLinkImportSheet(
@@ -340,6 +342,7 @@ public struct ReChordRootView: View {
                     player: player,
                     online: online
                 )
+                .rechordInteractiveBackNavigation()
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button(ReChordL10n.string("done", fallback: "Done")) {
@@ -579,11 +582,24 @@ public struct ReChordRootView: View {
         #endif
     }
 
+    private var tabSelectionBinding: Binding<ReChordTab> {
+        Binding(
+            get: { selectedTab },
+            set: { newTab in
+                if newTab == selectedTab {
+                    tabPopToRootTokens[newTab, default: 0] &+= 1
+                } else {
+                    selectedTab = newTab
+                }
+            }
+        )
+    }
+
     #if os(iOS)
     @ViewBuilder
     private func iosTabShell(useLandscapeBar: Bool, combinedWidth: CGFloat) -> some View {
         if #available(iOS 26.1, *) {
-            TabView(selection: $selectedTab) {
+            TabView(selection: tabSelectionBinding) {
                 tabItems(includeLegacyMiniPlayer: false)
             }
             .tabViewStyle(.sidebarAdaptable)
@@ -599,7 +615,7 @@ public struct ReChordRootView: View {
                 }
             }
         } else if #available(iOS 26.0, *) {
-            TabView(selection: $selectedTab) {
+            TabView(selection: tabSelectionBinding) {
                 tabItems(includeLegacyMiniPlayer: !useLandscapeBar)
             }
             .tabViewStyle(.sidebarAdaptable)
@@ -610,7 +626,7 @@ public struct ReChordRootView: View {
                 }
             }
         } else {
-            TabView(selection: $selectedTab) {
+            TabView(selection: tabSelectionBinding) {
                 tabItems(includeLegacyMiniPlayer: !useLandscapeBar)
             }
             .tabViewStyle(.sidebarAdaptable)
@@ -634,7 +650,8 @@ public struct ReChordRootView: View {
                         stats: statsStore,
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
-                        onSwipeProfile: handleTopBarProfileSwipe
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        popToRootToken: tabPopToRootTokens[.home, default: 0]
                     ),
                     includeLegacyMiniPlayer: includeLegacyMiniPlayer
                 )
@@ -652,7 +669,8 @@ public struct ReChordRootView: View {
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
                         onSwipeProfile: handleTopBarProfileSwipe,
-                        onSwitchToLocalTab: { selectedTab = .local }
+                        onSwitchToLocalTab: { selectedTab = .local },
+                        popToRootToken: tabPopToRootTokens[.library, default: 0]
                     ),
                     includeLegacyMiniPlayer: includeLegacyMiniPlayer
                 )
@@ -668,7 +686,8 @@ public struct ReChordRootView: View {
                         remoteLibraries: remoteLibraries,
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
-                        onSwipeProfile: handleTopBarProfileSwipe
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        popToRootToken: tabPopToRootTokens[.local, default: 0]
                     ),
                     includeLegacyMiniPlayer: includeLegacyMiniPlayer
                 )
@@ -685,7 +704,8 @@ public struct ReChordRootView: View {
                         remoteLibraries: remoteLibraries,
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
-                        onSwipeProfile: handleTopBarProfileSwipe
+                        onSwipeProfile: handleTopBarProfileSwipe,
+                        popToRootToken: tabPopToRootTokens[.local, default: 0]
                     ),
                     includeLegacyMiniPlayer: includeLegacyMiniPlayer
                 )
@@ -703,7 +723,8 @@ public struct ReChordRootView: View {
                         onOpenSettings: { showSettings = true },
                         onOpenAccountMenu: handleTopBarAccountTap,
                         onSwipeProfile: handleTopBarProfileSwipe,
-                        onSwitchToLocalTab: { selectedTab = .local }
+                        onSwitchToLocalTab: { selectedTab = .local },
+                        popToRootToken: tabPopToRootTokens[.library, default: 0]
                     ),
                     includeLegacyMiniPlayer: includeLegacyMiniPlayer
                 )
@@ -718,7 +739,8 @@ public struct ReChordRootView: View {
                     online: online,
                     onOpenSettings: { showSettings = true },
                     onOpenAccountMenu: handleTopBarAccountTap,
-                    onSwipeProfile: handleTopBarProfileSwipe
+                    onSwipeProfile: handleTopBarProfileSwipe,
+                    popToRootToken: tabPopToRootTokens[.search, default: 0]
                 ),
                 includeLegacyMiniPlayer: includeLegacyMiniPlayer
             )
@@ -771,8 +793,12 @@ public struct ReChordRootView: View {
                 ForEach(tabs, id: \.tab) { item in
                     let isSelected = selectedTab == item.tab
                     Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            selectedTab = item.tab
+                        if selectedTab == item.tab {
+                            tabPopToRootTokens[item.tab, default: 0] &+= 1
+                        } else {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                selectedTab = item.tab
+                            }
                         }
                     } label: {
                         VStack(spacing: 2) {

@@ -147,6 +147,7 @@ public struct PlaylistPickerSheet: View {
                 }
                 .padding(.bottom, 24)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(colors.background.ignoresSafeArea())
             .navigationTitle(ReChordL10n.string("add_to_playlist", fallback: "Add to playlist"))
             #if os(iOS)
@@ -163,6 +164,7 @@ public struct PlaylistPickerSheet: View {
         }
         .tint(colors.primary)
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(isSubmitting)
         .alert(
             ReChordL10n.string("duplicate_song_title", fallback: "Already in playlist"),

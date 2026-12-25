@@ -61,6 +61,7 @@ public struct PlaylistLinkImportSheet: View {
                 .padding(.top, 16)
                 .padding(.bottom, 28)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(colors.background.ignoresSafeArea())
             .navigationTitle(
                 ReChordL10n.string("playlist_link_title", fallback: "Import playlist from link")
@@ -80,6 +81,7 @@ public struct PlaylistLinkImportSheet: View {
         }
         .tint(colors.primary)
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(isBusy)
         .onDisappear {
             activeTask?.cancel()

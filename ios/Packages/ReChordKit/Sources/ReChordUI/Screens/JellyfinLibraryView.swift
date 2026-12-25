@@ -206,6 +206,7 @@ public struct JellyfinConnectSheet: View {
                 }
                 .padding(.bottom, 28)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(colors.background.ignoresSafeArea())
             .navigationTitle(ReChordL10n.string("jellyfin", fallback: "Jellyfin"))
             #if os(iOS)
@@ -220,6 +221,7 @@ public struct JellyfinConnectSheet: View {
             }
         }
         .tint(colors.primary)
+        .presentationDragIndicator(.visible)
     }
 
     private func performTestConnection() async {

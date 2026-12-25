@@ -93,18 +93,32 @@ public struct NowPlayingContextMenuOverlay: View {
     public let onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
 
     @State private var showingSleepTimerPanel = false
     @State private var showingCustomSleepInput = false
     @State private var customMinutesText = "25"
     @State private var appeared = false
     @State private var isDismissing = false
+    @GestureState private var isMenuDragAlive = false
+    @State private var menuDragAxis: FloatingCardDismissAxis = .undecided
+    @State private var menuDragOffsetX: CGFloat = 0
 
     private let panelWidth: CGFloat = 256
     private let panelCornerRadius: CGFloat = 30
 
     private var effectiveReduceMotion: Bool {
         reduceMotion || systemReduceMotion
+    }
+
+    private func resetMenuDragOffset() {
+        if effectiveReduceMotion {
+            menuDragOffsetX = 0
+        } else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                menuDragOffsetX = 0
+            }
+        }
     }
 
     public init(
@@ -155,9 +169,15 @@ public struct NowPlayingContextMenuOverlay: View {
 
     public var body: some View {
         GeometryReader { geo in
+            let isRTL = layoutDirection == .rightToLeft
+            let swipeProgress = GestureNavigationMath.dismissProgress(
+                offset: abs(Double(menuDragOffsetX)),
+                travel: 160.0
+            )
+
             ZStack(alignment: .topTrailing) {
                 // Scrim dismiss backdrop
-                Color.black.opacity(appeared ? 0.36 : 0.0)
+                Color.black.opacity(appeared ? max(0, 0.36 * (1.0 - swipeProgress)) : 0.0)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -169,7 +189,67 @@ public struct NowPlayingContextMenuOverlay: View {
                     .padding(.top, max(54, geo.safeAreaInsets.top + 14))
                     .padding(.trailing, 18)
                     .scaleEffect(appeared ? 1.0 : 0.86, anchor: .topTrailing)
-                    .opacity(appeared ? 1.0 : 0.0)
+                    .opacity(appeared ? max(0.35, 1.0 - swipeProgress * 0.65) : 0.0)
+                    .offset(x: effectiveReduceMotion ? 0 : menuDragOffsetX)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                            .updating($isMenuDragAlive) { _, alive, _ in
+                                alive = true
+                            }
+                            .onChanged { value in
+                                guard !isDismissing else { return }
+                                if menuDragAxis == .undecided {
+                                    let resolved = GestureNavigationMath.resolveFloatingCardDismissAxis(
+                                        dx: Double(value.translation.width),
+                                        dy: Double(value.translation.height),
+                                        isRTL: isRTL,
+                                        allowUpward: false
+                                    )
+                                    guard resolved != .undecided else { return }
+                                    menuDragAxis = resolved
+                                }
+                                guard menuDragAxis == .dismissTrailing else { return }
+                                let trailingDelta = isRTL
+                                    ? min(0, value.translation.width)
+                                    : max(0, value.translation.width)
+                                menuDragOffsetX = trailingDelta * 0.72
+                            }
+                            .onEnded { value in
+                                let latched = menuDragAxis
+                                menuDragAxis = .undecided
+                                guard latched == .dismissTrailing else {
+                                    resetMenuDragOffset()
+                                    return
+                                }
+                                if GestureNavigationMath.shouldCommitFloatingCardDismiss(
+                                    axis: latched,
+                                    dx: Double(value.translation.width),
+                                    dy: Double(value.translation.height),
+                                    velocityX: Double(value.velocity.width),
+                                    velocityY: Double(value.velocity.height),
+                                    isRTL: isRTL
+                                ) {
+                                    if showingSleepTimerPanel {
+                                        ReChordHaptics.tick(enabled: player.settings.hapticFeedback)
+                                        resetMenuDragOffset()
+                                        withAnimation(effectiveReduceMotion ? nil : .snappy(duration: 0.22)) {
+                                            showingCustomSleepInput = false
+                                            showingSleepTimerPanel = false
+                                        }
+                                    } else {
+                                        dismissAnimated()
+                                    }
+                                } else {
+                                    resetMenuDragOffset()
+                                }
+                            }
+                    )
+            }
+        }
+        .onChange(of: isMenuDragAlive) { _, alive in
+            if !alive && !isDismissing && (menuDragAxis != .undecided || menuDragOffsetX != 0) {
+                menuDragAxis = .undecided
+                resetMenuDragOffset()
             }
         }
         .accessibilityAddTraits(.isModal)

@@ -145,6 +145,7 @@ public struct WebDAVUploadSheet: View {
         }
         .tint(colors.primary)
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private func upload(to server: RemoteServerConfig) {
@@ -320,5 +321,6 @@ public struct LocalFolderTracksSheet: View {
         }
         .tint(colors.primary)
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }

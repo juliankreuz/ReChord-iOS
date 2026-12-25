@@ -144,6 +144,7 @@ public struct SettingsView: View {
                 }
                 .padding(.bottom, 24)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(colors.background.ignoresSafeArea())
             .navigationTitle(ReChordL10n.string("settings", fallback: "Settings"))
             #if os(iOS)
@@ -166,8 +167,10 @@ public struct SettingsView: View {
             .sheet(isPresented: $showSignIn) {
                 YouTubeSignInSheet(online: online)
             }
+            .rechordInteractiveBackNavigation()
         }
         .tint(colors.primary)
+        .presentationDragIndicator(.visible)
     }
 
     // MARK: - Top Hub: App Mode Card (Android SettingsSheet.kt parity)

@@ -49,6 +49,7 @@ public struct LocalMusicView: View {
     public let onOpenSettings: (() -> Void)?
     public let onOpenAccountMenu: (() -> Void)?
     public let onSwipeProfile: ((Bool) -> Bool)?
+    public let popToRootToken: Int
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -122,7 +123,8 @@ public struct LocalMusicView: View {
         remoteLibraries: RemoteLibraryStore? = nil,
         onOpenSettings: (() -> Void)? = nil,
         onOpenAccountMenu: (() -> Void)? = nil,
-        onSwipeProfile: ((Bool) -> Bool)? = nil
+        onSwipeProfile: ((Bool) -> Bool)? = nil,
+        popToRootToken: Int = 0
     ) {
         self.library = library
         self.player = player
@@ -132,6 +134,7 @@ public struct LocalMusicView: View {
         self.onOpenSettings = onOpenSettings
         self.onOpenAccountMenu = onOpenAccountMenu
         self.onSwipeProfile = onSwipeProfile
+        self.popToRootToken = popToRootToken
     }
 
     private var colors: ReChordColors {
@@ -478,6 +481,8 @@ public struct LocalMusicView: View {
                 }
             }
             .background(colors.background.ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
+            .rechordInteractiveBackNavigation(popToRootToken: popToRootToken)
             .navigationTitle(ReChordL10n.string("local_music", fallback: "Local Music"))
             #if os(iOS)
             .toolbar(hideSystemTabBar ? .hidden : .visible, for: .tabBar)

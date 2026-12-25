@@ -11,10 +11,18 @@ public struct ReplayYearStoryView: View {
     public let yearSummary: ReplayYearSummary
     public let onDismiss: () -> Void
 
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
     @State private var currentIndex: Int = 0
     @State private var slideProgress: Double = 0
     @State private var isPaused: Bool = false
     @State private var accentColor: Color = ReplayYearButton.fallbackColor
+    @GestureState private var isStoryDragAlive: Bool = false
+    @State private var storyDragAxis: StoryDragAxis = .undecided
+    @State private var pullDismissOffsetY: CGFloat = 0
+    @State private var horizontalSwipeOffsetX: CGFloat = 0
+    @State private var isDismissingByDrag: Bool = false
 
     private enum Slide: Identifiable, Hashable {
         case opener
@@ -79,46 +87,144 @@ public struct ReplayYearStoryView: View {
         let activeSlides = slides
         let safeIndex = min(max(0, currentIndex), max(0, activeSlides.count - 1))
         let currentSlide = activeSlides[safeIndex]
+        let isRTL = layoutDirection == .rightToLeft
+        let pullScale = systemReduceMotion
+            ? 1.0
+            : GestureNavigationMath.fullScreenPullScale(offsetY: Double(pullDismissOffsetY))
+        let pullCornerRadius = systemReduceMotion
+            ? 0.0
+            : GestureNavigationMath.fullScreenPullCornerRadius(offsetY: Double(pullDismissOffsetY))
+        let pullBackdropOpacity = GestureNavigationMath.scrimOpacity(
+            baseOpacity: 1.0,
+            offset: Double(pullDismissOffsetY),
+            travel: 320.0
+        )
 
         ZStack {
-            storyBackdrop
+            Color.black.opacity(pullBackdropOpacity)
+                .ignoresSafeArea()
 
-            GeometryReader { geo in
-                HStack(spacing: 0) {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .frame(width: geo.size.width * 0.30)
-                        .onTapGesture { stepBackward() }
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .frame(width: geo.size.width * 0.70)
-                        .onTapGesture { stepForward(total: activeSlides.count) }
+            ZStack {
+                storyBackdrop
+
+                GeometryReader { geo in
+                    HStack(spacing: 0) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: geo.size.width * 0.30)
+                            .onTapGesture {
+                                guard !isStoryDragAlive, pullDismissOffsetY == 0 else { return }
+                                stepBackward()
+                            }
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: geo.size.width * 0.70)
+                            .onTapGesture {
+                                guard !isStoryDragAlive, pullDismissOffsetY == 0 else { return }
+                                stepForward(total: activeSlides.count)
+                            }
+                    }
+                    .onLongPressGesture(minimumDuration: 0.25, pressing: { pressing in
+                        isPaused = pressing
+                    }, perform: {})
                 }
-                .onLongPressGesture(minimumDuration: 0.25, pressing: { pressing in
-                    isPaused = pressing
-                }, perform: {})
+
+                VStack(spacing: 0) {
+                    topChrome(slideCount: activeSlides.count, activeIndex: safeIndex)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+
+                    Spacer(minLength: 16)
+
+                    slideContent(currentSlide)
+                        .id(currentSlide)
+                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                        .padding(.horizontal, 24)
+                        .offset(x: systemReduceMotion ? 0 : horizontalSwipeOffsetX)
+                        .allowsHitTesting(currentSlide == .summary)
+
+                    Spacer(minLength: 24)
+
+                    bottomHints(slideCount: activeSlides.count, activeIndex: safeIndex)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 22)
+                }
+                .animation(.easeOut(duration: 0.24), value: safeIndex)
             }
+            .clipShape(RoundedRectangle(cornerRadius: CGFloat(pullCornerRadius), style: .continuous))
+            .scaleEffect(CGFloat(pullScale))
+            .offset(y: systemReduceMotion ? 0 : max(0, pullDismissOffsetY))
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: CGFloat(GestureNavigationMath.storyTouchSlop), coordinateSpace: .local)
+                .updating($isStoryDragAlive) { _, alive, _ in
+                    alive = true
+                }
+                .onChanged { value in
+                    guard !isDismissingByDrag else { return }
+                    if storyDragAxis == .undecided {
+                        let resolved = GestureNavigationMath.resolveStoryDragAxis(
+                            dx: Double(value.translation.width),
+                            dy: Double(value.translation.height)
+                        )
+                        guard resolved != .undecided else { return }
+                        storyDragAxis = resolved
+                    }
 
-            VStack(spacing: 0) {
-                topChrome(slideCount: activeSlides.count, activeIndex: safeIndex)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
+                    switch storyDragAxis {
+                    case .verticalDismiss:
+                        pullDismissOffsetY = max(0, value.translation.height)
+                    case .horizontalStep:
+                        let damped = max(-72, min(72, value.translation.width * 0.38))
+                        horizontalSwipeOffsetX = damped
+                    case .undecided, .rejected:
+                        break
+                    }
+                }
+                .onEnded { value in
+                    let latched = storyDragAxis
+                    storyDragAxis = .undecided
 
-                Spacer(minLength: 16)
-
-                slideContent(currentSlide)
-                    .id(currentSlide)
-                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
-                    .padding(.horizontal, 24)
-                    .allowsHitTesting(currentSlide == .summary)
-
-                Spacer(minLength: 24)
-
-                bottomHints(slideCount: activeSlides.count, activeIndex: safeIndex)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 22)
+                    switch latched {
+                    case .verticalDismiss:
+                        let offsetY = max(0, Double(value.translation.height))
+                        let velocityY = Double(value.velocity.height)
+                        if GestureNavigationMath.shouldCommitVerticalDismiss(
+                            offsetY: offsetY,
+                            velocityY: velocityY,
+                            distanceThreshold: 110.0,
+                            velocityThreshold: 560.0
+                        ) {
+                            isDismissingByDrag = true
+                            onDismiss()
+                        } else {
+                            resetStoryDragOffsets()
+                        }
+                    case .horizontalStep:
+                        let step = GestureNavigationMath.storyStepDirection(
+                            dx: Double(value.translation.width),
+                            velocityX: Double(value.velocity.width),
+                            isRTL: isRTL
+                        )
+                        resetStoryDragOffsets()
+                        switch step {
+                        case .next:
+                            stepForward(total: activeSlides.count)
+                        case .previous:
+                            stepBackward()
+                        case nil:
+                            break
+                        }
+                    case .undecided, .rejected:
+                        resetStoryDragOffsets()
+                    }
+                }
+        )
+        .onChange(of: isStoryDragAlive) { _, alive in
+            if !alive && !isDismissingByDrag && (storyDragAxis != .undecided || pullDismissOffsetY != 0 || horizontalSwipeOffsetX != 0) {
+                storyDragAxis = .undecided
+                resetStoryDragOffsets()
             }
-            .animation(.easeOut(duration: 0.24), value: safeIndex)
         }
         .preferredColorScheme(.dark)
         .task(id: yearSummary.leadArtworkURL?.absoluteString ?? "") {
@@ -126,6 +232,18 @@ public struct ReplayYearStoryView: View {
         }
         .task(id: safeIndex) {
             await advanceSlideTimer(total: activeSlides.count)
+        }
+    }
+
+    private func resetStoryDragOffsets() {
+        if systemReduceMotion {
+            pullDismissOffsetY = 0
+            horizontalSwipeOffsetX = 0
+        } else {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                pullDismissOffsetY = 0
+                horizontalSwipeOffsetX = 0
+            }
         }
     }
 
@@ -638,7 +756,7 @@ public struct ReplayYearStoryView: View {
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(Int(stepIntervalMs)))
             guard !Task.isCancelled else { break }
-            if isPaused { continue }
+            if isPaused || isStoryDragAlive || pullDismissOffsetY > 0 { continue }
             slideProgress += increment
             if slideProgress >= 1.0 {
                 if currentIndex + 1 < total {

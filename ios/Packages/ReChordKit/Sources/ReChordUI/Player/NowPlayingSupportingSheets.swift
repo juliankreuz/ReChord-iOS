@@ -477,6 +477,7 @@ public struct AutoMixOverviewSheet: View {
         }
         .tint(colors.primary)
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
 
@@ -558,6 +559,7 @@ public struct NowPlayingRelatedTracksSheet: View {
             }
         }
         .tint(colors.primary)
+        .presentationDragIndicator(.visible)
         .task {
             isLoading = true
             let localMatches = player.queue.items.filter {

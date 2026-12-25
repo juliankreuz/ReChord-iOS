@@ -27,6 +27,9 @@ public struct AudioPipelinePopupOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @State private var appeared = false
     @State private var isDismissing = false
+    @GestureState private var isPopupDragAlive = false
+    @State private var popupDragAxis: NowPlayingSheetDragAxis = .undecided
+    @State private var popupDragOffsetY: CGFloat = 0
 
     public init(
         player: ReChordPlayerEngine,
@@ -50,8 +53,23 @@ public struct AudioPipelinePopupOverlay: View {
             let popupWidth = min(336, max(260, geo.size.width - 28))
             let bodyMaxHeight = min(450, max(160, geo.size.height - (compactHeight ? 148 : 200)))
 
+            let liveScrimOpacity = appeared
+                ? GestureNavigationMath.scrimOpacity(
+                    baseOpacity: 0.45,
+                    offset: Double(popupDragOffsetY),
+                    travel: 260.0
+                )
+                : 0.0
+            let dragScale = effectiveReduceMotion
+                ? 1.0
+                : GestureNavigationMath.fullScreenPullScale(
+                    offsetY: Double(popupDragOffsetY),
+                    travel: 320.0,
+                    minScale: 0.93
+                )
+
             ZStack {
-                Color.black.opacity(0.45)
+                Color.black.opacity(liveScrimOpacity)
                     .ignoresSafeArea()
                     .onTapGesture { dismissAnimated() }
                     .accessibilityHidden(true)
@@ -66,10 +84,54 @@ public struct AudioPipelinePopupOverlay: View {
                     onDone: { dismissAnimated() }
                 )
                 .frame(width: popupWidth)
-                .scaleEffect(appeared ? 1.0 : 0.94)
+                .scaleEffect((appeared ? 1.0 : 0.94) * CGFloat(dragScale))
                 .opacity(appeared ? 1.0 : 0.0)
+                .offset(y: effectiveReduceMotion ? 0 : max(0, popupDragOffsetY))
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                        .updating($isPopupDragAlive) { _, alive, _ in
+                            alive = true
+                        }
+                        .onChanged { value in
+                            guard !isDismissing else { return }
+                            if popupDragAxis == .undecided {
+                                let resolved = GestureNavigationMath.resolveVerticalDismissAxis(
+                                    dx: Double(value.translation.width),
+                                    dy: Double(value.translation.height)
+                                )
+                                guard resolved != .undecided else { return }
+                                popupDragAxis = resolved
+                            }
+                            guard popupDragAxis == .dismiss else { return }
+                            popupDragOffsetY = max(0, value.translation.height)
+                        }
+                        .onEnded { value in
+                            let latched = popupDragAxis
+                            popupDragAxis = .undecided
+                            guard latched == .dismiss else {
+                                resetPopupDragOffset()
+                                return
+                            }
+                            if GestureNavigationMath.shouldCommitVerticalDismiss(
+                                offsetY: max(0, Double(value.translation.height)),
+                                velocityY: Double(value.velocity.height),
+                                distanceThreshold: 84.0,
+                                velocityThreshold: 480.0
+                            ) {
+                                dismissAnimated()
+                            } else {
+                                resetPopupDragOffset()
+                            }
+                        }
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onChange(of: isPopupDragAlive) { _, alive in
+            if !alive && !isDismissing && (popupDragAxis != .undecided || popupDragOffsetY != 0) {
+                popupDragAxis = .undecided
+                resetPopupDragOffset()
+            }
         }
         .environment(\.colorScheme, .dark)
         .accessibilityAddTraits(.isModal)
@@ -81,6 +143,16 @@ public struct AudioPipelinePopupOverlay: View {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     appeared = true
                 }
+            }
+        }
+    }
+
+    private func resetPopupDragOffset() {
+        if effectiveReduceMotion {
+            popupDragOffsetY = 0
+        } else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                popupDragOffsetY = 0
             }
         }
     }

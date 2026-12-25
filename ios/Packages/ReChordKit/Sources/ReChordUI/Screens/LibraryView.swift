@@ -21,6 +21,7 @@ public struct LibraryView: View {
     public let onOpenAccountMenu: (() -> Void)?
     public let onSwipeProfile: ((Bool) -> Bool)?
     public let onSwitchToLocalTab: (() -> Void)?
+    public let popToRootToken: Int
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -38,6 +39,7 @@ public struct LibraryView: View {
     @State private var transientNotice: String?
     @State private var noticeDismissTask: Task<Void, Never>?
     @State private var pendingDeleteImportedPlaylist: (id: String, title: String)?
+    @State private var scrollToTopToken = 0
 
     public init(
         player: ReChordPlayerEngine,
@@ -49,7 +51,8 @@ public struct LibraryView: View {
         onOpenSettings: @escaping () -> Void,
         onOpenAccountMenu: (() -> Void)? = nil,
         onSwipeProfile: ((Bool) -> Bool)? = nil,
-        onSwitchToLocalTab: (() -> Void)? = nil
+        onSwitchToLocalTab: (() -> Void)? = nil,
+        popToRootToken: Int = 0
     ) {
         self.player = player
         self.library = library
@@ -61,6 +64,7 @@ public struct LibraryView: View {
         self.onOpenAccountMenu = onOpenAccountMenu
         self.onSwipeProfile = onSwipeProfile
         self.onSwitchToLocalTab = onSwitchToLocalTab
+        self.popToRootToken = popToRootToken
     }
 
     private var colors: ReChordColors {
@@ -167,37 +171,51 @@ public struct LibraryView: View {
     public var body: some View {
         let replaySummary = stats.summary
         NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    // 1. Horizontal snap-scrolling Replay credit cards (Android ReplayCardRow parity; omitted when empty)
-                    if !replaySummary.isEmpty {
-                        replayCardRow(summary: replaySummary)
-                            .padding(.top, 4)
-                            .padding(.bottom, 12)
-                    }
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("library-top")
 
-                    // 2. Clean hairline Library links (Android LibraryLinkList — no Local Music / Liked Songs)
-                    libraryLinkList
-                        .padding(.top, !replaySummary.isEmpty ? 4 : 8)
+                        // 1. Horizontal snap-scrolling Replay credit cards (Android ReplayCardRow parity; omitted when empty)
+                        if !replaySummary.isEmpty {
+                            replayCardRow(summary: replaySummary)
+                                .padding(.top, 4)
+                                .padding(.bottom, 12)
+                        }
 
-                    // 3. On Device shelf (downloaded collections + locally saved imported playlists, omitted when empty)
-                    if !onDeviceCollections.isEmpty {
-                        onDeviceShelf
-                            .padding(.top, 26)
-                    }
+                        // 2. Clean hairline Library links (Android LibraryLinkList — no Local Music / Liked Songs)
+                        libraryLinkList
+                            .padding(.top, !replaySummary.isEmpty ? 4 : 8)
 
-                    // 4. Online YouTube Music Library section (skipped in Local Only mode)
-                    if !isLocalOnly {
-                        if online.isSignedInToYouTube {
-                            signedInYouTubeLibrarySection
-                                .padding(.top, 24)
-                        } else {
-                            signedOutYouTubeLibrarySection
-                                .padding(.top, 24)
+                        // 3. On Device shelf (downloaded collections + locally saved imported playlists, omitted when empty)
+                        if !onDeviceCollections.isEmpty {
+                            onDeviceShelf
+                                .padding(.top, 26)
+                        }
+
+                        // 4. Online YouTube Music Library section (skipped in Local Only mode)
+                        if !isLocalOnly {
+                            if online.isSignedInToYouTube {
+                                signedInYouTubeLibrarySection
+                                    .padding(.top, 24)
+                            } else {
+                                signedOutYouTubeLibrarySection
+                                    .padding(.top, 24)
+                            }
                         }
                     }
+                    .padding(.bottom, 120)
                 }
-                .padding(.bottom, 120)
+                .onChange(of: scrollToTopToken) { _, _ in
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        scrollProxy.scrollTo("library-top", anchor: .top)
+                    }
+                }
+                .rechordInteractiveBackNavigation(popToRootToken: popToRootToken) {
+                    scrollToTopToken &+= 1
+                }
             }
             .background(colors.background.ignoresSafeArea())
             .overlay(alignment: .bottom) {

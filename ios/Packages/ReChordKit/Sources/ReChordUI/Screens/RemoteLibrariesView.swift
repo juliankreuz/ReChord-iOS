@@ -387,6 +387,7 @@ public struct TagEditorSheet: View {
             }
         }
         .tint(colors.primary)
+        .presentationDragIndicator(.visible)
     }
 
     private func artworkSummaryColumn(artworkSize: CGFloat) -> some View {

@@ -18,6 +18,7 @@ public struct SearchView: View {
     public let onOpenSettings: (() -> Void)?
     public let onOpenAccountMenu: (() -> Void)?
     public let onSwipeProfile: ((Bool) -> Bool)?
+    public let popToRootToken: Int
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -53,7 +54,8 @@ public struct SearchView: View {
         online: OnlineMusicStore,
         onOpenSettings: (() -> Void)? = nil,
         onOpenAccountMenu: (() -> Void)? = nil,
-        onSwipeProfile: ((Bool) -> Bool)? = nil
+        onSwipeProfile: ((Bool) -> Bool)? = nil,
+        popToRootToken: Int = 0
     ) {
         self.player = player
         self.library = library
@@ -61,6 +63,7 @@ public struct SearchView: View {
         self.onOpenSettings = onOpenSettings
         self.onOpenAccountMenu = onOpenAccountMenu
         self.onSwipeProfile = onSwipeProfile
+        self.popToRootToken = popToRootToken
     }
 
     private var colors: ReChordColors {
@@ -172,6 +175,9 @@ public struct SearchView: View {
             .animation(.easeInOut(duration: 0.2), value: showSourceSwitcher)
             .animation(.easeInOut(duration: 0.2), value: showCategoryFilters)
             .background(colors.background.ignoresSafeArea())
+            .rechordInteractiveBackNavigation(popToRootToken: popToRootToken) {
+                isSearchFocused = true
+            }
             .navigationTitle(ReChordL10n.string("search", fallback: "Search"))
             .navigationDestination(for: BrowseCollection.self) { collection in
                 BrowseCollectionDetailView(

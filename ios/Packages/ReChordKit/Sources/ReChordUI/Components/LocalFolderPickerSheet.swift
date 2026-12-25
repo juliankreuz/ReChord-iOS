@@ -259,8 +259,10 @@ public struct LocalFolderPickerSheet: View {
                     Text(pickerErrorMessage)
                 }
             }
+            .rechordInteractiveBackNavigation()
         }
         .tint(colors.primary)
+        .presentationDragIndicator(.visible)
     }
 
     private var confirmButtonLabel: String {
