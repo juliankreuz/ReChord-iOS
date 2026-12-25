@@ -55,3 +55,7 @@ keystore.properties
 
 # Friends-only unlock: the code generator and the plain codes stay on the owner PC
 tools/unlock-codes/
+
+# Local Xcode workspace & AI agent skills
+ReChord.xcworkspace/
+skills/

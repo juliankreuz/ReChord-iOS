@@ -1,0 +1,173 @@
+name: iOS Preview IPA (ios-develop)
+
+on:
+  push:
+    branches:
+      - ios-develop
+    paths:
+      - 'ios/**'
+      - 'native/**'
+      - '.github/workflows/ios-preview-ipa.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ios-preview-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-preview-ipa:
+    name: Build & Publish ReChord Preview IPA
+    runs-on: macos-26
+    timeout-minutes: 50
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+
+      - name: Select latest installed Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "${XCODE_APP}" ]]; then
+            echo "::error::No Xcode installation found under /Applications"
+            exit 1
+          fi
+          sudo xcode-select -s "${XCODE_APP}/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: Run ReChordKit SwiftPM unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift test --package-path ios/Packages/ReChordKit
+
+      - name: Build unsigned SideStore Preview IPA
+        id: build-ipa
+        shell: bash
+        env:
+          BUILD_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          chmod +x ios/scripts/build-sidestore-ipa.sh ios/scripts/generate-altstore-source.py
+          IPA_OUT="${PWD}/ios/build/ReChord-Preview-iOS.ipa"
+          ./ios/scripts/build-sidestore-ipa.sh \
+            --channel preview \
+            --build-number "${BUILD_NUM}" \
+            --output "${IPA_OUT}"
+          SHA_OUT="${IPA_OUT}.sha256"
+          (cd "$(dirname "${IPA_OUT}")" && shasum -a 256 "$(basename "${IPA_OUT}")" > "${SHA_OUT}")
+          echo "ipa_path=${IPA_OUT}" >> "${GITHUB_OUTPUT}"
+          echo "sha_path=${SHA_OUT}" >> "${GITHUB_OUTPUT}"
+          echo "sha256=$(awk '{print $1}' "${SHA_OUT}")" >> "${GITHUB_OUTPUT}"
+
+      - name: Generate AltStore / SideStore preview source JSON
+        id: altstore-feed
+        shell: bash
+        env:
+          IPA_PATH: ${{ steps.build-ipa.outputs.ipa_path }}
+          REPO_SLUG: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          BUILD_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          CHANGELOG="$(git log -n 8 --pretty=format:'- %s (%h)' || true)"
+          FEED_OUT="${PWD}/ios/build/altstore-dev.json"
+          NOTES="Preview build #${BUILD_NUM} (${SHORT_SHA})"
+          if [[ -n "${CHANGELOG}" ]]; then
+            NOTES+=$'\n\n'"${CHANGELOG}"
+          fi
+          python3 ios/scripts/generate-altstore-source.py \
+            --ipa "${IPA_PATH}" \
+            --repo "${REPO_SLUG}" \
+            --tag "ios-preview" \
+            --branch "ios-develop" \
+            --sha "${SHORT_SHA}" \
+            --notes "${NOTES}" \
+            --output "${FEED_OUT}"
+          echo "feed_path=${FEED_OUT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Preview IPA (unzipped)
+        uses: actions/upload-artifact@v7
+        with:
+          name: ReChord-Preview-iOS-ipa
+          path: ${{ steps.build-ipa.outputs.ipa_path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload checksum & SideStore feed
+        uses: actions/upload-artifact@v7
+        with:
+          name: ReChord-Preview-iOS-metadata
+          path: |
+            ${{ steps.build-ipa.outputs.sha_path }}
+            ${{ steps.altstore-feed.outputs.feed_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish rolling ios-preview GitHub Prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          BUILD_NUM: ${{ github.run_number }}
+          IPA_PATH: ${{ steps.build-ipa.outputs.ipa_path }}
+          SHA_PATH: ${{ steps.build-ipa.outputs.sha_path }}
+          SHA256_VAL: ${{ steps.build-ipa.outputs.sha256 }}
+          FEED_PATH: ${{ steps.altstore-feed.outputs.feed_path }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          BUILD_DATE="$(date -u +%Y-%m-%d)"
+          CHANGELOG="$(git log -n 10 --pretty=format:'- %s (%h)' || true)"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          cat > "${NOTES_FILE}" <<EOF
+          Automated preview build from \`ios-develop\` (**build #${BUILD_NUM}**, commit \`${SHORT_SHA}\`, ${BUILD_DATE}).
+
+          - **Bundle ID:** \`com.rechord.preview\` (installs side-by-side with stable \`com.music.rechord\`)
+          - **Display Name:** ReChord Preview
+          - **Sideloading:** Unsigned arm64 IPA (1 App ID, zero App Extensions — ready for SideStore / AltStore / Sideloadly / LiveContainer / TrollStore)
+          - **SHA-256:** \`${SHA256_VAL}\`
+          - **SideStore / AltStore Source URL:** \`https://github.com/${REPO_SLUG}/releases/download/ios-preview/altstore-dev.json\`
+
+          ### Recent Changes
+          ${CHANGELOG}
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f ios-preview "${COMMIT_SHA}"
+          git push -f origin refs/tags/ios-preview
+
+          if gh release view ios-preview --repo "${REPO_SLUG}" >/dev/null 2>&1; then
+            gh release edit ios-preview \
+              --repo "${REPO_SLUG}" \
+              --title "ReChord iOS Preview (ios-develop)" \
+              --notes-file "${NOTES_FILE}" \
+              --prerelease
+            gh release upload ios-preview \
+              "${IPA_PATH}" \
+              "${SHA_PATH}" \
+              "${FEED_PATH}" \
+              --repo "${REPO_SLUG}" \
+              --clobber
+          else
+            gh release create ios-preview \
+              "${IPA_PATH}" \
+              "${SHA_PATH}" \
+              "${FEED_PATH}" \
+              --repo "${REPO_SLUG}" \
+              --target "${COMMIT_SHA}" \
+              --title "ReChord iOS Preview (ios-develop)" \
+              --notes-file "${NOTES_FILE}" \
+              --prerelease
+          fi

@@ -1,0 +1,80 @@
+name: iOS Check
+
+on:
+  pull_request:
+    branches:
+      - ios-develop
+      - ios-main
+    paths:
+      - 'ios/**'
+      - 'native/**'
+      - '.github/workflows/ios-check.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ios-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: SwiftPM Tests & Prod/Preview Simulator Build
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest installed Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "${XCODE_APP}" ]]; then
+            echo "::error::No Xcode installation found under /Applications"
+            exit 1
+          fi
+          sudo xcode-select -s "${XCODE_APP}/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: Run ReChordKit SwiftPM unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift test --package-path ios/Packages/ReChordKit
+
+      - name: Compile Prod channel (iOS Simulator)
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/ReChord.xcodeproj \
+            -scheme ReChord \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath ios/build/DerivedData-ci-prod \
+            CODE_SIGNING_ALLOWED=NO \
+            PRODUCT_BUNDLE_IDENTIFIER=com.music.rechord \
+            INFOPLIST_FILE=App/Info.plist \
+            ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon \
+            build
+
+      - name: Compile Preview channel (iOS Simulator)
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/ReChord.xcodeproj \
+            -scheme ReChord \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath ios/build/DerivedData-ci-preview \
+            CODE_SIGNING_ALLOWED=NO \
+            PRODUCT_BUNDLE_IDENTIFIER=com.rechord.preview \
+            INFOPLIST_FILE=App/Info-Preview.plist \
+            ASSETCATALOG_COMPILER_APPICON_NAME=AppIconPreview \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS='DEBUG RECHORD_PREVIEW' \
+            build

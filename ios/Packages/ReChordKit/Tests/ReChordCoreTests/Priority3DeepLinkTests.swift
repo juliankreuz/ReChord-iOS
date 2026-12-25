@@ -1,4 +1,4 @@
-// ReChordCoreTests — Unit tests for single-App-ID `rechord://` deep-link parsing & Local Only gating.
+// ReChordCoreTests — Unit tests for single-App-ID `rechord://` and `rechord-preview://` deep-link parsing & Local Only gating.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import Foundation
@@ -86,6 +86,30 @@ struct Priority3DeepLinkTests {
         #expect(ReChordDeepLink.parse(try #require(URL(string: "rechord://library"))) == .tab(.library))
         #expect(ReChordDeepLink.parse(try #require(URL(string: "rechord://tab/settings"))) == nil)
         #expect(ReChordDeepLink.parse(try #require(URL(string: "rechord://local/extra"))) == nil)
+    }
+
+    @Test("Preview scheme rechord-preview:// parses routes identically and fails closed on bad inputs")
+    func previewSchemeDeepLinks() throws {
+        #expect(
+            ReChordDeepLink.parse(try #require(URL(string: "rechord-preview://tab/local")))
+                == .tab(.local)
+        )
+        #expect(
+            ReChordDeepLink.parse(try #require(URL(string: "rechord-preview://track/dQw4w9WgXcQ")))
+                == .track(videoId: "dQw4w9WgXcQ")
+        )
+        #expect(
+            ReChordDeepLink.parse(try #require(URL(string: "RECHORD-PREVIEW://party/ab12cd")))
+                == .party(code: "AB12CD", serverURL: nil)
+        )
+        #expect(
+            ReChordDeepLink.parse(try #require(URL(string: "rechord-preview://track/..")))
+                == nil
+        )
+        #expect(
+            ReChordDeepLink.parse(try #require(URL(string: "rechord-dev://tab/local")))
+                == nil
+        )
     }
 
     @Test("Malformed schemes, path traversal, server injection, and invalid codes fail closed")

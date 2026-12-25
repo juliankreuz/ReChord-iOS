@@ -1,0 +1,125 @@
+name: iOS Stable Release (ios-main)
+
+on:
+  push:
+    tags:
+      - 'ios-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing ios-vX.Y.Z tag to build and attach IPA to'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release-ipa:
+    name: Build & Publish Stable ReChord iOS IPA
+    runs-on: macos-26
+    timeout-minutes: 50
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${REF_NAME}}"
+          if [[ ! "${TAG}" =~ ^ios-v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid iOS release tag '${TAG}'. Expected ios-vX.Y.Z"
+            exit 1
+          fi
+          echo "name=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.name }}
+
+      - name: Select latest installed Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "${XCODE_APP}" ]]; then
+            echo "::error::No Xcode installation found under /Applications"
+            exit 1
+          fi
+          sudo xcode-select -s "${XCODE_APP}/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: Run ReChordKit SwiftPM unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift test --package-path ios/Packages/ReChordKit
+
+      - name: Build unsigned Stable IPA
+        id: build-ipa
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          set -euo pipefail
+          chmod +x ios/scripts/build-sidestore-ipa.sh
+          VERSION_LABEL="${TAG#ios-}"
+          IPA_OUT="${PWD}/ios/build/ReChord-iOS-${VERSION_LABEL}.ipa"
+          ./ios/scripts/build-sidestore-ipa.sh \
+            --channel prod \
+            --output "${IPA_OUT}"
+          SHA_OUT="${IPA_OUT}.sha256"
+          (cd "$(dirname "${IPA_OUT}")" && shasum -a 256 "$(basename "${IPA_OUT}")" > "${SHA_OUT}")
+          echo "ipa_path=${IPA_OUT}" >> "${GITHUB_OUTPUT}"
+          echo "sha_path=${SHA_OUT}" >> "${GITHUB_OUTPUT}"
+          echo "sha256=$(awk '{print $1}' "${SHA_OUT}")" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Stable IPA (unzipped)
+        uses: actions/upload-artifact@v7
+        with:
+          name: ReChord-iOS-${{ steps.tag.outputs.name }}-ipa
+          path: ${{ steps.build-ipa.outputs.ipa_path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.name }}
+          IPA_PATH: ${{ steps.build-ipa.outputs.ipa_path }}
+          SHA_PATH: ${{ steps.build-ipa.outputs.sha_path }}
+          SHA256_VAL: ${{ steps.build-ipa.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          VERSION_LABEL="${TAG#ios-}"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          cat > "${NOTES_FILE}" <<EOF
+          ReChord for iOS **${VERSION_LABEL}** (stable release).
+
+          - **Bundle ID:** \`com.music.rechord\`
+          - **Sideloading:** Unsigned arm64 IPA (1 App ID, zero App Extensions — compatible with SideStore, AltStore, Sideloadly, LiveContainer, and TrollStore)
+          - **SHA-256:** \`${SHA256_VAL}\`
+          EOF
+
+          if gh release view "${TAG}" --repo "${REPO_SLUG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "${IPA_PATH}" \
+              "${SHA_PATH}" \
+              --repo "${REPO_SLUG}" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "${IPA_PATH}" \
+              "${SHA_PATH}" \
+              --repo "${REPO_SLUG}" \
+              --title "ReChord iOS ${VERSION_LABEL}" \
+              --notes-file "${NOTES_FILE}"
+          fi

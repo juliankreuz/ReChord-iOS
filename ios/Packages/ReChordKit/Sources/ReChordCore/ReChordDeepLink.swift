@@ -1,4 +1,4 @@
-// ReChordCore — Single-App-ID `rechord://` deep-link parser and route model.
+// ReChordCore — Single-App-ID `rechord://` and `rechord-preview://` deep-link parser and route model.
 // Pure Foundation value types (zero UI/Network deps) for deterministic unit testing.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
@@ -30,8 +30,11 @@ public struct ReChordDeepLinkRequest: Identifiable, Sendable, Equatable {
     }
 }
 
-/// Parsed in-app `rechord://` deep link.
+/// Parsed in-app `rechord://` (Prod) or `rechord-preview://` (Preview) deep link.
 public enum ReChordDeepLink: Sendable, Equatable, Hashable {
+    /// Allowed custom URL schemes accepted by `parse(_:)`.
+    public static let supportedSchemes: Set<String> = ["rechord", "rechord-preview"]
+
     /// Listen Together invite (`rechord://party/<CODE>[?server=<URL>]`).
     case party(code: String, serverURL: String?)
     /// Direct track playback (`rechord://track/<videoId>`, `rechord://play/<videoId>`, `rechord://watch?v=<videoId>`).
@@ -53,9 +56,9 @@ public enum ReChordDeepLink: Sendable, Equatable, Hashable {
         }
     }
 
-    /// Parses a `rechord://` URL into a validated route, failing closed (`nil`) on unsupported schemes or malformed payloads.
+    /// Parses a `rechord://` or `rechord-preview://` URL into a validated route, failing closed (`nil`) on unsupported schemes or malformed payloads.
     public static func parse(_ url: URL) -> ReChordDeepLink? {
-        guard let scheme = url.scheme?.lowercased(), scheme == "rechord" else {
+        guard let scheme = url.scheme?.lowercased(), supportedSchemes.contains(scheme) else {
             return nil
         }
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),

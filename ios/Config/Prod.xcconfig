@@ -1,0 +1,8 @@
+// ReChord iOS — Production channel (`ios-main`).
+// Matches Android prod applicationId (`com.music.rechord`).
+
+#include "Base.xcconfig"
+
+PRODUCT_BUNDLE_IDENTIFIER = com.music.rechord
+INFOPLIST_FILE = App/Info.plist
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon

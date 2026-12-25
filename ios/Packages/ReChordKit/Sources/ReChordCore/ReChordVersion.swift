@@ -26,6 +26,19 @@ public enum ReChordVersion {
         return "2"
     }
 
+    /// Build channel (`"prod"` or `"preview"`), read from `RECHORD_BUILD_CHANNEL` in `Info.plist`.
+    public static var buildChannel: String {
+        resolveBuildChannel(
+            infoChannel: Bundle.main.infoDictionary?["RECHORD_BUILD_CHANNEL"] as? String,
+            bundleIdentifier: Bundle.main.bundleIdentifier
+        )
+    }
+
+    /// True when running the side-by-side Preview (`ios-develop`) flavor.
+    public static var isPreviewBuild: Bool {
+        buildChannel == "preview"
+    }
+
     /// HTTP User-Agent string used by addons, remote lossless/opus streamers, and API clients.
     public static var userAgent: String {
         "ReChord/v\(marketingVersion)"
@@ -33,11 +46,35 @@ public enum ReChordVersion {
 
     /// Human-readable display label shown in Settings, Credits, and About views.
     public static var displayLabel: String {
-        "ReChord Unofficial \(marketingVersion)"
+        displayLabel(marketingVersion: marketingVersion, isPreview: isPreviewBuild)
     }
 
     /// Version label recorded in exported cross-platform backup files (`ReChordBackupFile.versionName`).
     public static var backupVersionName: String {
         "\(marketingVersion)-ios"
+    }
+
+    /// Pure channel resolver for deterministic unit tests.
+    public static func resolveBuildChannel(
+        infoChannel: String?,
+        bundleIdentifier: String?
+    ) -> String {
+        if let raw = infoChannel {
+            let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalized == "preview" || normalized == "prod" {
+                return normalized
+            }
+        }
+        if bundleIdentifier?.lowercased() == "com.rechord.preview" {
+            return "preview"
+        }
+        return "prod"
+    }
+
+    /// Pure display-label formatter preserving exact Prod colophon wording while distinguishing Preview builds.
+    public static func displayLabel(marketingVersion: String, isPreview: Bool) -> String {
+        isPreview
+            ? "ReChord Unofficial \(marketingVersion) Preview"
+            : "ReChord Unofficial \(marketingVersion)"
     }
 }

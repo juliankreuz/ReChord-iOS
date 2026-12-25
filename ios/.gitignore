@@ -9,3 +9,6 @@ DerivedData/
 build/
 *.ipa
 ReChordArtworkCache/
+
+# Local AI agent skills
+skills/
