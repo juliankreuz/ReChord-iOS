@@ -586,12 +586,19 @@ private struct AudioPipelineCardContent: View {
     }
 
     private var dspStage: some View {
-        let bypassed = player.settings.purePathBitPerfect || player.isUsingRemoteTransport
+        let bypassed = player.isEffectivePurePathActive || player.isUsingRemoteTransport
         let dspRateText = AudioFidelity.formatRate(format.outputSampleRateHz ?? route.hardwareSampleRateHz)
         let eqText = (!bypassed && player.settings.eqEnabled)
-            ? player.settings.activeEqualizerLabel
+            ? player.activeEqualizerStatusLabel
             : "Flat"
-        let outputApiText = player.isUsingRemoteTransport ? "AVPlayer (CoreMedia)" : "AVAudioEngine (CoreAudio)"
+        let outputApiText: String = {
+            if player.isUsingRemoteTransport {
+                return "AVPlayer (CoreMedia)"
+            }
+            return player.isDirectOutputGraphActive
+                ? "AVAudioEngine (Direct Output)"
+                : "AVAudioEngine (CoreAudio)"
+        }()
 
         return pipelineStage(
             index: 3,
@@ -604,7 +611,10 @@ private struct AudioPipelineCardContent: View {
             )
             pipelineRow(ReChordL10n.string("pipeline_sample_rate", fallback: "Sample Rate"), dspRateText)
             if bypassed {
-                pipelineRow("Processing", "Bypassed")
+                pipelineRow(
+                    "Processing",
+                    player.isAutoUsbPurePathActive ? "Auto-Bypassed (USB DAC)" : "Bypassed"
+                )
             } else {
                 pipelineRow(ReChordL10n.string("pipeline_loudness_gain", fallback: "Gain"), loudnessGainText)
                 pipelineRow(ReChordL10n.string("pipeline_eq_preset", fallback: "EQ Preset"), eqText)
@@ -618,6 +628,21 @@ private struct AudioPipelineCardContent: View {
     private var outputDeviceStage: some View {
         let outRate = AudioFidelity.formatRate(format.outputSampleRateHz ?? route.hardwareSampleRateHz)
         let volPct = ReChordSafeMath.safeRoundedInt(Double(format.systemOutputVolume) * 100.0, min: 0, max: 100)
+        let volumeText: String = {
+            if format.routeKind == .usbDAC && volPct > 0 && volPct < 100 {
+                return "\(volPct)% (UAC2 Hardware)"
+            }
+            return "\(volPct)%"
+        }()
+        let usbModeText: String = {
+            if player.isDirectOutputGraphActive && player.settings.shouldMatchNativeSampleRate(for: .usbDAC) {
+                return "CoreAudio UAC2 Direct"
+            }
+            if player.settings.shouldMatchNativeSampleRate(for: .usbDAC) {
+                return "CoreAudio UAC2 Native Rate"
+            }
+            return "Standard CoreAudio"
+        }()
 
         return pipelineStage(
             index: 4,
@@ -627,14 +652,14 @@ private struct AudioPipelineCardContent: View {
             pipelineRow(ReChordL10n.string("pipeline_device_name", fallback: "Device Name"), deviceDisplayName)
             pipelineRow("Route", routeTypeLabel)
             pipelineRow("CoreAudio", "Float32 / \(outRate) / \(channelsText)")
-            pipelineRow("Volume", "\(volPct)%")
+            pipelineRow("Volume", volumeText)
             if format.routeKind == .usbDAC {
                 pipelineRow(
                     ReChordL10n.string("pipeline_usb_mode", fallback: "USB mode"),
-                    player.settings.nativeSampleRateMatching ? "CoreAudio UAC2 Native Rate" : "Standard CoreAudio"
+                    usbModeText
                 )
             }
-            Text("iOS CoreAudio natively matches USB DAC sample rates when Pure Path is enabled at 100% volume; hardware bus attestation is not exposed by iOS.")
+            Text("CoreAudio UAC2 switches USB DAC sample rates natively and controls compatible DAC hardware volume directly. Set the DAC to \"Other Device\" in iOS Headphone Safety for full headroom; DoP & MQA require 100% volume.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.white.opacity(0.54))
                 .padding(.top, 3)
@@ -644,13 +669,26 @@ private struct AudioPipelineCardContent: View {
     private var hardwareTogglesSection: some View {
         VStack(spacing: 10) {
             Toggle(isOn: Binding(
+                get: { player.settings.usbDacAutoPurePath },
+                set: { newValue in
+                    player.settings.usbDacAutoPurePath = newValue
+                    player.applyOutputRoutingSettings()
+                }
+            )) {
+                Text(ReChordL10n.string("usb_dac_auto_pure_path", fallback: "Auto Pure Path on USB DAC"))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.white)
+            }
+            .tint(Color(white: 0.45))
+
+            Toggle(isOn: Binding(
                 get: { player.settings.purePathBitPerfect },
                 set: { newValue in
                     player.settings.purePathBitPerfect = newValue
-                    player.syncDspSettings()
+                    player.applyOutputRoutingSettings()
                 }
             )) {
-                Text("Pure Path (Bypass DSP)")
+                Text("Pure Path (Always Bypass DSP)")
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(.white)
             }
@@ -658,7 +696,10 @@ private struct AudioPipelineCardContent: View {
 
             Toggle(isOn: Binding(
                 get: { player.settings.nativeSampleRateMatching },
-                set: { player.settings.nativeSampleRateMatching = $0 }
+                set: { newValue in
+                    player.settings.nativeSampleRateMatching = newValue
+                    player.applyOutputRoutingSettings()
+                }
             )) {
                 Text("Native USB DAC Rate Matching")
                     .font(.system(size: 13.5, weight: .medium))

@@ -1393,7 +1393,7 @@ struct DiagnosticsSettingsSubmenu: View {
         Audio Route: \(fmt.outputPortName) (\(fmt.routeKind.displayName))
         Format: \(fmt.codecName ?? "—") · Source \(fmt.sourceSampleRateHz ?? 0) Hz / \(fmt.sourceBitDepth ?? 0)-bit → Output \(fmt.outputSampleRateHz ?? 0) Hz
         Fidelity Score: \(score.score)/100 (\(score.outputLabel))
-        Pure Path: \(player.settings.purePathBitPerfect ? "On" : "Off") · EQ: \(player.settings.activeEqualizerLabel)
+        Pure Path: \(player.isEffectivePurePathActive ? (player.isAutoUsbPurePathActive ? "Auto (USB DAC)" : "On") : "Off") · Direct Output: \(player.isDirectOutputGraphActive ? "Yes" : "No") · EQ: \(player.activeEqualizerStatusLabel)
         Video Track Available: \(player.hasActiveVideoTrack ? "Yes" : "No")
         Last Error: \(player.lastError ?? "None")
         """

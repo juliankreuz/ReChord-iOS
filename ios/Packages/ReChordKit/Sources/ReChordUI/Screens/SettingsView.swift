@@ -1219,8 +1219,11 @@ private struct LiveAudioFidelityCard: View {
                         .padding(.vertical, 4)
                         .background(colors.surfaceVariant, in: Capsule())
 
-                    if player.settings.purePathBitPerfect {
-                        Label("Pure Path", systemImage: "waveform")
+                    if player.isEffectivePurePathActive {
+                        Label(
+                            player.isAutoUsbPurePathActive ? "USB Pure Path" : "Pure Path",
+                            systemImage: "waveform"
+                        )
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(ReChordPalette.verifiedGreen)
                             .padding(.horizontal, 9)
@@ -1266,18 +1269,38 @@ private struct UsbDacAudioSettingsSubmenu: View {
 
                 ReChordSettingsGroup(
                     header: ReChordL10n.string("usb_dac_audio", fallback: "USB & DAC Audio"),
-                    footer: "Pure Path bypasses software EQ and ReplayGain so iOS CoreAudio delivers uncolored PCM to external USB-C / Lightning DACs.",
+                    footer: ReChordL10n.string(
+                        "usb_dac_audio_footer",
+                        fallback: "Pure Path connects CoreAudio directly to your USB DAC without software EQ or mixing. For full headroom, classify your USB DAC as \"Other Device\" in iOS Settings → Sounds & Haptics → Headphone Safety."
+                    ),
                     colors: colors
                 ) {
                     ReChordSettingsToggleRow(
+                        icon: "cable.connector.horizontal",
+                        title: ReChordL10n.string("usb_dac_auto_pure_path", fallback: "Auto Pure Path on USB DAC"),
+                        subtitle: ReChordL10n.string(
+                            "usb_dac_auto_pure_path_subtitle",
+                            fallback: "Automatically bypass EQ & effects on USB DACs while keeping them for Bluetooth & speakers"
+                        ),
+                        isOn: Binding(
+                            get: { player.settings.usbDacAutoPurePath },
+                            set: {
+                                player.settings.usbDacAutoPurePath = $0
+                                player.applyOutputRoutingSettings()
+                            }
+                        ),
+                        colors: colors
+                    )
+                    ReChordRowDivider(colors: colors)
+                    ReChordSettingsToggleRow(
                         icon: "waveform",
-                        title: "Pure Path (Bit-Perfect Bypass)",
-                        subtitle: "Bypass all software DSP stages",
+                        title: "Pure Path (Always Bypass DSP)",
+                        subtitle: "Bypass all software DSP stages on every output",
                         isOn: Binding(
                             get: { player.settings.purePathBitPerfect },
                             set: {
                                 player.settings.purePathBitPerfect = $0
-                                player.syncDspSettings()
+                                player.applyOutputRoutingSettings()
                             }
                         ),
                         colors: colors
@@ -1292,7 +1315,10 @@ private struct UsbDacAudioSettingsSubmenu: View {
                         ),
                         isOn: Binding(
                             get: { player.settings.nativeSampleRateMatching },
-                            set: { player.settings.nativeSampleRateMatching = $0 }
+                            set: {
+                                player.settings.nativeSampleRateMatching = $0
+                                player.applyOutputRoutingSettings()
+                            }
                         ),
                         colors: colors
                     )
@@ -1300,12 +1326,12 @@ private struct UsbDacAudioSettingsSubmenu: View {
                     ReChordSettingsToggleRow(
                         icon: "cpu",
                         title: "USB only · DSD over PCM (DoP)",
-                        subtitle: "Encapsulate DSD streams for compatible USB DACs",
+                        subtitle: "Encapsulate DSD streams for compatible USB DACs (requires 100% volume)",
                         isOn: Binding(
                             get: { player.settings.enableDoP },
                             set: {
                                 player.settings.enableDoP = $0
-                                player.syncDspSettings()
+                                player.applyOutputRoutingSettings()
                             }
                         ),
                         colors: colors
@@ -1331,6 +1357,12 @@ private struct PlaybackSettingsSubmenu: View {
     private var usbDacStatusValue: String {
         if player.settings.purePathBitPerfect {
             return "Pure Path"
+        }
+        if player.isAutoUsbPurePathActive {
+            return "USB Pure Path"
+        }
+        if player.settings.usbDacAutoPurePath {
+            return "Auto USB"
         }
         if player.settings.nativeSampleRateMatching {
             return "Native Rate"
@@ -1396,8 +1428,8 @@ private struct PlaybackSettingsSubmenu: View {
                         ReChordSettingsRow(
                             icon: "speaker.wave.2",
                             title: "ReplayGain",
-                            subtitle: player.settings.purePathBitPerfect
-                                ? "Bypassed while Pure Path is active"
+                            subtitle: player.isEffectivePurePathActive
+                                ? (player.isAutoUsbPurePathActive ? "Auto-bypassed on USB DAC" : "Bypassed while Pure Path is active")
                                 : "Balance loudness across tracks and albums",
                             value: player.settings.replayGainMode.displayName,
                             showChevron: true,
@@ -1405,8 +1437,8 @@ private struct PlaybackSettingsSubmenu: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(player.settings.purePathBitPerfect)
-                    .opacity(player.settings.purePathBitPerfect ? 0.45 : 1.0)
+                    .disabled(player.isEffectivePurePathActive)
+                    .opacity(player.isEffectivePurePathActive ? 0.45 : 1.0)
 
                     ReChordRowDivider(colors: colors)
 
@@ -1421,7 +1453,7 @@ private struct PlaybackSettingsSubmenu: View {
                                 player.syncDspSettings()
                             }
                         ),
-                        disabled: player.settings.purePathBitPerfect,
+                        disabled: player.isEffectivePurePathActive,
                         colors: colors
                     )
 
@@ -1433,7 +1465,7 @@ private struct PlaybackSettingsSubmenu: View {
                         ReChordSettingsRow(
                             icon: "slider.vertical.3",
                             title: "12-Band Equalizer & Tone Pad",
-                            value: player.settings.activeEqualizerLabel,
+                            value: player.activeEqualizerStatusLabel,
                             showChevron: true,
                             colors: colors
                         )
@@ -1468,7 +1500,7 @@ private struct PlaybackSettingsSubmenu: View {
                                 player.syncDspSettings()
                             }
                         ),
-                        disabled: player.settings.purePathBitPerfect,
+                        disabled: player.isEffectivePurePathActive,
                         colors: colors
                     )
                     ReChordRowDivider(colors: colors)
@@ -1480,7 +1512,7 @@ private struct PlaybackSettingsSubmenu: View {
                             get: { player.settings.playbackFade },
                             set: { player.settings.playbackFade = $0 }
                         ),
-                        disabled: player.settings.purePathBitPerfect,
+                        disabled: player.isEffectivePurePathActive,
                         colors: colors
                     )
                     ReChordRowDivider(colors: colors)
@@ -1506,11 +1538,11 @@ private struct PlaybackSettingsSubmenu: View {
                             step: 1
                         )
                         .tint(colors.primary)
-                        .disabled(player.settings.purePathBitPerfect)
+                        .disabled(player.isEffectivePurePathActive)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
-                    .opacity(player.settings.purePathBitPerfect ? 0.45 : 1.0)
+                    .opacity(player.isEffectivePurePathActive ? 0.45 : 1.0)
                 }
 
                 // Group 4: Queue & Behavior

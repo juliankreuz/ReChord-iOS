@@ -3,6 +3,7 @@
 
 import AVFAudio
 import Foundation
+import os
 import ReChordCore
 
 /// Snapshot of the current iOS CoreAudio hardware route and sample rate.
@@ -10,15 +11,23 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
     public let routeKind: AudioRouteKind
     public let portName: String
     public let hardwareSampleRateHz: Int
+    /// Sample rate most recently requested by ReChord when native rate matching is enabled, if any.
+    public let requestedSampleRateHz: Int?
     public let outputChannels: Int
     public let systemOutputVolume: Float
     public let outputLatencySeconds: Double
     public let ioBufferDurationSeconds: Double
 
+    public var isHardwareRateMatched: Bool {
+        guard let req = requestedSampleRateHz, req > 0 else { return false }
+        return hardwareSampleRateHz == req
+    }
+
     public init(
         routeKind: AudioRouteKind = .speaker,
         portName: String = "Speaker",
         hardwareSampleRateHz: Int = 48_000,
+        requestedSampleRateHz: Int? = nil,
         outputChannels: Int = 2,
         systemOutputVolume: Float = 1.0,
         outputLatencySeconds: Double = 0,
@@ -27,11 +36,114 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
         self.routeKind = routeKind
         self.portName = portName
         self.hardwareSampleRateHz = hardwareSampleRateHz
+        self.requestedSampleRateHz = requestedSampleRateHz
         self.outputChannels = outputChannels
         self.systemOutputVolume = systemOutputVolume
         self.outputLatencySeconds = outputLatencySeconds
         self.ioBufferDurationSeconds = ioBufferDurationSeconds
     }
+}
+
+/// Abstract CoreAudio session seam so native UAC2 sample-rate switching can be deterministically unit-tested.
+internal protocol AudioSessionBackend: Sendable {
+    func configurePlaybackCategory() throws
+    func setPreferredSampleRate(_ sampleRate: Double) throws
+    func setActive(_ active: Bool, notifyOthers: Bool) throws
+    func readSnapshot(requestedSampleRateHz: Int?) -> AudioRouteSnapshot
+    func waitForHardwareClockSettle()
+}
+
+private struct SystemAudioSessionBackend: AudioSessionBackend {
+    func configurePlaybackCategory() throws {
+        #if os(iOS)
+        try AVAudioSession.sharedInstance().setCategory(
+            .playback,
+            mode: .default,
+            policy: .longFormAudio,
+            options: []
+        )
+        #endif
+    }
+
+    func setPreferredSampleRate(_ sampleRate: Double) throws {
+        #if os(iOS)
+        try AVAudioSession.sharedInstance().setPreferredSampleRate(sampleRate)
+        #endif
+    }
+
+    func setActive(_ active: Bool, notifyOthers: Bool) throws {
+        #if os(iOS)
+        if active {
+            try AVAudioSession.sharedInstance().setActive(true)
+        } else {
+            let options: AVAudioSession.SetActiveOptions = notifyOthers ? .notifyOthersOnDeactivation : []
+            try AVAudioSession.sharedInstance().setActive(false, options: options)
+        }
+        #endif
+    }
+
+    func readSnapshot(requestedSampleRateHz: Int?) -> AudioRouteSnapshot {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        let output = session.currentRoute.outputs.first
+        let kind = Self.mapPortType(output?.portType)
+        let portName = output?.portName ?? kind.displayName
+        let rate = Int(session.sampleRate.rounded())
+        let channels = max(1, session.outputNumberOfChannels)
+        return AudioRouteSnapshot(
+            routeKind: kind,
+            portName: portName,
+            hardwareSampleRateHz: rate > 0 ? rate : 48_000,
+            requestedSampleRateHz: requestedSampleRateHz,
+            outputChannels: channels,
+            systemOutputVolume: session.outputVolume,
+            outputLatencySeconds: max(0, session.outputLatency),
+            ioBufferDurationSeconds: max(0, session.ioBufferDuration)
+        )
+        #else
+        return AudioRouteSnapshot(
+            routeKind: .speaker,
+            portName: "Mac Output",
+            hardwareSampleRateHz: 48_000,
+            requestedSampleRateHz: requestedSampleRateHz,
+            outputChannels: 2,
+            systemOutputVolume: 1.0,
+            outputLatencySeconds: 0,
+            ioBufferDurationSeconds: 0
+        )
+        #endif
+    }
+
+    func waitForHardwareClockSettle() {
+        #if os(iOS)
+        // Brief bounded pause on the serial sessionQueue so UAC2 USB DACs finish re-clocking.
+        Thread.sleep(forTimeInterval: 0.06)
+        #endif
+    }
+
+    #if os(iOS)
+    private static func mapPortType(_ portType: AVAudioSession.Port?) -> AudioRouteKind {
+        guard let portType else { return .unknown }
+        switch portType {
+        case .usbAudio:
+            return .usbDAC
+        case .headphones, .lineOut, .headsetMic:
+            return .wiredHeadphones
+        case .bluetoothA2DP, .bluetoothLE, .bluetoothHFP:
+            return .bluetooth
+        case .airPlay:
+            return .airPlay
+        case .HDMI, .displayPort:
+            return .hdmi
+        case .carAudio:
+            return .carAudio
+        case .builtInSpeaker, .builtInReceiver:
+            return .speaker
+        default:
+            return .unknown
+        }
+    }
+    #endif
 }
 
 public enum AudioSessionEvent: Sendable {
@@ -49,12 +161,22 @@ public final class AudioSessionSupervisor {
     public private(set) var currentRoute: AudioRouteSnapshot = AudioRouteSnapshot()
     public var onEvent: ((AudioSessionEvent) -> Void)?
 
+    private let backend: any AudioSessionBackend
+    private nonisolated let sessionStateLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private nonisolated let lastRequestedRateLock = OSAllocatedUnfairLock<Int?>(initialState: nil)
+
     #if os(iOS)
     private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
     private nonisolated(unsafe) var volumeObservation: NSKeyValueObservation?
     #endif
 
-    public init() {}
+    public init() {
+        self.backend = SystemAudioSessionBackend()
+    }
+
+    internal init(backend: any AudioSessionBackend) {
+        self.backend = backend
+    }
 
     deinit {
         #if os(iOS)
@@ -179,16 +301,28 @@ public final class AudioSessionSupervisor {
 
     /// Configures and activates the iOS audio session off the main thread on a dedicated serial queue
     /// to prevent UI hang-risk faults while keeping CoreAudio activation/deactivation strictly ordered.
+    ///
+    /// When `matchNativeRate` is true and the desired sample rate differs from the active hardware clock
+    /// (or `forceRateRenegotiation` is true), the session is cleanly deactivated before applying
+    /// `setPreferredSampleRate` and reactivated so iOS CoreAudio UAC2 actually re-clocks USB DACs.
     @discardableResult
     public func activateAsync(
         preferredSampleRateHz: Int?,
-        matchNativeRate: Bool
+        matchNativeRate: Bool,
+        forceRateRenegotiation: Bool = false
     ) async -> AudioRouteSnapshot {
+        let backend = self.backend
+        let stateLock = self.sessionStateLock
+        let rateLock = self.lastRequestedRateLock
         let snapshot = await withCheckedContinuation { continuation in
             Self.sessionQueue.async {
                 let result = Self.performActivate(
+                    backend: backend,
+                    sessionStateLock: stateLock,
+                    lastRequestedRateLock: rateLock,
                     preferredSampleRateHz: preferredSampleRateHz,
-                    matchNativeRate: matchNativeRate
+                    matchNativeRate: matchNativeRate,
+                    forceRateRenegotiation: forceRateRenegotiation
                 )
                 continuation.resume(returning: result)
             }
@@ -201,35 +335,45 @@ public final class AudioSessionSupervisor {
     @discardableResult
     public func activate(
         preferredSampleRateHz: Int?,
-        matchNativeRate: Bool
+        matchNativeRate: Bool,
+        forceRateRenegotiation: Bool = false
     ) -> AudioRouteSnapshot {
         let snapshot = Self.performActivate(
+            backend: backend,
+            sessionStateLock: sessionStateLock,
+            lastRequestedRateLock: lastRequestedRateLock,
             preferredSampleRateHz: preferredSampleRateHz,
-            matchNativeRate: matchNativeRate
+            matchNativeRate: matchNativeRate,
+            forceRateRenegotiation: forceRateRenegotiation
         )
         currentRoute = snapshot
         return snapshot
     }
 
     public func deactivate() {
-        #if os(iOS)
+        let backend = self.backend
+        let stateLock = self.sessionStateLock
         Self.sessionQueue.async {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            try? backend.setActive(false, notifyOthers: true)
+            stateLock.withLock { $0 = false }
         }
-        #endif
     }
 
     public func refreshRouteSnapshot() {
-        currentRoute = Self.readRouteSnapshot()
+        let lastReq = lastRequestedRateLock.withLock { $0 }
+        currentRoute = backend.readSnapshot(requestedSampleRateHz: lastReq)
     }
 
     /// Reads the current CoreAudio hardware route snapshot off `@MainActor` on the serial session queue
     /// so cold launch and background observer updates never block the UI thread on `mediaserverd` XPC.
     @discardableResult
     public func refreshRouteSnapshotAsync() async -> AudioRouteSnapshot {
+        let backend = self.backend
+        let rateLock = self.lastRequestedRateLock
         let snapshot = await withCheckedContinuation { continuation in
             Self.sessionQueue.async {
-                continuation.resume(returning: Self.readRouteSnapshot())
+                let lastReq = rateLock.withLock { $0 }
+                continuation.resume(returning: backend.readSnapshot(requestedSampleRateHz: lastReq))
             }
         }
         currentRoute = snapshot
@@ -237,80 +381,72 @@ public final class AudioSessionSupervisor {
     }
 
     nonisolated private static func performActivate(
+        backend: any AudioSessionBackend,
+        sessionStateLock: OSAllocatedUnfairLock<Bool>,
+        lastRequestedRateLock: OSAllocatedUnfairLock<Int?>,
         preferredSampleRateHz: Int?,
-        matchNativeRate: Bool
+        matchNativeRate: Bool,
+        forceRateRenegotiation: Bool
     ) -> AudioRouteSnapshot {
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(
-                .playback,
-                mode: .default,
-                policy: .longFormAudio,
-                options: []
-            )
-            if matchNativeRate, let rate = preferredSampleRateHz, rate >= 8_000 {
-                try? session.setPreferredSampleRate(Double(rate))
+        let validPreferredRate: Int? = {
+            guard matchNativeRate, let rate = preferredSampleRateHz, rate >= 8_000, rate <= 768_000 else {
+                return nil
             }
-            try session.setActive(true)
+            return rate
+        }()
+
+        lastRequestedRateLock.withLock { $0 = validPreferredRate }
+
+        let before = backend.readSnapshot(requestedSampleRateHz: validPreferredRate)
+        let wasActive = sessionStateLock.withLock { $0 }
+        let rateDiffers: Bool = {
+            guard let target = validPreferredRate else { return false }
+            return abs(before.hardwareSampleRateHz - target) >= 1
+        }()
+        let needsReclockCycle = validPreferredRate != nil && (rateDiffers || forceRateRenegotiation)
+
+        do {
+            if needsReclockCycle, let targetRate = validPreferredRate {
+                // CoreAudio UAC2 USB DACs routinely ignore setPreferredSampleRate while the audio session
+                // stays active at an old clock (e.g. 48 kHz -> 44.1 kHz). Cycle inactive -> rate -> active
+                // without notifying other apps so our own playback stays exclusive.
+                if wasActive || rateDiffers || forceRateRenegotiation {
+                    try? backend.setActive(false, notifyOthers: false)
+                    sessionStateLock.withLock { $0 = false }
+                }
+                try backend.configurePlaybackCategory()
+                try? backend.setPreferredSampleRate(Double(targetRate))
+                try backend.setActive(true, notifyOthers: false)
+                sessionStateLock.withLock { $0 = true }
+
+                var after = backend.readSnapshot(requestedSampleRateHz: targetRate)
+                let supportsClockSwitch = after.routeKind == .usbDAC
+                    || after.routeKind == .wiredHeadphones
+                    || after.routeKind == .hdmi
+                if supportsClockSwitch && abs(after.hardwareSampleRateHz - targetRate) >= 1 {
+                    backend.waitForHardwareClockSettle()
+                    after = backend.readSnapshot(requestedSampleRateHz: targetRate)
+                    if abs(after.hardwareSampleRateHz - targetRate) >= 1 {
+                        // One bounded retry for slower UAC2 USB DACs that need a second renegotiation pass.
+                        try? backend.setActive(false, notifyOthers: false)
+                        try? backend.setPreferredSampleRate(Double(targetRate))
+                        try? backend.setActive(true, notifyOthers: false)
+                        after = backend.readSnapshot(requestedSampleRateHz: targetRate)
+                    }
+                }
+                return after
+            }
+
+            try backend.configurePlaybackCategory()
+            if let targetRate = validPreferredRate {
+                // Hardware is already at the requested rate; keep session active for gapless continuity.
+                try? backend.setPreferredSampleRate(Double(targetRate))
+            }
+            try backend.setActive(true, notifyOthers: false)
+            sessionStateLock.withLock { $0 = true }
         } catch {
             // Fail closed: keep playing on whatever active hardware format CoreAudio grants.
         }
-        #endif
-        return readRouteSnapshot()
+        return backend.readSnapshot(requestedSampleRateHz: validPreferredRate)
     }
-
-    nonisolated private static func readRouteSnapshot() -> AudioRouteSnapshot {
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        let output = session.currentRoute.outputs.first
-        let kind = mapPortType(output?.portType)
-        let portName = output?.portName ?? kind.displayName
-        let rate = Int(session.sampleRate.rounded())
-        let channels = max(1, session.outputNumberOfChannels)
-        return AudioRouteSnapshot(
-            routeKind: kind,
-            portName: portName,
-            hardwareSampleRateHz: rate > 0 ? rate : 48_000,
-            outputChannels: channels,
-            systemOutputVolume: session.outputVolume,
-            outputLatencySeconds: max(0, session.outputLatency),
-            ioBufferDurationSeconds: max(0, session.ioBufferDuration)
-        )
-        #else
-        return AudioRouteSnapshot(
-            routeKind: .speaker,
-            portName: "Mac Output",
-            hardwareSampleRateHz: 48_000,
-            outputChannels: 2,
-            systemOutputVolume: 1.0,
-            outputLatencySeconds: 0,
-            ioBufferDurationSeconds: 0
-        )
-        #endif
-    }
-
-    #if os(iOS)
-    nonisolated private static func mapPortType(_ portType: AVAudioSession.Port?) -> AudioRouteKind {
-        guard let portType else { return .unknown }
-        switch portType {
-        case .usbAudio:
-            return .usbDAC
-        case .headphones, .lineOut, .headsetMic:
-            return .wiredHeadphones
-        case .bluetoothA2DP, .bluetoothLE, .bluetoothHFP:
-            return .bluetooth
-        case .airPlay:
-            return .airPlay
-        case .HDMI, .displayPort:
-            return .hdmi
-        case .carAudio:
-            return .carAudio
-        case .builtInSpeaker, .builtInReceiver:
-            return .speaker
-        default:
-            return .unknown
-        }
-    }
-    #endif
 }

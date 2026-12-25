@@ -116,6 +116,11 @@ public final class AppSettings {
     public var purePathBitPerfect: Bool {
         didSet { defaults.set(purePathBitPerfect, forKey: Keys.purePathBitPerfect) }
     }
+    /// Automatically engages Pure Path (DSP bypass) whenever an external USB DAC is connected,
+    /// preserving the user's EQ & sound settings for Bluetooth, speaker, and wired headphones.
+    public var usbDacAutoPurePath: Bool {
+        didSet { defaults.set(usbDacAutoPurePath, forKey: Keys.usbDacAutoPurePath) }
+    }
     public var nativeSampleRateMatching: Bool {
         didSet { defaults.set(nativeSampleRateMatching, forKey: Keys.nativeSampleRateMatching) }
     }
@@ -553,6 +558,7 @@ public final class AppSettings {
         self.autoDownloadLiked = defaults.object(forKey: Keys.autoDownloadLiked) as? Bool ?? false
 
         self.purePathBitPerfect = defaults.object(forKey: Keys.purePathBitPerfect) as? Bool ?? false
+        self.usbDacAutoPurePath = defaults.object(forKey: Keys.usbDacAutoPurePath) as? Bool ?? true
         self.nativeSampleRateMatching = defaults.object(forKey: Keys.nativeSampleRateMatching) as? Bool ?? true
         self.enableDoP = defaults.object(forKey: Keys.enableDoP) as? Bool ?? false
         let savedRGEnabled = defaults.object(forKey: Keys.replayGainEnabled) as? Bool
@@ -741,6 +747,17 @@ public final class AppSettings {
         localHubHiddenCategories = []
     }
 
+    /// Returns true when Pure Path (DSP bypass) is active for the given hardware route:
+    /// either global Pure Path is turned on, or Auto Pure Path on USB DAC is active on a `.usbDAC` route.
+    public func isPurePathEffective(for routeKind: AudioRouteKind) -> Bool {
+        purePathBitPerfect || (usbDacAutoPurePath && routeKind == .usbDAC)
+    }
+
+    /// Returns true when CoreAudio should match hardware sample rate to the active track's source rate.
+    public func shouldMatchNativeSampleRate(for routeKind: AudioRouteKind) -> Bool {
+        nativeSampleRateMatching || isPurePathEffective(for: routeKind)
+    }
+
     /// Computes the active `EqCurve` based on current manual/tone-pad settings.
     public var activeEqCurve: EqCurve {
         guard eqEnabled && !purePathBitPerfect else { return .flat }
@@ -751,7 +768,12 @@ public final class AppSettings {
     }
 
     public var activeEqualizerLabel: String {
-        if purePathBitPerfect { return "Bypassed" }
+        activeEqualizerLabel(for: .unknown)
+    }
+
+    /// Route-aware equalizer summary label (shows "Bypassed" when Auto Pure Path suspends EQ on USB DAC).
+    public func activeEqualizerLabel(for routeKind: AudioRouteKind) -> String {
+        if isPurePathEffective(for: routeKind) { return "Bypassed" }
         if !eqEnabled { return "Off" }
         if eqUseTonePad { return "Tone Pad" }
         let matched = EqualizerPreset.matching(bandsDb: eqBandsDb)
@@ -913,6 +935,7 @@ public final class AppSettings {
         static let autoDownloadLiked = "rechord.downloads.autoDownloadLiked"
 
         static let purePathBitPerfect = "rechord.audio.purePathBitPerfect"
+        static let usbDacAutoPurePath = "rechord.audio.usbDacAutoPurePath"
         static let nativeSampleRateMatching = "rechord.audio.nativeSampleRateMatching"
         static let enableDoP = "rechord.audio.enableDoP"
         static let replayGainEnabled = "rechord.audio.replayGainEnabled"

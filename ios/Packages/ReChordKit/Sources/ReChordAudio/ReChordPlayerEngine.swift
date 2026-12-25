@@ -82,6 +82,25 @@ public final class ReChordPlayerEngine {
     public var currentRouteSnapshot: AudioRouteSnapshot { sessionSupervisor.currentRoute }
     public private(set) var activeLoudnessGainDb: Double? = nil
     public private(set) var activeLoudnessSource: String? = nil
+    /// True when `AVAudioSourceNode` connects directly to `AVAudioEngine.outputNode` (no `mainMixerNode`).
+    public private(set) var isDirectOutputGraphActive: Bool = false
+
+    /// True when software DSP is bypassed for the current route — either global Pure Path is on,
+    /// or Auto Pure Path on USB DAC is active while a USB DAC is connected.
+    public var isEffectivePurePathActive: Bool {
+        settings.isPurePathEffective(for: activeFormat.routeKind)
+    }
+
+    /// True specifically when Pure Path was engaged automatically because a USB DAC is connected
+    /// (global Pure Path is off, Auto Pure Path on USB DAC is on, and current route is `.usbDAC`).
+    public var isAutoUsbPurePathActive: Bool {
+        !settings.purePathBitPerfect && settings.usbDacAutoPurePath && activeFormat.routeKind == .usbDAC
+    }
+
+    /// Route-aware Equalizer status label (shows "Bypassed" when Pure Path or USB Auto Pure Path is active).
+    public var activeEqualizerStatusLabel: String {
+        settings.activeEqualizerLabel(for: activeFormat.routeKind)
+    }
 
     /// Active audio decoder engine name for the Audio Pipeline pop-up.
     public var activeDecoderName: String {
@@ -171,12 +190,19 @@ public final class ReChordPlayerEngine {
         let trackDuration: Double
     }
 
+    private struct RouteRateNegotiationKey: Equatable {
+        let routeKind: AudioRouteKind
+        let portName: String
+        let desiredSampleRateHz: Int
+    }
+
     private struct ManagedHandles: Sendable {
         var activeProgressiveStream: ProgressiveLosslessStream?
         var activeWebMOpusStream: ProgressiveWebMOpusStream?
         var resolveTask: Task<Void, Never>?
         var seamlessUpgradeTask: Task<Void, Never>?
         var sessionActivationTask: Task<Void, Never>?
+        var routeReconfigureTask: Task<Void, Never>?
         var sleepTimerTask: Task<Void, Never>?
         var autoplayRefillTask: Task<Void, Never>?
         var nextAlbumTask: Task<Void, Never>?
@@ -191,7 +217,7 @@ public final class ReChordPlayerEngine {
         var activeSecurityScopedURL: URL?
     }
 
-    private let sessionSupervisor = AudioSessionSupervisor()
+    private let sessionSupervisor: AudioSessionSupervisor
     private let nowPlayingBridge = NowPlayingBridge()
     private let renderState: PlaybackRenderState
     private let remotePlayer = RemoteStreamPlayer()
@@ -204,6 +230,9 @@ public final class ReChordPlayerEngine {
     private var wasPlayingBeforeInterruption: Bool = false
     private var needsEngineReconfigureOnResume: Bool = false
     private var needsSeekOnResume: Bool = false
+    private var isRenegotiatingAudioSession: Bool = false
+    private var lastNegotiatedRateKey: RouteRateNegotiationKey? = nil
+    private var currentAppOutputGain: Float = 1.0
     private var cachedNowPlayingArtworkSongId: String? = nil
     private var activeLocalMetadata: ActiveLocalTrackMetadata? = nil
     @ObservationIgnored private var hasBootstrappedAudioSystem: Bool = false
@@ -234,6 +263,10 @@ public final class ReChordPlayerEngine {
     private var sessionActivationTask: Task<Void, Never>? {
         get { managedHandles.withLock { $0.sessionActivationTask } }
         set { managedHandles.withLock { $0.sessionActivationTask = newValue } }
+    }
+    private var routeReconfigureTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.routeReconfigureTask } }
+        set { managedHandles.withLock { $0.routeReconfigureTask = newValue } }
     }
     private var sleepTimerTask: Task<Void, Never>? {
         get { managedHandles.withLock { $0.sleepTimerTask } }
@@ -284,8 +317,17 @@ public final class ReChordPlayerEngine {
         set { managedHandles.withLock { $0.activeSecurityScopedURL = newValue } }
     }
 
-    public init(settings: AppSettings, deferAudioSetup: Bool = false) {
+    public convenience init(settings: AppSettings, deferAudioSetup: Bool = false) {
+        self.init(settings: settings, sessionSupervisor: AudioSessionSupervisor(), deferAudioSetup: deferAudioSetup)
+    }
+
+    internal init(
+        settings: AppSettings,
+        sessionSupervisor: AudioSessionSupervisor,
+        deferAudioSetup: Bool = false
+    ) {
         self.settings = settings
+        self.sessionSupervisor = sessionSupervisor
         self.renderState = PlaybackRenderState(sampleRate: 48_000)
         self.fidelityAssessment = AudioFidelity.assess(AudioFidelity.Inputs(routeKind: .speaker))
 
@@ -411,6 +453,7 @@ public final class ReChordPlayerEngine {
         bootstrapAudioSystemIfNeeded()
         _ = await sessionSupervisor.refreshRouteSnapshotAsync()
         updateActiveRouteSnapshot()
+        syncDspSettings()
     }
 
     deinit {
@@ -425,6 +468,7 @@ public final class ReChordPlayerEngine {
         handles.resolveTask?.cancel()
         handles.seamlessUpgradeTask?.cancel()
         handles.sessionActivationTask?.cancel()
+        handles.routeReconfigureTask?.cancel()
         handles.sleepTimerTask?.cancel()
         handles.autoplayRefillTask?.cancel()
         handles.nextAlbumTask?.cancel()
@@ -921,8 +965,13 @@ public final class ReChordPlayerEngine {
 
     private func applyPlaybackOutputVolume(_ gain: Float) {
         let clamped = max(0, min(1, gain))
+        currentAppOutputGain = clamped
         remotePlayer.setVolume(clamped)
-        engine?.mainMixerNode.outputVolume = clamped
+        // Never touch `engine?.mainMixerNode` when wired in direct-to-outputNode mode, because
+        // accessing the lazy property instantiates Apple's AVAudioMixerNode on the audio graph.
+        if !isDirectOutputGraphActive {
+            engine?.mainMixerNode.outputVolume = clamped
+        }
     }
 
     private func restoreUnityOutputVolume() {
@@ -1068,7 +1117,7 @@ public final class ReChordPlayerEngine {
         clockTask?.cancel()
         clockTask = nil
 
-        if !fromInterruption && !skipFade && wasAudiblyPlaying && settings.playbackFade && !settings.purePathBitPerfect {
+        if !fromInterruption && !skipFade && wasAudiblyPlaying && settings.playbackFade && !isEffectivePurePathActive {
             let fadeDuration = playbackFadeDuration
             let fadeLoadGen = trackLoadGeneration
             playbackFadeTask = Task { @MainActor [weak self] in
@@ -1119,7 +1168,7 @@ public final class ReChordPlayerEngine {
     private func beginPlaybackFadeInIfEnabled() {
         playbackFadeTask?.cancel()
         playbackFadeTask = nil
-        guard settings.playbackFade && !settings.purePathBitPerfect else {
+        guard settings.playbackFade && !isEffectivePurePathActive else {
             restoreUnityOutputVolume()
             return
         }
@@ -1170,16 +1219,20 @@ public final class ReChordPlayerEngine {
             isPlaying = true
             if isAudioHardwareSuspendedForIdle || needsEngineReconfigureOnResume {
                 let preferredRate = activeFormat.sourceSampleRateHz
+                let matchRate = preferredRate != nil
+                    && settings.shouldMatchNativeSampleRate(for: sessionSupervisor.currentRoute.routeKind)
                 sessionActivationTask = Task { @MainActor [weak self] in
                     guard let self else { return }
-                    _ = await self.sessionSupervisor.activateAsync(
+                    let route = await self.negotiateAudioSessionForTrack(
                         preferredSampleRateHz: preferredRate,
-                        matchNativeRate: false
+                        matchNativeRate: matchRate,
+                        forceRateRenegotiation: self.needsEngineReconfigureOnResume
                     )
                     guard !Task.isCancelled, self.isPlaying, self.usingRemoteTransport else { return }
                     self.isAudioHardwareSuspendedForIdle = false
                     self.needsEngineReconfigureOnResume = false
-                    let willFade = self.settings.playbackFade && !self.settings.purePathBitPerfect
+                    self.updateActiveRouteSnapshot(with: route)
+                    let willFade = self.settings.playbackFade && !self.isEffectivePurePathActive
                     self.beginPlaybackFadeInIfEnabled()
                     self.remotePlayer.play(resetVolume: !willFade)
                     self.startClockLoop()
@@ -1187,7 +1240,7 @@ public final class ReChordPlayerEngine {
                 }
                 return
             }
-            let willFade = settings.playbackFade && !settings.purePathBitPerfect
+            let willFade = settings.playbackFade && !isEffectivePurePathActive
             beginPlaybackFadeInIfEnabled()
             remotePlayer.play(resetVolume: !willFade)
             startClockLoop()
@@ -1201,15 +1254,21 @@ public final class ReChordPlayerEngine {
         isPlaying = true
         if isAudioHardwareSuspendedForIdle || needsEngineReconfigureOnResume || needsSeekOnResume {
             let preferredRate = activeFormat.sourceSampleRateHz
-            let matchRate = settings.nativeSampleRateMatching || settings.purePathBitPerfect
+            let matchRate = settings.shouldMatchNativeSampleRate(for: sessionSupervisor.currentRoute.routeKind)
+            let forceRenegotiate = needsEngineReconfigureOnResume
             sessionActivationTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                let route = await self.sessionSupervisor.activateAsync(
+                let route = await self.negotiateAudioSessionForTrack(
                     preferredSampleRateHz: preferredRate,
-                    matchNativeRate: matchRate
+                    matchNativeRate: matchRate,
+                    forceRateRenegotiation: forceRenegotiate
                 )
                 guard !Task.isCancelled, self.isPlaying, !self.usingRemoteTransport else { return }
-                let needsRebuild = self.needsEngineReconfigureOnResume || self.engine == nil
+                self.updateActiveRouteSnapshot(with: route)
+                self.syncDspSettings()
+                let needsRebuild = self.needsEngineReconfigureOnResume
+                    || self.engine == nil
+                    || self.isDirectOutputGraphActive != self.shouldPreferDirectOutputGraph
                 let needsDeferredSeek = self.needsSeekOnResume
                 let resumePos = self.clock.currentTime
                 self.isAudioHardwareSuspendedForIdle = false
@@ -1217,12 +1276,13 @@ public final class ReChordPlayerEngine {
                 self.needsSeekOnResume = false
                 let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : (preferredRate ?? 48_000))
                 if needsRebuild || needsDeferredSeek || abs(self.engineSampleRate - targetRate) >= 1.0 {
+                    let preferDirect = self.settings.isPurePathEffective(for: route.routeKind)
                     if let progressive = self.activeProgressiveStream {
                         do {
-                            try self.ensureEngineConfigured(sampleRate: targetRate)
+                            let actualRate = try self.ensureEngineConfigured(sampleRate: targetRate, preferDirectOutput: preferDirect)
                             progressive.resumeDownload()
                             self.restartProgressiveDecode(stream: progressive, startOffsetSeconds: resumePos, autoPlay: true)
-                            self.updateActiveRouteSnapshot()
+                            self.updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
                             self.updateNowPlayingMetadata()
                         } catch {
                             self.handleDecodeError("Unable to configure audio engine: \(error.localizedDescription)")
@@ -1231,10 +1291,10 @@ public final class ReChordPlayerEngine {
                     }
                     if let webmOpus = self.activeWebMOpusStream {
                         do {
-                            try self.ensureEngineConfigured(sampleRate: targetRate)
+                            let actualRate = try self.ensureEngineConfigured(sampleRate: targetRate, preferDirectOutput: preferDirect)
                             webmOpus.resumeDownload()
                             self.restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: resumePos, autoPlay: true)
-                            self.updateActiveRouteSnapshot()
+                            self.updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
                             self.updateNowPlayingMetadata()
                         } catch {
                             self.handleDecodeError("Unable to configure audio engine: \(error.localizedDescription)")
@@ -1243,9 +1303,9 @@ public final class ReChordPlayerEngine {
                     }
                     if let meta = self.activeLocalMetadata, meta.songVideoId == song.videoId {
                         do {
-                            try self.ensureEngineConfigured(sampleRate: targetRate)
+                            let actualRate = try self.ensureEngineConfigured(sampleRate: targetRate, preferDirectOutput: preferDirect)
                             self.restartLocalDecode(metadata: meta, startOffsetSeconds: resumePos, autoPlay: true)
-                            self.updateActiveRouteSnapshot()
+                            self.updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
                             self.updateNowPlayingMetadata()
                         } catch {
                             self.handleDecodeError("Unable to configure audio engine: \(error.localizedDescription)")
@@ -1517,9 +1577,9 @@ public final class ReChordPlayerEngine {
         updateNowPlayingMetadata()
     }
 
-    /// Syncs EQ, Pure Path, Skip Silence, ReplayGain, and Loudness Normalization settings atomically.
+    /// Syncs EQ, Pure Path (global or USB DAC Auto Pure Path), Skip Silence, ReplayGain, and Loudness Normalization settings atomically.
     public func syncDspSettings() {
-        let bypass = settings.purePathBitPerfect
+        let bypass = isEffectivePurePathActive
         if bypass && playbackFadeTask != nil {
             playbackFadeTask?.cancel()
             playbackFadeTask = nil
@@ -1578,6 +1638,38 @@ public final class ReChordPlayerEngine {
         recomputeFidelity()
     }
 
+    /// Applies changes to Pure Path, Auto Pure Path on USB DAC, or Native USB DAC Rate Matching immediately:
+    /// syncs DSP bypass right away and, when a track is actively playing, renegotiates the CoreAudio hardware
+    /// sample rate and direct-to-outputNode graph cleanly without requiring a manual track restart.
+    public func applyOutputRoutingSettings() {
+        lastNegotiatedRateKey = nil
+        syncDspSettings()
+        let desiredGraphDirect = shouldPreferDirectOutputGraph
+        let desiredRate = activeFormat.sourceSampleRateHz
+        let matchRate = settings.shouldMatchNativeSampleRate(for: activeFormat.routeKind)
+        let rateMismatch: Bool = {
+            guard matchRate, let src = desiredRate, src >= 8_000 else { return false }
+            let out = activeFormat.outputSampleRateHz ?? sessionSupervisor.currentRoute.hardwareSampleRateHz
+            return abs(out - src) >= 1
+        }()
+        let graphMismatch = !usingRemoteTransport && engine != nil && isDirectOutputGraphActive != desiredGraphDirect
+
+        guard currentSong != nil else { return }
+        if !isPlaying || !wantsPlayback {
+            if rateMismatch || graphMismatch {
+                needsEngineReconfigureOnResume = true
+                teardownEngine()
+            }
+            return
+        }
+        guard rateMismatch || graphMismatch else { return }
+        routeReconfigureTask?.cancel()
+        routeReconfigureTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.reconfigureActiveOutputPipeline(forceRateRenegotiation: rateMismatch)
+        }
+    }
+
     // MARK: - Internal Playback Pipeline
 
     private func loadAndPlayCurrent() {
@@ -1587,6 +1679,9 @@ public final class ReChordPlayerEngine {
         cancelIdleHardwareRelease()
         sessionActivationTask?.cancel()
         sessionActivationTask = nil
+        routeReconfigureTask?.cancel()
+        routeReconfigureTask = nil
+        lastNegotiatedRateKey = nil
         isAudioHardwareSuspendedForIdle = false
         needsEngineReconfigureOnResume = false
         needsSeekOnResume = false
@@ -2020,9 +2115,11 @@ public final class ReChordPlayerEngine {
         teardownEngine()
         usingRemoteTransport = true
 
-        let route = await sessionSupervisor.activateAsync(
+        let matchNativeRate = resolved.sampleRateHz != nil
+            && settings.shouldMatchNativeSampleRate(for: sessionSupervisor.currentRoute.routeKind)
+        let route = await negotiateAudioSessionForTrack(
             preferredSampleRateHz: resolved.sampleRateHz,
-            matchNativeRate: false
+            matchNativeRate: matchNativeRate
         )
         if Task.isCancelled || currentSong?.videoId != song.videoId { return }
         if let loadGeneration, trackLoadGeneration != loadGeneration { return }
@@ -2098,21 +2195,8 @@ public final class ReChordPlayerEngine {
                 return
             }
 
-            let matchNativeRate = settings.nativeSampleRateMatching || settings.purePathBitPerfect
-            let route = await sessionSupervisor.activateAsync(
-                preferredSampleRateHz: info.sampleRateHz,
-                matchNativeRate: matchNativeRate
-            )
-            if Task.isCancelled
-                || currentSong?.videoId != song.videoId
-                || (!seamlessUpgrade && activeProgressiveStream !== stream)
-                || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
-                || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
-                stream.cancel()
-                return
-            }
-
-            // Capture fresh playback position & play intent right before swapping seamless upgrade streams.
+            // Capture fresh playback position & play intent and stop any previous 48 kHz transport
+            // *before* negotiating the USB DAC hardware clock so CoreAudio UAC2 is free to switch rates.
             let swapOffsetSeconds: Double
             let effectiveAutoPlay: Bool
             if seamlessUpgrade {
@@ -2132,17 +2216,36 @@ public final class ReChordPlayerEngine {
                 effectiveAutoPlay = autoPlay && wantsPlayback
             }
 
+            let matchNativeRate = settings.shouldMatchNativeSampleRate(for: sessionSupervisor.currentRoute.routeKind)
+            let route = await negotiateAudioSessionForTrack(
+                preferredSampleRateHz: info.sampleRateHz,
+                matchNativeRate: matchNativeRate
+            )
+            if Task.isCancelled
+                || currentSong?.videoId != song.videoId
+                || activeProgressiveStream !== stream
+                || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
+                || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
+                stream.cancel()
+                return
+            }
+
             let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : info.sampleRateHz)
-            try ensureEngineConfigured(sampleRate: targetGraphRate, startImmediately: effectiveAutoPlay)
+            let preferDirect = settings.isPurePathEffective(for: route.routeKind)
+            let actualGraphRate = try ensureEngineConfigured(
+                sampleRate: targetGraphRate,
+                startImmediately: effectiveAutoPlay,
+                preferDirectOutput: preferDirect
+            )
             restoreUnityOutputVolume()
 
             let rawTrackDuration = info.durationSeconds ?? song.durationSeconds ?? 0
             let trackDuration = ReChordSafeMath.clampedFinite(rawTrackDuration, min: 0, max: 86_400.0 * 7, default: 0)
             let startOffset = ReChordSafeMath.clampedFinite(swapOffsetSeconds, min: 0, max: max(trackDuration, 86_400.0 * 7), default: 0)
-            let totalOutputFrames = ReChordSafeMath.safeRoundedInt64(trackDuration * targetGraphRate, min: 0, default: 0)
-            let startOutputFrame = ReChordSafeMath.safeRoundedInt64(startOffset * targetGraphRate, min: 0, default: 0)
+            let totalOutputFrames = ReChordSafeMath.safeRoundedInt64(trackDuration * actualGraphRate, min: 0, default: 0)
+            let startOutputFrame = ReChordSafeMath.safeRoundedInt64(startOffset * actualGraphRate, min: 0, default: 0)
             let generation = renderState.configureTrack(
-                sampleRate: targetGraphRate,
+                sampleRate: actualGraphRate,
                 startFrame: startOutputFrame,
                 totalFrames: totalOutputFrames
             )
@@ -2153,7 +2256,7 @@ public final class ReChordPlayerEngine {
             activeFormat = PlaybackAudioFormat(
                 codecName: info.codecName,
                 sourceSampleRateHz: info.sampleRateHz,
-                outputSampleRateHz: Int(targetGraphRate.rounded()),
+                outputSampleRateHz: Int(actualGraphRate.rounded()),
                 sourceBitDepth: info.isLossless ? info.bitDepth : nil,
                 outputBitDepth: 32,
                 bitrateKbps: resolved.bitrateKbps > 0 ? resolved.bitrateKbps : nil,
@@ -2174,7 +2277,7 @@ public final class ReChordPlayerEngine {
             decodeTask = Self.makeProgressiveDecodeTask(
                 stream: stream,
                 startOffset: startOffset,
-                targetGraphRate: targetGraphRate,
+                targetGraphRate: actualGraphRate,
                 generation: generation,
                 renderState: renderState,
                 onDurationUpdated: { [weak self] measuredDuration in
@@ -2336,26 +2439,9 @@ public final class ReChordPlayerEngine {
                 return
             }
 
-            let matchNativeRate = settings.nativeSampleRateMatching || settings.purePathBitPerfect
-            let route = await sessionSupervisor.activateAsync(
-                preferredSampleRateHz: info.sampleRateHz,
-                matchNativeRate: matchNativeRate
-            )
-            if Task.isCancelled
-                || currentSong?.videoId != song.videoId
-                || (!seamlessUpgrade && activeWebMOpusStream !== stream)
-                || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
-                || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
-                stream.cancel()
-                if resolved.url.isFileURL, activeSecurityScopedURL == resolved.url {
-                    releaseSecurityScopedResource()
-                }
-                return
-            }
-
-            let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : info.sampleRateHz)
-            // Preflight AudioToolbox Opus decoder before committing so any unsupported environment falls back cleanly to MP4/AAC.
-            _ = try CoreAudioOpusDecoder(inputChannels: info.channelCount, outputSampleRate: targetGraphRate)
+            // Preflight AudioToolbox Opus decoder before committing so any unsupported environment
+            // falls back cleanly to MP4/AAC without disrupting a live stream during seamless upgrades.
+            _ = try CoreAudioOpusDecoder(inputChannels: info.channelCount, outputSampleRate: Double(info.sampleRateHz))
 
             let swapOffsetSeconds: Double
             let effectiveAutoPlay: Bool
@@ -2376,7 +2462,34 @@ public final class ReChordPlayerEngine {
                 effectiveAutoPlay = autoPlay && wantsPlayback
             }
 
-            try ensureEngineConfigured(sampleRate: targetGraphRate, startImmediately: effectiveAutoPlay)
+            let matchNativeRate = settings.shouldMatchNativeSampleRate(for: sessionSupervisor.currentRoute.routeKind)
+            let route = await negotiateAudioSessionForTrack(
+                preferredSampleRateHz: info.sampleRateHz,
+                matchNativeRate: matchNativeRate
+            )
+            if Task.isCancelled
+                || currentSong?.videoId != song.videoId
+                || activeWebMOpusStream !== stream
+                || (seamlessUpgrade && (!isPlaying || !wantsPlayback))
+                || (loadGeneration != nil && trackLoadGeneration != loadGeneration) {
+                stream.cancel()
+                if resolved.url.isFileURL, activeSecurityScopedURL == resolved.url {
+                    releaseSecurityScopedResource()
+                }
+                return
+            }
+
+            let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : info.sampleRateHz)
+            if abs(targetGraphRate - Double(info.sampleRateHz)) >= 1.0 {
+                _ = try CoreAudioOpusDecoder(inputChannels: info.channelCount, outputSampleRate: targetGraphRate)
+            }
+
+            let preferDirect = settings.isPurePathEffective(for: route.routeKind)
+            let actualGraphRate = try ensureEngineConfigured(
+                sampleRate: targetGraphRate,
+                startImmediately: effectiveAutoPlay,
+                preferDirectOutput: preferDirect
+            )
             restoreUnityOutputVolume()
 
             let rawDuration = info.durationSeconds ?? song.durationSeconds ?? 0
@@ -2387,10 +2500,10 @@ public final class ReChordPlayerEngine {
                 max: trackDuration > 0 ? trackDuration : 86_400.0 * 7,
                 default: 0
             )
-            let totalOutputFrames = ReChordSafeMath.safeRoundedInt64(trackDuration * targetGraphRate, min: 0, default: 0)
-            let startOutputFrame = ReChordSafeMath.safeRoundedInt64(startOffset * targetGraphRate, min: 0, default: 0)
+            let totalOutputFrames = ReChordSafeMath.safeRoundedInt64(trackDuration * actualGraphRate, min: 0, default: 0)
+            let startOutputFrame = ReChordSafeMath.safeRoundedInt64(startOffset * actualGraphRate, min: 0, default: 0)
             let generation = renderState.configureTrack(
-                sampleRate: targetGraphRate,
+                sampleRate: actualGraphRate,
                 startFrame: startOutputFrame,
                 totalFrames: totalOutputFrames
             )
@@ -2401,7 +2514,7 @@ public final class ReChordPlayerEngine {
             activeFormat = PlaybackAudioFormat(
                 codecName: "OPUS",
                 sourceSampleRateHz: info.sampleRateHz,
-                outputSampleRateHz: Int(targetGraphRate.rounded()),
+                outputSampleRateHz: Int(actualGraphRate.rounded()),
                 sourceBitDepth: nil,
                 outputBitDepth: 32,
                 bitrateKbps: resolved.bitrateKbps > 0 ? resolved.bitrateKbps : nil,
@@ -2422,7 +2535,7 @@ public final class ReChordPlayerEngine {
             decodeTask = Self.makeWebMOpusDecodeTask(
                 stream: stream,
                 startOffset: startOffset,
-                targetGraphRate: targetGraphRate,
+                targetGraphRate: actualGraphRate,
                 generation: generation,
                 renderState: renderState,
                 onDurationUpdated: { [weak self] measuredDuration in
@@ -2569,7 +2682,7 @@ public final class ReChordPlayerEngine {
         }
 
         let loadGen = trackLoadGeneration
-        let matchNativeRate = settings.nativeSampleRateMatching || settings.purePathBitPerfect
+        let matchNativeRate = settings.shouldMatchNativeSampleRate(for: sessionSupervisor.currentRoute.routeKind)
         let songSnapshot = song
 
         sessionActivationTask = Task { @MainActor [weak self] in
@@ -2648,7 +2761,7 @@ public final class ReChordPlayerEngine {
                 }
 
                 // Negotiate CoreAudio hardware sample rate off the main thread (native bit-exact USB DAC switching)
-                let route = await self.sessionSupervisor.activateAsync(
+                let route = await self.negotiateAudioSessionForTrack(
                     preferredSampleRateHz: metadata.sourceRateInt,
                     matchNativeRate: matchNativeRate
                 )
@@ -2658,14 +2771,19 @@ public final class ReChordPlayerEngine {
 
                 let effectiveAutoPlay = autoPlay && self.wantsPlayback
                 let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : metadata.sourceRateInt)
-                try self.ensureEngineConfigured(sampleRate: targetGraphRate, startImmediately: effectiveAutoPlay)
+                let preferDirect = self.settings.isPurePathEffective(for: route.routeKind)
+                let actualGraphRate = try self.ensureEngineConfigured(
+                    sampleRate: targetGraphRate,
+                    startImmediately: effectiveAutoPlay,
+                    preferDirectOutput: preferDirect
+                )
                 self.restoreUnityOutputVolume()
 
                 self.activeLocalMetadata = metadata
                 self.activeFormat = PlaybackAudioFormat(
                     codecName: metadata.detectedCodec,
                     sourceSampleRateHz: metadata.sourceRateInt,
-                    outputSampleRateHz: Int(targetGraphRate.rounded()),
+                    outputSampleRateHz: Int(actualGraphRate.rounded()),
                     sourceBitDepth: metadata.fileBitDepth,
                     outputBitDepth: 32,
                     bitrateKbps: songSnapshot.bitrateKbps,
@@ -2679,6 +2797,7 @@ public final class ReChordPlayerEngine {
                 )
 
                 self.clock.duration = metadata.trackDuration
+                self.syncDspSettings()
                 self.restartLocalDecode(
                     metadata: metadata,
                     startOffsetSeconds: startOffsetSeconds,
@@ -2776,55 +2895,105 @@ public final class ReChordPlayerEngine {
         updateNowPlayingMetadata()
     }
 
-    private func ensureEngineConfigured(sampleRate: Double, startImmediately: Bool = true) throws {
-        if let existing = engine, abs(engineSampleRate - sampleRate) < 1.0 {
+    private var shouldPreferDirectOutputGraph: Bool {
+        isEffectivePurePathActive
+    }
+
+    @discardableResult
+    private func ensureEngineConfigured(
+        sampleRate: Double,
+        startImmediately: Bool = true,
+        preferDirectOutput: Bool? = nil
+    ) throws -> Double {
+        let wantDirectOutput = preferDirectOutput ?? shouldPreferDirectOutputGraph
+        if let existing = engine,
+           abs(engineSampleRate - sampleRate) < 1.0,
+           isDirectOutputGraphActive == wantDirectOutput {
             if startImmediately && !existing.isRunning {
                 try existing.start()
             }
             syncOutputLatency()
-            return
+            return engineSampleRate
         }
 
         teardownEngine()
 
-        let newEngine = AVAudioEngine()
-        guard let stereoFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: sampleRate,
-            channels: 2,
-            interleaved: false
-        ) else {
-            throw NSError(
-                domain: "ReChordPlayerEngine",
-                code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "Unsupported audio output sample rate (\(Int(sampleRate.rounded())) Hz)."]
-            )
+        func buildEngine(directToOutput: Bool) throws -> (AVAudioEngine, AVAudioSourceNode, Double, Bool) {
+            let newEngine = AVAudioEngine()
+            let hwOutFormat = newEngine.outputNode.outputFormat(forBus: 0)
+            let effectiveRate: Double = {
+                if hwOutFormat.sampleRate.isFinite && hwOutFormat.sampleRate >= 8_000 && hwOutFormat.sampleRate <= 1_536_000 {
+                    // When direct-to-outputNode is requested, always match outputNode's true hardware clock;
+                    // otherwise prefer the negotiated session rate if it matches hardware closely.
+                    if directToOutput || abs(hwOutFormat.sampleRate - sampleRate) >= 1.0 {
+                        return hwOutFormat.sampleRate
+                    }
+                }
+                return sampleRate
+            }()
+            guard let stereoFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: effectiveRate,
+                channels: 2,
+                interleaved: false
+            ) else {
+                throw NSError(
+                    domain: "ReChordPlayerEngine",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Unsupported audio output sample rate (\(Int(effectiveRate.rounded())) Hz)."]
+                )
+            }
+
+            let node = Self.makeSourceNode(format: stereoFormat, renderState: renderState)
+            newEngine.attach(node)
+
+            let canConnectDirect = directToOutput
+                && hwOutFormat.channelCount == 2
+                && hwOutFormat.sampleRate.isFinite
+                && abs(hwOutFormat.sampleRate - effectiveRate) < 1.0
+
+            if canConnectDirect {
+                // Direct sourceNode -> outputNode bypasses AVAudioMixerNode completely (zero hidden mixer/SRC).
+                newEngine.connect(node, to: newEngine.outputNode, format: stereoFormat)
+            } else {
+                newEngine.connect(node, to: newEngine.mainMixerNode, format: stereoFormat)
+                newEngine.mainMixerNode.outputVolume = 1.0
+            }
+
+            newEngine.prepare()
+            if startImmediately {
+                try newEngine.start()
+            }
+            return (newEngine, node, effectiveRate, canConnectDirect)
         }
 
-        let node = Self.makeSourceNode(format: stereoFormat, renderState: renderState)
-
-        newEngine.attach(node)
-        newEngine.connect(node, to: newEngine.mainMixerNode, format: stereoFormat)
-        newEngine.mainMixerNode.outputVolume = 1.0
-        newEngine.prepare()
-        if startImmediately {
-            try newEngine.start()
+        let built: (AVAudioEngine, AVAudioSourceNode, Double, Bool)
+        do {
+            built = try buildEngine(directToOutput: wantDirectOutput)
+        } catch {
+            guard wantDirectOutput else { throw error }
+            // Defensive fallback: if an unusual hardware driver rejects direct outputNode wiring,
+            // fall back cleanly to unity-gain mainMixerNode so playback never fails.
+            Self.logger.warning("Direct CoreAudio outputNode graph rejected (\(error.localizedDescription, privacy: .public)); falling back to unity mainMixerNode.")
+            built = try buildEngine(directToOutput: false)
         }
 
-        self.engine = newEngine
-        self.sourceNode = node
-        self.engineSampleRate = sampleRate
+        self.engine = built.0
+        self.sourceNode = built.1
+        self.engineSampleRate = built.2
+        self.isDirectOutputGraphActive = built.3
         syncOutputLatency()
 
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
-            object: newEngine,
+            object: built.0,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleEngineConfigurationChange()
             }
         }
+        return built.2
     }
 
     /// Constructs the real-time CoreAudio `AVAudioSourceNode` strictly outside `@MainActor` isolation.
@@ -2955,71 +3124,198 @@ public final class ReChordPlayerEngine {
         }
         sourceNode = nil
         engine = nil
+        isDirectOutputGraphActive = false
+    }
+
+    /// Negotiates the CoreAudio `AVAudioSession` sample rate for the active track.
+    /// Tears down any live `AVAudioEngine` *before* requesting a different sample rate so no active
+    /// IOProc pins an external USB DAC to its previous 48 kHz clock.
+    private func negotiateAudioSessionForTrack(
+        preferredSampleRateHz: Int?,
+        matchNativeRate: Bool,
+        forceRateRenegotiation: Bool = false
+    ) async -> AudioRouteSnapshot {
+        if matchNativeRate, let targetRate = preferredSampleRateHz, targetRate >= 8_000 {
+            let currentHardwareRate = sessionSupervisor.currentRoute.hardwareSampleRateHz
+            let currentEngineRate = Int(engineSampleRate.rounded())
+            if forceRateRenegotiation
+                || abs(currentHardwareRate - targetRate) >= 1
+                || (engine != nil && abs(currentEngineRate - targetRate) >= 1) {
+                teardownEngine()
+            }
+        }
+        isRenegotiatingAudioSession = true
+        defer { isRenegotiatingAudioSession = false }
+        let route = await sessionSupervisor.activateAsync(
+            preferredSampleRateHz: preferredSampleRateHz,
+            matchNativeRate: matchNativeRate,
+            forceRateRenegotiation: forceRateRenegotiation
+        )
+        if matchNativeRate, let targetRate = preferredSampleRateHz, targetRate >= 8_000 {
+            lastNegotiatedRateKey = RouteRateNegotiationKey(
+                routeKind: route.routeKind,
+                portName: route.portName,
+                desiredSampleRateHz: targetRate
+            )
+        } else {
+            lastNegotiatedRateKey = nil
+        }
+        return route
+    }
+
+    /// Rebuilds the active playback pipeline after a route switch (e.g. USB DAC hot-plug),
+    /// engine configuration change, or live Pure Path / sample-rate setting toggle.
+    private func reconfigureActiveOutputPipeline(forceRateRenegotiation: Bool) async {
+        let loadGen = trackLoadGeneration
+        let resumePos = clock.currentTime
+
+        if !isPlaying || !wantsPlayback {
+            needsEngineReconfigureOnResume = true
+            teardownEngine()
+            let route = await sessionSupervisor.refreshRouteSnapshotAsync()
+            guard !Task.isCancelled else { return }
+            updateActiveRouteSnapshot(with: route)
+            syncDspSettings()
+            return
+        }
+
+        let sourceRate = activeFormat.sourceSampleRateHz
+        let currentRouteKind = sessionSupervisor.currentRoute.routeKind != .unknown
+            ? sessionSupervisor.currentRoute.routeKind
+            : activeFormat.routeKind
+        let matchNativeRate = sourceRate != nil && settings.shouldMatchNativeSampleRate(for: currentRouteKind)
+
+        if usingRemoteTransport {
+            guard matchNativeRate else {
+                let route = await sessionSupervisor.refreshRouteSnapshotAsync()
+                guard !Task.isCancelled else { return }
+                updateActiveRouteSnapshot(with: route)
+                syncDspSettings()
+                return
+            }
+            let route = await negotiateAudioSessionForTrack(
+                preferredSampleRateHz: sourceRate,
+                matchNativeRate: true,
+                forceRateRenegotiation: forceRateRenegotiation
+            )
+            guard !Task.isCancelled, trackLoadGeneration == loadGen else { return }
+            updateActiveRouteSnapshot(with: route)
+            syncDspSettings()
+            return
+        }
+
+        decodeTask?.cancel()
+        decodeTask = nil
+        renderState.setPlaying(false)
+        teardownEngine()
+
+        let route = await negotiateAudioSessionForTrack(
+            preferredSampleRateHz: sourceRate,
+            matchNativeRate: matchNativeRate,
+            forceRateRenegotiation: forceRateRenegotiation
+        )
+        guard !Task.isCancelled, trackLoadGeneration == loadGen else { return }
+        guard isPlaying && wantsPlayback else {
+            needsEngineReconfigureOnResume = true
+            teardownEngine()
+            updateActiveRouteSnapshot(with: route)
+            syncDspSettings()
+            return
+        }
+
+        updateActiveRouteSnapshot(with: route)
+        syncDspSettings()
+
+        let currentPos = clock.currentTime > 0 ? clock.currentTime : resumePos
+        let preferDirect = settings.isPurePathEffective(for: route.routeKind)
+
+        if let progressive = activeProgressiveStream {
+            let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : (sourceRate ?? 48_000))
+            do {
+                let actualRate = try ensureEngineConfigured(
+                    sampleRate: targetRate,
+                    startImmediately: true,
+                    preferDirectOutput: preferDirect
+                )
+                restoreUnityOutputVolume()
+                restartProgressiveDecode(stream: progressive, startOffsetSeconds: currentPos, autoPlay: true)
+                updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
+                return
+            } catch {
+                Self.logger.error("Failed to reconfigure engine for progressive lossless stream: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if let webmOpus = activeWebMOpusStream {
+            let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : 48_000)
+            do {
+                let actualRate = try ensureEngineConfigured(
+                    sampleRate: targetRate,
+                    startImmediately: true,
+                    preferDirectOutput: preferDirect
+                )
+                restoreUnityOutputVolume()
+                restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: currentPos, autoPlay: true)
+                updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
+                return
+            } catch {
+                Self.logger.error("Failed to reconfigure engine for WebM/Opus stream: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if let meta = activeLocalMetadata, meta.songVideoId == currentSong?.videoId {
+            let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : meta.sourceRateInt)
+            do {
+                let actualRate = try ensureEngineConfigured(
+                    sampleRate: targetRate,
+                    startImmediately: true,
+                    preferDirectOutput: preferDirect
+                )
+                restoreUnityOutputVolume()
+                restartLocalDecode(metadata: meta, startOffsetSeconds: currentPos, autoPlay: true)
+                updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
+                return
+            } catch {
+                Self.logger.error("Failed to reconfigure engine for local track: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if let song = currentSong, let url = activeLocalPlaybackURL ?? song.localURL {
+            startDecoding(url: url, song: song, startOffsetSeconds: currentPos, autoPlay: true)
+        } else {
+            teardownEngine()
+            updateActiveRouteSnapshot(with: route)
+        }
     }
 
     private func handleEngineConfigurationChange() {
+        // Ignore notifications triggered while we are actively cycling AVAudioSession for a rate switch.
+        guard !isRenegotiatingAudioSession else { return }
         let wasPlaying = isPlaying && wantsPlayback
-        let resumePos = clock.currentTime
         if !wasPlaying {
             // Defer AVAudioEngine rebuild until resume so route/config churn while paused never wakes hardware.
             needsEngineReconfigureOnResume = true
             teardownEngine()
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                _ = await self.sessionSupervisor.refreshRouteSnapshotAsync()
-                self.updateActiveRouteSnapshot()
+                let route = await self.sessionSupervisor.refreshRouteSnapshotAsync()
+                self.updateActiveRouteSnapshot(with: route)
+                self.syncDspSettings()
             }
             return
         }
-        Task { @MainActor [weak self] in
+        routeReconfigureTask?.cancel()
+        routeReconfigureTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let route = await self.sessionSupervisor.refreshRouteSnapshotAsync()
-            guard self.isPlaying && self.wantsPlayback else {
-                self.needsEngineReconfigureOnResume = true
-                self.teardownEngine()
-                self.updateActiveRouteSnapshot()
-                return
+            let freshRoute = await self.sessionSupervisor.refreshRouteSnapshotAsync()
+            guard !Task.isCancelled else { return }
+            let desiredRate = self.activeFormat.sourceSampleRateHz
+            let matchRate = desiredRate != nil && self.settings.shouldMatchNativeSampleRate(for: freshRoute.routeKind)
+            let rateKey = desiredRate.map {
+                RouteRateNegotiationKey(routeKind: freshRoute.routeKind, portName: freshRoute.portName, desiredSampleRateHz: $0)
             }
-            let currentPos = self.clock.currentTime > 0 ? self.clock.currentTime : resumePos
-            if let progressive = self.activeProgressiveStream {
-                let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : (self.activeFormat.sourceSampleRateHz ?? 48_000))
-                do {
-                    try self.ensureEngineConfigured(sampleRate: targetRate)
-                    self.restartProgressiveDecode(stream: progressive, startOffsetSeconds: currentPos, autoPlay: true)
-                    self.updateActiveRouteSnapshot()
-                    return
-                } catch {
-                    Self.logger.error("Failed to reconfigure engine for progressive lossless stream: \(error.localizedDescription, privacy: .public)")
-                }
-            }
-            if let webmOpus = self.activeWebMOpusStream {
-                let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : 48_000)
-                do {
-                    try self.ensureEngineConfigured(sampleRate: targetRate)
-                    self.restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: currentPos, autoPlay: true)
-                    self.updateActiveRouteSnapshot()
-                    return
-                } catch {
-                    Self.logger.error("Failed to reconfigure engine for WebM/Opus stream: \(error.localizedDescription, privacy: .public)")
-                }
-            }
-            if let meta = self.activeLocalMetadata, meta.songVideoId == self.currentSong?.videoId {
-                let targetRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : meta.sourceRateInt)
-                do {
-                    try self.ensureEngineConfigured(sampleRate: targetRate)
-                    self.restartLocalDecode(metadata: meta, startOffsetSeconds: currentPos, autoPlay: true)
-                    self.updateActiveRouteSnapshot()
-                    return
-                } catch {
-                    Self.logger.error("Failed to reconfigure engine for local track: \(error.localizedDescription, privacy: .public)")
-                }
-            }
-            if let song = self.currentSong, let url = self.activeLocalPlaybackURL ?? song.localURL {
-                self.startDecoding(url: url, song: song, startOffsetSeconds: currentPos, autoPlay: true)
-            } else {
-                self.teardownEngine()
-                self.updateActiveRouteSnapshot()
-            }
+            let shouldForceRenegotiate = matchRate
+                && desiredRate != nil
+                && abs(freshRoute.hardwareSampleRateHz - (desiredRate ?? 0)) >= 1
+                && rateKey != self.lastNegotiatedRateKey
+            await self.reconfigureActiveOutputPipeline(forceRateRenegotiation: shouldForceRenegotiate)
         }
     }
 
@@ -3033,11 +3329,53 @@ public final class ReChordPlayerEngine {
     /// Handles audio session interruption, route-change, and media-services-reset events cleanly.
     internal func handleAudioSessionEvent(_ event: AudioSessionEvent) {
         switch event {
-        case .routeChanged(_, let shouldPause):
+        case .routeChanged(let snapshot, let shouldPause):
+            let previousRouteKind = activeFormat.routeKind
+            let previousPortName = activeFormat.outputPortName
+            let routeSwitched = snapshot.routeKind != previousRouteKind || snapshot.portName != previousPortName
+
             if shouldPause {
                 pauseInternal(fromInterruption: false, skipFade: true)
             }
-            updateActiveRouteSnapshot()
+            updateActiveRouteSnapshot(with: snapshot)
+            // Always re-sync DSP immediately when entering/leaving a USB DAC so Auto Pure Path engages or restores EQ.
+            syncDspSettings()
+
+            guard !isRenegotiatingAudioSession else { return }
+            if shouldPause {
+                if routeSwitched {
+                    lastNegotiatedRateKey = nil
+                    needsEngineReconfigureOnResume = true
+                }
+                return
+            }
+
+            let desiredRate = activeFormat.sourceSampleRateHz
+            let matchRate = desiredRate != nil && settings.shouldMatchNativeSampleRate(for: snapshot.routeKind)
+            let rateKey = desiredRate.map {
+                RouteRateNegotiationKey(routeKind: snapshot.routeKind, portName: snapshot.portName, desiredSampleRateHz: $0)
+            }
+            let rateMismatch = matchRate
+                && desiredRate != nil
+                && abs(snapshot.hardwareSampleRateHz - (desiredRate ?? 0)) >= 1
+                && rateKey != lastNegotiatedRateKey
+            let graphMismatch = !usingRemoteTransport && engine != nil && isDirectOutputGraphActive != shouldPreferDirectOutputGraph
+
+            if routeSwitched || rateMismatch || graphMismatch {
+                if routeSwitched {
+                    lastNegotiatedRateKey = nil
+                }
+                if !isPlaying || !wantsPlayback {
+                    needsEngineReconfigureOnResume = true
+                    teardownEngine()
+                } else if currentSong != nil {
+                    routeReconfigureTask?.cancel()
+                    routeReconfigureTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.reconfigureActiveOutputPipeline(forceRateRenegotiation: routeSwitched || rateMismatch)
+                    }
+                }
+            }
         case .interruptionBegan:
             if isPlaying || wantsPlayback {
                 wasPlayingBeforeInterruption = true
@@ -3055,6 +3393,7 @@ public final class ReChordPlayerEngine {
             wasPlayingBeforeInterruption = false
             needsEngineReconfigureOnResume = true
             isAudioHardwareSuspendedForIdle = true
+            lastNegotiatedRateKey = nil
             decodeTask?.cancel()
             decodeTask = nil
             teardownEngine()
@@ -3066,11 +3405,18 @@ public final class ReChordPlayerEngine {
     }
 
     public func updateActiveRouteSnapshot() {
-        let route = sessionSupervisor.currentRoute
+        updateActiveRouteSnapshot(with: sessionSupervisor.currentRoute)
+    }
+
+    private func updateActiveRouteSnapshot(
+        with route: AudioRouteSnapshot,
+        verifiedGraphSampleRateHz: Int? = nil
+    ) {
+        let reportedOutputRate = verifiedGraphSampleRateHz ?? route.hardwareSampleRateHz
         activeFormat = PlaybackAudioFormat(
             codecName: activeFormat.codecName,
             sourceSampleRateHz: activeFormat.sourceSampleRateHz,
-            outputSampleRateHz: route.hardwareSampleRateHz,
+            outputSampleRateHz: reportedOutputRate,
             sourceBitDepth: activeFormat.sourceBitDepth,
             outputBitDepth: activeFormat.outputBitDepth,
             bitrateKbps: activeFormat.bitrateKbps,
@@ -3088,7 +3434,8 @@ public final class ReChordPlayerEngine {
 
     private func recomputeFidelity() {
         // AVPlayer bypasses our AVAudioEngine DSP graph, so only count DSP penalties on the local/CoreAudio path.
-        let bypass = settings.purePathBitPerfect || usingRemoteTransport
+        let effectivePurePath = isEffectivePurePathActive
+        let bypass = effectivePurePath || usingRemoteTransport
         let rgActive = !bypass
             && activeLoudnessSource != nil
             && abs(activeLoudnessGainDb ?? 0) > 0.001
@@ -3107,7 +3454,9 @@ public final class ReChordPlayerEngine {
             isDSD: activeFormat.isDSD,
             isDoPActive: activeFormat.isDoPActive,
             systemOutputVolume: activeFormat.systemOutputVolume,
-            purePathRequested: settings.purePathBitPerfect,
+            inAppSoftwareVolume: currentAppOutputGain,
+            directOutputGraphActive: !usingRemoteTransport && isDirectOutputGraphActive,
+            purePathRequested: effectivePurePath,
             isMqa: currentSong?.isMqa ?? false,
             mqaOriginalSampleRateHz: currentSong?.mqaOriginalSampleRateHz
         )

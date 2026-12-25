@@ -64,9 +64,48 @@ struct ReChordCoreTests {
         #expect(assessment.outputLabel == "CoreAudio USB (DoP)")
     }
 
-    @Test("USB DAC in Pure Path with volume below 100% deducts software attenuation points")
+    @Test("USB DAC standard PCM at comfortable UAC2 hardware volume stays Bit-Perfect, while DoP/MQA and in-app software gain deduct")
     func usbDacVolumeAttenuation() {
-        let assessment = AudioFidelity.assess(AudioFidelity.Inputs(
+        // Standard PCM on iOS UAC2 USB DAC: system volume controls the DAC hardware Feature Unit (Apple TN3190).
+        let pcmHardwareVol = AudioFidelity.assess(AudioFidelity.Inputs(
+            routeKind: .usbDAC,
+            outputPortName: "FiiO KA17",
+            sourceSampleRateHz: 44_100,
+            outputSampleRateHz: 44_100,
+            sourceBitDepth: 16,
+            outputBitDepth: 32,
+            dspBypassed: true,
+            systemOutputVolume: 0.20,
+            inAppSoftwareVolume: 1.0,
+            directOutputGraphActive: true,
+            purePathRequested: true
+        ))
+        #expect(pcmHardwareVol.score == 100)
+        #expect(pcmHardwareVol.verification == .nativeRateMatch)
+        #expect(pcmHardwareVol.isBitPerfectCandidate)
+        #expect(pcmHardwareVol.verificationDetail.contains("Direct output"))
+        #expect(pcmHardwareVol.verificationDetail.contains("20%"))
+
+        // DoP / MQA streams still require strict 100% unity volume to preserve DoP markers / MQA bits.
+        let dopReducedVol = AudioFidelity.assess(AudioFidelity.Inputs(
+            routeKind: .usbDAC,
+            outputPortName: "FiiO KA17",
+            sourceSampleRateHz: 176_400,
+            outputSampleRateHz: 176_400,
+            sourceBitDepth: 24,
+            outputBitDepth: 32,
+            dspBypassed: true,
+            isDSD: true,
+            isDoPActive: true,
+            systemOutputVolume: 0.75,
+            purePathRequested: true
+        ))
+        #expect(dopReducedVol.score == 96)
+        #expect(dopReducedVol.verification == .modified)
+        #expect(!dopReducedVol.isBitPerfectCandidate)
+
+        // Genuine in-app software volume attenuation deducts regardless of route.
+        let appSoftwareVol = AudioFidelity.assess(AudioFidelity.Inputs(
             routeKind: .usbDAC,
             outputPortName: "FiiO KA17",
             sourceSampleRateHz: 96_000,
@@ -74,13 +113,13 @@ struct ReChordCoreTests {
             sourceBitDepth: 24,
             outputBitDepth: 32,
             dspBypassed: true,
-            systemOutputVolume: 0.75,
+            systemOutputVolume: 1.0,
+            inAppSoftwareVolume: 0.75,
             purePathRequested: true
         ))
-
-        #expect(assessment.score == 96)
-        #expect(assessment.verification == .modified)
-        #expect(!assessment.isBitPerfectCandidate)
+        #expect(appSoftwareVol.score == 96)
+        #expect(appSoftwareVol.verification == .modified)
+        #expect(!appSoftwareVol.isBitPerfectCandidate)
     }
 
     @Test("Bluetooth wireless + resampling + active EQ applies cumulative deductions")

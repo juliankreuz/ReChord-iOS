@@ -269,7 +269,7 @@ public struct NowPlayingContextMenuOverlay: View {
         menuRow(
             title: ReChordL10n.string("equalizer", fallback: "Equalizer"),
             systemImage: "slider.vertical.3",
-            trailingValue: player.settings.activeEqualizerLabel
+            trailingValue: player.activeEqualizerStatusLabel
         ) {
             dismissAnimated { callbacks.onOpenEqualizer() }
         }

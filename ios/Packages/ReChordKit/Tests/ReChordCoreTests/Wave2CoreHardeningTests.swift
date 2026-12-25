@@ -236,9 +236,9 @@ struct Wave2CoreHardeningTests {
         #expect(fallback.hasSuffix(").flac"))
     }
 
-    @Test("AudioFidelity flags non-unity volume on USB DAC even when purePathRequested is false, and ADPCM is non-lossless")
+    @Test("AudioFidelity flags in-app software volume attenuation and MQA non-unity volume on USB DAC, and ADPCM is non-lossless")
     func audioFidelityAndAdpcmClassification() {
-        let inputs = AudioFidelity.Inputs(
+        let appScaled = AudioFidelity.Inputs(
             routeKind: .usbDAC,
             outputPortName: "USB DAC",
             sourceSampleRateHz: 96_000,
@@ -246,12 +246,43 @@ struct Wave2CoreHardeningTests {
             sourceBitDepth: 24,
             outputBitDepth: 24,
             dspBypassed: true,
-            systemOutputVolume: 0.7,
+            systemOutputVolume: 1.0,
+            inAppSoftwareVolume: 0.7,
             purePathRequested: false
         )
-        let assessment = AudioFidelity.assess(inputs)
+        let assessment = AudioFidelity.assess(appScaled)
         #expect(assessment.isBitPerfectCandidate == false)
         #expect(assessment.deductions.contains { $0.label.lowercased().contains("volume") })
+
+        let mqaScaled = AudioFidelity.Inputs(
+            routeKind: .usbDAC,
+            outputPortName: "USB DAC",
+            sourceSampleRateHz: 48_000,
+            outputSampleRateHz: 48_000,
+            sourceBitDepth: 24,
+            outputBitDepth: 24,
+            dspBypassed: true,
+            systemOutputVolume: 0.7,
+            purePathRequested: true,
+            isMqa: true
+        )
+        let mqaAssessment = AudioFidelity.assess(mqaScaled)
+        #expect(mqaAssessment.isBitPerfectCandidate == false)
+        #expect(mqaAssessment.isMqaPassthrough == false)
+        #expect(mqaAssessment.deductions.contains { $0.label.lowercased().contains("mqa") })
+
+        let muted = AudioFidelity.assess(AudioFidelity.Inputs(
+            routeKind: .usbDAC,
+            outputPortName: "USB DAC",
+            sourceSampleRateHz: 44_100,
+            outputSampleRateHz: 44_100,
+            sourceBitDepth: 16,
+            outputBitDepth: 32,
+            dspBypassed: true,
+            systemOutputVolume: 0.0
+        ))
+        #expect(muted.score == 0)
+        #expect(muted.verification == .modified)
 
         let adpcmSong = Song(videoId: "adpcm1", title: "ADPCM", artist: "A", codecName: "ADPCM")
         #expect(adpcmSong.isLossless == false)

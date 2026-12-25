@@ -26,7 +26,7 @@ public struct EqualizerSheet: View {
     }
 
     private var isBypassedByPurePath: Bool {
-        player.settings.purePathBitPerfect
+        player.isEffectivePurePathActive
     }
 
     public var body: some View {
@@ -35,7 +35,9 @@ public struct EqualizerSheet: View {
                 VStack(spacing: 16) {
                     if isBypassedByPurePath {
                         Label(
-                            "Equalizer is bypassed while Pure Path (Bit-Perfect) is active.",
+                            player.isAutoUsbPurePathActive
+                                ? "Equalizer is automatically bypassed while a USB DAC is connected. Your preset will resume on Bluetooth or speakers."
+                                : "Equalizer is bypassed while Pure Path (Bit-Perfect) is active.",
                             systemImage: "info.circle"
                         )
                         .font(.footnote)

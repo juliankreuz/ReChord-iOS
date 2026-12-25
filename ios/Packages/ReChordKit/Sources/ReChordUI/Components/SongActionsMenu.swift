@@ -246,7 +246,7 @@ public struct SongActionsMenuItems: View {
 
             if let onOpenEqualizer {
                 Button(action: onOpenEqualizer) {
-                    Label("\(ReChordL10n.string("equalizer", fallback: "Equalizer")) · \(player.settings.activeEqualizerLabel)", systemImage: "slider.vertical.3")
+                    Label("\(ReChordL10n.string("equalizer", fallback: "Equalizer")) · \(player.activeEqualizerStatusLabel)", systemImage: "slider.vertical.3")
                 }
             }
 
@@ -881,7 +881,7 @@ public func copyPlaybackDiagnosticLog(player: ReChordPlayerEngine) {
         "Codec: \(fmt.codecName ?? "Unknown") · Source: \(fmt.sourceSampleRateHz ?? 0) Hz / \(fmt.sourceBitDepth ?? 0)-bit",
         "Output: \(fmt.outputPortName) (\(fmt.routeKind.displayName)) @ \(fmt.outputSampleRateHz ?? 0) Hz",
         "Fidelity Score: \(assessment.score)/100 (\(assessment.outputLabel))",
-        "Pure Path: \(player.settings.purePathBitPerfect) · EQ: \(player.settings.activeEqualizerLabel)",
+        "Pure Path: \(player.isEffectivePurePathActive ? (player.isAutoUsbPurePathActive ? "Auto (USB)" : "On") : "Off") · Direct Output: \(player.isDirectOutputGraphActive) · EQ: \(player.activeEqualizerStatusLabel)",
         "Video Available: \(player.hasActiveVideoTrack) · Skin: \(player.settings.nowPlayingSkin.displayName)",
     ].joined(separator: "\n")
     #if os(iOS)

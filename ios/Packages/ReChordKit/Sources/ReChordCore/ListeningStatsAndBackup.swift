@@ -1214,6 +1214,7 @@ public enum ReChordBackupCodec {
         map["syncDownloadedPlaylists"] = .bool(settings.syncDownloadedPlaylists)
         map["autoDownloadLiked"] = .bool(settings.autoDownloadLiked)
         map["purePathBitPerfect"] = .bool(settings.purePathBitPerfect)
+        map["usbDacAutoPurePath"] = .bool(settings.usbDacAutoPurePath)
         map["nativeSampleRateMatching"] = .bool(settings.nativeSampleRateMatching)
         map["enableDoP"] = .bool(settings.enableDoP)
         map["replayGainEnabled"] = .bool(settings.replayGainEnabled)
@@ -1332,6 +1333,7 @@ public enum ReChordBackupCodec {
         if let v = s["syncDownloadedPlaylists"]?.boolValue { settings.syncDownloadedPlaylists = v }
         if let v = s["autoDownloadLiked"]?.boolValue { settings.autoDownloadLiked = v }
         if let v = s["purePathBitPerfect"]?.boolValue { settings.purePathBitPerfect = v }
+        if let v = s["usbDacAutoPurePath"]?.boolValue { settings.usbDacAutoPurePath = v }
         if let v = s["nativeSampleRateMatching"]?.boolValue { settings.nativeSampleRateMatching = v }
         if let v = s["enableDoP"]?.boolValue { settings.enableDoP = v }
         if let v = s["replayGainEnabled"]?.boolValue { settings.replayGainEnabled = v }

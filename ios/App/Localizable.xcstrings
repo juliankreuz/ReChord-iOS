@@ -250126,6 +250126,131 @@
         }
       }
     },
+    "usb_dac_audio_footer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path verbindet CoreAudio ohne Software-EQ oder Mixing direkt mit deinem USB-DAC. Für vollen Headroom stufe den USB-DAC unter iOS-Einstellungen → Töne & Haptik → Kopfhörersicherheit als „Anderes Gerät“ ein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path connects CoreAudio directly to your USB DAC without software EQ or mixing. For full headroom, classify your USB DAC as \"Other Device\" in iOS Settings → Sounds & Haptics → Headphone Safety."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path conecta CoreAudio directamente a tu DAC USB sin ecualizador ni mezcla por software. Para máximo margen, clasifica tu DAC USB como «Otro dispositivo» en Ajustes de iOS → Sonidos y vibraciones → Seguridad de los auriculares."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path connecte CoreAudio directement à votre DAC USB sans égaliseur ni mixage logiciel. Pour une réserve maximale, classez votre DAC USB comme « Autre appareil » dans Réglages iOS → Sons et vibrations → Sécurité des écouteurs."
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path מחבר את CoreAudio ישירות ל-USB DAC ללא אקולייזר או מיקסר תוכנה. למרווח עוצמה מלא, הגדר את ה-USB DAC כ-\"מכשיר אחר\" בהגדרות iOS ← צלילים ורטט ← בטיחות אוזניות."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path बिना सॉफ़्टवेयर EQ या मिक्सिंग के CoreAudio को सीधे आपके USB DAC से जोड़ता है। पूरे हेडरूम के लिए iOS सेटिंग्स → ध्वनि और हैप्टिक्स → हेडफ़ोन सुरक्षा में अपने USB DAC को \"अन्य डिवाइस\" के रूप में चुनें।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path menghubungkan CoreAudio langsung ke USB DAC tanpa EQ atau pencampuran perangkat lunak. Untuk headroom penuh, atur USB DAC sebagai \"Perangkat Lain\" di Pengaturan iOS → Bunyi & Haptik → Keamanan Headphone."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path collega CoreAudio direttamente al tuo DAC USB senza EQ o mixing software. Per la massima dinamica, imposta il DAC USB come \"Altro dispositivo\" in Impostazioni iOS → Suoni e feedback aptico → Sicurezza cuffie."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure PathはソフトウェアEQやミキシングを介さずCoreAudioをUSB DACへ直接出力します。最大のヘッドルームを得るには、iOSの「設定」→「サウンドと触覚」→「ヘッドフォンの安全性」でUSB DACを「その他のデバイス」に設定してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path는 소프트웨어 EQ나 믹싱 없이 CoreAudio를 USB DAC에 직접 연결합니다. 최대 헤드룸을 위해 iOS 설정 → 사운드 및 햅틱 → 헤드폰 안전에서 USB DAC를 \"기타 기기\"로 설정하세요."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path łączy CoreAudio bezpośrednio z USB DAC bez korektora i miksowania programowego. Dla pełnego zapasu dynamiki ustaw USB DAC jako „Inne urządzenie” w Ustawieniach iOS → Dźwięki i haptyka → Bezpieczeństwo słuchawek."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path conecta o CoreAudio diretamente ao seu DAC USB sem EQ ou mixagem por software. Para máxima margem dinâmica, classifique o DAC USB como \"Outro Dispositivo\" em Ajustes do iOS → Som e Tato → Segurança de Fones."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path подключает CoreAudio напрямую к USB ЦАП без программного эквалайзера и микширования. Для полного запаса громкости выберите «Другое устройство» для USB ЦАП в Настройках iOS → Звуки, тактильные сигналы → Безопасность наушников."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path เชื่อมต่อ CoreAudio ไปยัง USB DAC โดยตรงโดยไม่ผ่าน EQ หรือการมิกซ์ซอฟต์แวร์ เพื่อเฮดรูมเต็มประสิทธิภาพ ให้ตั้งประเภท USB DAC เป็น \"อุปกรณ์อื่น\" ในการตั้งค่า iOS → เสียงและการสั่น → ความปลอดภัยของหูฟัง"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path, yazılım EQ veya miksaj olmadan CoreAudio'yu doğrudan USB DAC'a bağlar. Tam ses boşluğu için iOS Ayarlar → Ses ve Dokunuş → Kulaklık Güvenliği bölümünde USB DAC'ı \"Diğer Aygıt\" olarak sınıflandırın."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path kết nối CoreAudio trực tiếp tới USB DAC mà không qua EQ hay bộ trộn phần mềm. Để có khoảng động tối đa, hãy đặt USB DAC là \"Thiết bị khác\" trong Cài đặt iOS → Âm thanh & Cảm ứng → An toàn tai nghe."
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "純淨路徑不經軟件等化器或混音，將 CoreAudio 直接連接至 USB DAC。為獲得完整動態空間，請於 iOS 設定 → 聲音與觸覺回饋 → 耳機安全性中將 USB DAC 分類為「其他裝置」。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "纯净路径不经过软件均衡器或混音，将 CoreAudio 直接连接到 USB DAC。为获得完整动态余量，请在 iOS 设置 → 声音与触感 → 耳机安全中将 USB DAC 归类为“其他设备”。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "純淨路徑不經軟體等化器或混音，將 CoreAudio 直接連接至 USB DAC。為獲得完整動態餘量，請於 iOS 設定 → 聲音與觸覺回饋 → 耳機安全性中將 USB DAC 分類為「其他裝置」。"
+          }
+        },
+        "zh-TW" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "純淨路徑不經軟體等化器或混音，將 CoreAudio 直接連接至 USB DAC。為獲得完整動態餘量，請於 iOS 設定 → 聲音與觸覺回饋 → 耳機安全性中將 USB DAC 分類為「其他裝置」。"
+          }
+        }
+      }
+    },
     "usb_dac_audio_subtitle" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -250247,6 +250372,256 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "USB 驅動、DSD、有線高解析與 DAC 音量"
+          }
+        }
+      }
+    },
+    "usb_dac_auto_pure_path" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto-Pure-Path bei USB-DAC"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto Pure Path on USB DAC"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ruta Pura automática en DAC USB"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path auto sur DAC USB"
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "מסלול טהור אוטומטי ב-DAC USB"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB DAC पर ऑटो प्योर पाथ"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path Otomatis di USB DAC"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path automatico su DAC USB"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB DAC接続時に自動でPure Path"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB DAC 연결 시 자동 Pure Path"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatyczna Czysta Ścieżka dla USB DAC"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pure Path automático em DAC USB"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Авто Pure Path для USB ЦАП"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "เปิด Pure Path อัตโนมัติเมื่อต่อ USB DAC"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB DAC'ta Otomatik Pure Path"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tự động Pure Path trên USB DAC"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連接 USB DAC 時自動啟用純淨路徑"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接 USB DAC 时自动启用纯净路径"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連接 USB DAC 時自動啟用純淨路徑"
+          }
+        },
+        "zh-TW" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連接 USB DAC 時自動啟用純淨路徑"
+          }
+        }
+      }
+    },
+    "usb_dac_auto_pure_path_subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Umgeht EQ und Effekte automatisch bei USB-DACs, behält sie aber für Bluetooth und Lautsprecher bei"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatically bypass EQ & effects on USB DACs while keeping them for Bluetooth & speakers"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Omite automáticamente el ecualizador y los efectos en DAC USB, manteniéndolos para Bluetooth y altavoces"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contourne automatiquement l'égaliseur et les effets sur DAC USB tout en les conservant pour Bluetooth et haut-parleurs"
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "עוקף אוטומטית אקולייזר ואפקטים ב-USB DAC ושומר אותם ל-Bluetooth ולרמקולים"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB DAC पर EQ और प्रभाव अपने आप बायपास करें, जबकि Bluetooth और स्पीकर के लिए चालू रखें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lewati EQ & efek secara otomatis pada USB DAC sambil mempertahankannya untuk Bluetooth & speaker"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esclude automaticamente EQ ed effetti su DAC USB mantenendoli per Bluetooth e altoparlanti"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB DAC接続時はEQとエフェクトを自動でバイパスし、Bluetoothやスピーカーでは維持します"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB DAC 연결 시 EQ 및 효과를 자동으로 우회하고 Bluetooth 및 스피커에서는 유지합니다"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatycznie omija korektor i efekty na USB DAC, zachowując je dla Bluetooth i głośników"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ignora automaticamente EQ e efeitos em DACs USB, mantendo-os para Bluetooth e alto-falantes"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Автоматически отключает эквалайзер и эффекты на USB ЦАП, сохраняя их для Bluetooth и динамиков"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ข้าม EQ และเอฟเฟกต์อัตโนมัติเมื่อใช้ USB DAC โดยยังคงใช้งานบนบลูทูธและลำโพง"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB DAC'larda EQ ve efektleri otomatik atlar, Bluetooth ve hoparlörlerde korur"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tự động bỏ qua EQ và hiệu ứng trên USB DAC nhưng vẫn giữ cho Bluetooth và loa"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連接 USB DAC 時自動略過等化器與音效，並於藍牙及揚聲器保留設定"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接 USB DAC 时自动绕过均衡器与音效，同时为蓝牙和扬声器保留设置"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連接 USB DAC 時自動略過等化器與音效，並於藍牙與揚聲器保留設定"
+          }
+        },
+        "zh-TW" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連接 USB DAC 時自動略過等化器與音效，並於藍牙與揚聲器保留設定"
           }
         }
       }

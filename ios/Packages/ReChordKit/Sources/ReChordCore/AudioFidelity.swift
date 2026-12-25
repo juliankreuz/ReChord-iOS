@@ -44,8 +44,14 @@ public enum AudioFidelity {
         public let playbackRateModified: Bool
         public let isDSD: Bool
         public let isDoPActive: Bool
-        /// System output volume (0...1). On USB DACs without hardware volume, < 1.0 attenuates in software.
+        /// System output volume (0...1). On iOS CoreAudio UAC2 USB DACs, this tracks the DAC's hardware
+        /// volume Feature Unit rather than software PCM scaling (DoP and MQA still require 100% unity).
         public let systemOutputVolume: Float
+        /// In-app software gain (0...1) applied inside ReChord before CoreAudio output.
+        /// Values below 1.0 attenuate PCM in software.
+        public let inAppSoftwareVolume: Float
+        /// True when AVAudioSourceNode connects directly to AVAudioEngine.outputNode without mainMixerNode.
+        public let directOutputGraphActive: Bool
         /// True when Pure Path / Bit-Perfect Mode is enabled by the listener.
         public let purePathRequested: Bool
         /// True when the active stream carries MQA-encoded Vorbis/container metadata.
@@ -68,6 +74,8 @@ public enum AudioFidelity {
             isDSD: Bool = false,
             isDoPActive: Bool = false,
             systemOutputVolume: Float = 1.0,
+            inAppSoftwareVolume: Float = 1.0,
+            directOutputGraphActive: Bool = false,
             purePathRequested: Bool = false,
             isMqa: Bool = false,
             mqaOriginalSampleRateHz: Int? = nil
@@ -86,6 +94,8 @@ public enum AudioFidelity {
             self.isDSD = isDSD
             self.isDoPActive = isDoPActive
             self.systemOutputVolume = systemOutputVolume
+            self.inAppSoftwareVolume = inAppSoftwareVolume
+            self.directOutputGraphActive = directOutputGraphActive
             self.purePathRequested = purePathRequested
             self.isMqa = isMqa
             self.mqaOriginalSampleRateHz = mqaOriginalSampleRateHz
@@ -164,18 +174,29 @@ public enum AudioFidelity {
             }
         }
 
+        if !inputs.inAppSoftwareVolume.isFinite || inputs.inAppSoftwareVolume < 0.995 {
+            if !inputs.inAppSoftwareVolume.isFinite || inputs.inAppSoftwareVolume <= 0.001 {
+                deductions.append(Deduction(label: "App output muted", points: 100))
+            } else {
+                let pct = max(1, min(99, Int((inputs.inAppSoftwareVolume * 100).rounded())))
+                deductions.append(Deduction(
+                    label: "In-app software volume below 100% (\(pct)%)",
+                    points: volumeAttenuationPoints
+                ))
+            }
+        }
+
         if inputs.routeKind == .usbDAC {
             let vol = inputs.systemOutputVolume
-            if !vol.isFinite || vol < 0.995 {
-                if !vol.isFinite || vol <= 0.001 {
-                    deductions.append(Deduction(label: "System output muted", points: 100))
-                } else {
-                    let pct = max(1, min(99, Int((vol * 100).rounded())))
-                    deductions.append(Deduction(
-                        label: "iOS software volume below 100% (\(pct)%)",
-                        points: volumeAttenuationPoints
-                    ))
-                }
+            if !vol.isFinite || vol <= 0.001 {
+                deductions.append(Deduction(label: "System output muted", points: 100))
+            } else if vol < 0.995 && (inputs.isDoPActive || inputs.isMqa) {
+                let pct = max(1, min(99, Int((vol * 100).rounded())))
+                let formatTag = inputs.isDoPActive ? "DoP" : "MQA"
+                deductions.append(Deduction(
+                    label: "USB volume below 100% (\(pct)%) · 100% required for \(formatTag)",
+                    points: volumeAttenuationPoints
+                ))
             }
         }
 
@@ -218,7 +239,13 @@ public enum AudioFidelity {
                     verificationDetail = "MQA passthrough via CoreAudio USB UAC2 · DSP bypassed"
                 }
             } else {
-                verificationDetail = "Native rate matched via CoreAudio USB UAC2 · DSP bypassed"
+                let graphTag = inputs.directOutputGraphActive ? "Direct output" : "DSP bypassed"
+                if inputs.systemOutputVolume.isFinite && inputs.systemOutputVolume > 0.001 && inputs.systemOutputVolume < 0.995 {
+                    let pct = max(1, min(99, Int((inputs.systemOutputVolume * 100).rounded())))
+                    verificationDetail = "Native rate matched via CoreAudio USB UAC2 · \(graphTag) · UAC2 volume \(pct)%"
+                } else {
+                    verificationDetail = "Native rate matched via CoreAudio USB UAC2 · \(graphTag)"
+                }
             }
         case .unverified:
             verificationDetail = "Original quality · Handled by iOS CoreAudio"
