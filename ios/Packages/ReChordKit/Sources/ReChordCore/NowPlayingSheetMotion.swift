@@ -383,4 +383,28 @@ public enum NowPlayingSheetMotionMath: Sendable {
         let t = min(1.0, max(0.0, progress))
         return from + (to - from) * t
     }
+
+    /// Normalizes any angle in degrees into the shortest signed turn `[-180, 180)`
+    /// (matching Android `AlternateNowPlaying.kt` `DockCoverRotation.shortest`).
+    public static func shortestAngleDegrees(_ degrees: Double) -> Double {
+        guard degrees.isFinite else { return 0 }
+        var wrapped = (degrees + 180.0).truncatingRemainder(dividingBy: 360.0)
+        if wrapped < 0 {
+            wrapped += 360.0
+        }
+        let signed = wrapped - 180.0
+        return signed == 0 ? 0 : signed
+    }
+
+    /// Computes the flying cover's rotation in degrees as it unwinds smoothly from the vinyl
+    /// platter's snapshotted spin angle (`openFraction == 1`) back to upright (`0°`, `openFraction == 0`).
+    public static func dockCoverRotationDegrees(
+        startAngleDegrees: Double,
+        openFraction: Double
+    ) -> Double {
+        guard startAngleDegrees.isFinite, openFraction.isFinite else { return 0 }
+        let f = min(1.0, max(0.0, openFraction))
+        let result = shortestAngleDegrees(startAngleDegrees) * f
+        return result == 0 ? 0 : result
+    }
 }

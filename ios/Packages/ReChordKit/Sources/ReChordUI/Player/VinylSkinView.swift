@@ -496,6 +496,7 @@ public struct VinylSkinView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.nowPlayingSheetController) private var sheetController
     @Environment(\.nowPlayingSheetGestureState) private var sheetGestureState
     @GestureState private var isTonearmDragActive = false
     @State private var scrubGestureToken = UUID()
@@ -644,9 +645,13 @@ public struct VinylSkinView: View {
                 palette: resolvedPalette,
                 pictureGroovesOnly: finish == .pictureDisc
             )
+            let isDockFlightVisible = sheetController?.isDockFlightVisible ?? false
+            let dockEnabled = !landscape && !previewOnly
+            let pauseForDock = dockEnabled && isDockFlightVisible
+            let dockDiameter = finish == .pictureDisc ? platterRadius * 2 : labelDiameter
             let swapActiveAtBuild = swapDriver.isActive
-            let canSpinAtBuild = deckActivelyPlaying && !swipeState.isSwiping && !swapActiveAtBuild
-            let pauseTimeline = previewOnly || scenePhase != .active || effectiveReduceAnimation
+            let canSpinAtBuild = deckActivelyPlaying && !swipeState.isSwiping && !swapActiveAtBuild && !pauseForDock
+            let pauseTimeline = previewOnly || scenePhase != .active || effectiveReduceAnimation || pauseForDock
                 || (!canSpinAtBuild && !isCoasting && !isScrubbing && !swapActiveAtBuild)
 
             ZStack(alignment: .topLeading) {
@@ -656,7 +661,8 @@ public struct VinylSkinView: View {
                         now: timeline.date.timeIntervalSinceReferenceDate,
                         stageWidth: size.width,
                         geometry: geometry,
-                        landscape: landscape
+                        landscape: landscape,
+                        isDockFlightVisible: pauseForDock
                     )
                     vinylTimelineStage(
                         frameState: frameState,
@@ -670,6 +676,21 @@ public struct VinylSkinView: View {
                         cachedDisc: cachedDisc
                     )
                 }
+
+                // Stationary, unscaled dock anchor outside TimelineView & disc-swap transforms so
+                // geometry is measured only on layout/finish changes and flying cover takes off
+                // immediately at landsAt = 1.0 matching the platter's exact live spin angle.
+                Color.clear
+                    .frame(width: dockDiameter, height: dockDiameter)
+                    .nowPlayingDockTarget(
+                        cornerRadius: dockDiameter * 0.5,
+                        landsAt: 1.0,
+                        usesCustomShapeMask: false,
+                        enabled: dockEnabled,
+                        angleProvider: { spinDriver.physics.angleDegrees }
+                    )
+                    .position(platterCenter)
+                    .allowsHitTesting(false)
 
                 // 5. Floating Scrub Time HUD near stylus while actively dragging tonearm
                 if isScrubbing && durationSeconds > 0 {
@@ -917,18 +938,27 @@ public struct VinylSkinView: View {
         now: Double,
         stageWidth: CGFloat,
         geometry: VinylTonearmGeometry,
-        landscape: Bool
+        landscape: Bool,
+        isDockFlightVisible: Bool
     ) -> VinylTimelineFrameState {
         let swapFrame = swapDriver.sample(at: now)
         let isSwappingNow = swapFrame != nil
-        let canSpinNow = deckActivelyPlaying && !swipeState.isSwiping && !isSwappingNow
-        let angleDeg = spinDriver.advance(
-            now: now,
-            isPlaying: canSpinNow,
-            isScrubbing: isScrubbing,
-            reduceAnimation: effectiveReduceAnimation
-        )
-        notifySwapOrCoastSettledIfNeeded(now: now, isSwappingNow: isSwappingNow)
+        let angleDeg: Double
+        if isDockFlightVisible {
+            // Freeze platter cleanly at its exact takeoff angle so cancelled drags and re-catches
+            // hand back with zero angle jump, and reset timestamp so resuming has no dt spike.
+            spinDriver.lastTimestamp = nil
+            angleDeg = spinDriver.physics.angleDegrees
+        } else {
+            let canSpinNow = deckActivelyPlaying && !swipeState.isSwiping && !isSwappingNow
+            angleDeg = spinDriver.advance(
+                now: now,
+                isPlaying: canSpinNow,
+                isScrubbing: isScrubbing,
+                reduceAnimation: effectiveReduceAnimation
+            )
+            notifySwapOrCoastSettledIfNeeded(now: now, isSwappingNow: isSwappingNow)
+        }
 
         let dragNorm = isSwappingNow ? 0.0 : interactiveSwipeNorm(stageWidth: stageWidth)
         let activeOffset = swapFrame?.carouselOffset ?? dragNorm
@@ -1146,7 +1176,7 @@ public struct VinylSkinView: View {
                             preferredPixelSize: 1024
                         )
                         .clipShape(Circle())
-                        .nowPlayingDockCustomMaskArtwork(enabled: dockEnabled)
+                        .nowPlayingDockHideWhileFlying(enabled: dockEnabled)
 
                         if let cachedDisc {
                             Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
@@ -1183,7 +1213,7 @@ public struct VinylSkinView: View {
                             preferredPixelSize: 1024
                         )
                         .clipShape(Circle())
-                        .nowPlayingDockCustomMaskArtwork(enabled: dockEnabled)
+                        .nowPlayingDockHideWhileFlying(enabled: dockEnabled)
                         .overlay(
                             Circle()
                                 .strokeBorder(.black.opacity(0.32), lineWidth: 1.2)
@@ -1203,21 +1233,6 @@ public struct VinylSkinView: View {
                     stationaryLightingView(platterRadius: platterRadius, palette: palette)
                         .opacity(transform.sheenAlpha)
                         .allowsHitTesting(false)
-                }
-
-                // Unrotated dock anchor centered on the active platter artwork ONLY (never neighbor/outgoing discs)
-                // so the flying MiniPlayer cover lands dead-center without rotation bounding-box inflation.
-                if isActiveDisc {
-                    let dockDiameter = finish == .pictureDisc ? platterRadius * 2 : labelDiameter
-                    Color.clear
-                        .frame(width: dockDiameter, height: dockDiameter)
-                        .allowsHitTesting(false)
-                        .nowPlayingDockTarget(
-                            cornerRadius: dockDiameter * 0.5,
-                            landsAt: NowPlayingSheetMotionMath.dockReelCoverLandsAt,
-                            usesCustomShapeMask: true,
-                            enabled: dockEnabled
-                        )
                 }
             }
             .frame(width: platterRadius * 2, height: platterRadius * 2)

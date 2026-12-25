@@ -134,6 +134,8 @@ public final class NowPlayingSheetController {
     @ObservationIgnored public private(set) var targetArtCornerRadius: CGFloat = 8
     @ObservationIgnored public private(set) var targetArtLandsAt: Double = 1.0
     @ObservationIgnored public private(set) var targetArtUsesCustomShapeMask: Bool = false
+    @ObservationIgnored private var targetArtAngleProvider: (@MainActor () -> Double)?
+    @ObservationIgnored public private(set) var dockStartAngleDegrees: Double = 0
     @ObservationIgnored private var targetArtOwnerToken: UUID?
 
     @ObservationIgnored private var dockReduceMotion: Bool = false
@@ -198,6 +200,7 @@ public final class NowPlayingSheetController {
         cornerRadius: CGFloat,
         landsAt: Double = 1.0,
         usesCustomShapeMask: Bool = false,
+        angleProvider: (@MainActor () -> Double)? = nil,
         token: UUID
     ) {
         guard restLocalFrame.width > 1, restLocalFrame.height > 1,
@@ -210,6 +213,7 @@ public final class NowPlayingSheetController {
         targetArtCornerRadius = cornerRadius
         targetArtLandsAt = landsAt
         targetArtUsesCustomShapeMask = usesCustomShapeMask
+        targetArtAngleProvider = angleProvider
         syncDockFlightState()
     }
 
@@ -218,6 +222,7 @@ public final class NowPlayingSheetController {
         targetArtOwnerToken = nil
         targetArtRestLocalFrame = .zero
         targetArtUsesCustomShapeMask = false
+        targetArtAngleProvider = nil
         syncDockFlightState()
     }
 
@@ -228,6 +233,12 @@ public final class NowPlayingSheetController {
             && hasValidTargetArtwork
             && (isOpening || isClosing || (isDragging && offsetY > 0.5))
         if isDockFlightVisible != shouldFly {
+            if shouldFly {
+                let rawAngle = targetArtAngleProvider?() ?? 0
+                dockStartAngleDegrees = NowPlayingSheetMotionMath.shortestAngleDegrees(rawAngle)
+            } else {
+                dockStartAngleDegrees = 0
+            }
             isDockFlightVisible = shouldFly
         }
         if hidesMiniArtwork != shouldFly {
@@ -755,6 +766,7 @@ private struct NowPlayingDockTargetModifier: ViewModifier {
     let usesCustomShapeMask: Bool
     let targetScale: CGFloat
     let enabled: Bool
+    let angleProvider: (@MainActor () -> Double)?
 
     @Environment(\.nowPlayingSheetController) private var controller
     @State private var anchorToken = UUID()
@@ -785,6 +797,7 @@ private struct NowPlayingDockTargetModifier: ViewModifier {
             cornerRadius: cornerRadius * safeScale,
             landsAt: landsAt,
             usesCustomShapeMask: usesCustomShapeMask,
+            angleProvider: angleProvider,
             token: anchorToken
         )
     }
@@ -796,6 +809,7 @@ private struct NowPlayingDockTargetModifier: ViewModifier {
 
         content
             .opacity(binaryHide ? 0 : 1)
+            .animation(nil, value: binaryHide)
             .modifier(NowPlayingDockCustomMaskFadeBridge(controller: controller, active: customMaskFade))
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .named(NowPlayingSheetCoordinateSpace.content))
@@ -817,14 +831,19 @@ private struct NowPlayingDockTargetModifier: ViewModifier {
             .onChange(of: cornerRadius) { _, _ in
                 reportCurrentTarget()
             }
+            .onChange(of: landsAt) { _, _ in
+                reportCurrentTarget()
+            }
+            .onChange(of: usesCustomShapeMask) { _, _ in
+                reportCurrentTarget()
+            }
             .onDisappear {
                 controller?.clearTargetArtwork(token: anchorToken)
             }
     }
 }
 
-/// Applies the custom-mask lockstep dock crossfade to a separate artwork view (such as the
-/// rotating Vinyl center label / picture disc whose anchor is an unrotated `Color.clear`).
+/// Applies the custom-mask lockstep dock crossfade to a separate artwork view.
 private struct NowPlayingDockCustomMaskArtworkModifier: ViewModifier {
     let enabled: Bool
     @Environment(\.nowPlayingSheetController) private var controller
@@ -835,13 +854,29 @@ private struct NowPlayingDockCustomMaskArtworkModifier: ViewModifier {
     }
 }
 
+/// Instant binary hide for a separate artwork view (such as the rotating Vinyl label or Picture Disc
+/// whose stationary dock anchor sits outside `TimelineView`) so handoff to the angle-matched flying
+/// cover is crisp on Frame 0 with zero `TimelineView` animation cancellation or opacity bleed.
+private struct NowPlayingDockHideWhileFlyingModifier: ViewModifier {
+    let enabled: Bool
+    @Environment(\.nowPlayingSheetController) private var controller
+
+    func body(content: Content) -> some View {
+        let hidden = enabled && (controller?.isDockFlightVisible ?? false)
+        content
+            .opacity(hidden ? 0 : 1)
+            .animation(nil, value: hidden)
+    }
+}
+
 public extension View {
     func nowPlayingDockTarget(
         cornerRadius: CGFloat,
         landsAt: Double = 1.0,
         usesCustomShapeMask: Bool = false,
         targetScale: CGFloat = 1.0,
-        enabled: Bool = true
+        enabled: Bool = true,
+        angleProvider: (@MainActor () -> Double)? = nil
     ) -> some View {
         modifier(
             NowPlayingDockTargetModifier(
@@ -849,13 +884,18 @@ public extension View {
                 landsAt: landsAt,
                 usesCustomShapeMask: usesCustomShapeMask,
                 targetScale: targetScale,
-                enabled: enabled
+                enabled: enabled,
+                angleProvider: angleProvider
             )
         )
     }
 
     func nowPlayingDockCustomMaskArtwork(enabled: Bool = true) -> some View {
         modifier(NowPlayingDockCustomMaskArtworkModifier(enabled: enabled))
+    }
+
+    func nowPlayingDockHideWhileFlying(enabled: Bool = true) -> some View {
+        modifier(NowPlayingDockHideWhileFlyingModifier(enabled: enabled))
     }
 }
 
@@ -1122,6 +1162,7 @@ private struct NowPlayingDockFlightOverlay: View, Animatable {
     let targetCornerRadius: CGFloat
     let landsAt: Double
     let usesCustomShapeMask: Bool
+    let startAngleDegrees: Double
     let song: Song?
 
     nonisolated var animatableData: CGFloat {
@@ -1178,6 +1219,10 @@ private struct NowPlayingDockFlightOverlay: View, Animatable {
                 progress: t
             )
         )
+        let rotationDeg = NowPlayingSheetMotionMath.dockCoverRotationDegrees(
+            startAngleDegrees: startAngleDegrees,
+            openFraction: openFraction
+        )
         let safeW = max(1, CGFloat(w))
         let safeH = max(1, CGFloat(h))
         let localCenterX = CGFloat(x) + safeW * 0.5
@@ -1192,9 +1237,11 @@ private struct NowPlayingDockFlightOverlay: View, Animatable {
                 DockFlyingCoverImage(song: song)
                     .frame(width: safeW, height: safeH)
                     .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                    .rotationEffect(.degrees(rotationDeg))
                     .shadow(color: .black.opacity(shadowAlpha * coverOpacity), radius: 14, y: 6)
                     .opacity(coverOpacity)
                     .position(x: localCenterX, y: localCenterY)
+                    .transition(.identity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1221,6 +1268,7 @@ private struct NowPlayingDockFlightHost: View {
             targetCornerRadius: controller.targetArtCornerRadius,
             landsAt: controller.targetArtLandsAt,
             usesCustomShapeMask: controller.targetArtUsesCustomShapeMask,
+            startAngleDegrees: controller.dockStartAngleDegrees,
             song: song
         )
     }

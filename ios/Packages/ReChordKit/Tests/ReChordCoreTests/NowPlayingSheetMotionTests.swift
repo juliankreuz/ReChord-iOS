@@ -236,4 +236,34 @@ struct NowPlayingSheetMotionTests {
         #expect(NowPlayingSheetMotionMath.dockClampedTargetOffsetY(offsetY: 640, targetRestMaxY: 395, miniMaxY: 718) == 323)
         #expect(NowPlayingSheetMotionMath.dockClampedTargetOffsetY(offsetY: 400, targetRestMaxY: 750, miniMaxY: 718) == 0)
     }
+
+    @Test("Dock cover rotation normalizes spinning Vinyl angles to shortest turn and unwinds smoothly to upright")
+    func dockCoverRotationUnwind() {
+        #expect(NowPlayingSheetMotionMath.shortestAngleDegrees(0) == 0)
+        #expect(NowPlayingSheetMotionMath.shortestAngleDegrees(45) == 45)
+        #expect(abs(NowPlayingSheetMotionMath.shortestAngleDegrees(230) - (-130)) < 1e-6)
+        #expect(abs(NowPlayingSheetMotionMath.shortestAngleDegrees(-200) - 160) < 1e-6)
+        #expect(abs(NowPlayingSheetMotionMath.shortestAngleDegrees(360)) < 1e-6)
+        #expect(abs(NowPlayingSheetMotionMath.shortestAngleDegrees(-360)) < 1e-6)
+        #expect(abs(NowPlayingSheetMotionMath.shortestAngleDegrees(725) - 5) < 1e-6)
+        #expect(abs(NowPlayingSheetMotionMath.shortestAngleDegrees(180) - (-180)) < 1e-6)
+        #expect(NowPlayingSheetMotionMath.shortestAngleDegrees(.nan) == 0)
+        #expect(NowPlayingSheetMotionMath.shortestAngleDegrees(.infinity) == 0)
+        #expect(NowPlayingSheetMotionMath.shortestAngleDegrees(-.infinity) == 0)
+
+        // Spinning Vinyl at 230° (-130° shortest turn) matches platter at openFraction == 1.0 and unwinds to 0°
+        #expect(abs(NowPlayingSheetMotionMath.dockCoverRotationDegrees(startAngleDegrees: 230, openFraction: 1.0) - (-130)) < 1e-6)
+        #expect(abs(NowPlayingSheetMotionMath.dockCoverRotationDegrees(startAngleDegrees: 230, openFraction: 0.5) - (-65)) < 1e-6)
+        #expect(NowPlayingSheetMotionMath.dockCoverRotationDegrees(startAngleDegrees: 230, openFraction: 0.0) == 0)
+        // Clamps out-of-range openFraction and rejects non-finite inputs cleanly
+        #expect(abs(NowPlayingSheetMotionMath.dockCoverRotationDegrees(startAngleDegrees: 230, openFraction: 1.5) - (-130)) < 1e-6)
+        #expect(NowPlayingSheetMotionMath.dockCoverRotationDegrees(startAngleDegrees: 230, openFraction: -0.2) == 0)
+        #expect(NowPlayingSheetMotionMath.dockCoverRotationDegrees(startAngleDegrees: .nan, openFraction: 0.8) == 0)
+        #expect(NowPlayingSheetMotionMath.dockCoverRotationDegrees(startAngleDegrees: 90, openFraction: .nan) == 0)
+
+        // Vinyl uses landsAt = 1.0 (matching Android AlternateNowPlaying.kt) so flight starts moving on Frame 0
+        let justStarted = NowPlayingSheetMotionMath.dockArtworkFlightProgress(openFraction: 0.99, landsAt: 1.0)
+        let midFlight = NowPlayingSheetMotionMath.dockArtworkFlightProgress(openFraction: 0.5, landsAt: 1.0)
+        #expect(justStarted < 1.0 && justStarted > midFlight && midFlight > 0.0)
+    }
 }
