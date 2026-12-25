@@ -1,0 +1,376 @@
+import Foundation
+import Observation
+
+// MARK: - Cross-Platform ReChord BackupFile v1
+
+public struct BackupPrefValue: Codable, Sendable, Equatable {
+    public let type: String
+    public let value: String?
+    public let values: [String]?
+
+    public init(type: String, value: String? = nil, values: [String]? = nil) {
+        self.type = type
+        self.value = value
+        self.values = values
+    }
+
+    public static func bool(_ v: Bool) -> BackupPrefValue { BackupPrefValue(type: "bool", value: v ? "true" : "false") }
+    public static func int(_ v: Int) -> BackupPrefValue { BackupPrefValue(type: "int", value: String(v)) }
+    public static func float(_ v: Float) -> BackupPrefValue { BackupPrefValue(type: "float", value: String(v)) }
+    public static func string(_ v: String) -> BackupPrefValue { BackupPrefValue(type: "string", value: v) }
+    public static func stringSet(_ v: [String]) -> BackupPrefValue { BackupPrefValue(type: "stringSet", values: v) }
+
+    public var boolValue: Bool? {
+        guard type == "bool", let v = value?.lowercased() else { return nil }
+        if v == "true" { return true }
+        if v == "false" { return false }
+        return nil
+    }
+    public var intValue: Int? { type == "int" ? value.flatMap(Int.init) : nil }
+    public var floatValue: Float? { type == "float" ? value.flatMap(Float.init) : nil }
+    public var stringValue: String? { type == "string" ? value : nil }
+}
+
+public struct ReChordBackupFile: Codable, Sendable, Equatable {
+    public static let schemaVersion = 1
+    public static let appTag = "rechord"
+
+    public let app: String
+    public let version: Int
+    public let versionName: String
+    public let exportedAt: String
+    public let settings: [String: BackupPrefValue]
+    public let listening: [ListeningMonthBucket]
+
+    public init(
+        app: String = ReChordBackupFile.appTag,
+        version: Int = ReChordBackupFile.schemaVersion,
+        versionName: String = ReChordVersion.backupVersionName,
+        exportedAt: String = ISO8601DateFormatter().string(from: Date()),
+        settings: [String: BackupPrefValue] = [:],
+        listening: [ListeningMonthBucket] = []
+    ) {
+        self.app = app
+        self.version = version
+        self.versionName = versionName
+        self.exportedAt = exportedAt
+        self.settings = settings
+        self.listening = listening
+    }
+}
+
+public enum BackupError: Error, Sendable, Equatable {
+    case invalidFormat
+    case unsupportedSchemaVersion(Int)
+    case foreignBackup
+}
+
+public enum BackupListeningRestoreMode: String, Sendable, Equatable {
+    case merge
+    case replace
+}
+
+public struct BackupImportSummary: Sendable, Equatable {
+    public let months: Int
+    public let settingsCount: Int
+    public let versionName: String
+    public let exportedAt: String
+}
+
+public enum ReChordBackupCodec {
+    public static func suggestedFilename(date: Date = Date()) -> String {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.dateFormat = "yyyy-MM-dd"
+        return "rechord-backup-\(fmt.string(from: date)).json"
+    }
+
+    public static func encode(_ file: ReChordBackupFile) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(file)
+    }
+
+    public static func decode(_ data: Data) throws -> ReChordBackupFile {
+        guard let file = try? JSONDecoder().decode(ReChordBackupFile.self, from: data) else {
+            throw BackupError.invalidFormat
+        }
+        let lowerApp = file.app.lowercased()
+        let recognized = lowerApp == "rechord" || lowerApp == "bitchord"
+        let hasPayload = !file.settings.isEmpty || !file.listening.isEmpty
+        guard recognized || hasPayload else {
+            throw BackupError.foreignBackup
+        }
+        guard (1...ReChordBackupFile.schemaVersion).contains(file.version) else {
+            throw BackupError.unsupportedSchemaVersion(file.version)
+        }
+        return file
+    }
+
+    @MainActor
+    public static func exportSnapshot(settings: AppSettings, stats: ListeningStatsStore) -> ReChordBackupFile {
+        var map: [String: BackupPrefValue] = [:]
+        map["appMode"] = .string(settings.appMode.rawValue)
+        map["directSourceStream"] = .bool(settings.directSourceStream)
+        map["seamlessQualityUpgrade"] = .bool(settings.seamlessQualityUpgrade)
+        map["wifiAudioQuality"] = .string(settings.wifiAudioQuality.rawValue)
+        map["mobileAudioQuality"] = .string(settings.mobileAudioQuality.rawValue)
+        map["dolbyAtmosSpatial"] = .bool(settings.dolbyAtmosSpatial)
+        map["downloadQuality"] = .string(settings.downloadQuality.rawValue)
+        map["downloadWifiOnly"] = .bool(settings.downloadWifiOnly)
+        map["downloadSaveMode"] = .string(settings.downloadSaveMode.rawValue)
+        map["downloadTemplate"] = .string(settings.downloadTemplate)
+        map["downloadPlaylistTemplate"] = .string(settings.downloadPlaylistTemplate)
+        map["syncDownloadedPlaylists"] = .bool(settings.syncDownloadedPlaylists)
+        map["autoDownloadLiked"] = .bool(settings.autoDownloadLiked)
+        map["purePathBitPerfect"] = .bool(settings.purePathBitPerfect)
+        map["usbDacAutoPurePath"] = .bool(settings.usbDacAutoPurePath)
+        map["nativeSampleRateMatching"] = .bool(settings.nativeSampleRateMatching)
+        map["enableDoP"] = .bool(settings.enableDoP)
+        map["replayGainEnabled"] = .bool(settings.replayGainEnabled)
+        map["replayGainMode"] = .string(settings.replayGainMode.rawValue)
+        map["crossfadeSeconds"] = .float(Float(settings.crossfadeSeconds))
+        map["gaplessPlayback"] = .bool(settings.gaplessPlayback)
+        map["skipSilence"] = .bool(settings.skipSilence)
+        map["audioNormalization"] = .bool(settings.audioNormalization)
+        map["eqEnabled"] = .bool(settings.eqEnabled)
+        map["eqUseTonePad"] = .bool(settings.eqUseTonePad)
+        map["eqBandsDb"] = .string(settings.eqBandsDb.map { String(format: "%.2f", $0.isFinite ? $0 : 0) }.joined(separator: ","))
+        map["eqPreampDb"] = .float(settings.eqPreampDb)
+        map["eqAutoPreamp"] = .bool(settings.eqAutoPreamp)
+        map["eqToneX"] = .int(settings.eqToneX)
+        map["eqToneY"] = .int(settings.eqToneY)
+        map["eqToneFocused"] = .bool(settings.eqToneFocused)
+        map["eqLimiterEnabled"] = .bool(settings.eqLimiterEnabled)
+        map["eqBalance"] = .float(settings.eqBalance)
+        map["contentLanguage"] = .string(settings.contentLanguage)
+        map["contentRegion"] = .string(settings.contentRegion)
+        map["hideExplicitContent"] = .bool(settings.hideExplicitContent)
+        map["preferAudioOnly"] = .bool(settings.preferAudioOnly)
+        map["nowPlayingSkin"] = .string(settings.nowPlayingSkin.rawValue)
+        map["vinylFinish"] = .string(settings.vinylFinish.rawValue)
+        map["vinylFullDisc"] = .bool(settings.vinylFullDisc)
+        if let hex = settings.vinylCustomColorHex, !hex.isEmpty {
+            map["vinylCustomColorHex"] = .string(hex)
+        }
+        map["tapeDeckFinish"] = .string(settings.tapeDeckFinish.rawValue)
+        if let hex = settings.tapeDeckCustomColorHex, !hex.isEmpty {
+            map["tapeDeckCustomColorHex"] = .string(hex)
+        }
+        map["speakerConeFinish"] = .string(settings.speakerConeFinish.rawValue)
+        map["speakerColorMode"] = .string(settings.speakerColorMode.rawValue)
+        if let hex = settings.speakerCustomColorHex, !hex.isEmpty {
+            map["speakerCustomColorHex"] = .string(hex)
+        }
+        map["speakerFullView"] = .bool(settings.speakerFullView)
+        map["speakerMoveWithMusic"] = .bool(settings.speakerMoveWithMusic)
+        map["videoAspectSquare"] = .bool(settings.videoAspectSquare)
+        map["secureDnsMode"] = .string(settings.secureDnsMode.rawValue)
+        if !settings.secureDnsCustomUrl.isEmpty {
+            map["secureDnsCustomUrl"] = .string(settings.secureDnsCustomUrl)
+        }
+        map["discordShowOutputDevice"] = .bool(settings.discordShowOutputDevice)
+        map["lyricsStyle"] = .string(settings.lyricsStyle.rawValue)
+        map["preferredTheme"] = .string(settings.preferredTheme.rawValue)
+        map["hideVolumeBar"] = .bool(settings.hideVolumeBar)
+        map["showTotalDuration"] = .bool(settings.showTotalDuration)
+        map["hideStatusBarInPlayer"] = .bool(settings.hideStatusBarInPlayer)
+        map["posterVisualizer"] = .bool(settings.posterVisualizer)
+        map["posterInteractiveLyrics"] = .bool(settings.posterInteractiveLyrics)
+        map["autoRomanizeLyrics"] = .bool(settings.autoRomanizeLyrics)
+        map["swapTranslatedLyrics"] = .bool(settings.swapTranslatedLyrics)
+        map["globalLyricsOffsetMs"] = .int(settings.globalLyricsOffsetMs)
+        map["tapeDeckWholeReels"] = .bool(settings.tapeDeckWholeReels)
+        map["tapeDeckReelsLevel"] = .bool(settings.tapeDeckReelsLevel)
+        map["dynamicArtworkTint"] = .bool(settings.dynamicArtworkTint)
+        map["fullBleedArtwork"] = .bool(settings.fullBleedArtwork)
+        map["nativeAspectArtwork"] = .bool(settings.nativeAspectArtwork)
+        map["fullBleedDetailArtwork"] = .bool(settings.fullBleedDetailArtwork)
+        map["detailMeshBackground"] = .bool(settings.detailMeshBackground)
+        map["qobuzEnabled"] = .bool(settings.qobuzEnabled)
+        map["animatedCoverArt"] = .bool(settings.animatedCoverArt)
+        map["posterAnimatedArtwork"] = .bool(settings.posterAnimatedArtwork)
+        map["canvasOverCellular"] = .bool(settings.canvasOverCellular)
+        map["highPerformanceMode"] = .bool(settings.highPerformanceMode)
+        map["reduceDynamicBlur"] = .bool(settings.reduceDynamicBlur)
+        map["reduceAnimation"] = .bool(settings.reduceAnimation)
+        map["preloadNextTrack"] = .bool(settings.preloadNextTrack)
+        map["localMusicLayout"] = .string(settings.localMusicLayout.rawValue)
+        map["localIgnoreArticles"] = .string(settings.localIgnoreArticles.rawValue)
+        map["localMinDurationSeconds"] = .int(settings.localMinDurationSeconds)
+        map["autoScanLocalOnLaunch"] = .bool(settings.autoScanLocalOnLaunch)
+        map["maxArtworkCacheMb"] = .int(settings.maxArtworkCacheMb)
+        map["cacheStreamedAudio"] = .bool(settings.cacheStreamedAudio)
+        map["maxStreamAudioCacheMb"] = .int(settings.maxStreamAudioCacheMb)
+        map["keepScreenOnMode"] = .string(settings.keepScreenOnMode.rawValue)
+        map["showNerdStats"] = .bool(settings.showNerdStats)
+        map["hapticFeedback"] = .bool(settings.hapticFeedback)
+        map["appLanguageCode"] = .string(settings.appLanguageCode)
+        return ReChordBackupFile(settings: map, listening: stats.buckets)
+    }
+
+    @MainActor
+    public static func apply(
+        _ file: ReChordBackupFile,
+        to settings: AppSettings,
+        stats: ListeningStatsStore,
+        listeningMode: BackupListeningRestoreMode = .merge
+    ) -> BackupImportSummary {
+        let s = file.settings
+        if let v = s["appMode"]?.stringValue.flatMap(AppMode.init) { settings.appMode = v }
+        if let v = s["directSourceStream"]?.boolValue { settings.directSourceStream = v }
+        if let v = s["seamlessQualityUpgrade"]?.boolValue { settings.seamlessQualityUpgrade = v }
+        if let v = s["wifiAudioQuality"]?.stringValue.flatMap(StreamingAudioQuality.init) { settings.wifiAudioQuality = v }
+        if let v = s["mobileAudioQuality"]?.stringValue.flatMap(StreamingAudioQuality.init) { settings.mobileAudioQuality = v }
+        if let v = s["dolbyAtmosSpatial"]?.boolValue { settings.dolbyAtmosSpatial = v }
+        if let v = s["downloadQuality"]?.stringValue.flatMap(DownloadQuality.init) { settings.downloadQuality = v }
+        if let v = s["downloadWifiOnly"]?.boolValue { settings.downloadWifiOnly = v }
+        if let v = s["downloadSaveMode"]?.stringValue.flatMap(DownloadSaveMode.init) {
+            if v == .customFolder && settings.downloadFolderBookmarkData == nil {
+                settings.downloadSaveMode = .documentsFiles
+            } else {
+                settings.downloadSaveMode = v
+            }
+        }
+        if let v = s["downloadTemplate"]?.stringValue,
+           DownloadPathTemplate.validate(v, isPlaylist: false).isValid {
+            settings.downloadTemplate = v
+        }
+        if let v = s["downloadPlaylistTemplate"]?.stringValue,
+           DownloadPathTemplate.validate(v, isPlaylist: true).isValid {
+            settings.downloadPlaylistTemplate = v
+        }
+        if let v = s["syncDownloadedPlaylists"]?.boolValue { settings.syncDownloadedPlaylists = v }
+        if let v = s["autoDownloadLiked"]?.boolValue { settings.autoDownloadLiked = v }
+        if let v = s["purePathBitPerfect"]?.boolValue { settings.purePathBitPerfect = v }
+        if let v = s["usbDacAutoPurePath"]?.boolValue { settings.usbDacAutoPurePath = v }
+        if let v = s["nativeSampleRateMatching"]?.boolValue { settings.nativeSampleRateMatching = v }
+        if let v = s["enableDoP"]?.boolValue { settings.enableDoP = v }
+        if let v = s["replayGainEnabled"]?.boolValue { settings.replayGainEnabled = v }
+        if let v = s["replayGainMode"]?.stringValue.flatMap(ReplayGainMode.init) { settings.replayGainMode = v }
+        if let v = s["crossfadeSeconds"]?.floatValue, v.isFinite {
+            settings.crossfadeSeconds = max(0.0, min(12.0, Double(v)))
+        }
+        if let v = s["gaplessPlayback"]?.boolValue { settings.gaplessPlayback = v }
+        if let v = s["skipSilence"]?.boolValue { settings.skipSilence = v }
+        if let v = s["audioNormalization"]?.boolValue { settings.audioNormalization = v }
+        if let v = s["eqEnabled"]?.boolValue { settings.eqEnabled = v }
+        if let v = s["eqUseTonePad"]?.boolValue { settings.eqUseTonePad = v }
+        if let rawBands = s["eqBandsDb"]?.stringValue, !rawBands.isEmpty {
+            let parsed = rawBands.split(separator: ",").compactMap { token -> Float? in
+                guard let f = Float(token.trimmingCharacters(in: .whitespaces)), f.isFinite else { return nil }
+                return max(-EqLayout.manualRangeDb, min(EqLayout.manualRangeDb, f))
+            }
+            if !parsed.isEmpty {
+                settings.eqBandsDb = EqCurve.migrateBands(parsed)
+            }
+        }
+        if let v = s["eqPreampDb"]?.floatValue, v.isFinite {
+            settings.eqPreampDb = max(-EqLayout.preampRangeDb, min(EqLayout.preampRangeDb, v))
+        }
+        if let v = s["eqAutoPreamp"]?.boolValue { settings.eqAutoPreamp = v }
+        if let v = s["eqToneX"]?.intValue {
+            settings.eqToneX = max(-EqLayout.toneSteps, min(EqLayout.toneSteps, v))
+        }
+        if let v = s["eqToneY"]?.intValue {
+            settings.eqToneY = max(-EqLayout.toneSteps, min(EqLayout.toneSteps, v))
+        }
+        if let v = s["eqToneFocused"]?.boolValue { settings.eqToneFocused = v }
+        if let v = s["eqLimiterEnabled"]?.boolValue { settings.eqLimiterEnabled = v }
+        if let v = s["eqBalance"]?.floatValue, v.isFinite {
+            settings.eqBalance = max(-1.0, min(1.0, v))
+        }
+        if let v = s["contentLanguage"]?.stringValue { settings.contentLanguage = v }
+        if let v = s["contentRegion"]?.stringValue { settings.contentRegion = v }
+        if let v = s["hideExplicitContent"]?.boolValue { settings.hideExplicitContent = v }
+        if let v = s["preferAudioOnly"]?.boolValue { settings.preferAudioOnly = v }
+        if let v = s["nowPlayingSkin"]?.stringValue.flatMap(NowPlayingSkin.init) { settings.nowPlayingSkin = v }
+        if let v = s["vinylFinish"]?.stringValue.flatMap(VinylFinish.init) { settings.vinylFinish = v }
+        if let v = s["vinylFullDisc"]?.boolValue { settings.vinylFullDisc = v }
+        if let v = s["vinylCustomColorHex"]?.stringValue { settings.vinylCustomColorHex = v }
+        if let v = s["tapeDeckFinish"]?.stringValue.flatMap(TapeDeckFinish.init) { settings.tapeDeckFinish = v }
+        if let v = s["tapeDeckCustomColorHex"]?.stringValue { settings.tapeDeckCustomColorHex = v }
+        if let v = s["speakerConeFinish"]?.stringValue.flatMap(SpeakerConeFinish.init) { settings.speakerConeFinish = v }
+        if let v = s["speakerColorMode"]?.stringValue.flatMap(SpeakerColorMode.init) { settings.speakerColorMode = v }
+        if let v = s["speakerCustomColorHex"]?.stringValue { settings.speakerCustomColorHex = v }
+        if let v = s["speakerFullView"]?.boolValue { settings.speakerFullView = v }
+        if let v = s["speakerMoveWithMusic"]?.boolValue { settings.speakerMoveWithMusic = v }
+        if let v = s["videoAspectSquare"]?.boolValue { settings.videoAspectSquare = v }
+        if let v = s["secureDnsCustomUrl"]?.stringValue {
+            let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                settings.secureDnsCustomUrl = ""
+            } else if let valid = SecureDnsConfig.normalizeCustomURL(trimmed) {
+                settings.secureDnsCustomUrl = valid.absoluteString
+            }
+        }
+        if let v = s["secureDnsMode"]?.stringValue {
+            let parsedMode = SecureDnsMode.fromStored(v)
+            if parsedMode == .custom && SecureDnsConfig.normalizeCustomURL(settings.secureDnsCustomUrl) == nil {
+                settings.secureDnsMode = .off
+            } else {
+                settings.secureDnsMode = parsedMode
+            }
+        }
+        if let v = s["discordShowOutputDevice"]?.boolValue { settings.discordShowOutputDevice = v }
+        if let v = s["lyricsStyle"]?.stringValue.flatMap(LyricsStyle.init) { settings.lyricsStyle = v }
+        if let v = s["preferredTheme"]?.stringValue.flatMap(AppThemePreference.init) { settings.preferredTheme = v }
+        if let v = s["hideVolumeBar"]?.boolValue { settings.hideVolumeBar = v }
+        if let v = s["showTotalDuration"]?.boolValue { settings.showTotalDuration = v }
+        if let v = s["hideStatusBarInPlayer"]?.boolValue { settings.hideStatusBarInPlayer = v }
+        if let v = s["posterVisualizer"]?.boolValue { settings.posterVisualizer = v }
+        if let v = s["posterInteractiveLyrics"]?.boolValue { settings.posterInteractiveLyrics = v }
+        if let v = s["autoRomanizeLyrics"]?.boolValue { settings.autoRomanizeLyrics = v }
+        if let v = s["swapTranslatedLyrics"]?.boolValue { settings.swapTranslatedLyrics = v }
+        if let v = (s["globalLyricsOffsetMs"] ?? s["lyrics_offset_ms"])?.intValue {
+            settings.globalLyricsOffsetMs = AppSettings.clampLyricsOffsetMs(v)
+        }
+        if let v = s["tapeDeckWholeReels"]?.boolValue { settings.tapeDeckWholeReels = v }
+        if let v = s["tapeDeckReelsLevel"]?.boolValue { settings.tapeDeckReelsLevel = v }
+        if let v = s["dynamicArtworkTint"]?.boolValue { settings.dynamicArtworkTint = v }
+        if let v = s["fullBleedArtwork"]?.boolValue { settings.fullBleedArtwork = v }
+        if let v = (s["nativeAspectArtwork"] ?? s["native_aspect_artwork"])?.boolValue { settings.nativeAspectArtwork = v }
+        if let v = (s["fullBleedDetailArtwork"] ?? s["full_bleed_detail_artwork"])?.boolValue { settings.fullBleedDetailArtwork = v }
+        if let v = (s["detailMeshBackground"] ?? s["detail_mesh_background"])?.boolValue { settings.detailMeshBackground = v }
+        if let v = (s["qobuzEnabled"] ?? s["qobuz_enabled"])?.boolValue { settings.qobuzEnabled = v }
+        if let v = (s["animatedCoverArt"] ?? s["animated_canvas"])?.boolValue { settings.animatedCoverArt = v }
+        if let v = (s["posterAnimatedArtwork"] ?? s["poster_animated_artwork"])?.boolValue { settings.posterAnimatedArtwork = v }
+        if let v = (s["canvasOverCellular"] ?? s["canvas_over_cellular"])?.boolValue { settings.canvasOverCellular = v }
+        if let v = s["highPerformanceMode"]?.boolValue { settings.highPerformanceMode = v }
+        if let v = s["reduceDynamicBlur"]?.boolValue { settings.reduceDynamicBlur = v }
+        if let v = s["reduceAnimation"]?.boolValue { settings.reduceAnimation = v }
+        if let v = s["preloadNextTrack"]?.boolValue { settings.preloadNextTrack = v }
+        if let v = s["localMusicLayout"]?.stringValue.flatMap(LocalMusicLayout.init) { settings.localMusicLayout = v }
+        if let v = s["localIgnoreArticles"]?.stringValue.flatMap(LocalIgnoreArticlesMode.init) { settings.localIgnoreArticles = v }
+        if let v = s["localMinDurationSeconds"]?.intValue {
+            settings.localMinDurationSeconds = max(0, min(600, v))
+        }
+        if let v = s["autoScanLocalOnLaunch"]?.boolValue { settings.autoScanLocalOnLaunch = v }
+        if let v = s["maxArtworkCacheMb"]?.intValue {
+            settings.maxArtworkCacheMb = max(32, min(2048, v))
+        }
+        if let v = s["cacheStreamedAudio"]?.boolValue { settings.cacheStreamedAudio = v }
+        if let v = s["maxStreamAudioCacheMb"]?.intValue {
+            settings.maxStreamAudioCacheMb = AppSettings.clampStreamAudioCacheMb(v)
+        }
+        if let v = s["keepScreenOnMode"]?.stringValue.flatMap(KeepScreenOnMode.init) { settings.keepScreenOnMode = v }
+        if let v = s["showNerdStats"]?.boolValue { settings.showNerdStats = v }
+        if let v = s["hapticFeedback"]?.boolValue { settings.hapticFeedback = v }
+        if let v = s["appLanguageCode"]?.stringValue { settings.appLanguageCode = v }
+
+        if !file.listening.isEmpty {
+            switch listeningMode {
+            case .merge:
+                stats.mergeAll(with: file.listening)
+            case .replace:
+                stats.replaceAll(with: file.listening)
+            }
+        }
+        return BackupImportSummary(
+            months: file.listening.count,
+            settingsCount: file.settings.count,
+            versionName: file.versionName,
+            exportedAt: file.exportedAt
+        )
+    }
+}
