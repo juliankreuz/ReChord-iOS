@@ -1,14 +1,19 @@
 // ReChordNetwork — Animated cover art / Canvas repository (Android CanvasRepository parity).
 // Chain: Apple Music editorialVideo (square + tall portrait) -> Tidal videoCover -> Community manifest.
-// Features bounded LRU cache, in-flight request deduplication, negative-hit TTL (never caching offline errors),
-// cellular gating, and memory-warning cache trimming.
+// Features bounded LRU cache with `withAlbum` reusability, in-flight deduplication, negative-hit TTL
+// (never caching offline errors), cellular gating, bounded disk cache for progressive MP4 clips,
+// and memory-warning cache trimming.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
+import CryptoKit
 import Foundation
+import OSLog
 import ReChordCore
 #if canImport(UIKit)
 import UIKit
 #endif
+
+private let canvasRepoLogger = Logger(subsystem: "com.rechord.ios", category: "CanvasRepository")
 
 /// Fetches, scores, and caches animated cover art (`CanvasArtwork`) for tracks.
 public actor CanvasRepository {
@@ -26,24 +31,37 @@ public actor CanvasRepository {
     private static let maxCacheEntries = 200
     private static let maxCommunityEntries = 5_000
     private static let maxJsonResponseBytes = 2 * 1024 * 1024
-    private static let maxScriptResponseBytes = 8 * 1024 * 1024
+    private static let maxHtmlResponseBytes = 8 * 1024 * 1024
+    private static let maxScriptResponseBytes = 10 * 1024 * 1024
+    private static let maxMediaFileBytes = 15 * 1024 * 1024
+    private static let maxDiskCacheBytes: Int64 = 40 * 1024 * 1024
+    private static let trimDiskCacheBytes: Int64 = 10 * 1024 * 1024
     private static let positiveTTLSeconds: TimeInterval = 6 * 60 * 60
     private static let negativeTTLSeconds: TimeInterval = 30 * 60
     private static let tokenRetryBackoffSeconds: TimeInterval = 10 * 60
     private static let tokenTransientBackoffSeconds: TimeInterval = 60
     private static let communityTTLSeconds: TimeInterval = 30 * 60
 
-    private static let bracketedSuffixRegex = try? NSRegularExpression(pattern: #"\s*[\(\[][^\)\]]*[\)\]]"#, options: [])
-    private static let nonAlnumRegex = try? NSRegularExpression(pattern: #"[^\p{L}\p{N}]+"#, options: [])
     private static let appleScriptPathRegex = try? NSRegularExpression(pattern: #"/assets/index(?:-legacy)?[~-][A-Za-z0-9_-]+\.js"#, options: [])
     private static let jwtPatternRegex = try? NSRegularExpression(pattern: #"ey[A-Za-z0-9_-]+\.ey[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, options: [])
 
+    private static let editionWords = [
+        "deluxe", "expanded", "remastered", "remix", "version", "edit", "mix", "bonus",
+    ]
+
     private struct CacheEntry {
         let artwork: CanvasArtwork?
+        let withAlbum: Bool
         let expiresAt: Date
+
+        /// A positive hit always stands; a miss reached without an album name is provisional
+        /// so late album backfill gets a second lookup round (Android `Entry.reusable` parity).
+        func isReusable(withAlbum: Bool) -> Bool {
+            artwork != nil || self.withAlbum || !withAlbum
+        }
     }
 
-    private struct CommunityEntry: Sendable {
+    internal struct CommunityEntry: Sendable, Equatable {
         let song: String
         let artist: String
         let album: String
@@ -60,9 +78,11 @@ public actor CanvasRepository {
     }
 
     private let session: URLSession
+    private let diskCacheDirectory: URL
     private var cache: [String: CacheEntry] = [:]
     private var cacheOrder: [String] = []
     private var inFlight: [String: InFlightFetch] = [:]
+    private var inFlightMediaDownloads: [URL: Task<URL?, Never>] = [:]
 
     // Apple Music web-player JWT state
     private var cachedAppleToken: String?
@@ -76,7 +96,7 @@ public actor CanvasRepository {
     private var communityFetchedAt: Date = .distantPast
     private var inFlightCommunityTask: Task<(entries: [CommunityEntry], networkSucceeded: Bool), Never>?
 
-    public init(session: URLSession? = nil) {
+    public init(session: URLSession? = nil, diskCacheDirectory: URL? = nil) {
         if let session {
             self.session = session
         } else {
@@ -89,23 +109,37 @@ public actor CanvasRepository {
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             self.session = URLSession(configuration: config)
         }
+        if let diskCacheDirectory {
+            self.diskCacheDirectory = diskCacheDirectory
+        } else {
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.diskCacheDirectory = base.appendingPathComponent("ReChordCanvas", isDirectory: true)
+        }
     }
 
-    /// Trims cached canvas results under memory pressure (never drops active playback).
+    /// Trims cached canvas results under memory pressure (never drops active playback files).
     public func trimMemory() {
         cache.removeAll(keepingCapacity: false)
         cacheOrder.removeAll(keepingCapacity: false)
         communityEntries.removeAll(keepingCapacity: false)
         communityFetchedAt = .distantPast
+        pruneDiskCache(maxBytes: Self.trimDiskCacheBytes, minAgeSeconds: 300)
     }
 
-    /// Returns a cached result immediately if fresh; `nil` means either cache miss or cached negative hit.
+    /// Returns a cached result immediately if fresh and reusable for `song`'s current album knowledge.
     public func cachedArtwork(for song: Song) -> (hit: Bool, artwork: CanvasArtwork?) {
-        let key = Self.cacheKey(songId: song.videoId, title: song.title, artist: song.artist)
+        let cleanTitle = CanvasArtwork.cleanTitleForLookup(song.title)
+        let cleanArtist = CanvasArtwork.cleanArtistForLookup(song.artist)
+        let hasAlbum = !(song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let key = Self.cacheKey(songId: song.videoId, title: cleanTitle, artist: cleanArtist)
         guard let entry = cache[key] else { return (false, nil) }
         if Date() >= entry.expiresAt {
             cache.removeValue(forKey: key)
             cacheOrder.removeAll { $0 == key }
+            return (false, nil)
+        }
+        guard entry.isReusable(withAlbum: hasAlbum) else {
             return (false, nil)
         }
         return (true, entry.artwork)
@@ -118,8 +152,8 @@ public actor CanvasRepository {
         isCellularOrExpensive: Bool,
         isOffline: Bool = false
     ) async -> CanvasArtwork? {
-        let cleanTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanArtist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = CanvasArtwork.cleanTitleForLookup(song.title)
+        let cleanArtist = CanvasArtwork.cleanArtistForLookup(song.artist)
         guard !cleanTitle.isEmpty,
               !cleanArtist.isEmpty,
               cleanArtist.caseInsensitiveCompare("Unknown Artist") != .orderedSame else {
@@ -132,39 +166,51 @@ public actor CanvasRepository {
             return nil
         }
 
+        let trimmedAlbum = song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let album = (trimmedAlbum?.isEmpty == false) ? trimmedAlbum : nil
+        let hasAlbum = album != nil
+
         let key = Self.cacheKey(songId: song.videoId, title: cleanTitle, artist: cleanArtist)
-        if let entry = cache[key], Date() < entry.expiresAt {
-            touchLRU(key)
-            return entry.artwork
+        if let entry = cache[key] {
+            if Date() < entry.expiresAt {
+                if entry.isReusable(withAlbum: hasAlbum) {
+                    touchLRU(key)
+                    return entry.artwork
+                }
+            } else {
+                cache.removeValue(forKey: key)
+                cacheOrder.removeAll { $0 == key }
+            }
         }
 
+        // Separate in-flight key when album is present so late album backfill doesn't coalesce onto a blind miss.
+        let flightKey = hasAlbum ? "\(key)|album=\(Self.normalizeForMatch(album ?? ""))" : "\(key)|noalbum"
         let waiterId = UUID()
         let entryId: UUID
         let task: Task<CanvasArtwork?, Never>
-        if var existing = inFlight[key] {
+        if var existing = inFlight[flightKey] {
             existing.waiters.insert(waiterId)
-            inFlight[key] = existing
+            inFlight[flightKey] = existing
             entryId = existing.id
             task = existing.task
         } else {
             let newId = UUID()
-            let album = song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines)
             let newTask = Task<CanvasArtwork?, Never> {
-                defer { self.finishInFlight(forKey: key, entryId: newId) }
+                defer { self.finishInFlight(forKey: flightKey, entryId: newId) }
                 var anyNetworkSuccess = false
 
                 let apple = await self.searchAppleMusic(title: cleanTitle, artist: cleanArtist, album: album)
                 if apple.networkSucceeded { anyNetworkSuccess = true }
-                if let art = apple.artwork {
-                    self.storeCacheEntry(art, forKey: key, ttl: Self.positiveTTLSeconds)
+                if let art = apple.artwork, art.matches(wantTitle: cleanTitle, wantArtist: cleanArtist, wantAlbum: album) {
+                    self.storeCacheEntry(art, forKey: key, withAlbum: hasAlbum, ttl: Self.positiveTTLSeconds)
                     return art
                 }
 
                 if !Task.isCancelled {
                     let tidal = await self.searchTidal(title: cleanTitle, artist: cleanArtist, album: album)
                     if tidal.networkSucceeded { anyNetworkSuccess = true }
-                    if let art = tidal.artwork {
-                        self.storeCacheEntry(art, forKey: key, ttl: Self.positiveTTLSeconds)
+                    if let art = tidal.artwork, art.matches(wantTitle: cleanTitle, wantArtist: cleanArtist, wantAlbum: album) {
+                        self.storeCacheEntry(art, forKey: key, withAlbum: hasAlbum, ttl: Self.positiveTTLSeconds)
                         return art
                     }
                 }
@@ -172,32 +218,151 @@ public actor CanvasRepository {
                 if !Task.isCancelled {
                     let community = await self.searchCommunity(title: cleanTitle, artist: cleanArtist, album: album)
                     if community.networkSucceeded { anyNetworkSuccess = true }
-                    if let art = community.artwork {
-                        self.storeCacheEntry(art, forKey: key, ttl: Self.positiveTTLSeconds)
+                    if let art = community.artwork, art.matches(wantTitle: cleanTitle, wantArtist: cleanArtist, wantAlbum: album) {
+                        self.storeCacheEntry(art, forKey: key, withAlbum: hasAlbum, ttl: Self.positiveTTLSeconds)
                         return art
                     }
                 }
 
                 // Only store a negative-hit entry when at least one upstream responded cleanly
                 // (never cache offline/timeout errors so regaining connectivity immediately works).
-                if !Task.isCancelled && anyNetworkSuccess {
-                    self.storeCacheEntry(nil, forKey: key, ttl: Self.negativeTTLSeconds)
+                // Never overwrite an existing positive entry with a miss.
+                if !Task.isCancelled && anyNetworkSuccess && self.cache[key]?.artwork == nil {
+                    self.storeCacheEntry(nil, forKey: key, withAlbum: hasAlbum, ttl: Self.negativeTTLSeconds)
                 }
                 return nil
             }
-            inFlight[key] = InFlightFetch(id: newId, task: newTask, waiters: [waiterId])
+            inFlight[flightKey] = InFlightFetch(id: newId, task: newTask, waiters: [waiterId])
             entryId = newId
             task = newTask
         }
 
         return await withTaskCancellationHandler {
             let result = await task.value
-            releaseInFlightWaiter(forKey: key, entryId: entryId, waiterId: waiterId)
+            releaseInFlightWaiter(forKey: flightKey, entryId: entryId, waiterId: waiterId)
             return Task.isCancelled ? nil : result
         } onCancel: {
-            Task { await self.releaseInFlightWaiter(forKey: key, entryId: entryId, waiterId: waiterId) }
+            Task { await self.releaseInFlightWaiter(forKey: flightKey, entryId: entryId, waiterId: waiterId) }
         }
     }
+
+    // MARK: - Bounded Disk Cache for Progressive MP4 Clips
+
+    /// Returns whether `url` is an HLS playlist that `AVPlayer` streams natively without local file caching.
+    public nonisolated static func isHLSStreamURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ext == "m3u8" || ext == "m3u" { return true }
+        return url.path.lowercased().contains(".m3u8")
+    }
+
+    /// Downloads and caches a progressive `.mp4` canvas clip locally so `AVPlayer` plays hosts without
+    /// HTTP `206` byte-range support (e.g., Community Canvas Workers) and avoids re-downloading on every loop.
+    public func cachedLocalMediaURL(for remoteURL: URL) async -> URL? {
+        guard !Self.isHLSStreamURL(remoteURL), Self.isSafeCanvasMediaURL(remoteURL) else {
+            return nil
+        }
+
+        let destination = diskCacheFileURL(for: remoteURL)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path),
+           let attrs = try? fm.attributesOfItem(atPath: destination.path),
+           let size = attrs[.size] as? NSNumber,
+           size.intValue > 0 {
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+            return destination
+        }
+
+        if let existing = inFlightMediaDownloads[remoteURL] {
+            return await existing.value
+        }
+
+        let session = self.session
+        let cacheDir = self.diskCacheDirectory
+        let task = Task<URL?, Never> {
+            defer { self.inFlightMediaDownloads.removeValue(forKey: remoteURL) }
+            var req = URLRequest(url: remoteURL)
+            req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+            do {
+                let (tempURL, response) = try await session.download(for: req)
+                defer { try? FileManager.default.removeItem(at: tempURL) }
+                guard let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode) else {
+                    return nil
+                }
+                if let mime = http.mimeType?.lowercased(),
+                   mime.hasPrefix("text/") || mime.contains("json") || mime.contains("html") {
+                    return nil
+                }
+                let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+                let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+                guard fileSize > 0, fileSize <= Self.maxMediaFileBytes else {
+                    return nil
+                }
+                try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                let staging = cacheDir.appendingPathComponent("\(UUID().uuidString).tmp")
+                defer { try? FileManager.default.removeItem(at: staging) }
+                try FileManager.default.moveItem(at: tempURL, to: staging)
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
+                } else {
+                    try FileManager.default.moveItem(at: staging, to: destination)
+                }
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+                self.pruneDiskCache(maxBytes: Self.maxDiskCacheBytes, minAgeSeconds: 0)
+                return destination
+            } catch {
+                canvasRepoLogger.debug("Canvas MP4 cache download failed: \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        }
+        inFlightMediaDownloads[remoteURL] = task
+        return await task.value
+    }
+
+    private func diskCacheFileURL(for remoteURL: URL) -> URL {
+        let digest = SHA256.hash(data: Data(remoteURL.absoluteString.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let ext = remoteURL.pathExtension.lowercased()
+        let safeExt = (ext == "mp4" || ext == "mov" || ext == "m4v") ? ext : "mp4"
+        return diskCacheDirectory.appendingPathComponent("\(hex).\(safeExt)")
+    }
+
+    private func pruneDiskCache(maxBytes: Int64, minAgeSeconds: TimeInterval) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: diskCacheDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        let now = Date()
+        var entries: [(url: URL, size: Int64, modified: Date)] = []
+        var totalBytes: Int64 = 0
+        for fileURL in urls {
+            guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else {
+                continue
+            }
+            let size = Int64(values.fileSize ?? 0)
+            let modified = values.contentModificationDate ?? .distantPast
+            entries.append((fileURL, size, modified))
+            totalBytes += size
+        }
+
+        guard totalBytes > maxBytes else { return }
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries where totalBytes > maxBytes {
+            if minAgeSeconds > 0, now.timeIntervalSince(entry.modified) < minAgeSeconds {
+                continue
+            }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+            }
+        }
+    }
+
+    // MARK: - In-Memory LRU & Flight Management
 
     private func finishInFlight(forKey key: String, entryId: UUID) {
         if inFlight[key]?.id == entryId {
@@ -216,8 +381,12 @@ public actor CanvasRepository {
         }
     }
 
-    private func storeCacheEntry(_ artwork: CanvasArtwork?, forKey key: String, ttl: TimeInterval) {
-        cache[key] = CacheEntry(artwork: artwork, expiresAt: Date().addingTimeInterval(ttl))
+    private func storeCacheEntry(_ artwork: CanvasArtwork?, forKey key: String, withAlbum: Bool, ttl: TimeInterval) {
+        cache[key] = CacheEntry(
+            artwork: artwork,
+            withAlbum: withAlbum,
+            expiresAt: Date().addingTimeInterval(ttl)
+        )
         touchLRU(key)
         while cacheOrder.count > Self.maxCacheEntries {
             let evicted = cacheOrder.removeFirst()
@@ -254,6 +423,11 @@ public actor CanvasRepository {
         let networkSucceeded: Bool
     }
 
+    private struct AppleHTTPResult {
+        let data: Data?
+        let statusCode: Int?
+    }
+
     private func searchAppleMusic(title: String, artist: String, album: String?) async -> ProviderOutcome {
         guard let bearer = await appleBearerToken() else {
             return ProviderOutcome(artwork: nil, networkSucceeded: false)
@@ -271,8 +445,8 @@ public actor CanvasRepository {
             termParts.append(album)
         }
 
-        func queryAppleHits(term: String) async -> (hits: [[String: Any]], networkSucceeded: Bool) {
-            var comps = URLComponents(string: "\(Self.appleAmpBase)/\(Self.storefront)/search")
+        func queryAppleHits(term: String, storefront: String) async -> (hits: [[String: Any]], statusCode: Int?, networkSucceeded: Bool) {
+            var comps = URLComponents(string: "\(Self.appleAmpBase)/\(storefront)/search")
             comps?.queryItems = [
                 URLQueryItem(name: "term", value: term),
                 URLQueryItem(name: "types", value: "songs"),
@@ -280,22 +454,33 @@ public actor CanvasRepository {
                 URLQueryItem(name: "extend", value: "editorialVideo"),
                 URLQueryItem(name: "include", value: "albums"),
             ]
-            guard let url = comps?.url,
-                  let data = await appleGet(url: url, bearer: bearer),
+            guard let url = comps?.url else {
+                return ([], nil, false)
+            }
+            let result = await appleGet(url: url, bearer: bearer)
+            guard let data = result.data,
                   let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                return ([], false)
+                return ([], result.statusCode, false)
             }
             let hits = (((root["results"] as? [String: Any])?["songs"] as? [String: Any])?["data"] as? [[String: Any]]) ?? []
-            return (hits, true)
+            return (hits, result.statusCode, true)
         }
 
-        let primaryQuery = await queryAppleHits(term: termParts.joined(separator: " "))
+        var activeStorefront = Self.storefront
+        var primaryQuery = await queryAppleHits(term: termParts.joined(separator: " "), storefront: activeStorefront)
+        if !primaryQuery.networkSucceeded,
+           activeStorefront != "us",
+           primaryQuery.statusCode == 400 || primaryQuery.statusCode == 404 {
+            activeStorefront = "us"
+            primaryQuery = await queryAppleHits(term: termParts.joined(separator: " "), storefront: activeStorefront)
+        }
         guard primaryQuery.networkSucceeded else {
             return ProviderOutcome(artwork: nil, networkSucceeded: false)
         }
+
         var hits = primaryQuery.hits
         if hits.isEmpty && appendedAlbum {
-            let fallbackQuery = await queryAppleHits(term: baseTermParts.joined(separator: " "))
+            let fallbackQuery = await queryAppleHits(term: baseTermParts.joined(separator: " "), storefront: activeStorefront)
             if fallbackQuery.networkSucceeded {
                 hits = fallbackQuery.hits
             }
@@ -334,7 +519,13 @@ public actor CanvasRepository {
             if !Task.isCancelled,
                let albumId = Self.extractAppleAlbumId(from: songDict),
                seenAlbumIds.insert(albumId).inserted,
-               let albumArt = await fetchAppleAlbum(albumId: albumId, bearer: bearer, songTitle: songName, songArtist: songArtist) {
+               let albumArt = await fetchAppleAlbum(
+                albumId: albumId,
+                storefront: activeStorefront,
+                bearer: bearer,
+                songTitle: songName,
+                songArtist: songArtist
+               ) {
                 return ProviderOutcome(artwork: albumArt, networkSucceeded: true)
             }
         }
@@ -344,14 +535,15 @@ public actor CanvasRepository {
 
     private func fetchAppleAlbum(
         albumId: String,
+        storefront: String,
         bearer: String,
         songTitle: String?,
         songArtist: String?
     ) async -> CanvasArtwork? {
-        var comps = URLComponents(string: "\(Self.appleAmpBase)/\(Self.storefront)/albums/\(albumId)")
+        var comps = URLComponents(string: "\(Self.appleAmpBase)/\(storefront)/albums/\(albumId)")
         comps?.queryItems = [URLQueryItem(name: "extend", value: "editorialVideo")]
         guard let url = comps?.url,
-              let data = await appleGet(url: url, bearer: bearer),
+              let data = await appleGet(url: url, bearer: bearer).data,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let albumDict = (root["data"] as? [[String: Any]])?.first,
               let attrs = albumDict["attributes"] as? [String: Any] else {
@@ -402,9 +594,10 @@ public actor CanvasRepository {
               let htmlData = await rawGet(
                 url: pageURL,
                 headers: ["User-Agent": Self.userAgent],
-                maxBytes: Self.maxJsonResponseBytes
+                maxBytes: Self.maxHtmlResponseBytes
               ),
               let html = String(data: htmlData, encoding: .utf8) else {
+            canvasRepoLogger.debug("Apple Music web player HTML fetch failed; backing off")
             appleTokenRetryAfter = now.addingTimeInterval(Self.tokenTransientBackoffSeconds)
             return nil
         }
@@ -433,14 +626,16 @@ public actor CanvasRepository {
             let chosen = validCandidates.first(where: { Self.isAppleWebPlayerToken($0.0) }) ?? validCandidates[0]
             cachedAppleToken = chosen.0
             appleTokenExpiresAt = chosen.1
+            canvasRepoLogger.debug("Apple Music web player token acquired (expires \(chosen.1, privacy: .public))")
             return chosen.0
         }
 
+        canvasRepoLogger.debug("No usable Apple Music JWT in \(scriptPaths.count) bundle(s); backing off")
         appleTokenRetryAfter = now.addingTimeInterval(Self.tokenRetryBackoffSeconds)
         return nil
     }
 
-    private func appleGet(url: URL, bearer: String) async -> Data? {
+    private func appleGet(url: URL, bearer: String) async -> AppleHTTPResult {
         var req = URLRequest(url: url)
         req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         req.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
@@ -448,10 +643,14 @@ public actor CanvasRepository {
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         do {
             let (data, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse else { return nil }
+            guard let http = response as? HTTPURLResponse else {
+                return AppleHTTPResult(data: nil, statusCode: nil)
+            }
             if (200..<300).contains(http.statusCode) {
-                guard data.count <= Self.maxJsonResponseBytes else { return nil }
-                return data
+                guard data.count <= Self.maxJsonResponseBytes else {
+                    return AppleHTTPResult(data: nil, statusCode: http.statusCode)
+                }
+                return AppleHTTPResult(data: data, statusCode: http.statusCode)
             }
             if http.statusCode == 401 {
                 rejectedAppleTokens.insert(bearer)
@@ -460,9 +659,9 @@ public actor CanvasRepository {
                     appleTokenExpiresAt = .distantPast
                 }
             }
-            return nil
+            return AppleHTTPResult(data: nil, statusCode: http.statusCode)
         } catch {
-            return nil
+            return AppleHTTPResult(data: nil, statusCode: nil)
         }
     }
 
@@ -522,7 +721,7 @@ public actor CanvasRepository {
         }
         let wantTitle = Self.normalizeForMatch(title)
         let wantArtist = Self.normalizeForMatch(artist)
-        let wantAlbum = album.map(Self.normalizeForMatch)
+        let wantAlbum = album.map(CanvasArtwork.normalizeAlbumForMatch)
         guard !wantTitle.isEmpty, !wantArtist.isEmpty else {
             return ProviderOutcome(artwork: nil, networkSucceeded: true)
         }
@@ -565,50 +764,62 @@ public actor CanvasRepository {
                     url: url,
                     headers: ["User-Agent": Self.userAgent],
                     maxBytes: Self.maxJsonResponseBytes
-                  ),
-                  let root = try? JSONSerialization.jsonObject(with: data) else {
+                  ) else {
                 return (self.communityEntries, !self.communityEntries.isEmpty)
             }
 
-            let rawList: [[String: Any]]
-            if let arr = root as? [[String: Any]] {
-                rawList = arr
-            } else if let dict = root as? [String: Any],
-                      let arr = (dict["entries"] as? [[String: Any]]) ?? (dict["canvases"] as? [[String: Any]]) ?? (dict["data"] as? [[String: Any]]) {
-                rawList = arr
-            } else {
-                rawList = []
+            let parsed = Self.parseCommunityManifest(data: data)
+            if !parsed.isEmpty {
+                self.communityEntries = parsed
+                self.communityFetchedAt = Date()
+            } else if !self.communityEntries.isEmpty {
+                self.communityFetchedAt = Date()
             }
-
-            var parsed: [CommunityEntry] = []
-            let cappedCount = min(rawList.count, Self.maxCommunityEntries)
-            parsed.reserveCapacity(cappedCount)
-            for item in rawList.prefix(cappedCount) {
-                let song = (item["song"] as? String) ?? (item["title"] as? String) ?? ""
-                let artist = (item["artist"] as? String) ?? ""
-                let album = (item["album"] as? String) ?? ""
-                let rawURL = (item["url"] as? String) ?? (item["canvasUrl"] as? String) ?? (item["videoUrl"] as? String) ?? ""
-                guard !song.isEmpty, !artist.isEmpty,
-                      let mediaURL = URL(string: rawURL),
-                      Self.isSafeCanvasMediaURL(mediaURL) else {
-                    continue
-                }
-                parsed.append(CommunityEntry(
-                    song: song,
-                    artist: artist,
-                    album: album,
-                    normalizedSong: Self.normalizeForMatch(song),
-                    normalizedArtist: Self.normalizeForMatch(artist),
-                    normalizedAlbum: Self.normalizeForMatch(album),
-                    url: mediaURL
-                ))
-            }
-            self.communityEntries = parsed
-            self.communityFetchedAt = Date()
-            return (parsed, true)
+            return (self.communityEntries, !parsed.isEmpty || !self.communityEntries.isEmpty)
         }
         inFlightCommunityTask = task
         return await task.value
+    }
+
+    internal static func parseCommunityManifest(data: Data) -> [CommunityEntry] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        let rawList: [[String: Any]]
+        if let arr = root as? [[String: Any]] {
+            rawList = arr
+        } else if let dict = root as? [String: Any],
+                  let arr = (dict["items"] as? [[String: Any]])
+                    ?? (dict["entries"] as? [[String: Any]])
+                    ?? (dict["canvases"] as? [[String: Any]])
+                    ?? (dict["data"] as? [[String: Any]]) {
+            rawList = arr
+        } else {
+            return []
+        }
+
+        var parsed: [CommunityEntry] = []
+        let cappedCount = min(rawList.count, Self.maxCommunityEntries)
+        parsed.reserveCapacity(cappedCount)
+        for item in rawList.prefix(cappedCount) {
+            let song = (item["song"] as? String) ?? (item["title"] as? String) ?? ""
+            let artist = (item["artist"] as? String) ?? ""
+            let album = (item["album"] as? String) ?? ""
+            let rawURL = (item["url"] as? String) ?? (item["canvasUrl"] as? String) ?? (item["videoUrl"] as? String) ?? ""
+            guard !song.isEmpty, !artist.isEmpty,
+                  let mediaURL = URL(string: rawURL),
+                  Self.isSafeCanvasMediaURL(mediaURL) else {
+                continue
+            }
+            parsed.append(CommunityEntry(
+                song: song,
+                artist: artist,
+                album: album,
+                normalizedSong: Self.normalizeForMatch(song),
+                normalizedArtist: Self.normalizeForMatch(artist),
+                normalizedAlbum: CanvasArtwork.normalizeAlbumForMatch(album),
+                url: mediaURL
+            ))
+        }
+        return parsed
     }
 
     private nonisolated func rawGet(
@@ -621,26 +832,14 @@ public actor CanvasRepository {
             req.setValue(v, forHTTPHeaderField: k)
         }
         do {
-            let (bytes, response) = try await session.bytes(for: req)
+            let (data, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
-                bytes.task.cancel()
                 return nil
             }
-            if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
-                bytes.task.cancel()
+            guard data.count <= maxBytes else {
+                canvasRepoLogger.debug("Canvas rawGet exceeded maxBytes (\(data.count) > \(maxBytes)) for \(url.host ?? "", privacy: .public)")
                 return nil
-            }
-            var data = Data()
-            if http.expectedContentLength > 0 {
-                data.reserveCapacity(min(Int(http.expectedContentLength), maxBytes))
-            }
-            for try await byte in bytes {
-                if data.count >= maxBytes {
-                    bytes.task.cancel()
-                    return nil
-                }
-                data.append(byte)
             }
             return data
         } catch {
@@ -656,29 +855,18 @@ public actor CanvasRepository {
     }
 
     internal static func normalizeForMatch(_ raw: String) -> String {
-        var s = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .init(identifier: "en_US_POSIX"))
-        if let regex = bracketedSuffixRegex {
-            s = regex.stringByReplacingMatches(in: s, options: [], range: NSRange(s.startIndex..., in: s), withTemplate: "")
-        }
-        if let regex = nonAlnumRegex {
-            s = regex.stringByReplacingMatches(in: s, options: [], range: NSRange(s.startIndex..., in: s), withTemplate: " ")
-        }
-        return s.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        CanvasArtwork.normalizeForMatch(raw)
     }
 
     internal static func splitArtists(_ raw: String) -> [String] {
-        let folded = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .init(identifier: "en_US_POSIX"))
-        let separators = [",", "&", "·", "•", ";", " feat.", " feat ", " ft.", " ft ", " x ", " with "]
-        var chunks = [folded]
-        for sep in separators {
-            chunks = chunks.flatMap { $0.components(separatedBy: sep) }
-        }
-        return chunks.map(normalizeForMatch).filter { !$0.isEmpty }
+        CanvasArtwork.splitArtists(raw)
     }
 
     internal static func isCompilationAlbum(_ albumName: String) -> Bool {
         let lower = albumName.lowercased()
         let markers = [
+            "playlist", "set list", "essentials", "dj mix", "mixed",
+            "apple music", "today's hits", "session",
             "greatest hits", "best of", "now that's what i call", "top hits",
             "essential", "anthology", "collection", "hits of", "party hits",
             "workout", "compilation", "various artists",
@@ -686,6 +874,8 @@ public actor CanvasRepository {
         return markers.contains { lower.contains($0) }
     }
 
+    /// Android `AppleMusicCanvas.score` parity: exact artist gate, title + album match weights,
+    /// and edition-word bonuses/penalties to prefer the matching studio release.
     internal static func scoreAppleHit(
         _ song: [String: Any],
         wantTitle: String,
@@ -698,7 +888,14 @@ public actor CanvasRepository {
             return nil
         }
         let hitAlbum = (attrs["albumName"] as? String) ?? ""
-        if !hitAlbum.isEmpty, isCompilationAlbum(hitAlbum) {
+        if isCompilationAlbum(hitTitle) || (!hitAlbum.isEmpty && isCompilationAlbum(hitAlbum)) {
+            return nil
+        }
+
+        let wantArtists = splitArtists(wantArtist)
+        let hitArtists = splitArtists(hitArtist)
+        guard !wantArtists.isEmpty, !hitArtists.isEmpty else { return nil }
+        guard wantArtists.allSatisfy({ want in hitArtists.contains(want) }) else {
             return nil
         }
 
@@ -706,35 +903,34 @@ public actor CanvasRepository {
         let normHitTitle = normalizeForMatch(hitTitle)
         guard !normWantTitle.isEmpty, !normHitTitle.isEmpty else { return nil }
 
-        let wantArtists = splitArtists(wantArtist)
-        let hitArtists = splitArtists(hitArtist)
-        let artistMatched = wantArtists.contains { w in
-            hitArtists.contains { h in h == w || h.contains(w) || w.contains(h) }
-        }
-        guard artistMatched else { return nil }
-
-        var score = 0
+        var score = 10
         if normHitTitle == normWantTitle {
-            score += 12
+            score += 15
         } else if normHitTitle.contains(normWantTitle) || normWantTitle.contains(normHitTitle) {
-            score += 6
+            score += 7
         } else {
-            return nil
-        }
-
-        if wantArtists.allSatisfy({ w in hitArtists.contains(where: { $0 == w }) }) {
-            score += 6
-        } else {
-            score += 3
+            score -= 10
         }
 
         if let wantAlbum, !wantAlbum.isEmpty, !hitAlbum.isEmpty {
-            let normWantAlbum = normalizeForMatch(wantAlbum)
-            let normHitAlbum = normalizeForMatch(hitAlbum)
-            if normHitAlbum == normWantAlbum {
-                score += 6
-            } else if normHitAlbum.contains(normWantAlbum) || normWantAlbum.contains(normHitAlbum) {
-                score += 3
+            let normWantAlbum = CanvasArtwork.normalizeAlbumForMatch(wantAlbum)
+            let normHitAlbum = CanvasArtwork.normalizeAlbumForMatch(hitAlbum)
+            if !normWantAlbum.isEmpty && !normHitAlbum.isEmpty {
+                if normHitAlbum == normWantAlbum {
+                    score += 20
+                } else if normHitAlbum.contains(normWantAlbum) || normWantAlbum.contains(normHitAlbum) {
+                    score += 10
+                }
+            }
+        }
+
+        for word in editionWords {
+            let inWanted = wantTitle.localizedCaseInsensitiveContains(word)
+            let inHit = hitTitle.localizedCaseInsensitiveContains(word)
+            if inWanted && inHit {
+                score += 5
+            } else if inHit {
+                score -= 3
             }
         }
 

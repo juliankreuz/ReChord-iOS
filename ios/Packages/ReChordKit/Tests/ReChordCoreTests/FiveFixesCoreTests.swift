@@ -42,6 +42,37 @@ struct FiveFixesCoreTests {
         #expect(art.nextFallbackURL(after: square) == nil)
     }
 
+    @Test("CanvasArtwork cleans YouTube Music packaging noise and verifies matches including - EP/- Single and Unicode")
+    func canvasArtworkCleanupAndMatching() throws {
+        #expect(CanvasArtwork.cleanTitleForLookup("01 - Blinding Lights (Official Video) | 4K") == "Blinding Lights")
+        #expect(CanvasArtwork.cleanTitleForLookup("Something [Official Audio]") == "Something")
+        #expect(CanvasArtwork.cleanArtistForLookup("The Weeknd feat. Daft Punk") == "The Weeknd")
+        #expect(CanvasArtwork.cleanArtistForLookup("NAYEON; TWICE") == "NAYEON")
+
+        let url = try #require(URL(string: "https://mvod.itunes.apple.com/square.m3u8"))
+        let nayeonEP = CanvasArtwork(
+            url: url,
+            title: "Something",
+            artist: "NAYEON",
+            album: "NA - EP",
+            source: .apple
+        )
+        #expect(nayeonEP.matches(wantTitle: "Something (Official Audio)", wantArtist: "NAYEON", wantAlbum: "NA") == true)
+        #expect(nayeonEP.matches(wantTitle: "Something", wantArtist: "NAYEON", wantAlbum: "Different Album") == false)
+        #expect(nayeonEP.matches(wantTitle: "ABCD", wantArtist: "NAYEON", wantAlbum: "NA") == false)
+        #expect(nayeonEP.matches(wantTitle: "Something", wantArtist: "Other Artist", wantAlbum: "NA") == false)
+
+        let korean = CanvasArtwork(
+            url: url,
+            title: "밤편지",
+            artist: "아이유",
+            album: "Palette",
+            source: .apple
+        )
+        #expect(korean.matches(wantTitle: "밤편지 (Official Video)", wantArtist: "아이유", wantAlbum: "Palette") == true)
+        #expect(korean.matches(wantTitle: "좋은 날", wantArtist: "아이유", wantAlbum: "Palette") == false)
+    }
+
     @Test("AppSettings and ReChordBackupCodec preserve animated cover art preferences in v1 backup")
     @MainActor
     func animatedCoverArtSettingsBackupRoundTrip() throws {

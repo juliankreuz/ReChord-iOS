@@ -1,8 +1,9 @@
 // ReChordUI — Animated cover art (Canvas) video player & overlay for Default and Poster skins.
 // Uses a strictly muted AVPlayer + AVPlayerLayer that never interrupts AVAudioEngine /
-// AVAudioSession / AirPlay audio, loops cleanly on both HLS (.m3u8) and MP4 streams, fades in
-// only after isReadyForDisplay, supports portrait/square/fallback URL retry, and pauses when
-// backgrounded or paused.
+// AVAudioSession / AirPlay audio, loops cleanly on both HLS (.m3u8) and locally-cached MP4 streams,
+// fades in only after isReadyForDisplay, supports portrait/square/fallback URL retry, waits
+// ALBUM_SETTLE_MS (700 ms) for late album metadata backfill, preserves matching clips across
+// version switches, and pauses cleanly during transitions or when backgrounded/paused.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import AVFoundation
@@ -24,6 +25,7 @@ public struct CanvasArtworkOverlay: View {
     public let song: Song?
     public let isPlaying: Bool
     public let isActive: Bool
+    public let isPausedForTransition: Bool
     public let enabled: Bool
     public let allowCellular: Bool
     public let preferPortrait: Bool
@@ -34,8 +36,11 @@ public struct CanvasArtworkOverlay: View {
 
     @State private var artwork: CanvasArtwork?
     @State private var loadedVideoId: String = ""
-    @State private var loadedSongKey: String = ""
     @State private var isVideoReady: Bool = false
+
+    /// Android `ALBUM_SETTLE_MS` (700 ms): gives async album metadata backfill a beat to land
+    /// before launching a blind network search when `song.albumName` starts nil.
+    private static let albumSettleNanoseconds: UInt64 = 700_000_000
 
     private var networkMonitor: NetworkPathMonitor { NetworkPathMonitor.shared }
 
@@ -43,6 +48,7 @@ public struct CanvasArtworkOverlay: View {
         song: Song?,
         isPlaying: Bool,
         isActive: Bool = true,
+        isPausedForTransition: Bool = false,
         enabled: Bool,
         allowCellular: Bool,
         preferPortrait: Bool = false,
@@ -51,6 +57,7 @@ public struct CanvasArtworkOverlay: View {
         self.song = song
         self.isPlaying = isPlaying
         self.isActive = isActive
+        self.isPausedForTransition = isPausedForTransition
         self.enabled = enabled
         self.allowCellular = allowCellular
         self.preferPortrait = preferPortrait
@@ -93,6 +100,13 @@ public struct CanvasArtworkOverlay: View {
         )
     }
 
+    private func artworkBelongsToCurrentSong(_ candidate: CanvasArtwork, song: Song) -> Bool {
+        if !loadedVideoId.isEmpty && loadedVideoId == song.videoId {
+            return true
+        }
+        return candidate.matches(wantTitle: song.title, wantArtist: song.artist, wantAlbum: song.albumName)
+    }
+
     public var body: some View {
         // Use a materialized ZStack + Color.clear (never an empty Group) so `.task(id: fetchKey)`
         // always runs even when `artwork` starts as `nil`, and so the layer fills the artwork frame.
@@ -100,20 +114,23 @@ public struct CanvasArtworkOverlay: View {
             Color.clear
             if effectiveEnabled,
                !isBlockedByNetwork,
-               !loadedVideoId.isEmpty,
-               loadedVideoId == song?.videoId,
-               let artwork {
+               let song,
+               let artwork,
+               artworkBelongsToCurrentSong(artwork, song: song) {
                 CanvasArtworkPlayerView(
                     artwork: artwork,
                     preferPortrait: preferPortrait,
-                    shouldPlay: isPlaying && isActive && scenePhase == .active,
+                    shouldPlay: isPlaying && isActive && !isPausedForTransition && scenePhase == .active,
                     onReadyChanged: { ready in
                         if isVideoReady != ready {
                             isVideoReady = ready
                         }
                     }
                 )
-                .opacity(isVideoReady ? 1 : 0)
+                // Keep a tiny non-zero pre-ready opacity (0.01) so CoreAnimation never culls the
+                // AVPlayerLayer before `isReadyForDisplay` transitions to true; the layer draws
+                // clear pixels until the first video frame arrives, then fades smoothly to 1.0.
+                .opacity(isVideoReady ? 1.0 : 0.01)
                 .animation(effectiveReduceMotion ? nil : .easeInOut(duration: 0.35), value: isVideoReady)
             }
         }
@@ -123,33 +140,42 @@ public struct CanvasArtworkOverlay: View {
             guard effectiveEnabled, !isBlockedByNetwork, let song else {
                 artwork = nil
                 loadedVideoId = ""
-                loadedSongKey = ""
                 isVideoReady = false
                 return
             }
 
-            let targetKey = songIdentityKey
             let targetVideoId = song.videoId
-            let playerStayedMounted = !loadedVideoId.isEmpty && loadedVideoId == targetVideoId
             let cached = await CanvasRepository.shared.cachedArtwork(for: song)
             if Task.isCancelled { return }
             if cached.hit {
-                if playerStayedMounted, let cachedArt = cached.artwork, cachedArt == artwork, artwork != nil {
-                    // Metadata backfill on the same active track kept the player mounted; preserve isVideoReady.
-                    loadedSongKey = targetKey
+                if let cachedArt = cached.artwork, cachedArt == artwork {
+                    // Same clip already mounted (e.g. album metadata backfill or version switch); preserve readiness.
+                    loadedVideoId = targetVideoId
                     return
                 }
                 isVideoReady = false
                 loadedVideoId = targetVideoId
-                loadedSongKey = targetKey
                 artwork = cached.artwork
                 return
             }
 
-            if !playerStayedMounted {
+            // Preserve an already-playing clip across track version switches / album backfill
+            // if it still matches the active song (Android `rememberCanvasArtwork` parity).
+            let preserved: CanvasArtwork?
+            if let existing = artwork,
+               existing.matches(wantTitle: song.title, wantArtist: song.artist, wantAlbum: song.albumName) {
+                preserved = existing
+            } else {
+                preserved = nil
                 loadedVideoId = ""
                 artwork = nil
                 isVideoReady = false
+            }
+
+            let hasAlbum = !(song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if preserved == nil && !hasAlbum {
+                try? await Task.sleep(nanoseconds: Self.albumSettleNanoseconds)
+                if Task.isCancelled { return }
             }
 
             let resolved = await CanvasRepository.shared.fetch(
@@ -159,12 +185,13 @@ public struct CanvasArtworkOverlay: View {
                 isOffline: networkMonitor.activeKind == .offline
             )
             if Task.isCancelled { return }
-            if !(playerStayedMounted && resolved == artwork && resolved != nil) {
+
+            let finalArtwork = resolved ?? preserved
+            if finalArtwork != artwork {
                 isVideoReady = false
             }
             loadedVideoId = targetVideoId
-            loadedSongKey = targetKey
-            artwork = resolved
+            artwork = finalArtwork
         }
     }
 }
@@ -208,7 +235,7 @@ public struct CanvasArtworkPlayerView: UIViewRepresentable {
 
 /// UIView backed directly by an `AVPlayerLayer` with a single muted `AVPlayer`.
 /// Uses `.AVPlayerItemDidPlayToEndTime` seek-to-zero looping so both Apple Music HLS (`.m3u8`)
-/// and progressive MP4 streams loop reliably with a single decoder pipeline.
+/// and locally-cached progressive MP4 streams loop reliably with a single decoder pipeline.
 @MainActor
 public final class CanvasPlayerLayerView: UIView {
     public override class var layerClass: AnyClass {
@@ -233,6 +260,7 @@ public final class CanvasPlayerLayerView: UIView {
     private var lastReportedReady: Bool = false
     private var loadGeneration: UInt64 = 0
     private var readyDispatchTask: Task<Void, Never>?
+    private var mediaPrepTask: Task<Void, Never>?
 
     private var readyObservation: NSKeyValueObservation?
     private var itemStatusObservation: NSKeyValueObservation?
@@ -296,6 +324,8 @@ public final class CanvasPlayerLayerView: UIView {
 
     public func teardown() {
         loadGeneration &+= 1
+        mediaPrepTask?.cancel()
+        mediaPrepTask = nil
         readyDispatchTask?.cancel()
         readyDispatchTask = nil
         onReadyChanged = nil
@@ -316,7 +346,7 @@ public final class CanvasPlayerLayerView: UIView {
         on layer: AVPlayerLayer,
         onChange: @escaping @Sendable (Bool) -> Void
     ) -> NSKeyValueObservation {
-        layer.observe(\.isReadyForDisplay, options: [.new]) { observed, _ in
+        layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { observed, _ in
             onChange(observed.isReadyForDisplay)
         }
     }
@@ -349,6 +379,8 @@ public final class CanvasPlayerLayerView: UIView {
     private func loadURL(_ url: URL) {
         loadGeneration &+= 1
         let generation = loadGeneration
+        mediaPrepTask?.cancel()
+        mediaPrepTask = nil
         clearPlaybackObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -357,7 +389,29 @@ public final class CanvasPlayerLayerView: UIView {
         activeURL = url
         attemptedURLs.insert(url)
 
-        let asset = AVURLAsset(url: url)
+        if CanvasRepository.isHLSStreamURL(url) {
+            attachPlaybackItem(sourceURL: url, playbackURL: url, generation: generation)
+        } else {
+            // Cache progressive MP4 clips locally before handing them to AVPlayer so hosts without
+            // HTTP 206 byte-range support (e.g., Community Workers) decode cleanly and never re-download per loop.
+            mediaPrepTask = Task { @MainActor [weak self] in
+                let localURL = await CanvasRepository.shared.cachedLocalMediaURL(for: url)
+                guard let self,
+                      !Task.isCancelled,
+                      self.loadGeneration == generation,
+                      self.activeURL == url,
+                      !self.hasPermanentlyFailed else {
+                    return
+                }
+                self.attachPlaybackItem(sourceURL: url, playbackURL: localURL ?? url, generation: generation)
+            }
+        }
+    }
+
+    private func attachPlaybackItem(sourceURL url: URL, playbackURL: URL, generation: UInt64) {
+        guard loadGeneration == generation, activeURL == url, !hasPermanentlyFailed else { return }
+
+        let asset = AVURLAsset(url: playbackURL)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 4.0
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
@@ -365,8 +419,7 @@ public final class CanvasPlayerLayerView: UIView {
 
         player.replaceCurrentItem(with: item)
 
-        // Observe first-frame readiness + item status off-MainActor to avoid Swift 6 KVO crashes
-        // and stale `.initial` surface flashes on reused AVPlayerLayers.
+        // Observe first-frame readiness + item status off-MainActor to avoid Swift 6 KVO crashes.
         readyObservation = Self.observeReadyForDisplay(on: playerLayer) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }

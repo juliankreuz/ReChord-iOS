@@ -145,6 +145,12 @@ public struct NowPlayingView: View {
             && !showMusicVideo
     }
 
+    private var isCanvasPausedForTransition: Bool {
+        sheetController?.isDockFlightVisible == true
+            || sheetController?.isClosing == true
+            || sheetController?.isDragging == true
+    }
+
     private var playbackOriginText: String? {
         guard !player.settings.hideSongStatus, let song = player.currentSong else { return nil }
         let addonName = (player.activeStreamSourceKind == .addon || player.activeStreamSourceKind == .qobuz)
@@ -950,6 +956,7 @@ public struct NowPlayingView: View {
                             song: player.currentSong,
                             isPlaying: player.isPlaying,
                             isActive: canShowAnimatedCoverArt,
+                            isPausedForTransition: isCanvasPausedForTransition,
                             enabled: player.settings.animatedCoverArt && player.settings.appMode != .localOnly,
                             allowCellular: player.settings.canvasOverCellular,
                             preferPortrait: true,
@@ -1034,6 +1041,7 @@ public struct NowPlayingView: View {
                         song: player.currentSong,
                         isPlaying: player.isPlaying,
                         isActive: canShowAnimatedCoverArt,
+                        isPausedForTransition: isCanvasPausedForTransition,
                         enabled: player.settings.animatedCoverArt && player.settings.appMode != .localOnly,
                         allowCellular: player.settings.canvasOverCellular,
                         preferPortrait: false,
@@ -1152,6 +1160,7 @@ public struct NowPlayingView: View {
                                     song: player.currentSong,
                                     isPlaying: player.isPlaying,
                                     isActive: canShowAnimatedCoverArt,
+                                    isPausedForTransition: isCanvasPausedForTransition,
                                     enabled: player.settings.animatedCoverArt && player.settings.appMode != .localOnly,
                                     allowCellular: player.settings.canvasOverCellular,
                                     preferPortrait: false,
@@ -1213,6 +1222,7 @@ public struct NowPlayingView: View {
                             song: player.currentSong,
                             isPlaying: player.isPlaying,
                             isActive: canShowAnimatedCoverArt,
+                            isPausedForTransition: isCanvasPausedForTransition,
                             enabled: player.settings.animatedCoverArt && player.settings.appMode != .localOnly,
                             allowCellular: player.settings.canvasOverCellular,
                             preferPortrait: false,
@@ -2101,6 +2111,7 @@ public struct NowPlayingView: View {
                 hapticEnabled: hapticsEnabled,
                 animatedArtworkEnabled: canShowAnimatedCoverArt && player.settings.posterAnimatedArtwork,
                 allowCanvasOverCellular: player.settings.canvasOverCellular,
+                isCanvasPausedForTransition: isCanvasPausedForTransition,
                 onSeek: { player.seek(to: $0) },
                 onSkipNext: { player.skipNext(manual: true) },
                 onSkipPrevious: { player.skipPrevious() }

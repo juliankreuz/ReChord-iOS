@@ -484,4 +484,168 @@ struct FiveFixesNetworkTests {
         #expect(CanvasRepository.splitArtists("Drake Feat. Rihanna") == ["drake", "rihanna"])
         #expect(CanvasRepository.splitArtists("Artist A FT. Artist B") == ["artist a", "artist b"])
     }
+
+    @Test("CanvasRepository parses Community manifest items array, prefers studio editions, and detects HLS vs MP4")
+    func canvasCommunityItemsEditionScoringAndHLS() throws {
+        let manifestJSON = """
+        {
+          "items": [
+            {
+              "song": "Blinding Lights",
+              "artist": "The Weeknd",
+              "album": "After Hours",
+              "url": "https://vivimusicanvas.mkmdevilmi.workers.dev/canvas/blinding.mp4"
+            },
+            {
+              "song": "Bad Local",
+              "artist": "Evil",
+              "album": "None",
+              "url": "http://127.0.0.1/evil.mp4"
+            }
+          ]
+        }
+        """
+        let parsed = CanvasRepository.parseCommunityManifest(data: Data(manifestJSON.utf8))
+        #expect(parsed.count == 1)
+        #expect(parsed.first?.song == "Blinding Lights")
+        #expect(parsed.first?.url.absoluteString == "https://vivimusicanvas.mkmdevilmi.workers.dev/canvas/blinding.mp4")
+
+        // Studio edition outscores Remix / Deluxe edition when plain title requested.
+        let studio: [String: Any] = [
+            "attributes": [
+                "name": "Blinding Lights",
+                "artistName": "The Weeknd",
+                "albumName": "After Hours",
+            ]
+        ]
+        let remix: [String: Any] = [
+            "attributes": [
+                "name": "Blinding Lights (Remix)",
+                "artistName": "The Weeknd",
+                "albumName": "After Hours",
+            ]
+        ]
+        let editorialPlaylist: [String: Any] = [
+            "attributes": [
+                "name": "Blinding Lights",
+                "artistName": "The Weeknd",
+                "albumName": "Apple Music Essentials",
+            ]
+        ]
+        let studioScore = try #require(
+            CanvasRepository.scoreAppleHit(studio, wantTitle: "Blinding Lights", wantArtist: "The Weeknd", wantAlbum: "After Hours")
+        )
+        let remixScore = try #require(
+            CanvasRepository.scoreAppleHit(remix, wantTitle: "Blinding Lights", wantArtist: "The Weeknd", wantAlbum: "After Hours")
+        )
+        #expect(studioScore > remixScore)
+        #expect(
+            CanvasRepository.scoreAppleHit(editorialPlaylist, wantTitle: "Blinding Lights", wantArtist: "The Weeknd", wantAlbum: nil) == nil
+        )
+
+        #expect(CanvasRepository.isHLSStreamURL(try #require(URL(string: "https://mvod.itunes.apple.com/P123_default.m3u8"))) == true)
+        #expect(CanvasRepository.isHLSStreamURL(try #require(URL(string: "https://vivimusicanvas.mkmdevilmi.workers.dev/clip.mp4"))) == false)
+    }
+
+    @Test("CanvasRepository retries a blind negative cache hit once albumName arrives")
+    func canvasProvisionalNegativeCacheRetriesWithAlbum() async throws {
+        final class StubCanvasURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let (code, data) = Self.handler?(request) ?? (404, Data())
+                let response = HTTPURLResponse(
+                    url: request.url ?? URL(string: "https://example.com")!,
+                    statusCode: code,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubCanvasURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord_canvas_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repo = CanvasRepository(session: session, diskCacheDirectory: tempDir)
+        defer { StubCanvasURLProtocol.handler = nil }
+
+        // Valid Community manifest that does NOT contain "Midnight City" so Pass 1 gets a clean
+        // network response and records a provisional negative cache entry (`withAlbum == false`).
+        let nonMatchingManifest = Data("""
+        {
+          "items": [
+            {
+              "song": "Unrelated Track",
+              "artist": "Other Artist",
+              "album": "Other Album",
+              "url": "https://vivimusicanvas.mkmdevilmi.workers.dev/canvas/other.mp4"
+            }
+          ]
+        }
+        """.utf8)
+        let tidalMatchResponse = Data("""
+        {
+          "tracks": {
+            "items": [
+              {
+                "title": "Midnight City",
+                "artists": [{"name": "M83"}],
+                "album": {
+                  "title": "Hurry Up, We're Dreaming",
+                  "videoCover": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                }
+              }
+            ]
+          }
+        }
+        """.utf8)
+        let tidalEmptyResponse = Data(#"{"tracks":{"items":[]}}"#.utf8)
+
+        // Pass 1: no albumName yet -> Tidal empty, Community responds cleanly without match -> provisional miss cached.
+        StubCanvasURLProtocol.handler = { req in
+            if req.url?.host == "vivimusicanvas.mkmdevilmi.workers.dev" {
+                return (200, nonMatchingManifest)
+            }
+            if req.url?.host == "api.tidal.com" {
+                let query = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "query" })?.value ?? ""
+                if query.contains("Hurry Up") {
+                    return (200, tidalMatchResponse)
+                }
+                return (200, tidalEmptyResponse)
+            }
+            return (404, Data())
+        }
+        let blindSong = Song(videoId: "vid_m83", title: "Midnight City", artist: "M83", albumName: nil)
+        let firstResult = await repo.fetch(for: blindSong, allowCellular: true, isCellularOrExpensive: false)
+        #expect(firstResult == nil)
+
+        // Blind miss IS cached for blind lookups, but MUST NOT block a retry once albumName arrives.
+        let cachedBlind = await repo.cachedArtwork(for: blindSong)
+        #expect(cachedBlind.hit == true)
+        #expect(cachedBlind.artwork == nil)
+
+        let withAlbumSong = Song(videoId: "vid_m83", title: "Midnight City", artist: "M83", albumName: "Hurry Up, We're Dreaming")
+        let cachedBeforeRetry = await repo.cachedArtwork(for: withAlbumSong)
+        #expect(cachedBeforeRetry.hit == false)
+
+        // Pass 2: albumName arrived -> bypasses provisional miss, hits Tidal with album query, and caches positive hit!
+        let secondResult = await repo.fetch(for: withAlbumSong, allowCellular: true, isCellularOrExpensive: false)
+        #expect(secondResult?.source == .tidal)
+        #expect(secondResult?.url.absoluteString == "https://resources.tidal.com/videos/a1b2c3d4/e5f6/7890/abcd/ef1234567890/1280x1280.mp4")
+
+        // Positive hit is immediately returned from cache even without albumName.
+        let cachedAfterHit = await repo.cachedArtwork(for: blindSong)
+        #expect(cachedAfterHit.hit == true)
+        #expect(cachedAfterHit.artwork?.url == secondResult?.url)
+    }
 }

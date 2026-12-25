@@ -29,6 +29,7 @@ public struct PosterSkinView: View {
     public let previewOnly: Bool
     public let animatedArtworkEnabled: Bool
     public let allowCanvasOverCellular: Bool
+    public let isCanvasPausedForTransition: Bool
     public let onSeek: ((Double) -> Void)?
     public let onScrubChanged: ((Bool) -> Void)?
     public let onSkipNext: (() -> Void)?
@@ -68,6 +69,7 @@ public struct PosterSkinView: View {
         previewOnly: Bool = false,
         animatedArtworkEnabled: Bool = false,
         allowCanvasOverCellular: Bool = false,
+        isCanvasPausedForTransition: Bool = false,
         onSeek: ((Double) -> Void)? = nil,
         onScrubChanged: ((Bool) -> Void)? = nil,
         onSkipNext: (() -> Void)? = nil,
@@ -90,6 +92,7 @@ public struct PosterSkinView: View {
         self.previewOnly = previewOnly
         self.animatedArtworkEnabled = animatedArtworkEnabled
         self.allowCanvasOverCellular = allowCanvasOverCellular
+        self.isCanvasPausedForTransition = isCanvasPausedForTransition
         self.onSeek = onSeek
         self.onScrubChanged = onScrubChanged
         self.onSkipNext = onSkipNext
@@ -172,9 +175,12 @@ public struct PosterSkinView: View {
                             song: song,
                             isPlaying: isPlaying,
                             isActive: true,
+                            isPausedForTransition: isCanvasPausedForTransition,
                             enabled: animatedArtworkEnabled,
                             allowCellular: allowCanvasOverCellular,
-                            preferPortrait: !sideways,
+                            // Android `NowPlayingScreen.kt` uses square `url` on Poster (`alternateLayout == true`)
+                            // in both portrait and landscape so the clip frames 1:1 with the curved square sleeve.
+                            preferPortrait: false,
                             reduceAnimation: effectiveReduceAnimation
                         )
                     }
