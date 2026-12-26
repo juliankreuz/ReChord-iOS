@@ -25,8 +25,10 @@ public struct AccountAndIntegrationsSettingsView: View {
     @State private var isDiscordConnected = false
     @State private var hasListenBrainzToken = false
     @State private var openListenBrainz = false
+    @State private var openSpotifySettings = false
     @State private var showSwitchAccountOverlay = false
     @State private var showYouTubeSignOutConfirm = false
+    @State private var showSpotifySignIn = false
     @State private var showSpotifyDisconnectConfirm = false
     @State private var refreshTask: Task<Void, Never>?
 
@@ -140,19 +142,26 @@ public struct AccountAndIntegrationsSettingsView: View {
 
                         // 2. Spotify Group (hidden in Local Only mode)
                         ReChordSettingsGroup(
-                            header: "Spotify",
-                            footer: "Sign in to load your playlists. Playback uses YouTube Music.",
+                            header: ReChordL10n.string("spotify", fallback: "Spotify"),
+                            footer: ReChordL10n.string(
+                                "spotify_connect_subtitle",
+                                fallback: "Sign in to load your playlists. Playback uses YouTube Music."
+                            ),
                             colors: colors
                         ) {
-                            NavigationLink {
-                                SpotifyConnectView(onStatusChanged: { connected in
-                                    isSpotifyConnected = connected
-                                })
+                            Button {
+                                if isSpotifyConnected {
+                                    openSpotifySettings = true
+                                } else {
+                                    showSpotifySignIn = true
+                                }
                             } label: {
                                 ReChordSettingsRow(
                                     icon: "music.note.list",
-                                    title: "Spotify",
-                                    subtitle: isSpotifyConnected ? "Connected" : "Tap to connect",
+                                    title: ReChordL10n.string("spotify", fallback: "Spotify"),
+                                    subtitle: isSpotifyConnected
+                                        ? ReChordL10n.string("connected", fallback: "Connected")
+                                        : ReChordL10n.string("tap_to_connect", fallback: "Tap to connect"),
                                     showChevron: true,
                                     colors: colors
                                 )
@@ -169,7 +178,7 @@ public struct AccountAndIntegrationsSettingsView: View {
                                             .font(.system(size: 18, weight: .regular))
                                             .foregroundStyle(ReChordPalette.accentRed)
                                             .frame(width: 22, height: 22, alignment: .center)
-                                        Text("Disconnect Spotify")
+                                        Text(ReChordL10n.string("spotify_disconnect", fallback: "Disconnect"))
                                             .font(.system(size: 16, weight: .medium))
                                             .foregroundStyle(ReChordPalette.accentRed)
                                         Spacer()
@@ -312,6 +321,11 @@ public struct AccountAndIntegrationsSettingsView: View {
                 hasListenBrainzToken = hasToken
             })
         }
+        .navigationDestination(isPresented: $openSpotifySettings) {
+            SpotifyConnectView(onStatusChanged: { connected in
+                isSpotifyConnected = connected
+            })
+        }
         .task {
             await refreshIntegrationStates()
         }
@@ -335,14 +349,20 @@ public struct AccountAndIntegrationsSettingsView: View {
         } message: {
             Text(ReChordL10n.string("sign_out_youtube_message", fallback: "Sign out of your YouTube Music account on this device?"))
         }
+        .sheet(isPresented: $showSpotifySignIn) {
+            SpotifySignInSheet {
+                isSpotifyConnected = true
+            }
+        }
         .confirmationDialog(
-            "Disconnect Spotify?",
+            ReChordL10n.string("spotify_disconnect", fallback: "Disconnect"),
             isPresented: $showSpotifyDisconnectConfirm,
             titleVisibility: .visible
         ) {
-            Button("Disconnect Spotify", role: .destructive) {
+            Button(ReChordL10n.string("spotify_disconnect", fallback: "Disconnect"), role: .destructive) {
                 Task {
                     await SpotifyAccountStore.shared.setCookie(nil)
+                    await SpotifyWebSessionCleaner.clear()
                     isSpotifyConnected = false
                 }
             }

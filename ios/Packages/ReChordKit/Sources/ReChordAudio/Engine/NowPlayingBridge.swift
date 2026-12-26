@@ -55,6 +55,9 @@ public final class NowPlayingBridge {
     public func configureRemoteCommands(_ handlers: RemoteCommandHandlers) {
         guard !isConfigured else { return }
         isConfigured = true
+        #if os(iOS)
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+        #endif
         commandTokens = Self.registerRemoteCommands(on: MPRemoteCommandCenter.shared(), handlers: handlers)
     }
 
@@ -65,6 +68,9 @@ public final class NowPlayingBridge {
             command.removeTarget(token)
         }
         commandTokens.removeAll()
+        #if os(iOS)
+        UIApplication.shared.endReceivingRemoteControlEvents()
+        #endif
     }
 
     /// Registers `MPRemoteCommandCenter` target blocks strictly outside `@MainActor` isolation so
@@ -134,9 +140,50 @@ public final class NowPlayingBridge {
             cachedArtwork = nil
             #endif
             infoCenter.nowPlayingInfo = nil
+            #if os(macOS)
+            infoCenter.playbackState = .stopped
+            #endif
             return
         }
 
+        var resolvedArtwork: Any? = nil
+        #if canImport(UIKit)
+        if cachedArtworkSongId != song.videoId {
+            cachedArtworkSongId = song.videoId
+            cachedArtwork = nil
+        }
+        if let artworkData, let image = UIImage(data: artworkData) {
+            let art = Self.makeArtwork(image: image)
+            cachedArtwork = art
+            resolvedArtwork = art
+        } else if let existing = cachedArtwork {
+            resolvedArtwork = existing
+        }
+        #endif
+
+        infoCenter.nowPlayingInfo = Self.buildNowPlayingInfo(
+            song: song,
+            elapsedSeconds: elapsedSeconds,
+            durationSeconds: durationSeconds,
+            isPlaying: isPlaying,
+            playbackRate: playbackRate,
+            artwork: resolvedArtwork
+        )
+        #if os(macOS)
+        infoCenter.playbackState = isPlaying ? .playing : .paused
+        #endif
+    }
+
+    /// Builds the complete `MPNowPlayingInfoCenter` dictionary including media type, default rate,
+    /// and live-stream flags required by iOS Dynamic Island, Lock Screen, and Control Center.
+    nonisolated internal static func buildNowPlayingInfo(
+        song: Song,
+        elapsedSeconds: Double,
+        durationSeconds: Double,
+        isPlaying: Bool,
+        playbackRate: Double = 1.0,
+        artwork: Any? = nil
+    ) -> [String: Any] {
         let safeElapsed = elapsedSeconds.isFinite ? max(0, elapsedSeconds) : 0
         let safeDuration = durationSeconds.isFinite ? max(0, durationSeconds) : 0
         let safeRate = (playbackRate.isFinite && playbackRate > 0) ? playbackRate : 1.0
@@ -146,24 +193,17 @@ public final class NowPlayingBridge {
             MPNowPlayingInfoPropertyElapsedPlaybackTime: safeElapsed,
             MPMediaItemPropertyPlaybackDuration: safeDuration,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? safeRate : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
         ]
         if let album = song.albumName, !album.isEmpty {
             info[MPMediaItemPropertyAlbumTitle] = album
         }
-        #if canImport(UIKit)
-        if cachedArtworkSongId != song.videoId {
-            cachedArtworkSongId = song.videoId
-            cachedArtwork = nil
+        if let artwork {
+            info[MPMediaItemPropertyArtwork] = artwork
         }
-        if let artworkData, let image = UIImage(data: artworkData) {
-            let art = Self.makeArtwork(image: image)
-            cachedArtwork = art
-            info[MPMediaItemPropertyArtwork] = art
-        } else if let existing = cachedArtwork {
-            info[MPMediaItemPropertyArtwork] = existing
-        }
-        #endif
-        infoCenter.nowPlayingInfo = info
+        return info
     }
 
     #if canImport(UIKit)

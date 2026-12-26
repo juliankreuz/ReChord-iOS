@@ -123,6 +123,13 @@ extension ReChordPlayerEngine {
         }
     }
 
+    /// Republishes fresh Now Playing metadata during transient system transitions (e.g. swiping
+    /// home or opening Control Center) so Dynamic Island immediately reflects live playback state.
+    public func refreshNowPlayingForSystemTransition() {
+        guard currentSong != nil else { return }
+        updateNowPlayingMetadata()
+    }
+
     /// Updates foreground visibility so background playback keeps bit-perfect audio uninterrupted
     /// while eliminating unnecessary UI timers, spectrum writes, and muted video decoding.
     public func setAppForeground(_ foreground: Bool) {
@@ -138,9 +145,19 @@ extension ReChordPlayerEngine {
                 restoreUnityOutputVolume()
             }
             if !isPlaying {
-                // App is paused in background: release audio hardware & session quickly so iOS can suspend.
-                scheduleIdleHardwareRelease(delay: .milliseconds(500))
+                if currentSong != nil {
+                    updateNowPlayingMetadata()
+                }
+                // App is paused in background: release audio hardware & session after a short grace window
+                // so quick app-switches preserve Lock Screen / Dynamic Island pause state without holding hardware indefinitely.
+                // Never deactivate while a track is actively resolving/prebuffering for playback, or if already idle-suspended.
+                if !(wantsPlayback && isBuffering) && !isAudioHardwareSuspendedForIdle {
+                    scheduleIdleHardwareRelease(delay: backgroundIdleHardwareReleaseDelay)
+                }
             } else {
+                // Publish fresh live timing, rate, and artwork before backgrounding so iOS Dynamic Island
+                // and Lock Screen take over seamlessly when ReChord is minimized.
+                updateNowPlayingMetadata()
                 // Reconfigure clock loop to low-power background cadence (0 Hz remote / adaptive local).
                 startClockLoop()
             }
@@ -148,8 +165,15 @@ extension ReChordPlayerEngine {
             remotePlayer.setVideoVisible(videoDisplayRequested)
             syncSpectrumCaptureState()
             if isPlaying {
+                cancelIdleHardwareRelease()
                 refreshClockImmediately()
                 startClockLoop()
+            } else if wantsPlayback && isBuffering {
+                cancelIdleHardwareRelease()
+            } else if idleReleaseTask != nil && !isAudioHardwareSuspendedForIdle {
+                // Returning from a quick app-switch while paused: replace the shorter background grace
+                // timer with the foreground window so audio hardware isn't dropped immediately upon return.
+                scheduleIdleHardwareRelease(delay: idleHardwareReleaseDelay)
             }
         }
     }
@@ -296,7 +320,7 @@ extension ReChordPlayerEngine {
                 self.haltActiveTransportForPause()
                 self.restoreUnityOutputVolume()
                 self.playbackFadeTask = nil
-                self.scheduleIdleHardwareRelease(delay: self.isAppForeground ? self.idleHardwareReleaseDelay : .milliseconds(500))
+                self.scheduleIdleHardwareRelease(delay: self.isAppForeground ? self.idleHardwareReleaseDelay : self.backgroundIdleHardwareReleaseDelay)
             }
             updateNowPlayingMetadata()
             return
@@ -307,7 +331,7 @@ extension ReChordPlayerEngine {
         updateNowPlayingMetadata()
         // Keep USB DAC / AVAudioEngine warm briefly in foreground for pop-free quick resume,
         // then pause engine & deactivate AVAudioSession so iOS and DAC enter low-power sleep.
-        scheduleIdleHardwareRelease(delay: isAppForeground ? idleHardwareReleaseDelay : .milliseconds(500))
+        scheduleIdleHardwareRelease(delay: isAppForeground ? idleHardwareReleaseDelay : backgroundIdleHardwareReleaseDelay)
     }
 
     func haltActiveTransportForPause() {

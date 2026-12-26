@@ -216,6 +216,9 @@ public final class ReChordPlayerEngine {
     /// Grace window before pausing `AVAudioEngine` and releasing `AVAudioSession` after user pauses
     /// in the foreground (keeps quick bit-perfect USB DAC pause/resume instant with zero re-clock pop).
     public var idleHardwareReleaseDelay: Duration = .seconds(8)
+    /// Short grace window before releasing audio hardware while paused in the background
+    /// (preserves Dynamic Island / Lock Screen pause state across quick app-switches without holding hardware).
+    public var backgroundIdleHardwareReleaseDelay: Duration = .seconds(3)
     /// Duration of the gentle volume fade-out before pausing when Sleep Timer Fade Out is enabled.
     public var sleepTimerFadeDuration: Duration = .seconds(3)
     /// Duration of the smooth volume ramp on user pause/resume when `settings.playbackFade` is enabled.

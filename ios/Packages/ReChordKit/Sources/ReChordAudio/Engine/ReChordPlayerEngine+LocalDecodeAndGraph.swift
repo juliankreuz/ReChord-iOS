@@ -259,17 +259,23 @@ extension ReChordPlayerEngine {
         if let existing = engine,
            abs(engineSampleRate - sampleRate) < 1.0,
            requestedDirectOutputGraph == wantDirectOutput {
-            applyPlaybackTuningToNodes()
-            if startImmediately && !existing.isRunning {
-                try existing.start()
+            let liveHardwareRate = existing.outputNode.outputFormat(forBus: 0).sampleRate
+            let hardwareRateMatches = !liveHardwareRate.isFinite
+                || liveHardwareRate < 8_000
+                || abs(liveHardwareRate - sampleRate) < 1.0
+            if hardwareRateMatches {
+                applyPlaybackTuningToNodes()
+                if startImmediately && !existing.isRunning {
+                    try existing.start()
+                }
+                syncOutputLatency()
+                return engineSampleRate
             }
-            syncOutputLatency()
-            return engineSampleRate
         }
 
         teardownEngine()
 
-        func buildEngine(directToOutput: Bool) throws -> (AVAudioEngine, AVAudioSourceNode, AVAudioUnitTimePitch?, Double, Bool) {
+        func buildEngine(directToOutput: Bool, omitTimePitch: Bool) throws -> (AVAudioEngine, AVAudioSourceNode, AVAudioUnitTimePitch?, Double, Bool) {
             let newEngine = AVAudioEngine()
             let hwOutFormat = newEngine.outputNode.outputFormat(forBus: 0)
             let effectiveRate: Double = {
@@ -308,9 +314,15 @@ extension ReChordPlayerEngine {
                 // Direct sourceNode -> outputNode bypasses AVAudioMixerNode and AVAudioUnitTimePitch completely.
                 newEngine.connect(node, to: newEngine.outputNode, format: stereoFormat)
                 attachedTimePitch = nil
+            } else if omitTimePitch {
+                // Pure Path fallback (e.g. multichannel USB DAC whose outputNode is >2ch or direct fallback):
+                // still omit AVAudioUnitTimePitch completely and keep unity-gain mainMixerNode.
+                newEngine.connect(node, to: newEngine.mainMixerNode, format: stereoFormat)
+                newEngine.mainMixerNode.outputVolume = 1.0
+                attachedTimePitch = nil
             } else {
                 let tp = AVAudioUnitTimePitch()
-                let tpActive = !isEffectivePurePathActive && settings.isPlaybackTuningActive
+                let tpActive = settings.isPlaybackTuningActive
                 tp.rate = tpActive ? PlaybackTuning.clampSpeed(settings.playbackSpeed) : 1.0
                 tp.pitch = tpActive ? settings.effectivePlaybackPitchCents : 0.0
                 tp.bypass = !tpActive
@@ -330,13 +342,13 @@ extension ReChordPlayerEngine {
 
         let built: (AVAudioEngine, AVAudioSourceNode, AVAudioUnitTimePitch?, Double, Bool)
         do {
-            built = try buildEngine(directToOutput: wantDirectOutput)
+            built = try buildEngine(directToOutput: wantDirectOutput, omitTimePitch: wantDirectOutput)
         } catch {
             guard wantDirectOutput else { throw error }
             // Defensive fallback: if an unusual hardware driver rejects direct outputNode wiring,
-            // fall back cleanly to unity-gain mainMixerNode so playback never fails.
+            // fall back cleanly to unity-gain mainMixerNode while still omitting AVAudioUnitTimePitch.
             Self.logger.warning("Direct CoreAudio outputNode graph rejected (\(error.localizedDescription, privacy: .public)); falling back to unity mainMixerNode.")
-            built = try buildEngine(directToOutput: false)
+            built = try buildEngine(directToOutput: false, omitTimePitch: wantDirectOutput)
         }
 
         self.engine = built.0

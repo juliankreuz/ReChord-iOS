@@ -332,9 +332,10 @@ public final class ReChordAppContainer {
             hasActivatedScene = true
             player.setAppForeground(false)
         } else if hasActivatedScene {
-            // Avoid scheduling AVAudioSession deactivation on the initial cold-launch `.inactive`
-            // phase before the window scene has activated.
-            player.setAppForeground(false)
+            // Transient `.inactive` fires while swiping home, pulling Control Center, or showing
+            // system alerts. Keep the audio session warm and republish live Now Playing metadata so
+            // Dynamic Island and Control Center immediately reflect the active playhead and artwork.
+            player.refreshNowPlayingForSystemTransition()
         }
     }
 

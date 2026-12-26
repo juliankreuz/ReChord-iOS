@@ -486,6 +486,8 @@ public struct SpotifyConnectView: View {
     @State private var cookieInput = ""
     @State private var isConnected = false
     @State private var statusMessage: String?
+    @State private var showSignInSheet = false
+    @State private var showManualTokenEntry = false
     @State private var showDisconnectConfirm = false
 
     public init(onStatusChanged: ((Bool) -> Void)? = nil) {
@@ -500,13 +502,60 @@ public struct SpotifyConnectView: View {
         ScrollView {
             VStack(spacing: 0) {
                 ReChordSettingsGroup(
-                    header: "Spotify Session",
-                    footer: "Sign in to load your Spotify playlists into Library. Audio playback always uses YouTube Music or your configured Add-ons. Credentials are stored exclusively in iOS Keychain.",
+                    header: ReChordL10n.string("spotify", fallback: "Spotify"),
+                    footer: ReChordL10n.string(
+                        "spotify_connect_subtitle",
+                        fallback: "Sign in to load your playlists. Playback uses YouTube Music."
+                    ),
                     topSpacing: 16,
                     colors: colors
                 ) {
                     VStack(alignment: .leading, spacing: 12) {
-                        SecureField("Spotify sp_dc cookie", text: $cookieInput)
+                        Button {
+                            showSignInSheet = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "safari")
+                                    .font(.system(size: 15, weight: .semibold))
+                                Text(ReChordL10n.string("spotify_sign_in", fallback: "Sign in with Spotify"))
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            .foregroundStyle(colors.onPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(colors.primary)
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                showManualTokenEntry.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(ReChordL10n.string("spotify_use_spdc_token", fallback: "Use sp_dc token"))
+                                    .font(.system(size: 14, weight: .medium))
+                                Image(systemName: showManualTokenEntry ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(colors.outline, lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        if showManualTokenEntry {
+                            SecureField(
+                                ReChordL10n.string("spdc_token", fallback: "sp_dc token"),
+                                text: $cookieInput
+                            )
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             #endif
@@ -519,30 +568,34 @@ public struct SpotifyConnectView: View {
                                     .fill(colors.background.opacity(0.6))
                             )
 
-                        Button {
-                            let trimmed = cookieInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Task {
-                                await SpotifyAccountStore.shared.setCookie(trimmed)
-                                isConnected = !trimmed.isEmpty
-                                statusMessage = isConnected
-                                    ? "Spotify session saved securely to iOS Keychain."
-                                    : "Spotify session cleared."
-                                onStatusChanged?(isConnected)
+                            Button {
+                                guard let normalized = SpotifyWebAuthPolicy.normalizeManualSpDcInput(cookieInput) else {
+                                    statusMessage = "Enter a valid sp_dc cookie value."
+                                    return
+                                }
+                                Task {
+                                    await SpotifyAccountStore.shared.setCookie(normalized)
+                                    cookieInput = ""
+                                    showManualTokenEntry = false
+                                    isConnected = true
+                                    statusMessage = "Spotify session saved securely to iOS Keychain."
+                                    onStatusChanged?(true)
+                                }
+                            } label: {
+                                Text(ReChordL10n.string("save", fallback: "Save"))
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(colors.onPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(colors.primary)
+                                    )
                             }
-                        } label: {
-                            Text(isConnected ? "Update Session" : "Connect Spotify")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(colors.onPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(colors.primary)
-                                )
+                            .buttonStyle(.plain)
+                            .disabled(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .opacity(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1.0)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .opacity(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1.0)
                     }
                     .padding(16)
 
@@ -556,7 +609,7 @@ public struct SpotifyConnectView: View {
                                     .font(.system(size: 18, weight: .regular))
                                     .foregroundStyle(ReChordPalette.accentRed)
                                     .frame(width: 22, height: 22)
-                                Text("Disconnect Spotify")
+                                Text(ReChordL10n.string("spotify_disconnect", fallback: "Disconnect"))
                                     .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(ReChordPalette.accentRed)
                                 Spacer()
@@ -582,24 +635,41 @@ public struct SpotifyConnectView: View {
             .padding(.bottom, 32)
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Spotify")
+        .navigationTitle(ReChordL10n.string("spotify", fallback: "Spotify"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .sheet(isPresented: $showSignInSheet) {
+            SpotifySignInSheet {
+                Task {
+                    let connected = await SpotifyAccountStore.shared.isConnected()
+                    cookieInput = ""
+                    showManualTokenEntry = false
+                    isConnected = connected
+                    if isConnected {
+                        statusMessage = "Spotify session saved securely to iOS Keychain."
+                    }
+                    onStatusChanged?(isConnected)
+                }
+            }
+        }
         .task {
-            let saved = await SpotifyAccountStore.shared.savedCookie()
-            cookieInput = saved
-            isConnected = !saved.isEmpty
+            let connected = await SpotifyAccountStore.shared.isConnected()
+            isConnected = connected
             onStatusChanged?(isConnected)
         }
+        .onDisappear {
+            cookieInput = ""
+        }
         .confirmationDialog(
-            "Disconnect Spotify?",
+            ReChordL10n.string("spotify_disconnect", fallback: "Disconnect"),
             isPresented: $showDisconnectConfirm,
             titleVisibility: .visible
         ) {
-            Button("Disconnect Spotify", role: .destructive) {
+            Button(ReChordL10n.string("spotify_disconnect", fallback: "Disconnect"), role: .destructive) {
                 Task {
                     await SpotifyAccountStore.shared.setCookie(nil)
+                    await SpotifyWebSessionCleaner.clear()
                     cookieInput = ""
                     isConnected = false
                     statusMessage = "Disconnected Spotify."

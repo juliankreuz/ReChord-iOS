@@ -602,7 +602,6 @@ public struct NowPlayingView: View {
             },
             onOpenEqualizer: { showEqualizer = true },
             onOpenSpeedPitch: { showSpeedPitch = true },
-            onOpenAudioPipeline: { showAudioPipeline = true },
             onAddToPlaylist: (online != nil && isOnlineCatalogTrack && player.settings.appMode != .localOnly)
                 ? { if let song { playlistPickerSong = song } }
                 : nil,

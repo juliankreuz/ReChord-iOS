@@ -3,6 +3,7 @@
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import Foundation
+import MediaPlayer
 import os
 import Testing
 @testable import ReChordAudio
@@ -26,6 +27,17 @@ private final class MockAudioSessionBackend: AudioSessionBackend, @unchecked Sen
         var settleDelayReadsBeforeLock: Int = 0
         var isActive: Bool = true
         var pendingRateHz: Int? = nil
+        var probedHardwareRateHz: Int? = nil
+        /// Simulates an inactive session cache reporting a stale rate that drifts to 48 kHz on first `setActive(true)`.
+        var coldStartWakeupRateHz: Int? = nil
+        /// Optional 1-based `setActive(true)` call index that throws an error (e.g. interrupted mid-reclock).
+        var failActivateOnAttempt: Int? = nil
+        var activateTrueAttempts: Int = 0
+        /// Simulates `AVAudioSessionErrorCodeIsBusy` when `setActive(false)` is rejected.
+        var failDeactivate: Bool = false
+        /// When true, `AVAudioSession.sampleRate` stays stuck at `hardwareSampleRateHz` while AUHAL
+        /// (`probedHardwareRateHz`) updates only when `setPreferredSampleRate` is followed by inactive->active.
+        var staleSessionTracksProbedHardware: Bool = false
         var ops: [Op] = []
     }
 
@@ -35,6 +47,10 @@ private final class MockAudioSessionBackend: AudioSessionBackend, @unchecked Sen
         var initial = State()
         configure(&initial)
         self.lock = OSAllocatedUnfairLock(initialState: initial)
+    }
+
+    func updateState(_ mutate: @Sendable (inout State) -> Void) {
+        lock.withLock { mutate(&$0) }
     }
 
     var recordedOps: [Op] {
@@ -57,13 +73,34 @@ private final class MockAudioSessionBackend: AudioSessionBackend, @unchecked Sen
     }
 
     func setActive(_ active: Bool, notifyOthers: Bool) throws {
-        lock.withLock { state in
+        try lock.withLock { state in
             state.ops.append(.setActive(active, notifyOthers: notifyOthers))
+            if !active && state.failDeactivate {
+                throw NSError(domain: "MockAudioSessionBackend", code: -2)
+            }
+            if active {
+                state.activateTrueAttempts += 1
+                if state.failActivateOnAttempt == state.activateTrueAttempts {
+                    throw NSError(domain: "MockAudioSessionBackend", code: -1)
+                }
+            }
             state.isActive = active
-            if active, let pending = state.pendingRateHz {
-                if state.settleDelayReadsBeforeLock == 0 {
-                    state.hardwareSampleRateHz = pending
+            if active {
+                if let drift = state.coldStartWakeupRateHz {
+                    state.coldStartWakeupRateHz = nil
+                    state.hardwareSampleRateHz = drift
                     state.pendingRateHz = nil
+                    return
+                }
+                if let pending = state.pendingRateHz {
+                    if state.settleDelayReadsBeforeLock == 0 {
+                        if state.staleSessionTracksProbedHardware {
+                            state.probedHardwareRateHz = pending
+                        } else {
+                            state.hardwareSampleRateHz = pending
+                        }
+                        state.pendingRateHz = nil
+                    }
                 }
             }
         }
@@ -101,6 +138,10 @@ private final class MockAudioSessionBackend: AudioSessionBackend, @unchecked Sen
                 state.pendingRateHz = nil
             }
         }
+    }
+
+    func probeHardwareOutputSampleRateHz() -> Int? {
+        lock.withLock { $0.probedHardwareRateHz }
     }
 }
 
@@ -351,5 +392,307 @@ struct BitPerfectUsbDacTests {
         let unmatched = await supervisor.activateAsync(preferredSampleRateHz: 44_100, matchNativeRate: false)
         #expect(unmatched.requestedSampleRateHz == nil)
         #expect(backend.recordedOps.contains(.setPreferredSampleRate(0)))
+    }
+
+    @Test("Slow UAC2 USB DAC requiring multiple settle polls still locks to 96 kHz without resampling")
+    @MainActor
+    func slowUac2DacMultiPollLocksTo96k() async {
+        let backend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.hardwareSampleRateHz = 48_000
+            state.settleDelayReadsBeforeLock = 4
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+
+        let route = await supervisor.activateAsync(preferredSampleRateHz: 96_000, matchNativeRate: true)
+
+        #expect(route.hardwareSampleRateHz == 96_000)
+        #expect(route.isHardwareRateMatched)
+        let settleCount = backend.recordedOps.filter { $0 == .waitForSettle }.count
+        #expect(settleCount == 4)
+    }
+
+    @Test("Stale iOS AVAudioSession.sampleRate reconciles against CoreAudio AUHAL hardware clock probe")
+    @MainActor
+    func staleSessionRateReconcilesWithHardwareProbe() async {
+        let backend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.hardwareSampleRateHz = 48_000
+            // Simulate iOS 18+ AVAudioSession.sampleRate staying stuck at 48 kHz while AUHAL locked to 192 kHz.
+            state.supportedRates = [48_000]
+            state.probedHardwareRateHz = 192_000
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+
+        let route = await supervisor.activateAsync(preferredSampleRateHz: 192_000, matchNativeRate: true)
+
+        #expect(route.hardwareSampleRateHz == 192_000)
+        #expect(route.requestedSampleRateHz == 192_000)
+        #expect(route.isHardwareRateMatched)
+        // Early AUHAL probe reconciles after the first settle slice instead of burning all polls.
+        let settleCount = backend.recordedOps.filter { $0 == .waitForSettle }.count
+        #expect(settleCount == 1)
+
+        // Consecutive same-rate gapless transition & refresh must reconcile against AUHAL without deactivating or polling.
+        backend.updateState { $0.ops.removeAll() }
+        let refreshed = await supervisor.refreshRouteSnapshotAsync()
+        #expect(refreshed.hardwareSampleRateHz == 192_000)
+
+        let nextTrackRoute = await supervisor.activateAsync(preferredSampleRateHz: 192_000, matchNativeRate: true)
+        #expect(nextTrackRoute.hardwareSampleRateHz == 192_000)
+        #expect(nextTrackRoute.isHardwareRateMatched)
+        #expect(!backend.recordedOps.contains(.setActive(false, notifyOthers: false)))
+        #expect(!backend.recordedOps.contains(.waitForSettle))
+    }
+
+    @Test("Stale 48 kHz AVAudioSession.sampleRate still re-clocks USB DAC back down from 192 kHz to 48 kHz")
+    @MainActor
+    func staleSessionRateReclocksBackTo48kFrom192k() async {
+        let backend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.hardwareSampleRateHz = 48_000
+            state.probedHardwareRateHz = 48_000
+            state.supportedRates = [44_100, 48_000, 96_000, 192_000]
+            state.requireDeactivateBeforeRateSwitch = true
+            state.staleSessionTracksProbedHardware = true
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+
+        // Track 1: 192 kHz locks AUHAL to 192 kHz while AVAudioSession.sampleRate stays stuck at 48 kHz.
+        let hiResRoute = await supervisor.activateAsync(preferredSampleRateHz: 192_000, matchNativeRate: true)
+        #expect(hiResRoute.hardwareSampleRateHz == 192_000)
+        #expect(backend.probeHardwareOutputSampleRateHz() == 192_000)
+
+        // Track 2: 48 kHz must detect stale 48 kHz session rate via AUHAL probe, cycle inactive, and re-clock AUHAL to 48 kHz.
+        backend.updateState { $0.ops.removeAll() }
+        let backTo48k = await supervisor.activateAsync(preferredSampleRateHz: 48_000, matchNativeRate: true)
+        #expect(backTo48k.hardwareSampleRateHz == 48_000)
+        #expect(backTo48k.isHardwareRateMatched)
+        #expect(backend.probeHardwareOutputSampleRateHz() == 48_000)
+        #expect(backend.recordedOps.contains(.setActive(false, notifyOthers: false)))
+    }
+
+    @Test("Audio interruption immediately marks hardware suspended so manual resume reactivates session")
+    @MainActor
+    func interruptionBeganSuspendsHardwareForManualResume() {
+        let suiteName = "rechord.test.interruptionSuspend.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        let player = ReChordPlayerEngine(settings: settings, deferAudioSetup: true)
+        #expect(!player.isAudioHardwareSuspendedForIdle)
+
+        player.handleAudioSessionEvent(.interruptionBegan)
+        #expect(player.isAudioHardwareSuspendedForIdle)
+    }
+
+    @Test("Transient setActive(false) IsBusy error does not poison unsupported-rate cache")
+    @MainActor
+    func failedDeactivationDoesNotBlacklistSupportedRate() async {
+        let backend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.portName = "FiiO KA17"
+            state.hardwareSampleRateHz = 48_000
+            state.isActive = true
+            state.requireDeactivateBeforeRateSwitch = true
+            state.failDeactivate = true
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+
+        // First attempt fails to deactivate (IsBusy) -> stays at 48 kHz, but must NOT cache 96 kHz as unsupported.
+        let busyRoute = await supervisor.activateAsync(preferredSampleRateHz: 96_000, matchNativeRate: true)
+        #expect(busyRoute.hardwareSampleRateHz == 48_000)
+
+        // Once the transient busy condition clears, 96 kHz must still reclock cleanly.
+        backend.updateState { state in
+            state.failDeactivate = false
+            state.ops.removeAll()
+        }
+        let recovered = await supervisor.activateAsync(preferredSampleRateHz: 96_000, matchNativeRate: true)
+        #expect(recovered.hardwareSampleRateHz == 96_000)
+        #expect(recovered.isHardwareRateMatched)
+    }
+
+    @Test("Cold-start stale inactive rate that wakes at 48 kHz re-clocks cleanly to 44.1 kHz")
+    @MainActor
+    func coldStartStaleCacheReclocksToNativeRate() async {
+        let backend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.isActive = false
+            state.hardwareSampleRateHz = 44_100
+            state.coldStartWakeupRateHz = 48_000
+            state.requireDeactivateBeforeRateSwitch = true
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+
+        let route = await supervisor.activateAsync(preferredSampleRateHz: 44_100, matchNativeRate: true)
+
+        #expect(route.hardwareSampleRateHz == 44_100)
+        #expect(route.isHardwareRateMatched)
+        #expect(backend.recordedOps.contains(.setActive(false, notifyOthers: false)))
+    }
+
+    @Test("Post-interruption reactivation that wakes at 48 kHz still re-clocks back to 44.1 kHz")
+    @MainActor
+    func postInterruptionDriftReclocksToNativeRate() async {
+        let backend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.isActive = true
+            state.hardwareSampleRateHz = 44_100
+            state.requireDeactivateBeforeRateSwitch = true
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+
+        let first = await supervisor.activateAsync(preferredSampleRateHz: 44_100, matchNativeRate: true)
+        #expect(first.hardwareSampleRateHz == 44_100)
+
+        // Simulate iOS interruption deactivating the session and waking hardware at 48 kHz.
+        supervisor.markSessionInactive()
+        backend.updateState { state in
+            state.isActive = false
+            state.coldStartWakeupRateHz = 48_000
+            state.ops.removeAll()
+        }
+
+        let resumed = await supervisor.activateAsync(preferredSampleRateHz: 44_100, matchNativeRate: true)
+        #expect(resumed.hardwareSampleRateHz == 44_100)
+        #expect(resumed.isHardwareRateMatched)
+        #expect(backend.recordedOps.contains(.setActive(false, notifyOthers: false)))
+    }
+
+    @Test("Known unsupported USB DAC rate skips repeat deactivation and polling on subsequent tracks")
+    @MainActor
+    func unsupportedRateCachesAndSkipsRepeatCycling() async {
+        let backend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.portName = "USB-C Dongle"
+            state.hardwareSampleRateHz = 48_000
+            state.supportedRates = [48_000]
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+
+        let first = await supervisor.activateAsync(preferredSampleRateHz: 96_000, matchNativeRate: true)
+        #expect(first.hardwareSampleRateHz == 48_000)
+        #expect(!first.isHardwareRateMatched)
+
+        backend.updateState { $0.ops.removeAll() }
+
+        // Second 96 kHz track on the same dongle should not deactivate or stall polling again.
+        let second = await supervisor.activateAsync(preferredSampleRateHz: 96_000, matchNativeRate: true)
+        #expect(second.hardwareSampleRateHz == 48_000)
+        #expect(!backend.recordedOps.contains(.setActive(false, notifyOthers: false)))
+        #expect(!backend.recordedOps.contains(.waitForSettle))
+    }
+
+    @Test("Retry skips settle polling when setActive(true) throws during renegotiation")
+    @MainActor
+    func retrySkipsPollingWhenReactivationFails() async {
+        let backend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.hardwareSampleRateHz = 48_000
+            state.supportedRates = [48_000]
+            state.failActivateOnAttempt = 2
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+
+        let route = await supervisor.activateAsync(preferredSampleRateHz: 96_000, matchNativeRate: true)
+        #expect(route.hardwareSampleRateHz == 48_000)
+        // Only pass 1 (4 polls) should run; retry threw on setActive(true) so zero retry polls occur.
+        let settleCount = backend.recordedOps.filter { $0 == .waitForSettle }.count
+        #expect(settleCount == 4)
+    }
+
+    @Test("Pure Path AVAudioUnitTimePitch omission honors fresh preferDirectOutput instead of stale activeFormat")
+    @MainActor
+    func purePathTimePitchOmissionUsesFreshRoutePolicy() throws {
+        let suiteName = "rechord.test.timePitchRoute.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        settings.usbDacAutoPurePath = true
+        settings.purePathBitPerfect = false
+        let player = ReChordPlayerEngine(settings: settings, deferAudioSetup: true)
+        defer { player.teardownEngine() }
+
+        // Stale activeFormat still says .usbDAC, but new route is Speaker (preferDirectOutput: false).
+        player.activeFormat = PlaybackAudioFormat(routeKind: .usbDAC, outputPortName: "FiiO KA17")
+        _ = try player.ensureEngineConfigured(sampleRate: 48_000, startImmediately: false, preferDirectOutput: false)
+        #expect(player.timePitchNode != nil)
+
+        // Stale activeFormat says .speaker, but new route is USB DAC (preferDirectOutput: true).
+        player.activeFormat = PlaybackAudioFormat(routeKind: .speaker, outputPortName: "Speaker")
+        _ = try player.ensureEngineConfigured(sampleRate: 48_000, startImmediately: false, preferDirectOutput: true)
+        #expect(player.timePitchNode == nil)
+    }
+
+    @Test("Background idle release does not drop audio while buffering and cancels on quick foreground return")
+    @MainActor
+    func backgroundIdleReleaseLifecycleSafety() async throws {
+        let suiteName = "rechord.test.bgIdleLifecycle.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        let player = ReChordPlayerEngine(settings: settings, deferAudioSetup: true)
+        player.idleHardwareReleaseDelay = .seconds(8)
+        player.backgroundIdleHardwareReleaseDelay = .milliseconds(150)
+
+        // 1. Buffering for active playback intent in background must NOT trigger idle suspension.
+        player.wantsPlayback = true
+        player.isBuffering = true
+        player.isPlaying = false
+        player.setAppForeground(false)
+        try await Task.sleep(for: .milliseconds(220))
+        #expect(!player.isAudioHardwareSuspendedForIdle)
+
+        // 2. Quick app-switch while paused: returning to foreground replaces the 150 ms background timer.
+        player.setAppForeground(true)
+        player.wantsPlayback = false
+        player.isBuffering = false
+        player.setAppForeground(false)
+        try await Task.sleep(for: .milliseconds(20))
+        player.setAppForeground(true)
+        try await Task.sleep(for: .milliseconds(220))
+        #expect(!player.isAudioHardwareSuspendedForIdle)
+    }
+
+    @Test("NowPlayingBridge publishes Dynamic Island audio mediaType, default rate, live-stream flag, and playback rate")
+    func nowPlayingInfoIncludesDynamicIslandMetadataKeys() {
+        let song = Song(
+            videoId: "track-di-1",
+            title: "Midnight Groove",
+            artist: "Test Artist",
+            durationSeconds: 245.0,
+            albumName: "Hi-Res Sessions"
+        )
+
+        let playingInfo = NowPlayingBridge.buildNowPlayingInfo(
+            song: song,
+            elapsedSeconds: 42.5,
+            durationSeconds: 245.0,
+            isPlaying: true,
+            playbackRate: 1.25
+        )
+        #expect(playingInfo[MPMediaItemPropertyTitle] as? String == "Midnight Groove")
+        #expect(playingInfo[MPMediaItemPropertyArtist] as? String == "Test Artist")
+        #expect(playingInfo[MPMediaItemPropertyAlbumTitle] as? String == "Hi-Res Sessions")
+        #expect(playingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double == 42.5)
+        #expect(playingInfo[MPMediaItemPropertyPlaybackDuration] as? Double == 245.0)
+        #expect(playingInfo[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 1.25)
+        #expect(playingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] as? Double == 1.0)
+        #expect(playingInfo[MPNowPlayingInfoPropertyMediaType] as? UInt == MPNowPlayingInfoMediaType.audio.rawValue)
+        #expect(playingInfo[MPNowPlayingInfoPropertyIsLiveStream] as? Bool == false)
+
+        let pausedInfo = NowPlayingBridge.buildNowPlayingInfo(
+            song: song,
+            elapsedSeconds: 42.5,
+            durationSeconds: 245.0,
+            isPlaying: false,
+            playbackRate: 1.25
+        )
+        #expect(pausedInfo[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 0.0)
+        #expect(pausedInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] as? Double == 1.0)
     }
 }

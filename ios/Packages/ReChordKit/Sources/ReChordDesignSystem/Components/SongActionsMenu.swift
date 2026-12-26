@@ -107,7 +107,6 @@ public struct SongActionsMenuItems: View {
     public var isVideoModeActive: Bool
     public var onOpenEqualizer: (() -> Void)?
     public var onOpenSpeedPitch: (() -> Void)?
-    public var onOpenAudioPipeline: (() -> Void)?
     public var isStopAfterTrack: Bool
     public var onStopAfterTrack: (() -> Void)?
     public var onRemoveFromQueue: (() -> Void)?
@@ -141,7 +140,6 @@ public struct SongActionsMenuItems: View {
         isVideoModeActive: Bool = false,
         onOpenEqualizer: (() -> Void)? = nil,
         onOpenSpeedPitch: (() -> Void)? = nil,
-        onOpenAudioPipeline: (() -> Void)? = nil,
         isStopAfterTrack: Bool = false,
         onStopAfterTrack: (() -> Void)? = nil,
         onRemoveFromQueue: (() -> Void)? = nil,
@@ -174,7 +172,6 @@ public struct SongActionsMenuItems: View {
         self.isVideoModeActive = isVideoModeActive
         self.onOpenEqualizer = onOpenEqualizer
         self.onOpenSpeedPitch = onOpenSpeedPitch
-        self.onOpenAudioPipeline = onOpenAudioPipeline
         self.isStopAfterTrack = isStopAfterTrack
         self.onStopAfterTrack = onStopAfterTrack
         self.onRemoveFromQueue = onRemoveFromQueue
@@ -275,12 +272,6 @@ public struct SongActionsMenuItems: View {
             if let onOpenSpeedPitch {
                 Button(action: onOpenSpeedPitch) {
                     Label("\(ReChordL10n.string("speed_pitch_title", fallback: "Speed & Pitch")) · \(player.activeSpeedPitchStatusLabel)", systemImage: "gauge.with.needle")
-                }
-            }
-
-            if let onOpenAudioPipeline {
-                Button(action: onOpenAudioPipeline) {
-                    Label(ReChordL10n.string("audio_pipeline", fallback: "Audio Pipeline"), systemImage: "waveform.path.ecg")
                 }
             }
 

@@ -22,6 +22,9 @@ extension ReChordPlayerEngine {
         routeReconfigureTask = nil
         pendingRouteSwitchDuringRenegotiation = false
         lastNegotiatedRateKey = nil
+        if isAudioHardwareSuspendedForIdle && engine != nil {
+            teardownEngine()
+        }
         isAudioHardwareSuspendedForIdle = false
         needsEngineReconfigureOnResume = false
         needsSeekOnResume = false

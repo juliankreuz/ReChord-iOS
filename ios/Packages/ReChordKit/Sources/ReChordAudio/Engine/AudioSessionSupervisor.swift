@@ -51,6 +51,13 @@ internal protocol AudioSessionBackend: Sendable {
     func setActive(_ active: Bool, notifyOthers: Bool) throws
     func readSnapshot(requestedSampleRateHz: Int?) -> AudioRouteSnapshot
     func waitForHardwareClockSettle()
+    /// Queries CoreAudio's live output-node hardware sample rate when `AVAudioSession.sampleRate`
+    /// lags behind a newly switched UAC2 USB DAC clock (known iOS 18+ `AVAudioSession` quirk).
+    func probeHardwareOutputSampleRateHz() -> Int?
+}
+
+extension AudioSessionBackend {
+    func probeHardwareOutputSampleRateHz() -> Int? { nil }
 }
 
 private struct SystemAudioSessionBackend: AudioSessionBackend {
@@ -116,8 +123,20 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
 
     func waitForHardwareClockSettle() {
         #if os(iOS)
-        // Brief bounded pause on the serial sessionQueue so UAC2 USB DACs finish re-clocking.
-        Thread.sleep(forTimeInterval: 0.06)
+        // Brief bounded poll slice on the serial sessionQueue so UAC2 USB DACs finish re-clocking
+        // without blocking longer than necessary once the hardware rate locks.
+        Thread.sleep(forTimeInterval: 0.04)
+        #endif
+    }
+
+    func probeHardwareOutputSampleRateHz() -> Int? {
+        #if os(iOS)
+        let probeEngine = AVAudioEngine()
+        let rate = probeEngine.outputNode.outputFormat(forBus: 0).sampleRate
+        guard rate.isFinite, rate >= 8_000, rate <= 1_536_000 else { return nil }
+        return Int(rate.rounded())
+        #else
+        return nil
         #endif
     }
 
@@ -161,9 +180,16 @@ public final class AudioSessionSupervisor {
     public private(set) var currentRoute: AudioRouteSnapshot = AudioRouteSnapshot()
     public var onEvent: ((AudioSessionEvent) -> Void)?
 
+    private struct UnsupportedRateKey: Hashable, Sendable {
+        let routeKind: AudioRouteKind
+        let portName: String
+        let rateHz: Int
+    }
+
     private let backend: any AudioSessionBackend
     private nonisolated let sessionStateLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private nonisolated let lastRequestedRateLock = OSAllocatedUnfairLock<Int?>(initialState: nil)
+    private nonisolated let unsupportedRatesLock = OSAllocatedUnfairLock<Set<UnsupportedRateKey>>(initialState: [])
 
     #if os(iOS)
     private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
@@ -176,6 +202,12 @@ public final class AudioSessionSupervisor {
 
     internal init(backend: any AudioSessionBackend) {
         self.backend = backend
+    }
+
+    /// Marks the supervisor's tracked audio-session state as inactive (e.g. when iOS interrupts
+    /// playback or resets `mediaserverd`) so the next activation runs full cold-start verification.
+    internal func markSessionInactive() {
+        sessionStateLock.withLock { $0 = false }
     }
 
     deinit {
@@ -205,9 +237,16 @@ public final class AudioSessionSupervisor {
                 let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
                 let reason = rawReason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
                 let disconnected = (reason == .oldDeviceUnavailable)
+                let deviceTopologyChanged = (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    let previousRoute = self.currentRoute
                     let snapshot = await self.refreshRouteSnapshotAsync()
+                    if deviceTopologyChanged
+                        || snapshot.routeKind != previousRoute.routeKind
+                        || snapshot.portName != previousRoute.portName {
+                        self.unsupportedRatesLock.withLock { $0.removeAll() }
+                    }
                     self.onEvent?(.routeChanged(snapshot: snapshot, shouldPauseForDisconnect: disconnected))
                 }
             }
@@ -226,6 +265,7 @@ public final class AudioSessionSupervisor {
                     guard let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
                     switch type {
                     case .began:
+                        self.markSessionInactive()
                         self.onEvent?(.interruptionBegan)
                     case .ended:
                         let options = rawOptions.map(AVAudioSession.InterruptionOptions.init(rawValue:)) ?? []
@@ -245,6 +285,8 @@ public final class AudioSessionSupervisor {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.markSessionInactive()
+                    self.unsupportedRatesLock.withLock { $0.removeAll() }
                     // mediaserverd reset invalidates existing KVO observers — re-register outputVolume KVO.
                     self.reattachVolumeObservation()
                     _ = await self.refreshRouteSnapshotAsync()
@@ -344,12 +386,14 @@ public final class AudioSessionSupervisor {
         let backend = self.backend
         let stateLock = self.sessionStateLock
         let rateLock = self.lastRequestedRateLock
+        let unsupportedLock = self.unsupportedRatesLock
         let snapshot = await withCheckedContinuation { continuation in
             Self.sessionQueue.async {
                 let result = Self.performActivate(
                     backend: backend,
                     sessionStateLock: stateLock,
                     lastRequestedRateLock: rateLock,
+                    unsupportedRatesLock: unsupportedLock,
                     preferredSampleRateHz: preferredSampleRateHz,
                     matchNativeRate: matchNativeRate,
                     matchNativeRateForRoute: matchNativeRateForRoute,
@@ -373,11 +417,13 @@ public final class AudioSessionSupervisor {
         let backend = self.backend
         let stateLock = self.sessionStateLock
         let rateLock = self.lastRequestedRateLock
+        let unsupportedLock = self.unsupportedRatesLock
         let snapshot = Self.sessionQueue.sync {
             Self.performActivate(
                 backend: backend,
                 sessionStateLock: stateLock,
                 lastRequestedRateLock: rateLock,
+                unsupportedRatesLock: unsupportedLock,
                 preferredSampleRateHz: preferredSampleRateHz,
                 matchNativeRate: matchNativeRate,
                 matchNativeRateForRoute: nil,
@@ -401,7 +447,11 @@ public final class AudioSessionSupervisor {
 
     public func refreshRouteSnapshot() {
         let lastReq = lastRequestedRateLock.withLock { $0 }
-        currentRoute = backend.readSnapshot(requestedSampleRateHz: lastReq)
+        let isActive = sessionStateLock.withLock { $0 }
+        let raw = backend.readSnapshot(requestedSampleRateHz: lastReq)
+        currentRoute = isActive
+            ? Self.reconcileSnapshotWithHardwareProbe(raw, expectedRateHz: lastReq, backend: backend)
+            : raw
     }
 
     /// Reads the current CoreAudio hardware route snapshot off `@MainActor` on the serial session queue
@@ -410,10 +460,16 @@ public final class AudioSessionSupervisor {
     public func refreshRouteSnapshotAsync() async -> AudioRouteSnapshot {
         let backend = self.backend
         let rateLock = self.lastRequestedRateLock
+        let stateLock = self.sessionStateLock
         let snapshot = await withCheckedContinuation { continuation in
             Self.sessionQueue.async {
                 let lastReq = rateLock.withLock { $0 }
-                continuation.resume(returning: backend.readSnapshot(requestedSampleRateHz: lastReq))
+                let isActive = stateLock.withLock { $0 }
+                let raw = backend.readSnapshot(requestedSampleRateHz: lastReq)
+                let reconciled = isActive
+                    ? Self.reconcileSnapshotWithHardwareProbe(raw, expectedRateHz: lastReq, backend: backend)
+                    : raw
+                continuation.resume(returning: reconciled)
             }
         }
         currentRoute = snapshot
@@ -424,13 +480,14 @@ public final class AudioSessionSupervisor {
         backend: any AudioSessionBackend,
         sessionStateLock: OSAllocatedUnfairLock<Bool>,
         lastRequestedRateLock: OSAllocatedUnfairLock<Int?>,
+        unsupportedRatesLock: OSAllocatedUnfairLock<Set<UnsupportedRateKey>>,
         preferredSampleRateHz: Int?,
         matchNativeRate: Bool,
         matchNativeRateForRoute: (@Sendable (AudioRouteKind) -> Bool)?,
         forceRateRenegotiation: Bool,
         allowSettleWait: Bool
     ) -> AudioRouteSnapshot {
-        let before = backend.readSnapshot(requestedSampleRateHz: nil)
+        var before = backend.readSnapshot(requestedSampleRateHz: nil)
         let policyAllowsMatch = matchNativeRateForRoute?(before.routeKind) ?? matchNativeRate
         let validPreferredRate: Int? = {
             guard policyAllowsMatch,
@@ -449,12 +506,36 @@ public final class AudioSessionSupervisor {
         }
 
         let wasActive = sessionStateLock.withLock { $0 }
+        // On iOS 18+, AVAudioSession.sampleRate can remain stuck at 48 kHz after CoreAudio AUHAL
+        // already locked to 96/192 kHz (or 44.1 kHz). Reconcile against the live AUHAL probe
+        // whenever the reported session rate disagrees with EITHER the new target rate OR the
+        // previously requested rate so both 192 kHz -> 192 kHz (gapless) and 192 kHz -> 48 kHz
+        // (reclock back down to 48 kHz) observe the true hardware clock.
+        var detectedStaleSessionRate = false
+        if wasActive && before.routeKind.supportsNativeClockSwitching {
+            let disagreesWithTarget = validPreferredRate.map { abs(before.hardwareSampleRateHz - $0) >= 1 } ?? false
+            let disagreesWithPrevious = previousRequestedRate.map { abs(before.hardwareSampleRateHz - $0) >= 1 } ?? false
+            if (disagreesWithTarget || disagreesWithPrevious),
+               let probedRate = backend.probeHardwareOutputSampleRateHz(),
+               abs(probedRate - before.hardwareSampleRateHz) >= 1 {
+                before = snapshotWithHardwareRate(before, rateHz: probedRate)
+                detectedStaleSessionRate = true
+            }
+        }
         let rateDiffers: Bool = {
             guard let target = validPreferredRate else { return false }
             return abs(before.hardwareSampleRateHz - target) >= 1
         }()
+        let unsupportedKey: UnsupportedRateKey? = validPreferredRate.map {
+            UnsupportedRateKey(routeKind: before.routeKind, portName: before.portName, rateHz: $0)
+        }
+        let knownUnsupportedRate: Bool = {
+            guard !forceRateRenegotiation, let key = unsupportedKey else { return false }
+            return unsupportedRatesLock.withLock { $0.contains(key) }
+        }()
         let needsReclockCycle = validPreferredRate != nil
             && before.routeKind.supportsNativeClockSwitching
+            && !knownUnsupportedRate
             && (rateDiffers || forceRateRenegotiation)
 
         do {
@@ -462,9 +543,11 @@ public final class AudioSessionSupervisor {
                 // CoreAudio UAC2 USB DACs routinely ignore setPreferredSampleRate while the audio session
                 // stays active at an old clock (e.g. 48 kHz -> 44.1 kHz). Cycle inactive -> rate -> active
                 // without notifying other apps so our own playback stays exclusive.
+                var didDeactivateBeforeRequest = false
                 if wasActive || rateDiffers || forceRateRenegotiation {
                     if (try? backend.setActive(false, notifyOthers: false)) != nil {
                         sessionStateLock.withLock { $0 = false }
+                        didDeactivateBeforeRequest = true
                     }
                 }
                 try backend.configurePlaybackCategory()
@@ -472,22 +555,32 @@ public final class AudioSessionSupervisor {
                 try backend.setActive(true, notifyOthers: false)
                 sessionStateLock.withLock { $0 = true }
 
-                var after = backend.readSnapshot(requestedSampleRateHz: targetRate)
+                var after = settleAndVerifySnapshot(
+                    backend: backend,
+                    targetRate: targetRate,
+                    allowSettleWait: allowSettleWait,
+                    maxPolls: 4,
+                    preferHardwareProbe: detectedStaleSessionRate
+                )
                 if allowSettleWait
                     && after.routeKind.supportsNativeClockSwitching
                     && abs(after.hardwareSampleRateHz - targetRate) >= 1 {
-                    backend.waitForHardwareClockSettle()
-                    after = backend.readSnapshot(requestedSampleRateHz: targetRate)
-                    if after.routeKind.supportsNativeClockSwitching
-                        && abs(after.hardwareSampleRateHz - targetRate) >= 1 {
-                        // One bounded retry for slower UAC2 USB DACs that need a second renegotiation pass.
-                        if (try? backend.setActive(false, notifyOthers: false)) != nil {
-                            sessionStateLock.withLock { $0 = false }
-                        }
-                        try? backend.setPreferredSampleRate(Double(targetRate))
-                        if (try? backend.setActive(true, notifyOthers: false)) != nil {
-                            sessionStateLock.withLock { $0 = true }
-                        }
+                    // One bounded retry for slower UAC2 USB DACs that need a second renegotiation pass.
+                    if (try? backend.setActive(false, notifyOthers: false)) != nil {
+                        sessionStateLock.withLock { $0 = false }
+                        didDeactivateBeforeRequest = true
+                    }
+                    try? backend.setPreferredSampleRate(Double(targetRate))
+                    if (try? backend.setActive(true, notifyOthers: false)) != nil {
+                        sessionStateLock.withLock { $0 = true }
+                        after = settleAndVerifySnapshot(
+                            backend: backend,
+                            targetRate: targetRate,
+                            allowSettleWait: true,
+                            maxPolls: 2,
+                            preferHardwareProbe: detectedStaleSessionRate
+                        )
+                    } else {
                         after = backend.readSnapshot(requestedSampleRateHz: targetRate)
                     }
                 }
@@ -496,13 +589,25 @@ public final class AudioSessionSupervisor {
                     try? backend.setPreferredSampleRate(0)
                     return backend.readSnapshot(requestedSampleRateHz: nil)
                 }
+                let resultKey = UnsupportedRateKey(
+                    routeKind: after.routeKind,
+                    portName: after.portName,
+                    rateHz: targetRate
+                )
+                if abs(after.hardwareSampleRateHz - targetRate) < 1 {
+                    unsupportedRatesLock.withLock { _ = $0.remove(resultKey) }
+                } else if allowSettleWait && didDeactivateBeforeRequest && sessionStateLock.withLock({ $0 }) {
+                    unsupportedRatesLock.withLock { _ = $0.insert(resultKey) }
+                }
                 return after
             }
 
             try backend.configurePlaybackCategory()
             if let targetRate = validPreferredRate {
-                // Hardware is already at the requested rate; keep session active for gapless continuity.
-                try? backend.setPreferredSampleRate(Double(targetRate))
+                // Hardware already appears at the requested rate (or rate is known unsupported on this DAC).
+                if !knownUnsupportedRate {
+                    try? backend.setPreferredSampleRate(Double(targetRate))
+                }
             } else if previousRequestedRate != nil {
                 // Unpin any previously requested hardware sample rate when native matching is disabled
                 // or playback moved to a fixed-clock route.
@@ -510,9 +615,147 @@ public final class AudioSessionSupervisor {
             }
             try backend.setActive(true, notifyOthers: false)
             sessionStateLock.withLock { $0 = true }
+
+            if let targetRate = validPreferredRate {
+                if knownUnsupportedRate {
+                    return backend.readSnapshot(requestedSampleRateHz: targetRate)
+                }
+                var postActivate = settleAndVerifySnapshot(
+                    backend: backend,
+                    targetRate: targetRate,
+                    allowSettleWait: allowSettleWait && !wasActive,
+                    maxPolls: 3,
+                    preferHardwareProbe: detectedStaleSessionRate
+                )
+                // Cold-start & interruption drift guard: an inactive or preempted AVAudioSession cache
+                // can report a stale rate before activation and wake up at 48 kHz. Because `before`
+                // matched `targetRate`, any mismatch after `setActive(true)` indicates unexpected drift.
+                var didDeactivateForDrift = false
+                if postActivate.routeKind.supportsNativeClockSwitching
+                    && abs(postActivate.hardwareSampleRateHz - targetRate) >= 1 {
+                    if (try? backend.setActive(false, notifyOthers: false)) != nil {
+                        sessionStateLock.withLock { $0 = false }
+                        didDeactivateForDrift = true
+                    }
+                    try? backend.setPreferredSampleRate(Double(targetRate))
+                    if (try? backend.setActive(true, notifyOthers: false)) != nil {
+                        sessionStateLock.withLock { $0 = true }
+                        postActivate = settleAndVerifySnapshot(
+                            backend: backend,
+                            targetRate: targetRate,
+                            allowSettleWait: allowSettleWait,
+                            maxPolls: 4,
+                            preferHardwareProbe: detectedStaleSessionRate
+                        )
+                    } else {
+                        postActivate = backend.readSnapshot(requestedSampleRateHz: targetRate)
+                    }
+                }
+                if !postActivate.routeKind.supportsNativeClockSwitching {
+                    lastRequestedRateLock.withLock { $0 = nil }
+                    try? backend.setPreferredSampleRate(0)
+                    return backend.readSnapshot(requestedSampleRateHz: nil)
+                }
+                let resultKey = UnsupportedRateKey(
+                    routeKind: postActivate.routeKind,
+                    portName: postActivate.portName,
+                    rateHz: targetRate
+                )
+                if abs(postActivate.hardwareSampleRateHz - targetRate) < 1 {
+                    unsupportedRatesLock.withLock { _ = $0.remove(resultKey) }
+                } else if allowSettleWait && didDeactivateForDrift && sessionStateLock.withLock({ $0 }) {
+                    unsupportedRatesLock.withLock { _ = $0.insert(resultKey) }
+                }
+                return postActivate
+            }
         } catch {
             // Fail closed: keep playing on whatever active hardware format CoreAudio grants.
         }
         return backend.readSnapshot(requestedSampleRateHz: validPreferredRate)
+    }
+
+    nonisolated private static func reconcileSnapshotWithHardwareProbe(
+        _ snapshot: AudioRouteSnapshot,
+        expectedRateHz: Int?,
+        backend: any AudioSessionBackend
+    ) -> AudioRouteSnapshot {
+        guard snapshot.routeKind.supportsNativeClockSwitching,
+              let expected = expectedRateHz,
+              abs(snapshot.hardwareSampleRateHz - expected) >= 1,
+              let probedRate = backend.probeHardwareOutputSampleRateHz(),
+              abs(probedRate - expected) < 1 else {
+            return snapshot
+        }
+        return snapshotWithHardwareRate(snapshot, rateHz: probedRate)
+    }
+
+    nonisolated private static func settleAndVerifySnapshot(
+        backend: any AudioSessionBackend,
+        targetRate: Int,
+        allowSettleWait: Bool,
+        maxPolls: Int,
+        preferHardwareProbe: Bool = false
+    ) -> AudioRouteSnapshot {
+        func readEffectiveSnapshot() -> AudioRouteSnapshot {
+            let raw = backend.readSnapshot(requestedSampleRateHz: targetRate)
+            if preferHardwareProbe,
+               raw.routeKind.supportsNativeClockSwitching,
+               let probed = backend.probeHardwareOutputSampleRateHz() {
+                return snapshotWithHardwareRate(raw, rateHz: probed)
+            }
+            return raw
+        }
+
+        var snapshot = readEffectiveSnapshot()
+        var didEarlyProbe = false
+        if allowSettleWait
+            && snapshot.routeKind.supportsNativeClockSwitching
+            && abs(snapshot.hardwareSampleRateHz - targetRate) >= 1 {
+            let polls = max(0, maxPolls)
+            for pollIndex in 0..<polls {
+                backend.waitForHardwareClockSettle()
+                snapshot = readEffectiveSnapshot()
+                if !snapshot.routeKind.supportsNativeClockSwitching
+                    || abs(snapshot.hardwareSampleRateHz - targetRate) < 1 {
+                    break
+                }
+                // On iOS 18+, AVAudioSession.sampleRate can stay stuck at 48 kHz even after CoreAudio
+                // AUHAL has already locked to the target UAC2 rate. Probe once after the first settle
+                // slice so we reconcile immediately without burning all remaining polls.
+                if !preferHardwareProbe && pollIndex == 0 {
+                    didEarlyProbe = true
+                    if let probedRate = backend.probeHardwareOutputSampleRateHz(),
+                       abs(probedRate - targetRate) < 1 {
+                        return snapshotWithHardwareRate(snapshot, rateHz: probedRate)
+                    }
+                }
+            }
+        }
+        // Final reconciliation against live CoreAudio AUHAL output rate when AVAudioSession.sampleRate lags.
+        let shouldFinalProbe = !preferHardwareProbe && !(didEarlyProbe && maxPolls <= 1)
+        if shouldFinalProbe
+            && snapshot.routeKind.supportsNativeClockSwitching
+            && abs(snapshot.hardwareSampleRateHz - targetRate) >= 1,
+           let probedRate = backend.probeHardwareOutputSampleRateHz(),
+           abs(probedRate - targetRate) < 1 {
+            return snapshotWithHardwareRate(snapshot, rateHz: probedRate)
+        }
+        return snapshot
+    }
+
+    nonisolated private static func snapshotWithHardwareRate(
+        _ snapshot: AudioRouteSnapshot,
+        rateHz: Int
+    ) -> AudioRouteSnapshot {
+        AudioRouteSnapshot(
+            routeKind: snapshot.routeKind,
+            portName: snapshot.portName,
+            hardwareSampleRateHz: rateHz,
+            requestedSampleRateHz: snapshot.requestedSampleRateHz,
+            outputChannels: snapshot.outputChannels,
+            systemOutputVolume: snapshot.systemOutputVolume,
+            outputLatencySeconds: snapshot.outputLatencySeconds,
+            ioBufferDurationSeconds: snapshot.ioBufferDurationSeconds
+        )
     }
 }

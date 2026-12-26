@@ -19,7 +19,6 @@ public struct NowPlayingMenuCallbacks {
     public var onToggleVideoMode: () -> Void
     public var onOpenEqualizer: () -> Void
     public var onOpenSpeedPitch: (() -> Void)?
-    public var onOpenAudioPipeline: (() -> Void)?
     public var onAddToPlaylist: (() -> Void)?
     public var onRemoveFromPlaylist: (() -> Void)?
     public var onUploadToWebDAV: (() -> Void)?
@@ -43,7 +42,6 @@ public struct NowPlayingMenuCallbacks {
         onToggleVideoMode: @escaping () -> Void,
         onOpenEqualizer: @escaping () -> Void,
         onOpenSpeedPitch: (() -> Void)? = nil,
-        onOpenAudioPipeline: (() -> Void)? = nil,
         onAddToPlaylist: (() -> Void)? = nil,
         onRemoveFromPlaylist: (() -> Void)? = nil,
         onUploadToWebDAV: (() -> Void)? = nil,
@@ -66,7 +64,6 @@ public struct NowPlayingMenuCallbacks {
         self.onToggleVideoMode = onToggleVideoMode
         self.onOpenEqualizer = onOpenEqualizer
         self.onOpenSpeedPitch = onOpenSpeedPitch
-        self.onOpenAudioPipeline = onOpenAudioPipeline
         self.onAddToPlaylist = onAddToPlaylist
         self.onRemoveFromPlaylist = onRemoveFromPlaylist
         self.onUploadToWebDAV = onUploadToWebDAV
@@ -381,15 +378,6 @@ public struct NowPlayingContextMenuOverlay: View {
                 trailingValue: player.activeSpeedPitchStatusLabel
             ) {
                 dismissAnimated(onOpenSpeedPitch)
-            }
-        }
-
-        if let onOpenAudioPipeline = callbacks.onOpenAudioPipeline {
-            menuRow(
-                title: ReChordL10n.string("audio_pipeline", fallback: "Audio Pipeline"),
-                systemImage: "waveform.path.ecg"
-            ) {
-                dismissAnimated(onOpenAudioPipeline)
             }
         }
 

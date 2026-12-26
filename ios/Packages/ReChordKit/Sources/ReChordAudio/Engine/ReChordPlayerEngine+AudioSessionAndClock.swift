@@ -25,14 +25,32 @@ extension ReChordPlayerEngine {
             return nativeMatchingSetting || purePathSetting || (autoUsbPurePathSetting && routeKind == .usbDAC)
         }
 
-        let currentRouteKind = sessionSupervisor.currentRoute.routeKind
-        if matchPolicy(currentRouteKind), let targetRate = preferredSampleRateHz, targetRate >= 8_000 {
-            let currentHardwareRate = sessionSupervisor.currentRoute.hardwareSampleRateHz
-            let currentEngineRate = Int(engineSampleRate.rounded())
-            if forceRateRenegotiation
-                || abs(currentHardwareRate - targetRate) >= 1
-                || (engine != nil && abs(currentEngineRate - targetRate) >= 1) {
+        var currentRoute = sessionSupervisor.currentRoute
+        let wantsRateMatchingAnyRoute = matchNativeRate
+            && (nativeMatchingSetting || purePathSetting || autoUsbPurePathSetting)
+        if wantsRateMatchingAnyRoute,
+           let targetRate = preferredSampleRateHz,
+           targetRate >= 8_000 {
+            // If audio hardware was previously idle-suspended, tear down any paused AVAudioEngine
+            // before re-activating so no stale RemoteIO unit stays alive during cold-start reclocking.
+            if engine != nil && isAudioHardwareSuspendedForIdle {
                 teardownEngine()
+            }
+            // If an active engine exists and the cached route looks fixed or unknown, refresh the live
+            // CoreAudio route snapshot first so a newly attached USB DAC is never pinned to the
+            // previous engine's IOProc even when engineSampleRate happens to match targetRate.
+            if engine != nil && !matchPolicy(currentRoute.routeKind) {
+                currentRoute = await sessionSupervisor.refreshRouteSnapshotAsync()
+                guard !Task.isCancelled else { return currentRoute }
+            }
+            if matchPolicy(currentRoute.routeKind) {
+                let currentHardwareRate = currentRoute.hardwareSampleRateHz
+                let currentEngineRate = Int(engineSampleRate.rounded())
+                if forceRateRenegotiation
+                    || abs(currentHardwareRate - targetRate) >= 1
+                    || (engine != nil && abs(currentEngineRate - targetRate) >= 1) {
+                    teardownEngine()
+                }
             }
         }
         activeSessionRenegotiations += 1
@@ -117,6 +135,7 @@ extension ReChordPlayerEngine {
                 return
             }
             remotePlayer.play(resetVolume: true)
+            updateNowPlayingMetadata()
             return
         }
 
@@ -156,6 +175,7 @@ extension ReChordPlayerEngine {
                 restoreUnityOutputVolume()
                 restartProgressiveDecode(stream: progressive, startOffsetSeconds: currentPos, autoPlay: true)
                 updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
+                updateNowPlayingMetadata()
                 return
             } catch {
                 Self.logger.error("Failed to reconfigure engine for progressive lossless stream: \(error.localizedDescription, privacy: .public)")
@@ -175,6 +195,7 @@ extension ReChordPlayerEngine {
                 restoreUnityOutputVolume()
                 restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: currentPos, autoPlay: true)
                 updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
+                updateNowPlayingMetadata()
                 return
             } catch {
                 Self.logger.error("Failed to reconfigure engine for WebM/Opus stream: \(error.localizedDescription, privacy: .public)")
@@ -194,6 +215,7 @@ extension ReChordPlayerEngine {
                 restoreUnityOutputVolume()
                 restartLocalDecode(metadata: meta, startOffsetSeconds: currentPos, autoPlay: true)
                 updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
+                updateNowPlayingMetadata()
                 return
             } catch {
                 Self.logger.error("Failed to reconfigure engine for local track: \(error.localizedDescription, privacy: .public)")
@@ -262,7 +284,8 @@ extension ReChordPlayerEngine {
             if shouldPause {
                 pauseInternal(fromInterruption: false, skipFade: true)
             }
-            updateActiveRouteSnapshot(with: snapshot)
+            let verifiedRateForSameRoute = routeSwitched ? nil : currentVerifiedGraphSampleRateHz
+            updateActiveRouteSnapshot(with: snapshot, verifiedGraphSampleRateHz: verifiedRateForSameRoute)
             // Always re-sync DSP immediately when entering/leaving a USB DAC so Auto Pure Path engages or restores EQ.
             syncDspSettings()
             if currentSong != nil {
@@ -291,9 +314,10 @@ extension ReChordPlayerEngine {
             let rateKey = desiredRate.map {
                 RouteRateNegotiationKey(routeKind: snapshot.routeKind, portName: snapshot.portName, desiredSampleRateHz: $0)
             }
+            let effectiveHardwareRate = verifiedRateForSameRoute ?? snapshot.hardwareSampleRateHz
             let rateMismatch = matchRate
                 && desiredRate != nil
-                && abs(snapshot.hardwareSampleRateHz - (desiredRate ?? 0)) >= 1
+                && abs(effectiveHardwareRate - (desiredRate ?? 0)) >= 1
                 && rateKey != lastNegotiatedRateKey
             let graphMismatch = !usingRemoteTransport && engine != nil && requestedDirectOutputGraph != shouldPreferDirectOutputGraph
 
@@ -317,6 +341,12 @@ extension ReChordPlayerEngine {
                 wasPlayingBeforeInterruption = true
             }
             pauseInternal(fromInterruption: true)
+            // iOS has already deactivated our AVAudioSession; mark local hardware suspended immediately
+            // so manual resume always re-negotiates the session/USB DAC clock and idleReleaseTask cannot
+            // spuriously deactivate another app's active audio session.
+            cancelIdleHardwareRelease()
+            engine?.pause()
+            isAudioHardwareSuspendedForIdle = true
         case .interruptionEnded(let shouldResume):
             let shouldAutoResume = shouldResume && wasPlayingBeforeInterruption
             wasPlayingBeforeInterruption = false
@@ -337,15 +367,36 @@ extension ReChordPlayerEngine {
             remotePlayer.stop()
             pauseInternal(fromInterruption: false, skipFade: true)
         case .volumeChanged:
-            let verifiedRate = (!usingRemoteTransport && engine != nil && engineSampleRate > 0)
-                ? Int(engineSampleRate.rounded())
-                : nil
-            updateActiveRouteSnapshot(with: sessionSupervisor.currentRoute, verifiedGraphSampleRateHz: verifiedRate)
+            let route = sessionSupervisor.currentRoute
+            let sameRoute = route.routeKind == activeFormat.routeKind && route.portName == activeFormat.outputPortName
+            updateActiveRouteSnapshot(
+                with: route,
+                verifiedGraphSampleRateHz: sameRoute ? currentVerifiedGraphSampleRateHz : nil
+            )
         }
     }
 
+    private var currentVerifiedGraphSampleRateHz: Int? {
+        guard !usingRemoteTransport,
+              !isAudioHardwareSuspendedForIdle,
+              let engine,
+              engine.isRunning else {
+            return nil
+        }
+        let liveRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        if liveRate.isFinite && liveRate >= 8_000 && liveRate <= 1_536_000 {
+            return Int(liveRate.rounded())
+        }
+        return engineSampleRate > 0 ? Int(engineSampleRate.rounded()) : nil
+    }
+
     public func updateActiveRouteSnapshot() {
-        updateActiveRouteSnapshot(with: sessionSupervisor.currentRoute)
+        let route = sessionSupervisor.currentRoute
+        let sameRoute = route.routeKind == activeFormat.routeKind && route.portName == activeFormat.outputPortName
+        updateActiveRouteSnapshot(
+            with: route,
+            verifiedGraphSampleRateHz: sameRoute ? currentVerifiedGraphSampleRateHz : nil
+        )
     }
 
     func updateActiveRouteSnapshot(
@@ -417,7 +468,7 @@ extension ReChordPlayerEngine {
             } catch {
                 return
             }
-            guard let self, !self.isPlaying, !Task.isCancelled else { return }
+            guard let self, !self.isPlaying, !(self.wantsPlayback && self.isBuffering), !Task.isCancelled else { return }
             self.engine?.pause()
             self.sessionSupervisor.deactivate()
             self.isAudioHardwareSuspendedForIdle = true
@@ -513,27 +564,32 @@ extension ReChordPlayerEngine {
         }
     }
 
+    private func refreshLivePlayheadIfPlaying() {
+        guard currentSong != nil && isPlaying && !isBuffering else { return }
+        if usingRemoteTransport {
+            if remotePlayer.audioPlayer != nil {
+                let live = remotePlayer.currentSeconds()
+                if live.isFinite && live > 0 {
+                    clock.currentTime = clock.duration > 0 ? min(clock.duration, live) : live
+                }
+            }
+        } else {
+            let snap = renderState.playbackSnapshot()
+            if snap.isPlaying {
+                let elapsed = max(0, snap.seconds)
+                clock.currentTime = clock.duration > 0 ? min(clock.duration, elapsed) : elapsed
+            }
+        }
+    }
+
     func updateNowPlayingMetadata(refreshLiveClock: Bool = true) {
         let song = currentSong
         // Refresh live playhead before publishing Now Playing metadata so background route switches,
         // Pure Path toggles, or speed changes never rewind Lock Screen elapsed time to a stale foreground value.
         // Callers performing an explicit seek pass `refreshLiveClock: false` so an in-flight async AVPlayer.seek
         // cannot overwrite `clock.currentTime` with the pre-seek position.
-        if refreshLiveClock && song != nil && isPlaying && !isBuffering {
-            if usingRemoteTransport {
-                if remotePlayer.audioPlayer != nil {
-                    let live = remotePlayer.currentSeconds()
-                    if live.isFinite && live > 0 {
-                        clock.currentTime = clock.duration > 0 ? min(clock.duration, live) : live
-                    }
-                }
-            } else {
-                let snap = renderState.playbackSnapshot()
-                if snap.isPlaying {
-                    let elapsed = max(0, snap.seconds)
-                    clock.currentTime = clock.duration > 0 ? min(clock.duration, elapsed) : elapsed
-                }
-            }
+        if refreshLiveClock {
+            refreshLivePlayheadIfPlaying()
         }
         let activeRate = Double(effectivePlaybackSpeed)
         nowPlayingBridge.updateNowPlaying(
@@ -560,6 +616,7 @@ extension ReChordPlayerEngine {
             let data = await provider(songSnapshot)
             guard let self, !Task.isCancelled, self.currentSong?.videoId == songSnapshot.videoId else { return }
             if let data {
+                self.refreshLivePlayheadIfPlaying()
                 self.nowPlayingBridge.updateNowPlaying(
                     song: self.currentSong ?? songSnapshot,
                     elapsedSeconds: self.clock.currentTime,
