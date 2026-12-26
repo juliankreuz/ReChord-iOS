@@ -78,48 +78,53 @@ struct PosterWordFrame {
     let isRtl: Bool
 }
 
+struct PosterMeasuredSubCell {
+    let text: String
+    let alpha: Double
+    let fontSize: Double
+    let y: Double
+    let maxLines: Int
+}
+
 struct PosterMeasuredLayout {
     let cells: [PosterWordFrame]
     let totalHeight: Double
-    let subText: String?
-    let subAlpha: Double
-    let subFontSize: Double
-    let subY: Double
+    let subCells: [PosterMeasuredSubCell]
     let fitWidth: Double
     let maxWidth: Double
     let side: PosterLineSide
 
     private struct LayoutCacheKey: Hashable {
         let isTitle: Bool
+        let isBackground: Bool
         let widthPx: Int
         let heightPx: Int
         let maxBasePx: Int
         let side: PosterLineSide
-        let alphaKey: Int
         let titleWords: [String]
         let timedWords: [PosterTimedWord]
-        let subText: String?
+        let subTexts: [PosterSubLine]
 
         static func == (lhs: LayoutCacheKey, rhs: LayoutCacheKey) -> Bool {
             lhs.isTitle == rhs.isTitle
+                && lhs.isBackground == rhs.isBackground
                 && lhs.widthPx == rhs.widthPx
                 && lhs.heightPx == rhs.heightPx
                 && lhs.maxBasePx == rhs.maxBasePx
                 && lhs.side == rhs.side
-                && lhs.alphaKey == rhs.alphaKey
-                && lhs.subText == rhs.subText
+                && lhs.subTexts == rhs.subTexts
                 && lhs.titleWords == rhs.titleWords
                 && lhs.timedWords == rhs.timedWords
         }
 
         func hash(into hasher: inout Hasher) {
             hasher.combine(isTitle)
+            hasher.combine(isBackground)
             hasher.combine(widthPx)
             hasher.combine(heightPx)
             hasher.combine(maxBasePx)
             hasher.combine(side)
-            hasher.combine(alphaKey)
-            hasher.combine(subText)
+            hasher.combine(subTexts)
             hasher.combine(titleWords)
             hasher.combine(timedWords.count)
             for w in timedWords {
@@ -144,22 +149,22 @@ struct PosterMeasuredLayout {
     ) -> PosterMeasuredLayout {
         let key = LayoutCacheKey(
             isTitle: true,
+            isBackground: false,
             widthPx: ReChordSafeMath.safeRoundedInt(maxWidth, min: 0, max: 16_384),
             heightPx: ReChordSafeMath.safeRoundedInt(maxHeight, min: 0, max: 16_384),
             maxBasePx: ReChordSafeMath.safeRoundedInt(maxBase, min: 0, max: 4_096),
             side: side,
-            alphaKey: 56,
             titleWords: words,
             timedWords: [],
-            subText: nil
+            subTexts: []
         )
         if let hit = layoutCache[key] { return hit }
         let timed = words.map { PosterTimedWord(text: $0, startMs: 0, endMs: 1_000) }
         let measured = measureCore(
             words: timed,
             scales: scales,
-            subText: nil,
-            subAlpha: 0.56,
+            subTexts: [],
+            isBackground: false,
             maxBase: maxBase,
             maxWidth: maxWidth,
             maxHeight: maxHeight,
@@ -173,32 +178,31 @@ struct PosterMeasuredLayout {
     @MainActor
     static func measureLine(
         words: [PosterTimedWord],
-        subText: String?,
-        subAlpha: Double = 0.56,
+        subTexts: [PosterSubLine],
+        isBackground: Bool = false,
         maxBase: Double,
         maxWidth: Double,
         maxHeight: Double,
         side: PosterLineSide
     ) -> PosterMeasuredLayout {
-        let alphaKey = ReChordSafeMath.safeRoundedInt(subAlpha * 100.0, min: 0, max: 100)
         let key = LayoutCacheKey(
             isTitle: false,
+            isBackground: isBackground,
             widthPx: ReChordSafeMath.safeRoundedInt(maxWidth, min: 0, max: 16_384),
             heightPx: ReChordSafeMath.safeRoundedInt(maxHeight, min: 0, max: 16_384),
             maxBasePx: ReChordSafeMath.safeRoundedInt(maxBase, min: 0, max: 4_096),
             side: side,
-            alphaKey: alphaKey,
             titleWords: [],
             timedWords: words,
-            subText: subText
+            subTexts: subTexts
         )
         if let hit = layoutCache[key] { return hit }
         let scales = PosterExpressiveMath.wordScales(for: words.map(\.text))
         let measured = measureCore(
             words: words,
             scales: scales,
-            subText: subText,
-            subAlpha: subAlpha,
+            subTexts: subTexts,
+            isBackground: isBackground,
             maxBase: maxBase,
             maxWidth: maxWidth,
             maxHeight: maxHeight,
@@ -220,8 +224,8 @@ struct PosterMeasuredLayout {
     private static func measureCore(
         words: [PosterTimedWord],
         scales: [Double],
-        subText: String?,
-        subAlpha: Double,
+        subTexts: [PosterSubLine],
+        isBackground: Bool,
         maxBase: Double,
         maxWidth: Double,
         maxHeight: Double,
@@ -232,10 +236,7 @@ struct PosterMeasuredLayout {
             return PosterMeasuredLayout(
                 cells: [],
                 totalHeight: 0,
-                subText: nil,
-                subAlpha: subAlpha,
-                subFontSize: 13,
-                subY: 0,
+                subCells: [],
                 fitWidth: maxWidth,
                 maxWidth: maxWidth,
                 side: side
@@ -243,7 +244,14 @@ struct PosterMeasuredLayout {
         }
 
         let fitWidth = max(1.0, maxWidth * 0.94)
-        let subGap = 8.0
+        let multiSub = subTexts.count > 1
+        let subGap = multiSub ? 4.0 : 6.0
+        let subMaxLines = (multiSub && (maxHeight < 160.0 || isBackground)) ? 1 : 2
+        let subMinFloor = multiSub ? 11.0 : 13.0
+        let subMax = multiSub ? 18.0 : 22.0
+        let subScaleRatio = multiSub ? 0.27 : 0.32
+        let subFloorRatio = multiSub ? 0.58 : 0.65
+        let subLineHeightRatio = multiSub ? 1.18 : 1.22
         let minBase = min(maxBase, 12.0)
 
         struct FitCandidate {
@@ -252,21 +260,24 @@ struct PosterMeasuredLayout {
             let rows: [Int]
             let space: Double
             let subSize: Double
-            let subTextHeight: Double
+            let subHeights: [Double]
             let fits: Bool
         }
 
         func evaluate(_ candidateBase: Double) -> FitCandidate {
             let space = candidateBase * spaceFactor
-            let subSize = max(min(13.0, candidateBase * 0.65), min(22.0, candidateBase * 0.32))
-            let subTextHeight: Double
-            if let subText, !subText.isEmpty {
-                subTextHeight = measureSubText(subText, fontSize: subSize, maxWidth: fitWidth)
-            } else {
-                subTextHeight = 0.0
+            let subFloor = min(subMinFloor, candidateBase * subFloorRatio)
+            let subSize = max(subFloor, min(subMax, candidateBase * subScaleRatio))
+            let subHeights: [Double] = subTexts.map { sub in
+                measureSubText(
+                    sub.text,
+                    fontSize: subSize,
+                    lineHeightRatio: subLineHeightRatio,
+                    maxLines: subMaxLines,
+                    maxWidth: fitWidth
+                )
             }
-            let subReserve = subTextHeight > 0 ? (subTextHeight + subGap) : 0.0
-            let heightBudget = max(maxHeight * 0.60, maxHeight - subReserve)
+            let subsHeight = subHeights.reduce(0.0, +) + Double(subHeights.count) * subGap
 
             let sizes: [(w: Double, h: Double)] = words.enumerated().map { idx, word in
                 let fontSize = candidateBase * scales[idx]
@@ -300,8 +311,14 @@ struct PosterMeasuredLayout {
                 rows: rows,
                 space: space,
                 subSize: subSize,
-                subTextHeight: subTextHeight,
-                fits: widest <= fitWidth && totalH <= heightBudget
+                subHeights: subHeights,
+                fits: PosterExpressiveMath.posterBlockFits(
+                    widestWord: widest,
+                    fitWidth: fitWidth,
+                    primaryHeight: totalH,
+                    subsHeight: subsHeight,
+                    maxHeight: maxHeight
+                )
             )
         }
 
@@ -389,24 +406,41 @@ struct PosterMeasuredLayout {
             i = j
         }
 
-        let subY = bottomY + subGap
-        let finalHeight = chosen.subTextHeight > 0 ? (subY + chosen.subTextHeight) : bottomY
+        var subCells: [PosterMeasuredSubCell] = []
+        subCells.reserveCapacity(subTexts.count)
+        var cursorY = bottomY
+        for (idx, sub) in subTexts.enumerated() {
+            cursorY += subGap
+            subCells.append(PosterMeasuredSubCell(
+                text: sub.text,
+                alpha: sub.alpha,
+                fontSize: chosen.subSize,
+                y: cursorY,
+                maxLines: subMaxLines
+            ))
+            cursorY += chosen.subHeights[idx]
+        }
+
         return PosterMeasuredLayout(
             cells: frames,
-            totalHeight: finalHeight,
-            subText: subText,
-            subAlpha: subAlpha,
-            subFontSize: chosen.subSize,
-            subY: subY,
+            totalHeight: cursorY,
+            subCells: subCells,
             fitWidth: fitWidth,
             maxWidth: maxWidth,
             side: side
         )
     }
 
-    private static func measureSubText(_ text: String, fontSize: Double, maxWidth: Double) -> Double {
+    private static func measureSubText(
+        _ text: String,
+        fontSize: Double,
+        lineHeightRatio: Double,
+        maxLines: Int,
+        maxWidth: Double
+    ) -> Double {
         let tracking = -fontSize * 0.02
-        let lineHeight = fontSize * 1.22
+        let lineHeight = fontSize * lineHeightRatio
+        let maxHeight = lineHeight * Double(maxLines)
         #if os(iOS)
         let font = UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [
@@ -414,12 +448,12 @@ struct PosterMeasuredLayout {
             .kern: CGFloat(tracking),
         ]
         let rect = (text as NSString).boundingRect(
-            with: CGSize(width: CGFloat(max(1.0, maxWidth)), height: CGFloat(lineHeight * 2.0 + 4.0)),
+            with: CGSize(width: CGFloat(max(1.0, maxWidth)), height: CGFloat(maxHeight + 4.0)),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: attrs,
             context: nil
         )
-        return min(lineHeight * 2.0, max(lineHeight, ceil(Double(rect.height))))
+        return min(maxHeight, max(lineHeight, ceil(Double(rect.height))))
         #elseif os(macOS)
         let font = NSFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [
@@ -427,13 +461,13 @@ struct PosterMeasuredLayout {
             .kern: CGFloat(tracking),
         ]
         let rect = (text as NSString).boundingRect(
-            with: CGSize(width: CGFloat(max(1.0, maxWidth)), height: CGFloat(lineHeight * 2.0 + 4.0)),
+            with: CGSize(width: CGFloat(max(1.0, maxWidth)), height: CGFloat(maxHeight + 4.0)),
             options: [.usesLineFragmentOrigin],
             attributes: attrs
         )
-        return min(lineHeight * 2.0, max(lineHeight, ceil(Double(rect.height))))
+        return min(maxHeight, max(lineHeight, ceil(Double(rect.height))))
         #else
-        let estLines = max(1.0, min(2.0, ceil((Double(text.count) * fontSize * 0.52) / max(1.0, maxWidth))))
+        let estLines = max(1.0, min(Double(maxLines), ceil((Double(text.count) * fontSize * 0.52) / max(1.0, maxWidth))))
         return estLines * lineHeight
         #endif
     }

@@ -207,19 +207,7 @@ public actor JellyfinClient {
                 forHTTPHeaderField: "Authorization"
             )
 
-            let (data, response) = try await fetchBounded(request: request, maxBytes: Self.maxPageBodyBytes)
-            switch response.statusCode {
-            case 200..<300:
-                break
-            case 401:
-                throw JellyfinError.sessionExpired
-            case 403:
-                throw JellyfinError.accessDenied
-            default:
-                throw JellyfinError.httpError(response.statusCode)
-            }
-
-            let page = try JSONDecoder().decode(ItemsResponse.self, from: data)
+            let page = try await fetchJSONWithRetry(ItemsResponse.self, request: request)
             let items = page.items ?? []
             if items.isEmpty { break }
 
@@ -264,18 +252,7 @@ public actor JellyfinClient {
             JellyfinConfig.authorizationHeader(deviceId: deviceId, token: cleanToken),
             forHTTPHeaderField: "Authorization"
         )
-        let (data, response) = try await fetchBounded(request: request, maxBytes: Self.maxPageBodyBytes)
-        switch response.statusCode {
-        case 200..<300:
-            break
-        case 401:
-            throw JellyfinError.sessionExpired
-        case 403:
-            throw JellyfinError.accessDenied
-        default:
-            throw JellyfinError.httpError(response.statusCode)
-        }
-        let decoded = try JSONDecoder().decode(PlaylistResponse.self, from: data)
+        let decoded = try await fetchJSONWithRetry(PlaylistResponse.self, request: request)
         return (decoded.items ?? []).compactMap { item in
             guard let id = item.id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
                 return nil
@@ -322,18 +299,7 @@ public actor JellyfinClient {
             JellyfinConfig.authorizationHeader(deviceId: deviceId, token: cleanToken),
             forHTTPHeaderField: "Authorization"
         )
-        let (data, response) = try await fetchBounded(request: request, maxBytes: Self.maxPageBodyBytes)
-        switch response.statusCode {
-        case 200..<300:
-            break
-        case 401:
-            throw JellyfinError.sessionExpired
-        case 403:
-            throw JellyfinError.accessDenied
-        default:
-            throw JellyfinError.httpError(response.statusCode)
-        }
-        let decoded = try JSONDecoder().decode(ItemsResponse.self, from: data)
+        let decoded = try await fetchJSONWithRetry(ItemsResponse.self, request: request)
         return (decoded.items ?? []).compactMap { Self.mapItemToSong(baseURL: normalized, item: $0) }
     }
 
@@ -350,10 +316,86 @@ public actor JellyfinClient {
         return normalized
     }
 
-    private func fetchBounded(request: URLRequest, maxBytes: Int) async throws -> (Data, HTTPURLResponse) {
+    private static func isTransientHTTPStatus(_ code: Int) -> Bool {
+        code == 502 || code == 503 || code == 504
+    }
+
+    private static func isTransientNetworkError(_ error: URLError) -> Bool {
+        switch error.code {
+        case .timedOut,
+             .networkConnectionLost,
+             .cannotConnectToHost,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .resourceUnavailable,
+             .cannotLoadFromNetwork:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func fetchJSONWithRetry<T: Decodable>(
+        _ type: T.Type,
+        request: URLRequest,
+        maxBytes: Int = JellyfinClient.maxPageBodyBytes
+    ) async throws -> T {
+        var lastError: Error?
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            do {
+                let (data, response) = try await fetchBounded(
+                    request: request,
+                    maxBytes: maxBytes,
+                    drainErrorBody: false
+                )
+                switch response.statusCode {
+                case 200..<300:
+                    return try JSONDecoder().decode(T.self, from: data)
+                case 401:
+                    throw JellyfinError.sessionExpired
+                case 403:
+                    throw JellyfinError.accessDenied
+                case let code where Self.isTransientHTTPStatus(code) && attempt == 0:
+                    lastError = JellyfinError.httpError(code)
+                    continue
+                default:
+                    throw JellyfinError.httpError(response.statusCode)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let err as JellyfinError {
+                throw err
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
+            } catch let urlErr as URLError where attempt == 0 && Self.isTransientNetworkError(urlErr) {
+                lastError = urlErr
+                continue
+            } catch {
+                throw error
+            }
+        }
+        throw lastError ?? JellyfinError.httpError(503)
+    }
+
+    private func fetchBounded(
+        request: URLRequest,
+        maxBytes: Int,
+        drainErrorBody: Bool = true
+    ) async throws -> (Data, HTTPURLResponse) {
         let (bytes, response) = try await session.bytes(for: request)
+        var finished = false
+        defer {
+            if !finished {
+                bytes.task.cancel()
+            }
+        }
         guard let http = response as? HTTPURLResponse else {
             throw JellyfinError.invalidResponse("Non-HTTP response from Jellyfin server")
+        }
+        if !drainErrorBody && !(200..<300).contains(http.statusCode) {
+            return (Data(), http)
         }
         if http.expectedContentLength > Int64(maxBytes) {
             throw JellyfinError.responseTooLarge
@@ -368,6 +410,7 @@ public actor JellyfinClient {
             }
             data.append(byte)
         }
+        finished = true
         return (data, http)
     }
 

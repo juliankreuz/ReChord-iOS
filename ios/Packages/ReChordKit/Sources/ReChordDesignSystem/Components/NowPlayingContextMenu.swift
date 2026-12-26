@@ -18,12 +18,14 @@ public struct NowPlayingMenuCallbacks {
     public var onOpenLayoutPicker: () -> Void
     public var onToggleVideoMode: () -> Void
     public var onOpenEqualizer: () -> Void
+    public var onOpenSpeedPitch: (() -> Void)?
     public var onOpenAudioPipeline: (() -> Void)?
     public var onAddToPlaylist: (() -> Void)?
     public var onRemoveFromPlaylist: (() -> Void)?
     public var onUploadToWebDAV: (() -> Void)?
     public var onEditTags: (() -> Void)?
     public var onChangeArtwork: (() -> Void)?
+    public var onSaveLyrics: (() -> Void)?
     public var onRemoveFromLibrary: (() -> Void)?
     public var onDeleteFromDevice: (() -> Void)?
     public var onOpenAlbum: (() -> Void)?
@@ -40,12 +42,14 @@ public struct NowPlayingMenuCallbacks {
         onOpenLayoutPicker: @escaping () -> Void,
         onToggleVideoMode: @escaping () -> Void,
         onOpenEqualizer: @escaping () -> Void,
+        onOpenSpeedPitch: (() -> Void)? = nil,
         onOpenAudioPipeline: (() -> Void)? = nil,
         onAddToPlaylist: (() -> Void)? = nil,
         onRemoveFromPlaylist: (() -> Void)? = nil,
         onUploadToWebDAV: (() -> Void)? = nil,
         onEditTags: (() -> Void)? = nil,
         onChangeArtwork: (() -> Void)? = nil,
+        onSaveLyrics: (() -> Void)? = nil,
         onRemoveFromLibrary: (() -> Void)? = nil,
         onDeleteFromDevice: (() -> Void)? = nil,
         onOpenAlbum: (() -> Void)? = nil,
@@ -61,12 +65,14 @@ public struct NowPlayingMenuCallbacks {
         self.onOpenLayoutPicker = onOpenLayoutPicker
         self.onToggleVideoMode = onToggleVideoMode
         self.onOpenEqualizer = onOpenEqualizer
+        self.onOpenSpeedPitch = onOpenSpeedPitch
         self.onOpenAudioPipeline = onOpenAudioPipeline
         self.onAddToPlaylist = onAddToPlaylist
         self.onRemoveFromPlaylist = onRemoveFromPlaylist
         self.onUploadToWebDAV = onUploadToWebDAV
         self.onEditTags = onEditTags
         self.onChangeArtwork = onChangeArtwork
+        self.onSaveLyrics = onSaveLyrics
         self.onRemoveFromLibrary = onRemoveFromLibrary
         self.onDeleteFromDevice = onDeleteFromDevice
         self.onOpenAlbum = onOpenAlbum
@@ -358,12 +364,24 @@ public struct NowPlayingContextMenuOverlay: View {
             }
         }
 
+        let eqStatus = player.settings.activeEqualizerMenuStatus(for: player.activeFormat.routeKind)
         menuRow(
             title: ReChordL10n.string("equalizer", fallback: "Equalizer"),
+            subtitle: eqStatus.description,
             systemImage: "slider.vertical.3",
-            trailingValue: player.activeEqualizerStatusLabel
+            trailingValue: eqStatus.value
         ) {
             dismissAnimated { callbacks.onOpenEqualizer() }
+        }
+
+        if let onOpenSpeedPitch = callbacks.onOpenSpeedPitch {
+            menuRow(
+                title: ReChordL10n.string("speed_pitch_title", fallback: "Speed & Pitch"),
+                systemImage: "gauge.with.needle",
+                trailingValue: player.activeSpeedPitchStatusLabel
+            ) {
+                dismissAnimated(onOpenSpeedPitch)
+            }
         }
 
         if let onOpenAudioPipeline = callbacks.onOpenAudioPipeline {
@@ -526,6 +544,14 @@ public struct NowPlayingContextMenuOverlay: View {
                         systemImage: "photo"
                     ) {
                         dismissAnimated(onChangeArtwork)
+                    }
+                }
+                if let onSaveLyrics = callbacks.onSaveLyrics {
+                    menuRow(
+                        title: ReChordL10n.string("local_save_lyrics", fallback: "Save lyrics"),
+                        systemImage: "text.alignleft"
+                    ) {
+                        dismissAnimated(onSaveLyrics)
                     }
                 }
                 if let onRemoveFromLibrary = callbacks.onRemoveFromLibrary {

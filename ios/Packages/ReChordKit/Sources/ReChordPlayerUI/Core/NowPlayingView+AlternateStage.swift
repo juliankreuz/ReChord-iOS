@@ -370,7 +370,7 @@ extension NowPlayingView {
     @ViewBuilder
     var posterLyricsSlot: some View {
         let songId = player.currentSong?.videoId ?? ""
-        let resolved = lyricsStore.resolvedLines(swapped: player.settings.swapTranslatedLyrics)
+        let resolved = lyricsStore.resolvedMultiLines(swapped: player.settings.swapTranslatedLyrics)
         let hasSynced = lyricsStore.result?.isSynced == true
         let primaryLyrics = LyricsResult(
             songId: songId,
@@ -382,8 +382,7 @@ extension NowPlayingView {
             tintSample: player.settings.dynamicArtworkTint ? tintSample : nil,
             clock: player.clock,
             lyrics: primaryLyrics,
-            subLines: hasSynced ? resolved.subLines : nil,
-            subAlpha: lyricsStore.subAlpha,
+            subTracks: hasSynced ? resolved.subTracks : [],
             displayedLines: hasSynced ? lyricsStore.displayedLines : nil,
             offsetMs: lyricsStore.offsetMs,
             isPlaying: player.isPlaying,

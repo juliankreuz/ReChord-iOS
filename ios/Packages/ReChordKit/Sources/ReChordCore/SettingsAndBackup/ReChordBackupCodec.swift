@@ -140,6 +140,7 @@ public enum ReChordBackupCodec {
         map["skipSilence"] = .bool(settings.skipSilence)
         map["audioNormalization"] = .bool(settings.audioNormalization)
         map["eqEnabled"] = .bool(settings.eqEnabled)
+        map["eqMode"] = .string(settings.eqMode.androidRawValue)
         map["eqUseTonePad"] = .bool(settings.eqUseTonePad)
         map["eqBandsDb"] = .string(settings.eqBandsDb.map { String(format: "%.2f", $0.isFinite ? $0 : 0) }.joined(separator: ","))
         map["eqPreampDb"] = .float(settings.eqPreampDb)
@@ -149,6 +150,15 @@ public enum ReChordBackupCodec {
         map["eqToneFocused"] = .bool(settings.eqToneFocused)
         map["eqLimiterEnabled"] = .bool(settings.eqLimiterEnabled)
         map["eqBalance"] = .float(settings.eqBalance)
+        if !settings.peqProfiles.isEmpty {
+            map["equalizer_peq_profiles"] = .string(PeqProfile.encodeAndroidJSONString(settings.peqProfiles))
+        }
+        if let activePeqId = settings.activePeqProfileId, !activePeqId.isEmpty {
+            map["equalizer_active_peq_id"] = .string(activePeqId)
+        }
+        map["playbackSpeed"] = .float(settings.playbackSpeed)
+        map["playbackPitchSemitones"] = .float(settings.playbackPitchSemitones)
+        map["concertTuning"] = .string(settings.concertTuning.androidRawValue)
         map["contentLanguage"] = .string(settings.contentLanguage)
         map["contentRegion"] = .string(settings.contentRegion)
         map["hideExplicitContent"] = .bool(settings.hideExplicitContent)
@@ -279,8 +289,12 @@ public enum ReChordBackupCodec {
         if let v = s["gaplessPlayback"]?.boolValue { settings.gaplessPlayback = v }
         if let v = s["skipSilence"]?.boolValue { settings.skipSilence = v }
         if let v = s["audioNormalization"]?.boolValue { settings.audioNormalization = v }
-        if let v = s["eqEnabled"]?.boolValue { settings.eqEnabled = v }
-        if let v = s["eqUseTonePad"]?.boolValue { settings.eqUseTonePad = v }
+        if let v = (s["eqEnabled"] ?? s["equalizer_enabled"])?.boolValue { settings.eqEnabled = v }
+        if let v = (s["eqMode"] ?? s["equalizer_mode"])?.stringValue.flatMap(EqualizerMode.fromStored) {
+            settings.eqMode = v
+        } else if let useTonePad = s["eqUseTonePad"]?.boolValue {
+            settings.eqMode = useTonePad ? .dynamic : .manual
+        }
         if let rawBands = s["eqBandsDb"]?.stringValue, !rawBands.isEmpty {
             let parsed = rawBands.split(separator: ",").compactMap { token -> Float? in
                 guard let f = Float(token.trimmingCharacters(in: .whitespaces)), f.isFinite else { return nil }
@@ -304,6 +318,44 @@ public enum ReChordBackupCodec {
         if let v = s["eqLimiterEnabled"]?.boolValue { settings.eqLimiterEnabled = v }
         if let v = s["eqBalance"]?.floatValue, v.isFinite {
             settings.eqBalance = max(-1.0, min(1.0, v))
+        }
+        var peqProfilesFailedDecode = false
+        var peqProfilesUpdated = false
+        if let rawPeq = (s["equalizer_peq_profiles"] ?? s["peqProfiles"])?.stringValue {
+            if let decodedPeq = PeqProfile.decodeAndroidJSONStringStrict(rawPeq) {
+                settings.peqProfiles = decodedPeq
+                peqProfilesUpdated = true
+            } else {
+                peqProfilesFailedDecode = true
+            }
+        }
+        var activePeqUpdated = false
+        if !peqProfilesFailedDecode,
+           let activePeqId = (s["equalizer_active_peq_id"] ?? s["activePeqProfileId"])?.stringValue {
+            let trimmed = activePeqId.trimmingCharacters(in: .whitespacesAndNewlines)
+            settings.activePeqProfileId = trimmed.isEmpty ? nil : trimmed
+            activePeqUpdated = true
+        }
+        if peqProfilesUpdated || activePeqUpdated {
+            if let currentActive = settings.activePeqProfileId {
+                if !settings.peqProfiles.contains(where: { $0.id == currentActive }) {
+                    settings.activePeqProfileId = settings.peqProfiles.first?.id
+                }
+            } else if peqProfilesUpdated {
+                settings.activePeqProfileId = settings.peqProfiles.first?.id
+            }
+        }
+        if let v = (s["playbackSpeed"] ?? s["playback_speed"])?.floatValue, v.isFinite {
+            settings.playbackSpeed = PlaybackTuning.clampSpeed(v)
+        }
+        if let v = (s["playbackPitchSemitones"] ?? s["playback_pitch_semitones"])?.floatValue, v.isFinite {
+            settings.playbackPitchSemitones = PlaybackTuning.clampSemitones(v)
+        }
+        if let rawTuning = (s["concertTuning"] ?? s["playback_concert_tuning"])?.stringValue,
+           let parsedTuning = ConcertTuning.fromStored(rawTuning) {
+            settings.concertTuning = parsedTuning
+        } else if let legacy432 = s["playback_tuning_432hz"]?.boolValue {
+            settings.concertTuning = legacy432 ? .a4_432 : .standard440
         }
         if let v = s["contentLanguage"]?.stringValue { settings.contentLanguage = v }
         if let v = s["contentRegion"]?.stringValue { settings.contentRegion = v }

@@ -23,11 +23,23 @@ public struct PosterTimedWord: Sendable, Equatable {
     }
 }
 
+public struct PosterSubLine: Sendable, Equatable, Hashable {
+    public let text: String
+    public let alpha: Double
+
+    public init(text: String, alpha: Double) {
+        self.text = text
+        self.alpha = alpha
+    }
+}
+
 public struct PosterLineEntry: Sendable, Equatable {
     public let line: LyricLine
-    public let subText: String?
-    public let subAlpha: Double
+    public let subTexts: [PosterSubLine]
     public let isBackground: Bool
+
+    public var subText: String? { subTexts.first?.text }
+    public var subAlpha: Double { subTexts.first?.alpha ?? 0.56 }
 
     public init(
         line: LyricLine,
@@ -36,8 +48,17 @@ public struct PosterLineEntry: Sendable, Equatable {
         isBackground: Bool = false
     ) {
         self.line = line
-        self.subText = subText
-        self.subAlpha = subAlpha
+        self.subTexts = subText.map { [PosterSubLine(text: $0, alpha: subAlpha)] } ?? []
+        self.isBackground = isBackground
+    }
+
+    public init(
+        line: LyricLine,
+        subTexts: [PosterSubLine],
+        isBackground: Bool = false
+    ) {
+        self.line = line
+        self.subTexts = subTexts
         self.isBackground = isBackground
     }
 }
@@ -321,6 +342,17 @@ public enum PosterExpressiveMath {
         return max(0.35, min(1.0, containerHeight / total))
     }
 
+    /// Checks whether a lyric block's widest word and combined primary + sub-track heights fit inside bounds.
+    public static func posterBlockFits(
+        widestWord: Double,
+        fitWidth: Double,
+        primaryHeight: Double,
+        subsHeight: Double,
+        maxHeight: Double
+    ) -> Bool {
+        widestWord <= fitWidth && (primaryHeight + subsHeight) <= maxHeight
+    }
+
     // MARK: - Line Timing, Overlaps & Interludes
 
     public static func prepareLines(
@@ -328,14 +360,31 @@ public enum PosterExpressiveMath {
         subLines: [LyricLine]? = nil,
         subAlpha: Double = 0.56
     ) -> [PosterLineEntry] {
+        let tracks: [LyricsSubTrack] = subLines.map {
+            [LyricsSubTrack(lines: $0, alpha: subAlpha, isRomanization: false)]
+        } ?? []
+        return prepareLines(lines: lines, subTracks: tracks)
+    }
+
+    /// Flattens lead and background vocals, pairing 0, 1, or 2 deduplicated sub-lines (romanization + translation).
+    public static func prepareLines(
+        lines: [LyricLine],
+        subTracks: [LyricsSubTrack]
+    ) -> [PosterLineEntry] {
         var out: [PosterLineEntry] = []
         out.reserveCapacity(lines.count)
         for (index, line) in lines.enumerated() {
-            let sub = (subLines != nil && index < (subLines?.count ?? 0)) ? subLines?[index] : nil
             let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !line.isGap && !trimmed.isEmpty {
-                let subText = sub?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let validSub = (subText != nil && !(subText?.isEmpty ?? true) && subText != trimmed) ? subText : nil
+                var subTexts: [PosterSubLine] = []
+                for track in subTracks {
+                    guard index < track.lines.count else { continue }
+                    let candidate = track.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !candidate.isEmpty else { continue }
+                    guard LyricsLineResolver.textDiffers(candidate, line.text) else { continue }
+                    guard !subTexts.contains(where: { !LyricsLineResolver.textDiffers(candidate, $0.text) }) else { continue }
+                    subTexts.append(PosterSubLine(text: candidate, alpha: track.alpha))
+                }
                 let leadLine = LyricLine(
                     id: line.id,
                     timeMs: line.timeMs,
@@ -345,13 +394,21 @@ public enum PosterExpressiveMath {
                     background: nil,
                     alignment: line.alignment
                 )
-                out.append(PosterLineEntry(line: leadLine, subText: validSub, subAlpha: subAlpha, isBackground: false))
+                out.append(PosterLineEntry(line: leadLine, subTexts: subTexts, isBackground: false))
             }
             if let bg = line.background {
                 let bgTrimmed = bg.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !bg.isGap && !bgTrimmed.isEmpty {
-                    let bgSub = sub?.background?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let validBgSub = (bgSub != nil && !(bgSub?.isEmpty ?? true) && bgSub != bgTrimmed) ? bgSub : nil
+                    var bgSubTexts: [PosterSubLine] = []
+                    for track in subTracks {
+                        guard index < track.lines.count,
+                              let bgCandidateRaw = track.lines[index].background?.text else { continue }
+                        let candidate = bgCandidateRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !candidate.isEmpty else { continue }
+                        guard LyricsLineResolver.textDiffers(candidate, bg.text) else { continue }
+                        guard !bgSubTexts.contains(where: { !LyricsLineResolver.textDiffers(candidate, $0.text) }) else { continue }
+                        bgSubTexts.append(PosterSubLine(text: candidate, alpha: track.alpha))
+                    }
                     let bgLine = LyricLine(
                         id: bg.id,
                         timeMs: bg.timeMs,
@@ -361,7 +418,7 @@ public enum PosterExpressiveMath {
                         background: nil,
                         alignment: .end
                     )
-                    out.append(PosterLineEntry(line: bgLine, subText: validBgSub, subAlpha: subAlpha, isBackground: true))
+                    out.append(PosterLineEntry(line: bgLine, subTexts: bgSubTexts, isBackground: true))
                 }
             }
         }

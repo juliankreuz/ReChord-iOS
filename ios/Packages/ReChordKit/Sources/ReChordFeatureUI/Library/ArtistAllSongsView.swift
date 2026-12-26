@@ -53,17 +53,20 @@ struct ArtistAllSongsView: View {
         LibrarySortEngine.availableSongFields(for: songs, activeField: sortOption.field)
     }
 
-    private var displayedSongs: [Song] {
-        let base: [Song] = userAppliedSort
+    private var baseSongs: [Song] {
+        userAppliedSort
             ? LibrarySortEngine.sortSongs(
                 songs,
                 by: sortOption,
                 ignoreArticles: player.settings.localIgnoreArticles
             )
             : songs
+    }
+
+    private var displayedSongs: [Song] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return base }
-        return base.filter { song in
+        guard !query.isEmpty else { return baseSongs }
+        return baseSongs.filter { song in
             song.title.localizedCaseInsensitiveContains(query)
                 || song.artist.localizedCaseInsensitiveContains(query)
                 || (song.albumName?.localizedCaseInsensitiveContains(query) ?? false)
@@ -71,7 +74,9 @@ struct ArtistAllSongsView: View {
     }
 
     var body: some View {
+        let fullSongs = baseSongs
         let activeSongs = displayedSongs
+        let isFiltering = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         List {
             Section {
                 VStack(spacing: 10) {
@@ -129,7 +134,13 @@ struct ArtistAllSongsView: View {
                     ForEach(Array(activeSongs.enumerated()), id: \.offset) { index, song in
                         HStack(spacing: 10) {
                             Button {
-                                player.playCollection(activeSongs, startIndex: index)
+                                let resolved = DetailTrackPlaybackResolver.resolve(
+                                    fullSongs: fullSongs,
+                                    displayedSongs: activeSongs,
+                                    tappedIndex: index,
+                                    preserveFullContext: isFiltering
+                                )
+                                player.playCollection(resolved.songs, startIndex: resolved.startIndex)
                             } label: {
                                 HStack(spacing: 12) {
                                     SongArtworkView(song: song, size: 46, cornerRadius: 8)

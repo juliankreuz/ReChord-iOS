@@ -195,12 +195,28 @@ public final class AppSettings {
         didSet { defaults.set(sleepTimerFadeOut, forKey: Keys.sleepTimerFadeOut) }
     }
 
-    // MARK: - 12-Band Equalizer & Tone Pad
+    // MARK: - 12-Band Equalizer, Tone Pad & Parametric EQ (PEQ)
     public var eqEnabled: Bool {
         didSet { defaults.set(eqEnabled, forKey: Keys.eqEnabled) }
     }
+    public var eqMode: EqualizerMode {
+        didSet {
+            defaults.set(eqMode.rawValue, forKey: Keys.eqMode)
+            let shouldUseTonePad = eqMode == .dynamic
+            if eqUseTonePad != shouldUseTonePad {
+                eqUseTonePad = shouldUseTonePad
+            }
+        }
+    }
     public var eqUseTonePad: Bool {
-        didSet { defaults.set(eqUseTonePad, forKey: Keys.eqUseTonePad) }
+        didSet {
+            defaults.set(eqUseTonePad, forKey: Keys.eqUseTonePad)
+            if eqUseTonePad && eqMode != .dynamic {
+                eqMode = .dynamic
+            } else if !eqUseTonePad && eqMode == .dynamic {
+                eqMode = .manual
+            }
+        }
     }
     public var eqBandsDb: [Float] {
         didSet { saveCodable(eqBandsDb, forKey: Keys.eqBandsDb) }
@@ -228,6 +244,43 @@ public final class AppSettings {
     }
     public var customEqPresets: [CustomEqualizerPreset] {
         didSet { saveCodable(customEqPresets, forKey: Keys.customEqPresets) }
+    }
+    public var peqProfiles: [PeqProfile] {
+        didSet { saveCodable(peqProfiles, forKey: Keys.peqProfiles) }
+    }
+    public var activePeqProfileId: String? {
+        didSet {
+            if let id = activePeqProfileId, !id.isEmpty {
+                defaults.set(id, forKey: Keys.activePeqProfileId)
+            } else {
+                defaults.removeObject(forKey: Keys.activePeqProfileId)
+            }
+        }
+    }
+
+    // MARK: - Playback Speed, Pitch & Concert Tuning
+    public var playbackSpeed: Float {
+        didSet {
+            let clamped = PlaybackTuning.clampSpeed(playbackSpeed)
+            if playbackSpeed != clamped {
+                playbackSpeed = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.playbackSpeed)
+        }
+    }
+    public var playbackPitchSemitones: Float {
+        didSet {
+            let clamped = PlaybackTuning.clampSemitones(playbackPitchSemitones)
+            if playbackPitchSemitones != clamped {
+                playbackPitchSemitones = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.playbackPitchSemitones)
+        }
+    }
+    public var concertTuning: ConcertTuning {
+        didSet { defaults.set(concertTuning.rawValue, forKey: Keys.concertTuning) }
     }
 
     // MARK: - Content Preferences & Home Sections
@@ -616,7 +669,15 @@ public final class AppSettings {
         self.sleepTimerFadeOut = defaults.object(forKey: Keys.sleepTimerFadeOut) as? Bool ?? true
 
         self.eqEnabled = defaults.object(forKey: Keys.eqEnabled) as? Bool ?? false
-        self.eqUseTonePad = defaults.object(forKey: Keys.eqUseTonePad) as? Bool ?? false
+        let savedUseTonePad = defaults.object(forKey: Keys.eqUseTonePad) as? Bool ?? false
+        let resolvedEqMode: EqualizerMode
+        if let storedMode = EqualizerMode.fromStored(defaults.string(forKey: Keys.eqMode)) {
+            resolvedEqMode = storedMode
+        } else {
+            resolvedEqMode = savedUseTonePad ? .dynamic : .manual
+        }
+        self.eqMode = resolvedEqMode
+        self.eqUseTonePad = resolvedEqMode == .dynamic
         var corruptKeys: Set<String> = []
         let loadedBands: [Float] = Self.loadLossyArray(defaults, forKey: Keys.eqBandsDb, corruptKeys: &corruptKeys) ?? EqualizerPreset.flat.bandsDb
         self.eqBandsDb = EqCurve.migrateBands(loadedBands)
@@ -628,6 +689,20 @@ public final class AppSettings {
         self.eqLimiterEnabled = defaults.object(forKey: Keys.eqLimiterEnabled) as? Bool ?? true
         self.eqBalance = defaults.object(forKey: Keys.eqBalance) as? Float ?? 0.0
         self.customEqPresets = Self.loadLossyArray(defaults, forKey: Keys.customEqPresets, corruptKeys: &corruptKeys) ?? []
+        self.peqProfiles = Self.loadLossyArray(defaults, forKey: Keys.peqProfiles, corruptKeys: &corruptKeys) ?? []
+        self.activePeqProfileId = defaults.string(forKey: Keys.activePeqProfileId)
+
+        let loadedSpeed = defaults.object(forKey: Keys.playbackSpeed) as? Float ?? PlaybackTuning.speedDefault
+        self.playbackSpeed = PlaybackTuning.clampSpeed(loadedSpeed)
+        let loadedPitch = defaults.object(forKey: Keys.playbackPitchSemitones) as? Float ?? PlaybackTuning.pitchSemitonesDefault
+        self.playbackPitchSemitones = PlaybackTuning.clampSemitones(loadedPitch)
+        if let storedTuning = ConcertTuning.fromStored(defaults.string(forKey: Keys.concertTuning)) {
+            self.concertTuning = storedTuning
+        } else if (defaults.object(forKey: Keys.legacyTuning432Hz) as? Bool) == true {
+            self.concertTuning = .a4_432
+        } else {
+            self.concertTuning = .standard440
+        }
 
         self.contentLanguage = defaults.string(forKey: Keys.contentLanguage) ?? "System"
         self.contentRegion = defaults.string(forKey: Keys.contentRegion) ?? "Auto"

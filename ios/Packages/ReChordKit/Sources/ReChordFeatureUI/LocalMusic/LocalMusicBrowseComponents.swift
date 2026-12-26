@@ -22,6 +22,7 @@ struct LocalTrackRow: View {
     var isSelected: Bool = false
     var onToggleSelect: (() -> Void)? = nil
     var onEnterSelect: (() -> Void)? = nil
+    var onPlay: (() -> Void)? = nil
 
     var body: some View {
         let canEdit = actions != nil && AudioTagEditor.canEditTags(for: song)
@@ -37,6 +38,8 @@ struct LocalTrackRow: View {
             Button {
                 if isSelecting, let onToggleSelect {
                     onToggleSelect()
+                } else if let onPlay {
+                    onPlay()
                 } else {
                     player.playCollection(list, startIndex: index, shuffle: false)
                 }
@@ -84,6 +87,7 @@ struct LocalTrackRow: View {
                     onUploadToWebDAV: uploadHandler,
                     onEditTags: canEdit ? { actions?.onEditTags(song) } : nil,
                     onChangeArtwork: canEdit ? { actions?.onChangeArtwork(song) } : nil,
+                    onSaveLyrics: (actions != nil && isLocal) ? { actions?.onSaveLyrics(song) } : nil,
                     onRemoveFromLibrary: (actions != nil && isLocal) ? { actions?.onRemoveFromLibrary(song) } : nil,
                     onDeleteFromDevice: canDelete ? { actions?.onDeleteFromDevice(song) } : nil,
                     onOpenFolder: (actions != nil && isLocal) ? { actions?.onOpenFolder(song) } : nil,
@@ -102,6 +106,7 @@ struct LocalTrackRow: View {
                     onUploadToWebDAV: uploadHandler,
                     onEditTags: canEdit ? { actions?.onEditTags(song) } : nil,
                     onChangeArtwork: canEdit ? { actions?.onChangeArtwork(song) } : nil,
+                    onSaveLyrics: (actions != nil && isLocal) ? { actions?.onSaveLyrics(song) } : nil,
                     onRemoveFromLibrary: (actions != nil && isLocal) ? { actions?.onRemoveFromLibrary(song) } : nil,
                     onDeleteFromDevice: canDelete ? { actions?.onDeleteFromDevice(song) } : nil,
                     onOpenFolder: (actions != nil && isLocal) ? { actions?.onOpenFolder(song) } : nil,

@@ -124,6 +124,7 @@ public final class NowPlayingBridge {
         elapsedSeconds: Double,
         durationSeconds: Double,
         isPlaying: Bool,
+        playbackRate: Double = 1.0,
         artworkData: Data? = nil
     ) {
         let infoCenter = MPNowPlayingInfoCenter.default()
@@ -138,12 +139,13 @@ public final class NowPlayingBridge {
 
         let safeElapsed = elapsedSeconds.isFinite ? max(0, elapsedSeconds) : 0
         let safeDuration = durationSeconds.isFinite ? max(0, durationSeconds) : 0
+        let safeRate = (playbackRate.isFinite && playbackRate > 0) ? playbackRate : 1.0
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: song.title,
             MPMediaItemPropertyArtist: song.artist,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: safeElapsed,
             MPMediaItemPropertyPlaybackDuration: safeDuration,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? safeRate : 0.0,
         ]
         if let album = song.albumName, !album.isEmpty {
             info[MPMediaItemPropertyAlbumTitle] = album

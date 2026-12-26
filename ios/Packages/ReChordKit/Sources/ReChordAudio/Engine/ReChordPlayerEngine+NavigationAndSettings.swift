@@ -46,7 +46,9 @@ extension ReChordPlayerEngine {
         upcomingAutomixSummary = nil
         isAnalyzingAutomix = false
         automixActivePlan = nil
+        automixActiveWindow = nil
         automixTransitionTriggeredForSongId = nil
+        resetAutomixArmRetries()
         sleepTimerEndOfTrack = false
         sleepTimerStopAfterEntryId = nil
         sleepTimerStopAfterTitle = nil
@@ -211,9 +213,22 @@ extension ReChordPlayerEngine {
         let upper = safeDuration > 0 ? safeDuration : min(max(0, seconds), 86_400.0 * 7)
         let clamped = ReChordSafeMath.clampedFinite(seconds, min: 0, max: upper, default: 0)
         clock.currentTime = clamped
+        // Seeking cancels any in-flight AutoMix blend and re-arms the track pair (Android #140 parity).
+        automixTransitionTriggeredForSongId = nil
+        automixActiveWindow = nil
+        resetAutomixArmRetries()
+        if automixLiveStatus != nil {
+            automixLiveStatus = nil
+            if !isSleepTimerFadingOut && playbackFadeTask == nil {
+                restoreUnityOutputVolume()
+            }
+        }
+        if settings.automixEnabled && !isEffectivePurePathActive && automixActivePlan == nil {
+            refreshAutomixPlanIfNeeded()
+        }
         if usingRemoteTransport {
             remotePlayer.seek(to: clamped)
-            updateNowPlayingMetadata()
+            updateNowPlayingMetadata(refreshLiveClock: false)
             return
         }
         // Never wake AVAudioEngine against a deactivated AVAudioSession when seeking while paused & idle-suspended.
@@ -223,31 +238,31 @@ extension ReChordPlayerEngine {
             renderState.setPlaying(false)
             needsSeekOnResume = true
             remotePlayer.syncVideoToExternalClock(seconds: clamped, playing: false, forceSeek: true)
-            updateNowPlayingMetadata()
+            updateNowPlayingMetadata(refreshLiveClock: false)
             return
         }
         if let progressive = activeProgressiveStream {
             if isPlaying { progressive.resumeDownload() }
             restartProgressiveDecode(stream: progressive, startOffsetSeconds: clamped, autoPlay: isPlaying)
             remotePlayer.syncVideoToExternalClock(seconds: clamped, playing: isPlaying, forceSeek: true)
-            updateNowPlayingMetadata()
+            updateNowPlayingMetadata(refreshLiveClock: false)
             return
         }
         if let webmOpus = activeWebMOpusStream {
             if isPlaying { webmOpus.resumeDownload() }
             restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: clamped, autoPlay: isPlaying)
             remotePlayer.syncVideoToExternalClock(seconds: clamped, playing: isPlaying, forceSeek: true)
-            updateNowPlayingMetadata()
+            updateNowPlayingMetadata(refreshLiveClock: false)
             return
         }
         if let meta = activeLocalMetadata, meta.songVideoId == song.videoId {
             restartLocalDecode(metadata: meta, startOffsetSeconds: clamped, autoPlay: isPlaying)
-            updateNowPlayingMetadata()
+            updateNowPlayingMetadata(refreshLiveClock: false)
             return
         }
         guard let url = activeLocalPlaybackURL ?? song.localURL else { return }
         startDecoding(url: url, song: song, startOffsetSeconds: clamped, autoPlay: isPlaying)
-        updateNowPlayingMetadata()
+        updateNowPlayingMetadata(refreshLiveClock: false)
     }
 
     /// Syncs EQ, Pure Path (global or USB DAC Auto Pure Path), Skip Silence, ReplayGain, and Loudness Normalization settings atomically.
@@ -261,6 +276,7 @@ extension ReChordPlayerEngine {
             automixTask = nil
             isAnalyzingAutomix = false
             automixActivePlan = nil
+            automixActiveWindow = nil
             automixLiveStatus = nil
             upcomingAutomixSummary = nil
             if hadVolumeEffect {
@@ -313,13 +329,43 @@ extension ReChordPlayerEngine {
             }
             return (0, nil)
         }()
-        let eqOn = !bypass && (settings.eqEnabled || rgInfo.source != nil)
+        let eqOn = !bypass && ((settings.eqEnabled && !curve.isEffectivelyFlat) || rgInfo.source != nil)
         let rgDb = rgInfo.db
         activeLoudnessGainDb = rgInfo.source != nil ? Double(rgDb) : nil
         activeLoudnessSource = rgInfo.source
         renderState.eq.apply(enabled: eqOn, curve: curve, replayGainDb: rgDb)
+        applyPlaybackTuningToNodes()
+        syncOutputLatency()
         syncSpectrumCaptureState()
         recomputeFidelity()
+    }
+
+    /// Applies playback Speed, Pitch, and Concert Tuning (A4=432 Hz / C5=528 Hz) immediately to
+    /// CoreAudio (`AVAudioUnitTimePitch`), `AVPlayer` (`defaultRate`/`rate`), Lock Screen metadata, and fidelity.
+    public func applyPlaybackTuning() {
+        applyPlaybackTuningToNodes()
+        syncOutputLatency()
+        recomputeFidelity()
+        if currentSong != nil {
+            updateNowPlayingMetadata()
+        }
+    }
+
+    internal func applyPlaybackTuningToNodes() {
+        let bypass = isEffectivePurePathActive
+        let speed = effectivePlaybackSpeed
+        let pitchCents = effectivePlaybackPitchCents
+        let tpActive = !bypass && settings.isPlaybackTuningActive
+        if let tp = timePitchNode {
+            let wasBypassed = tp.bypass
+            tp.rate = tpActive ? speed : 1.0
+            tp.pitch = tpActive ? pitchCents : 0.0
+            tp.bypass = !tpActive
+            if wasBypassed != tp.bypass {
+                tp.reset()
+            }
+        }
+        remotePlayer.setPlaybackSpeed(speed)
     }
 
     /// Applies changes to Pure Path, Auto Pure Path on USB DAC, or Native USB DAC Rate Matching immediately:
@@ -328,6 +374,9 @@ extension ReChordPlayerEngine {
     public func applyOutputRoutingSettings() {
         lastNegotiatedRateKey = nil
         syncDspSettings()
+        if currentSong != nil {
+            updateNowPlayingMetadata()
+        }
         let desiredGraphDirect = shouldPreferDirectOutputGraph
         let desiredRate = activeFormat.sourceSampleRateHz
         let matchRate = settings.shouldMatchNativeSampleRate(for: activeFormat.routeKind)

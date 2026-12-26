@@ -1,8 +1,8 @@
-// ReChordNetwork — Multi-provider Synced Lyrics engine (Local .lrc, BetterLyrics TTML, LyricsPlus, SimpMusic, LRCLIB).
+// ReChordNetwork — Multi-provider Synced Lyrics engine (Local .lrc/.txt, Embedded tags,
+// BetterLyrics TTML, LyricsPlus, SimpMusic, LRCLIB).
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import Foundation
-import Observation
 import ReChordCore
 import Synchronization
 
@@ -10,7 +10,10 @@ import Synchronization
 public actor LyricsService {
     public static let shared = LyricsService()
 
+    public typealias EmbeddedLyricsReader = @Sendable (URL) async -> String?
+
     private let session: URLSession
+    private let embeddedLyricsReaderLock: Mutex<EmbeddedLyricsReader?>
     private var cache: [String: LyricsResult] = [:]
     private var cacheOrder: [String] = []
     private var negativeCache: [String: Date] = [:]
@@ -18,6 +21,8 @@ public actor LyricsService {
     private var cacheGeneration: UInt64 = 0
     private static let maxCacheEntries = 128
     private static let negativeCacheTTLSeconds: TimeInterval = 600
+    private static let maxLocalLrcBytes = 8 * 1024 * 1024
+    private static let maxLocalTxtBytes = LyricsSerializer.maxLyricsChars * 4
     private var lastGoodLyricsPlusHost: String?
 
     private static let lyricsPlusMirrors = [
@@ -32,7 +37,11 @@ public actor LyricsService {
     private static let lrcLibBase = "https://lrclib.net/api"
     private static let offsetDefaultsPrefix = "rechord.lyrics.offset."
 
-    public init(session: URLSession? = nil) {
+    public init(
+        session: URLSession? = nil,
+        embeddedLyricsReader: EmbeddedLyricsReader? = nil
+    ) {
+        self.embeddedLyricsReaderLock = Mutex(embeddedLyricsReader)
         if let session {
             self.session = session
         } else {
@@ -48,6 +57,12 @@ public actor LyricsService {
             ]
             self.session = URLSession(configuration: config)
         }
+    }
+
+    /// Registers an embedded container lyrics reader (wired by `ReChordAppContainer` to
+    /// `AudioTagEditor.readEmbeddedLyrics(from:)` without introducing a module dependency cycle).
+    public nonisolated func setEmbeddedLyricsReader(_ reader: EmbeddedLyricsReader?) {
+        embeddedLyricsReaderLock.withLock { $0 = reader }
     }
 
     /// Computes a stable identity key for lyrics caching, offset persistence, and romanization,
@@ -135,8 +150,15 @@ public actor LyricsService {
     ) async -> LyricsResult? {
         if !allowNetwork {
             switch provider {
-            case .auto, .localLrc:
-                return loadLocalSidecar(for: song, stableKey: stableKey)
+            case .auto:
+                return await loadBestLocalLyrics(for: song, stableKey: stableKey)
+            case .localLrc:
+                return loadLocalSidecar(for: song, stableKey: stableKey, includePlainTxt: true)
+            case .embedded:
+                if let embedded = await loadEmbeddedLyrics(for: song, stableKey: stableKey) {
+                    return embedded
+                }
+                return loadLocalSidecar(for: song, stableKey: stableKey, includePlainTxt: false)
             case .betterLyrics, .lyricsPlus, .simpMusic, .lrcLib:
                 return nil
             }
@@ -145,7 +167,12 @@ public actor LyricsService {
         case .auto:
             return await fetchWaterfall(for: song, stableKey: stableKey)
         case .localLrc:
-            return loadLocalSidecar(for: song, stableKey: stableKey)
+            return loadLocalSidecar(for: song, stableKey: stableKey, includePlainTxt: true)
+        case .embedded:
+            if let embedded = await loadEmbeddedLyrics(for: song, stableKey: stableKey) {
+                return embedded
+            }
+            return loadLocalSidecar(for: song, stableKey: stableKey, includePlainTxt: false)
         case .betterLyrics:
             return await fetchBetterLyrics(for: song, stableKey: stableKey)
         case .lyricsPlus:
@@ -154,6 +181,23 @@ public actor LyricsService {
             return await fetchSimpMusic(for: song, stableKey: stableKey)
         case .lrcLib:
             return await fetchLrcLib(for: song, stableKey: stableKey)
+        }
+    }
+
+    /// Evicts cached & negative-cached entries for a specific song (e.g. after saving local lyrics).
+    public func invalidateCache(for song: Song) {
+        let prefix = "\(Self.stableSongKey(for: song))#"
+        cacheGeneration &+= 1
+        let matchingInFlight = inFlight.keys.filter { $0.hasPrefix(prefix) }
+        for key in matchingInFlight {
+            inFlight.removeValue(forKey: key)?.cancel()
+        }
+        cacheOrder.removeAll { $0.hasPrefix(prefix) }
+        for key in cache.keys where key.hasPrefix(prefix) {
+            cache.removeValue(forKey: key)
+        }
+        for key in negativeCache.keys where key.hasPrefix(prefix) {
+            negativeCache.removeValue(forKey: key)
         }
     }
 
@@ -198,12 +242,18 @@ public actor LyricsService {
     }
 
     private func fetchWaterfall(for song: Song, stableKey: String) async -> LyricsResult? {
-        if let local = loadLocalSidecar(for: song, stableKey: stableKey) {
+        let local = await loadBestLocalLyrics(for: song, stableKey: stableKey)
+        // Only timed/synced local or embedded lyrics short-circuit network lookup (matching Android EmbeddedLyrics.isSynced);
+        // plain unsynced local lyrics remain as a guaranteed fallback if online sources find no synced match.
+        if let local, local.isSynced {
             return local
         }
 
         if let primary = await fetchOnlineWaterfall(for: song, stableKey: stableKey) {
-            return primary
+            if primary.isSynced || local == nil {
+                return primary
+            }
+            return local
         }
 
         // Secondary karaoke fallback: only activates when the primary strict lookup misses
@@ -219,10 +269,12 @@ public actor LyricsService {
                 sourceKind: song.sourceKind
             )
             if let hit = await fetchOnlineWaterfall(for: synthetic, stableKey: stableKey, skipVideoIdLookup: true) {
-                return LyricsResult(songId: stableKey, lines: hit.lines, provider: hit.provider)
+                if hit.isSynced || local == nil {
+                    return LyricsResult(songId: stableKey, lines: hit.lines, provider: hit.provider)
+                }
             }
         }
-        return nil
+        return local
     }
 
     private func fetchOnlineWaterfall(for song: Song, stableKey: String, skipVideoIdLookup: Bool = false) async -> LyricsResult? {
@@ -251,18 +303,84 @@ public actor LyricsService {
         return better
     }
 
-    // MARK: - Provider 1: Local .lrc Sidecar
+    // MARK: - Provider 1: Local Sidecar (.lrc / lyrics.lrc / .txt) & Embedded Container Lyrics
 
-    private func loadLocalSidecar(for song: Song, stableKey: String) -> LyricsResult? {
-        guard let localURL = song.localURL else { return nil }
-        let lrcURL = localURL.deletingPathExtension().appendingPathExtension("lrc")
-        guard FileManager.default.fileExists(atPath: lrcURL.path) else { return nil }
-        let text = (try? String(contentsOf: lrcURL, encoding: .utf8))
-            ?? (try? String(contentsOf: lrcURL, encoding: .isoLatin1))
-        guard let text else { return nil }
-        let lines = LyricsParser.parseAuto(text)
+    private func loadBestLocalLyrics(for song: Song, stableKey: String) async -> LyricsResult? {
+        if let syncedLrc = loadLocalSidecar(for: song, stableKey: stableKey, includePlainTxt: false) {
+            return syncedLrc
+        }
+        if let embedded = await loadEmbeddedLyrics(for: song, stableKey: stableKey) {
+            return embedded
+        }
+        return loadLocalSidecar(for: song, stableKey: stableKey, includePlainTxt: true)
+    }
+
+    private func loadEmbeddedLyrics(for song: Song, stableKey: String) async -> LyricsResult? {
+        guard !LyricsSerializer.isCueVirtualSlice(song),
+              !song.isCueSplitTrack,
+              let localURL = song.localURL else {
+            return nil
+        }
+        guard let reader = embeddedLyricsReaderLock.withLock({ $0 }) else { return nil }
+        guard let raw = await reader(localURL),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let lines = LyricsParser.parseAuto(raw)
         guard !lines.isEmpty else { return nil }
-        return LyricsResult(songId: stableKey, lines: lines, provider: .localLrc)
+        return LyricsResult(songId: stableKey, lines: lines, provider: .embedded)
+    }
+
+    private func loadLocalSidecar(
+        for song: Song,
+        stableKey: String,
+        includePlainTxt: Bool
+    ) -> LyricsResult? {
+        guard !LyricsSerializer.isCueVirtualSlice(song),
+              !song.isCueSplitTrack,
+              let localURL = song.localURL else {
+            return nil
+        }
+        let parent = localURL.deletingLastPathComponent()
+        let lrcURL: URL
+        if localURL.pathExtension.lowercased() == "m3u8" {
+            lrcURL = parent.appendingPathComponent("lyrics.lrc")
+        } else {
+            lrcURL = localURL.deletingPathExtension().appendingPathExtension("lrc")
+        }
+        if let text = readBoundedLocalText(at: lrcURL, maxBytes: Self.maxLocalLrcBytes) {
+            let lines = LyricsParser.parseAuto(text)
+            if !lines.isEmpty {
+                return LyricsResult(songId: stableKey, lines: lines, provider: .localLrc)
+            }
+        }
+        if includePlainTxt, localURL.pathExtension.lowercased() != "m3u8" {
+            let txtURL = localURL.deletingPathExtension().appendingPathExtension("txt")
+            if let text = readBoundedLocalText(at: txtURL, maxBytes: Self.maxLocalTxtBytes) {
+                let lines = LyricsParser.parsePlain(text)
+                if !lines.isEmpty {
+                    return LyricsResult(songId: stableKey, lines: lines, provider: .localLrc)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func readBoundedLocalText(at url: URL, maxBytes: Int) -> String? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            return nil
+        }
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size > 0, size <= maxBytes else {
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
     }
 
     // MARK: - Provider 2: BetterLyrics (Apple TTML)
@@ -598,352 +716,5 @@ public actor LyricsService {
             return ReChordSafeMath.safeRoundedInt64(d, min: 0, max: maxTimeMs)
         }
         return nil
-    }
-}
-
-// MARK: - MainActor Observable Lyrics Store
-
-@MainActor
-@Observable
-public final class LyricsStore {
-    public private(set) var currentSongId: String?
-    public private(set) var result: LyricsResult?
-    public private(set) var isLoading: Bool = false
-    /// Per-song timing offset in milliseconds (`-5_000...5_000`).
-    public private(set) var songOffsetMs: Int64 = 0
-    /// Global timing offset applied to every song (`-5_000...5_000`, synced with `AppSettings.globalLyricsOffsetMs`).
-    public private(set) var globalOffsetMs: Int64 = 0
-    /// Effective timing offset applied to lyrics highlighting, auto-scroll, and line-tap seeking.
-    public var offsetMs: Int64 {
-        AppSettings.clampLyricsOffsetMs(globalOffsetMs + songOffsetMs)
-    }
-    public var preferredProvider: LyricsProviderKind = .auto
-    public var translatedLines: [Int: String] = [:]
-    public var displayMode: LyricsDisplayMode = .original
-    public private(set) var romanizationState: LyricsRomanizationState = .idle
-    public var autoRomanizeEnabled: Bool = true
-    public var targetLanguageTag: String = Locale.current.identifier
-    public var isLocalOnlyMode: Bool = false
-
-    public var showTranslation: Bool {
-        get { displayMode == .translated }
-        set {
-            if newValue {
-                romanizationTask?.cancel()
-                if romanizationState == .loading {
-                    romanizationState = .idle
-                }
-                displayMode = .translated
-            } else if displayMode == .translated {
-                displayMode = .original
-            }
-        }
-    }
-
-    public var showingRomanization: Bool {
-        displayMode == .romanized
-    }
-
-    public var showingTranslation: Bool {
-        displayMode == .translated
-    }
-
-    /// Exact Android sub-line opacity: `0.74` for romanization pronunciation, `0.56` for translation.
-    public var subAlpha: Double {
-        showingRomanization ? 0.74 : 0.56
-    }
-
-    /// Active secondary lyric track (romanized or translated), aligned 1:1 with `result.lines`.
-    public var activeSecondaryLines: [LyricLine]? {
-        switch displayMode {
-        case .original:
-            return nil
-        case .romanized:
-            if case .ready(let lines) = romanizationState {
-                return lines
-            }
-            return nil
-        case .translated:
-            guard let original = result?.lines, !translatedLines.isEmpty else { return nil }
-            return original.map { line in
-                let mappedText = translatedLines[line.id] ?? line.text
-                return LyricLine(
-                    id: line.id,
-                    timeMs: line.timeMs,
-                    text: mappedText,
-                    words: LyricsRomanizer.retimeWords(source: line, transformed: mappedText),
-                    sungUntilMs: line.sungUntilMs,
-                    background: line.background,
-                    alignment: line.alignment
-                )
-            }
-        }
-    }
-
-    /// Primary & secondary lines for Poster, Full Lyrics, and Share Cards (matching Android `resolveLyricsLines`).
-    public func resolvedLines(swapped: Bool) -> (primary: [LyricLine], subLines: [LyricLine]?) {
-        LyricsLineResolver.resolve(
-            original: result?.lines ?? [],
-            activeSecondary: activeSecondaryLines,
-            swap: swapped
-        )
-    }
-
-    /// Displayed lines for compact inline strip & plain Poster fallback (active secondary or original).
-    public var displayedLines: [LyricLine] {
-        activeSecondaryLines ?? (result?.lines ?? [])
-    }
-
-    /// Convenience `LyricsResult` carrying `displayedLines` for inline lyric strips.
-    public var displayedResult: LyricsResult? {
-        guard let result else { return nil }
-        guard let secondary = activeSecondaryLines else { return result }
-        return LyricsResult(songId: result.songId, lines: secondary, provider: result.provider)
-    }
-
-    private struct TaskHandles: Sendable {
-        var loadTask: Task<Void, Never>?
-        var romanizationTask: Task<Void, Never>?
-    }
-
-    private let service: LyricsService
-    private let romanizer: any LyricsRomanizing
-    private let taskHandles = Mutex(TaskHandles())
-
-    private var loadTask: Task<Void, Never>? {
-        get { taskHandles.withLock { $0.loadTask } }
-        set { taskHandles.withLock { $0.loadTask = newValue } }
-    }
-
-    private var romanizationTask: Task<Void, Never>? {
-        get { taskHandles.withLock { $0.romanizationTask } }
-        set { taskHandles.withLock { $0.romanizationTask = newValue } }
-    }
-
-    public init(
-        service: LyricsService = .shared,
-        romanizer: any LyricsRomanizing = LyricsRomanizer.shared
-    ) {
-        self.service = service
-        self.romanizer = romanizer
-    }
-
-    deinit {
-        let handles = taskHandles.withLock { state -> TaskHandles in
-            let old = state
-            state = TaskHandles()
-            return old
-        }
-        handles.loadTask?.cancel()
-        handles.romanizationTask?.cancel()
-    }
-
-    public func setAutoRomanize(_ enabled: Bool, targetLanguageTag: String? = nil) {
-        autoRomanizeEnabled = enabled
-        if let targetLanguageTag, !targetLanguageTag.isEmpty {
-            self.targetLanguageTag = targetLanguageTag
-        }
-        guard enabled,
-              displayMode == .original,
-              romanizationState == .idle,
-              let songId = currentSongId,
-              let lines = result?.lines,
-              !lines.isEmpty
-        else { return }
-        startAutoRomanization(songId: songId, lines: lines)
-    }
-
-    public func loadIfNeeded(for song: Song?) {
-        guard let song else {
-            loadTask?.cancel()
-            romanizationTask?.cancel()
-            currentSongId = nil
-            result = nil
-            translatedLines = [:]
-            displayMode = .original
-            romanizationState = .idle
-            songOffsetMs = 0
-            isLoading = false
-            return
-        }
-        let stableKey = LyricsService.stableSongKey(for: song)
-        if currentSongId == stableKey && (result != nil || isLoading) {
-            if autoRomanizeEnabled,
-               displayMode == .original,
-               romanizationState == .idle,
-               let lines = result?.lines,
-               !lines.isEmpty {
-                startAutoRomanization(songId: stableKey, lines: lines)
-            }
-            return
-        }
-        reload(for: song)
-    }
-
-    public func reload(for song: Song) {
-        loadTask?.cancel()
-        romanizationTask?.cancel()
-        let stableKey = LyricsService.stableSongKey(for: song)
-        currentSongId = stableKey
-        songOffsetMs = LyricsService.savedOffsetMs(forSongId: stableKey)
-        result = nil
-        translatedLines = [:]
-        displayMode = .original
-        romanizationState = .idle
-        isLoading = true
-
-        let provider = preferredProvider
-        let allowNetwork = !isLocalOnlyMode
-        loadTask = Task { [weak self, service] in
-            let fetched = await service.lyrics(for: song, provider: provider, allowNetwork: allowNetwork)
-            guard !Task.isCancelled, let self, self.currentSongId == stableKey else { return }
-            self.result = fetched
-            self.isLoading = false
-            if self.autoRomanizeEnabled,
-               self.displayMode == .original,
-               self.romanizationState == .idle,
-               let lines = fetched?.lines,
-               !lines.isEmpty {
-                self.startAutoRomanization(songId: stableKey, lines: lines)
-            }
-        }
-    }
-
-    /// Manually toggles romanization on/off (matches Android `toggleRomanization`).
-    public func toggleRomanization() {
-        switch romanizationState {
-        case .ready:
-            displayMode = showingRomanization ? .original : .romanized
-        case .loading, .alreadyRomanized:
-            break
-        case .idle:
-            guard let songId = currentSongId,
-                  let lines = result?.lines,
-                  !lines.isEmpty
-            else { return }
-            romanizationTask?.cancel()
-            romanizationState = .loading
-            let target = targetLanguageTag
-            let allowNetwork = !isLocalOnlyMode
-            let romanizer = self.romanizer
-            romanizationTask = Task { [weak self] in
-                let outcome = await romanizer.romanize(
-                    trackId: songId,
-                    lines: lines,
-                    targetLanguageTag: target,
-                    allowNetwork: allowNetwork
-                )
-                guard !Task.isCancelled,
-                      let self,
-                      self.currentSongId == songId,
-                      self.result?.lines == lines
-                else { return }
-                switch outcome {
-                case .romanized(let romanizedLines, _, _):
-                    self.romanizationState = .ready(romanizedLines)
-                    self.displayMode = .romanized
-                case .alreadyRomanized:
-                    self.romanizationState = .alreadyRomanized
-                case .unavailable:
-                    self.romanizationState = .idle
-                }
-            }
-        }
-    }
-
-    /// Applies translated lines and switches display mode to `.translated`, cancelling pending romanization.
-    public func applyTranslatedLines(_ mapped: [Int: String]) {
-        romanizationTask?.cancel()
-        if romanizationState == .loading {
-            romanizationState = .idle
-        }
-        translatedLines = mapped
-        displayMode = mapped.isEmpty ? .original : .translated
-    }
-
-    private func startAutoRomanization(songId: String, lines: [LyricLine]) {
-        guard romanizationState == .idle else { return }
-        romanizationTask?.cancel()
-        romanizationState = .loading
-        let target = targetLanguageTag
-        let allowNetwork = !isLocalOnlyMode
-        let romanizer = self.romanizer
-        romanizationTask = Task { [weak self] in
-            let outcome = await romanizer.romanize(
-                trackId: songId,
-                lines: lines,
-                targetLanguageTag: target,
-                allowNetwork: allowNetwork
-            )
-            guard let self, self.currentSongId == songId, self.result?.lines == lines else { return }
-            if Task.isCancelled {
-                if self.romanizationState == .loading {
-                    self.romanizationState = .idle
-                }
-                return
-            }
-            switch outcome {
-            case .romanized(let romanizedLines, _, _):
-                self.romanizationState = .ready(romanizedLines)
-                if self.displayMode == .original {
-                    self.displayMode = .romanized
-                }
-            case .alreadyRomanized:
-                self.romanizationState = .alreadyRomanized
-            case .unavailable:
-                if self.romanizationState == .loading {
-                    self.romanizationState = .idle
-                }
-            }
-        }
-    }
-
-    /// Test-only helper to inject a preloaded `LyricsResult` deterministically.
-    public func seedForTesting(songId: String, result: LyricsResult) {
-        loadTask?.cancel()
-        romanizationTask?.cancel()
-        currentSongId = songId
-        self.result = result
-        isLoading = false
-        translatedLines = [:]
-        displayMode = .original
-        romanizationState = .idle
-        if autoRomanizeEnabled, !result.lines.isEmpty {
-            startAutoRomanization(songId: songId, lines: result.lines)
-        }
-    }
-
-    public func selectProvider(_ provider: LyricsProviderKind, for song: Song?) {
-        preferredProvider = provider
-        if let song {
-            reload(for: song)
-        }
-    }
-
-    public func syncGlobalOffset(ms: Int) {
-        globalOffsetMs = AppSettings.clampLyricsOffsetMs(Int64(ms))
-    }
-
-    public func nudgeOffset(by deltaMs: Int64) {
-        guard let songId = currentSongId else { return }
-        songOffsetMs = AppSettings.clampLyricsOffsetMs(songOffsetMs + deltaMs)
-        LyricsService.saveOffsetMs(songOffsetMs, forSongId: songId)
-    }
-
-    public func resetOffset() {
-        guard let songId = currentSongId else { return }
-        songOffsetMs = 0
-        LyricsService.saveOffsetMs(0, forSongId: songId)
-    }
-
-    public func nudgeGlobalOffset(by deltaMs: Int64, settings: AppSettings) {
-        let next = AppSettings.clampLyricsOffsetMs(globalOffsetMs + deltaMs)
-        globalOffsetMs = next
-        settings.globalLyricsOffsetMs = Int(next)
-    }
-
-    public func resetGlobalOffset(settings: AppSettings) {
-        globalOffsetMs = 0
-        settings.globalLyricsOffsetMs = 0
     }
 }

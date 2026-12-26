@@ -56,13 +56,109 @@ extension AppSettings {
         return nativeSampleRateMatching || isPurePathEffective(for: routeKind)
     }
 
-    /// Computes the active `EqCurve` based on current manual/tone-pad settings.
+    /// Computes the active `EqCurve` based on current tone-pad, 12-band, or parametric EQ settings.
     public var activeEqCurve: EqCurve {
-        guard eqEnabled && !purePathBitPerfect else { return .flat }
-        if eqUseTonePad {
+        activeEqCurve(for: .unknown)
+    }
+
+    /// Route-aware active `EqCurve` (returns `.flat` when Auto Pure Path suspends DSP on USB DAC).
+    public func activeEqCurve(for routeKind: AudioRouteKind) -> EqCurve {
+        guard eqEnabled && !isPurePathEffective(for: routeKind) else { return .flat }
+        switch eqMode {
+        case .dynamic:
             return EqCurve.tone(x: eqToneX, y: eqToneY, focused: eqToneFocused)
+        case .manual:
+            return EqCurve.manual(bandsDb: eqBandsDb, manualPreampDb: eqPreampDb, autoPreamp: eqAutoPreamp)
+        case .parametric:
+            return EqCurve.parametric(profile: activePeqProfile, autoPreamp: eqAutoPreamp)
         }
-        return EqCurve.manual(bandsDb: eqBandsDb, manualPreampDb: eqPreampDb, autoPreamp: eqAutoPreamp)
+    }
+
+    public var activePeqProfile: PeqProfile? {
+        if let id = activePeqProfileId,
+           let matched = peqProfiles.first(where: { $0.id == id }) {
+            return matched
+        }
+        return peqProfiles.first
+    }
+
+    /// Imports one or more PEQ profiles, replacing case-insensitive name duplicates in place and selecting the first imported profile.
+    @discardableResult
+    public func importPeqProfiles(_ incoming: [PeqProfile]) -> PeqProfile? {
+        guard !incoming.isEmpty else { return nil }
+        var current = peqProfiles
+        var firstImported: PeqProfile?
+        for raw in incoming {
+            let trimmed = raw.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = trimmed.isEmpty ? "Imported PEQ" : trimmed
+            let existingIdx = current.firstIndex {
+                $0.name.caseInsensitiveCompare(resolvedName) == .orderedSame
+            }
+            let profile: PeqProfile
+            if let existingIdx {
+                profile = PeqProfile(
+                    id: current[existingIdx].id,
+                    name: resolvedName,
+                    preampDb: raw.preampDb,
+                    bands: raw.bands
+                )
+                current.remove(at: existingIdx)
+            } else {
+                let rawTrimmedId = raw.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                let baseId = rawTrimmedId.isEmpty
+                    ? PeqProfileParser.defaultProfileId(name: resolvedName, index: current.count)
+                    : rawTrimmedId
+                let resolvedId: String
+                if current.contains(where: { $0.id == baseId }) {
+                    resolvedId = "\(baseId)_\(UUID().uuidString.prefix(8))"
+                } else {
+                    resolvedId = baseId
+                }
+                profile = PeqProfile(
+                    id: resolvedId,
+                    name: resolvedName,
+                    preampDb: raw.preampDb,
+                    bands: raw.bands
+                )
+            }
+            current.insert(profile, at: 0)
+            if firstImported == nil || firstImported?.id == profile.id {
+                firstImported = profile
+            }
+        }
+        peqProfiles = current
+        if let firstImported {
+            setActivePeqProfile(firstImported.id)
+        }
+        return firstImported
+    }
+
+    public func setActivePeqProfile(_ id: String?) {
+        activePeqProfileId = id
+    }
+
+    @discardableResult
+    public func renamePeqProfile(id: String, newName: String) -> Bool {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let duplicateExists = peqProfiles.contains {
+            $0.id != id && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        guard !duplicateExists else { return false }
+        guard peqProfiles.contains(where: { $0.id == id }) else { return false }
+        peqProfiles = peqProfiles.map { profile in
+            guard profile.id == id else { return profile }
+            return PeqProfile(id: profile.id, name: trimmed, preampDb: profile.preampDb, bands: profile.bands)
+        }
+        return true
+    }
+
+    public func deletePeqProfile(id: String) {
+        let updated = peqProfiles.filter { $0.id != id }
+        peqProfiles = updated
+        if activePeqProfileId == id {
+            setActivePeqProfile(updated.first?.id)
+        }
     }
 
     public var activeEqualizerLabel: String {
@@ -73,14 +169,73 @@ extension AppSettings {
     public func activeEqualizerLabel(for routeKind: AudioRouteKind) -> String {
         if isPurePathEffective(for: routeKind) { return "Bypassed" }
         if !eqEnabled { return "Off" }
-        if eqUseTonePad { return "Tone Pad" }
-        let matched = EqualizerPreset.matching(bandsDb: eqBandsDb)
-        return matched.displayName
+        switch eqMode {
+        case .dynamic:
+            return "Tone Pad"
+        case .manual:
+            if let custom = customEqPresets.first(where: { $0.matches(bandsDb: eqBandsDb, preampDb: eqPreampDb) }) {
+                return custom.name
+            }
+            return EqualizerPreset.matching(bandsDb: eqBandsDb).displayName
+        case .parametric:
+            return activePeqProfile?.name ?? "PEQ"
+        }
+    }
+
+    /// Route-aware equalizer menu status for Now Playing overflow and Audio Output sheets.
+    public func activeEqualizerMenuStatus(for routeKind: AudioRouteKind = .unknown) -> (value: String, description: String?) {
+        if isPurePathEffective(for: routeKind) { return ("Bypassed", nil) }
+        if !eqEnabled { return ("Off", nil) }
+        switch eqMode {
+        case .dynamic:
+            return ("Tone Pad", nil)
+        case .manual:
+            let detail: String
+            if let custom = customEqPresets.first(where: { $0.matches(bandsDb: eqBandsDb, preampDb: eqPreampDb) }) {
+                detail = custom.name
+            } else {
+                detail = EqualizerPreset.matching(bandsDb: eqBandsDb).displayName
+            }
+            return ("12-Band", detail)
+        case .parametric:
+            return ("PEQ", activePeqProfile?.name)
+        }
+    }
+
+    public var effectivePlaybackPitch: Float {
+        PlaybackTuning.effectivePitch(semitones: playbackPitchSemitones, tuning: concertTuning)
+    }
+
+    public var effectivePlaybackPitchCents: Float {
+        PlaybackTuning.effectivePitchCents(semitones: playbackPitchSemitones, tuning: concertTuning)
+    }
+
+    public var isPlaybackTuningActive: Bool {
+        !PlaybackTuning.isDefault(
+            speed: playbackSpeed,
+            semitones: playbackPitchSemitones,
+            tuning: concertTuning
+        )
+    }
+
+    public func activeSpeedPitchLabel(for routeKind: AudioRouteKind = .unknown) -> String {
+        if isPurePathEffective(for: routeKind) { return "Bypassed" }
+        return PlaybackTuning.formatSummary(
+            speed: playbackSpeed,
+            semitones: playbackPitchSemitones,
+            tuning: concertTuning
+        )
+    }
+
+    public func resetPlaybackTuning() {
+        playbackSpeed = PlaybackTuning.speedDefault
+        playbackPitchSemitones = PlaybackTuning.pitchSemitonesDefault
+        concertTuning = .standard440
     }
 
     public func applyPreset(_ preset: EqualizerPreset) {
         guard preset != .custom else { return }
-        eqUseTonePad = false
+        eqMode = .manual
         eqBandsDb = preset.bandsDb
         if !eqEnabled { eqEnabled = true }
     }
@@ -100,7 +255,7 @@ extension AppSettings {
     }
 
     public func applyCustomPreset(_ preset: CustomEqualizerPreset) {
-        eqUseTonePad = false
+        eqMode = .manual
         eqBandsDb = EqCurve.migrateBands(preset.bandsDb)
         eqPreampDb = preset.preampDb
         if !eqEnabled { eqEnabled = true }
@@ -277,6 +432,7 @@ extension AppSettings {
         static let sleepTimerFadeOut = "rechord.audio.sleepTimerFadeOut"
 
         static let eqEnabled = "rechord.eq.enabled"
+        static let eqMode = "rechord.eq.mode"
         static let eqUseTonePad = "rechord.eq.useTonePad"
         static let eqBandsDb = "rechord.eq.bandsDb"
         static let eqPreampDb = "rechord.eq.preampDb"
@@ -287,6 +443,13 @@ extension AppSettings {
         static let eqLimiterEnabled = "rechord.eq.limiterEnabled"
         static let eqBalance = "rechord.eq.balance"
         static let customEqPresets = "rechord.eq.customPresets"
+        static let peqProfiles = "rechord.eq.peqProfiles"
+        static let activePeqProfileId = "rechord.eq.activePeqProfileId"
+
+        static let playbackSpeed = "rechord.playback.speed"
+        static let playbackPitchSemitones = "rechord.playback.pitchSemitones"
+        static let concertTuning = "rechord.playback.concertTuning"
+        static let legacyTuning432Hz = "rechord.playback.tuning432Hz"
 
         static let contentLanguage = "rechord.content.language"
         static let contentRegion = "rechord.content.region"

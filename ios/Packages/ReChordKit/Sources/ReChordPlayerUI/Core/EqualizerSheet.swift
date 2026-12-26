@@ -70,24 +70,32 @@ public struct EqualizerSheet: View {
                     .padding(14)
                     .background(cardBackground)
 
-                    // Mode picker: Tone Pad vs 12-Band Manual (matching Android EqualizerScreen.kt)
+                    // Mode picker: Tone Pad vs 12-Band vs 20-Band PEQ (matching Android EqualizerScreen.kt)
                     Picker("Mode", selection: Binding(
-                        get: { player.settings.eqUseTonePad },
-                        set: {
-                            player.settings.eqUseTonePad = $0
+                        get: { player.settings.eqMode },
+                        set: { newMode in
+                            player.settings.eqMode = newMode
                             player.syncDspSettings()
                         }
                     )) {
-                        Text("Tone Pad").tag(true)
-                        Text("12-Band").tag(false)
+                        Text(ReChordL10n.string("equalizer_dynamic", fallback: "Tone Pad")).tag(EqualizerMode.dynamic)
+                        Text(ReChordL10n.string("equalizer_manual", fallback: "12-Band")).tag(EqualizerMode.manual)
+                        Text(ReChordL10n.string("equalizer_peq", fallback: "PEQ")).tag(EqualizerMode.parametric)
                     }
                     .pickerStyle(.segmented)
 
-                    if player.settings.eqUseTonePad {
+                    switch player.settings.eqMode {
+                    case .dynamic:
                         tonePadSection
-                    } else {
+                    case .manual:
                         presetRow
                         verticalTwelveBandBoard
+                    case .parametric:
+                        PeqEditorSection(
+                            player: player,
+                            colors: colors,
+                            isControlsDisabled: isBypassedByPurePath || !player.settings.eqEnabled
+                        )
                     }
 
                     preampAndOutputSection
@@ -367,26 +375,28 @@ public struct EqualizerSheet: View {
             ))
             .tint(colors.isDark ? Color(white: 0.45) : .black)
 
-            HStack {
-                Text("Manual Preamp")
-                    .foregroundStyle(colors.onBackground)
-                Spacer()
-                Text(String(format: "%+.1f dB", player.settings.eqPreampDb))
-                    .monospacedDigit()
-                    .foregroundStyle(colors.onSurfaceVariant)
+            if player.settings.eqMode != .parametric {
+                HStack {
+                    Text("Manual Preamp")
+                        .foregroundStyle(colors.onBackground)
+                    Spacer()
+                    Text(String(format: "%+.1f dB", player.settings.eqPreampDb))
+                        .monospacedDigit()
+                        .foregroundStyle(colors.onSurfaceVariant)
+                }
+                Slider(
+                    value: Binding(
+                        get: { Double(player.settings.eqPreampDb) },
+                        set: {
+                            player.settings.eqPreampDb = Float(($0 * 2).rounded() / 2)
+                            player.syncDspSettings()
+                        }
+                    ),
+                    in: -Double(EqLayout.preampRangeDb)...Double(EqLayout.preampRangeDb),
+                    step: 0.5
+                )
+                .tint(colors.primary)
             }
-            Slider(
-                value: Binding(
-                    get: { Double(player.settings.eqPreampDb) },
-                    set: {
-                        player.settings.eqPreampDb = Float(($0 * 2).rounded() / 2)
-                        player.syncDspSettings()
-                    }
-                ),
-                in: -Double(EqLayout.preampRangeDb)...Double(EqLayout.preampRangeDb),
-                step: 0.5
-            )
-            .tint(colors.primary)
 
             Divider().overlay(colors.outline)
 

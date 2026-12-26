@@ -30,7 +30,7 @@ size_t rechord_ring_write_planar(ReChordRingBuffer* ring, const float* left, con
 /// Reads up to `frame_count` planar stereo frames. Real-time safe, lock-free.
 size_t rechord_ring_read_planar(ReChordRingBuffer* ring, float* left, float* right, size_t frame_count);
 
-// MARK: - 2. Real-Time 15-Slot Biquad Equalizer + PeakLimiter (Zero-Lock Parameter Updates)
+// MARK: - 2. Real-Time 20-Slot Biquad Equalizer + PeakLimiter (Zero-Lock Parameter Updates)
 typedef struct ReChordEqEngine ReChordEqEngine;
 
 typedef struct {

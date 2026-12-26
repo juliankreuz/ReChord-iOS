@@ -76,6 +76,12 @@ public final class ReChordAppContainer {
             JellyfinAuth.shared.headers(for: url)
         }
 
+        // Wire embedded container lyrics reading (FLAC Vorbis, MP3 ID3v2 USLT/TXXX, AVAsset) into LyricsService
+        // synchronously at startup without introducing a ReChordNetwork -> ReChordLibrary dependency cycle.
+        LyricsService.shared.setEmbeddedLyricsReader { url in
+            await AudioTagEditor.readEmbeddedLyrics(from: url)
+        }
+
         appSettings.onSongLiked = { [weak appSettings, weak onlineStore] song in
             guard let settings = appSettings,
                   let online = onlineStore,

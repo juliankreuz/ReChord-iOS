@@ -482,14 +482,17 @@ private struct AudioPipelineCardContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if !assessment.activeEffects.isEmpty {
-                Text(assessment.activeEffects.joined(separator: " · "))
+            let topDeductions = Array(assessment.deductions.sorted { $0.points > $1.points }.prefix(3))
+            let unshownEffects = assessment.activeEffects.filter { effect in
+                !topDeductions.contains(where: { $0.label == effect })
+            }
+            if !unshownEffects.isEmpty {
+                Text(unshownEffects.joined(separator: " · "))
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.58))
                     .padding(.top, 10)
             }
 
-            let topDeductions = Array(assessment.deductions.sorted { $0.points > $1.points }.prefix(3))
             if topDeductions.isEmpty {
                 Text(assessment.verificationDetail)
                     .font(.system(size: 11.5))
@@ -614,9 +617,8 @@ private struct AudioPipelineCardContent: View {
     private var dspStage: some View {
         let bypassed = player.isEffectivePurePathActive || player.isUsingRemoteTransport
         let dspRateText = AudioFidelity.formatRate(format.outputSampleRateHz ?? route.hardwareSampleRateHz)
-        let eqText = (!bypassed && player.settings.eqEnabled)
-            ? player.activeEqualizerStatusLabel
-            : "Flat"
+        let eqText = AudioPipelineFormatter.eqPresetText(player: player)
+        let speedPitchText = AudioPipelineFormatter.speedPitchText(player: player)
         let outputApiText: String = {
             if player.isUsingRemoteTransport {
                 return "AVPlayer (CoreMedia)"
@@ -641,9 +643,13 @@ private struct AudioPipelineCardContent: View {
                     "Processing",
                     player.isAutoUsbPurePathActive ? "Auto-Bypassed (USB DAC)" : "Bypassed"
                 )
+                if player.isUsingRemoteTransport && !player.isEffectivePurePathActive {
+                    pipelineRow(ReChordL10n.string("speed_pitch_title", fallback: "Speed & Pitch"), speedPitchText)
+                }
             } else {
                 pipelineRow(ReChordL10n.string("pipeline_loudness_gain", fallback: "Gain"), loudnessGainText)
                 pipelineRow(ReChordL10n.string("pipeline_eq_preset", fallback: "EQ Preset"), eqText)
+                pipelineRow(ReChordL10n.string("speed_pitch_title", fallback: "Speed & Pitch"), speedPitchText)
                 pipelineRow(ReChordL10n.string("pipeline_buffers", fallback: "Buffers"), buffersText)
             }
             pipelineRow(ReChordL10n.string("pipeline_output_api", fallback: "Output API"), outputApiText)

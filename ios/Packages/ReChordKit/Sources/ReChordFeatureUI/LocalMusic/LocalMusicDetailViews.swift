@@ -20,6 +20,7 @@ struct LocalCollectionDetailView: View {
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var sortedSongs: [Song] = []
     @State private var availableSortFields: [LibrarySortField] = [.title]
+    @State private var searchText = ""
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
@@ -40,7 +41,15 @@ struct LocalCollectionDetailView: View {
     }
 
     var body: some View {
-        let activeSongs = sortedSongs.isEmpty ? group.songs : sortedSongs
+        let fullSongs = sortedSongs.isEmpty ? group.songs : sortedSongs
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeSongs: [Song] = trimmedQuery.isEmpty
+            ? fullSongs
+            : fullSongs.filter { song in
+                song.title.localizedCaseInsensitiveContains(trimmedQuery)
+                    || song.artist.localizedCaseInsensitiveContains(trimmedQuery)
+                    || (song.albumName?.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
+            }
         let useFullBleed = player.settings.fullBleedDetailArtwork
         List {
             Section {
@@ -99,7 +108,16 @@ struct LocalCollectionDetailView: View {
                         online: online,
                         colors: colors,
                         actions: actions,
-                        onOpenSongInfoFallback: onOpenSongInfo
+                        onOpenSongInfoFallback: onOpenSongInfo,
+                        onPlay: {
+                            let resolved = DetailTrackPlaybackResolver.resolve(
+                                fullSongs: fullSongs,
+                                displayedSongs: activeSongs,
+                                tappedIndex: index,
+                                preserveFullContext: !trimmedQuery.isEmpty
+                            )
+                            player.playCollection(resolved.songs, startIndex: resolved.startIndex, shuffle: false)
+                        }
                     )
                 }
             }
@@ -111,6 +129,10 @@ struct LocalCollectionDetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .searchable(
+            text: $searchText,
+            prompt: Text(ReChordL10n.string("search_songs_placeholder", fallback: "Filter songs"))
+        )
         .toolbar {
             if group.isLocalArtistGroup || group.songs.count > 1 {
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -169,17 +191,33 @@ struct LocalSongListDetailView: View {
     @State private var availableSortFields: [LibrarySortField] = [.title]
     @State private var isSelecting = false
     @State private var selectedSongIds: Set<String> = []
+    @State private var searchText = ""
 
     private var activeSongs: [Song] {
         sortedSongs.isEmpty ? songs : sortedSongs
     }
 
+    private var trimmedSearchQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var displayedSongs: [Song] {
+        let query = trimmedSearchQuery
+        guard !query.isEmpty else { return activeSongs }
+        return activeSongs.filter { song in
+            song.title.localizedCaseInsensitiveContains(query)
+                || song.artist.localizedCaseInsensitiveContains(query)
+                || (song.albumName?.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
     private var alphabetIndexModel: AlphabetIndexModel {
         guard allowSorting,
+              trimmedSearchQuery.isEmpty,
               AlphabetIndexModel.supportsQuickJump(for: player.settings.localSongsSort.field) else {
             return AlphabetIndexModel(sections: [])
         }
-        let labels = activeSongs.map { AlphabetIndexModel.label(for: $0, field: player.settings.localSongsSort.field) }
+        let labels = displayedSongs.map { AlphabetIndexModel.label(for: $0, field: player.settings.localSongsSort.field) }
         return AlphabetIndexModel.build(
             from: labels,
             ignoreArticles: player.settings.localIgnoreArticles
@@ -187,7 +225,7 @@ struct LocalSongListDetailView: View {
     }
 
     private var selectedSongs: [Song] {
-        activeSongs.filter { selectedSongIds.contains($0.id) }
+        displayedSongs.filter { selectedSongIds.contains($0.id) }
     }
 
     private func enterSelection(with song: Song) {
@@ -224,15 +262,17 @@ struct LocalSongListDetailView: View {
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
-        let currentSongs = activeSongs
+        let fullSongs = activeSongs
+        let currentSongs = displayedSongs
+        let isFiltering = !trimmedSearchQuery.isEmpty
         let indexModel = alphabetIndexModel
         VStack(spacing: 0) {
             Group {
                 if currentSongs.isEmpty {
                     ContentUnavailableView(
-                        "No \(title)",
-                        systemImage: emptySymbol,
-                        description: Text(emptyDescription)
+                        isFiltering ? ReChordL10n.string("no_results", fallback: "No songs found") : "No \(title)",
+                        systemImage: isFiltering ? "magnifyingglass" : emptySymbol,
+                        description: isFiltering ? nil : Text(emptyDescription)
                     )
                 } else {
                     ScrollViewReader { proxy in
@@ -268,7 +308,16 @@ struct LocalSongListDetailView: View {
                                     isSelecting: isSelecting,
                                     isSelected: selectedSongIds.contains(song.id),
                                     onToggleSelect: { toggleSelection(for: song) },
-                                    onEnterSelect: { enterSelection(with: song) }
+                                    onEnterSelect: { enterSelection(with: song) },
+                                    onPlay: {
+                                        let resolved = DetailTrackPlaybackResolver.resolve(
+                                            fullSongs: fullSongs,
+                                            displayedSongs: currentSongs,
+                                            tappedIndex: index,
+                                            preserveFullContext: isFiltering
+                                        )
+                                        player.playCollection(resolved.songs, startIndex: resolved.startIndex, shuffle: false)
+                                    }
                                 )
                                 .id(index)
                                 .padding(.trailing, indexModel.isEmpty ? 0 : 22)
@@ -298,6 +347,10 @@ struct LocalSongListDetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .searchable(
+            text: $searchText,
+            prompt: Text(ReChordL10n.string("search_songs_placeholder", fallback: "Filter songs"))
+        )
         .toolbar {
             if isSelecting {
                 ToolbarItem(placement: .primaryAction) {

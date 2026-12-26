@@ -116,6 +116,77 @@ extension ReChordPlayerEngine {
         }
     }
 
+    /// Clears bounded AutoMix arm retry state (on seek, manual skip, or track change).
+    internal func resetAutomixArmRetries() {
+        automixArmRetryPair = nil
+        automixArmRetryCount = 0
+        automixArmRetryAfter = 0
+    }
+
+    /// Records a bounded AutoMix arm failure with cooldown (Android #140 parity).
+    internal func recordAutomixArmFailure(
+        pairKey: String,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        if automixArmRetryPair != pairKey {
+            automixArmRetryPair = pairKey
+            automixArmRetryCount = 1
+        } else {
+            automixArmRetryCount += 1
+        }
+        automixArmRetryAfter = now + AutoMixPlanner.armRetryCooldownSeconds
+    }
+
+    /// Returns true if the pair has not exhausted its bounded arm retries or cooldown.
+    internal func canAttemptAutomixArm(
+        pairKey: String,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        if automixArmRetryPair != pairKey {
+            return true
+        }
+        return AutoMixPlanner.canAttemptArm(
+            attempts: automixArmRetryCount,
+            now: now,
+            retryAfter: automixArmRetryAfter
+        )
+    }
+
+    /// Resolves the effective AutoMix fade window for `plan`, honoring a latched window once entered
+    /// (so a re-anchored late fade ramps monotonically from 0 -> 1) or computing & optionally latching
+    /// a fresh window via `AutoMixPlanner.resolveEffectiveSmartWindow` (Android #140 parity).
+    internal func resolveEffectiveAutomixWindow(
+        plan: AutoMixPlan,
+        currentTime: Double,
+        duration: Double,
+        latchIfEntered: Bool
+    ) -> SmartAutomixWindow? {
+        if let latched = automixActiveWindow,
+           latched.endSeconds > latched.startSeconds + 0.5,
+           latched.endSeconds <= duration + 0.5,
+           currentTime >= latched.startSeconds {
+            return latched
+        }
+        let fadeDuration = max(2.0, min(12.0, plan.crossfadeDurationSeconds))
+        let plannedOut = plan.outgoingMixOutSeconds > 0 ? plan.outgoingMixOutSeconds : max(0, duration - fadeDuration)
+        let plannedStart = min(max(0, plannedOut), max(0, duration - 1.5))
+        let plannedEnd = min(duration, plannedStart + fadeDuration)
+        guard let resolved = AutoMixPlanner.resolveEffectiveSmartWindow(
+            currentTime: currentTime,
+            duration: duration,
+            plannedStart: plannedStart,
+            plannedEnd: plannedEnd,
+            plannedFade: fadeDuration
+        ),
+        resolved.endSeconds > resolved.startSeconds + 0.5 else {
+            return nil
+        }
+        if latchIfEntered && currentTime >= resolved.startSeconds {
+            automixActiveWindow = resolved
+        }
+        return resolved
+    }
+
     /// Returns the active AutoMix attenuation gain (`0.02...1.0`) when `currentTime` is inside the active fade window, or `nil` otherwise.
     internal func currentAutomixTargetGain(currentTime: Double, duration: Double) -> Float? {
         guard settings.automixEnabled,
@@ -127,12 +198,16 @@ extension ReChordPlayerEngine {
               let plan = automixActivePlan else {
             return nil
         }
-        let fadeDuration = max(2.0, min(12.0, plan.crossfadeDurationSeconds))
-        let plannedOut = plan.outgoingMixOutSeconds > 0 ? plan.outgoingMixOutSeconds : max(0, duration - fadeDuration)
-        let start = min(max(0, plannedOut), max(0, duration - 1.5))
-        let end = min(duration, start + fadeDuration)
-        guard end > start + 0.5, currentTime >= start else { return nil }
-        let progress = min(max((currentTime - start) / (end - start), 0.0), 1.0)
+        guard let window = resolveEffectiveAutomixWindow(
+            plan: plan,
+            currentTime: currentTime,
+            duration: duration,
+            latchIfEntered: false
+        ),
+        currentTime >= window.startSeconds else {
+            return nil
+        }
+        let progress = min(max((currentTime - window.startSeconds) / (window.endSeconds - window.startSeconds), 0.0), 1.0)
         let (outGain, _) = AutoMixPlan.equalPowerGains(progress: progress)
         let loudnessScale = Float(pow(10.0, min(0.0, plan.outgoingGainDb) / 20.0))
         return max(0.02, min(1.0, outGain * loudnessScale))
@@ -149,6 +224,7 @@ extension ReChordPlayerEngine {
             }
         }
         automixActivePlan = nil
+        automixActiveWindow = nil
         automixTransitionTriggeredForSongId = nil
 
         guard settings.automixEnabled,
@@ -196,11 +272,16 @@ extension ReChordPlayerEngine {
         automixActivePlan = immediatePlan
         upcomingAutomixSummary = immediatePlan.upcomingSummary(outgoingSongId: outgoing.videoId, incomingSong: incoming)
 
-        // If either local/cached file is unanalyzed, analyze off-main-thread.
+        // If either local/cached file is unanalyzed, analyze off-main-thread under bounded retry limits.
         let outFileURL = (cachedOut == nil) ? outgoing.localURL : nil
         let sameTrackAnalysis = outgoing.videoId == incoming.videoId
         let inFileURL = (cachedIn == nil && !sameTrackAnalysis) ? incoming.localURL : nil
         guard outFileURL != nil || inFileURL != nil else {
+            isAnalyzingAutomix = false
+            return
+        }
+        let pairKey = "\(outgoing.videoId)->\(incoming.videoId)"
+        guard canAttemptAutomixArm(pairKey: pairKey) else {
             isAnalyzingAutomix = false
             return
         }
@@ -226,6 +307,12 @@ extension ReChordPlayerEngine {
             guard let self, !Task.isCancelled else { return }
             self.automixTask = nil
             self.isAnalyzingAutomix = false
+            let analysisFailed = (outFileURL != nil && outRes == nil) || (inFileURL != nil && inRes == nil)
+            if analysisFailed {
+                self.recordAutomixArmFailure(pairKey: pairKey)
+            } else if self.automixArmRetryPair == pairKey {
+                self.resetAutomixArmRetries()
+            }
             let finalOut = outRes ?? cachedOut ?? self.automixAnalysisCache[outgoing.videoId]
             let finalIn = sameTrackAnalysis
                 ? finalOut
@@ -259,6 +346,9 @@ extension ReChordPlayerEngine {
                 options: self.settings.automixOptions
             )
             self.automixActivePlan = refined
+            if self.automixLiveStatus == nil {
+                self.automixActiveWindow = nil
+            }
             self.upcomingAutomixSummary = refined.upcomingSummary(
                 outgoingSongId: outgoing.videoId,
                 incomingSong: incoming
@@ -282,14 +372,17 @@ extension ReChordPlayerEngine {
                     restoreUnityOutputVolume()
                 }
             }
+            automixActiveWindow = nil
             return
         }
 
-        let fadeDuration = max(2.0, min(12.0, plan.crossfadeDurationSeconds))
-        let plannedOut = plan.outgoingMixOutSeconds > 0 ? plan.outgoingMixOutSeconds : max(0, duration - fadeDuration)
-        let start = min(max(0, plannedOut), max(0, duration - 1.5))
-        let end = min(duration, start + fadeDuration)
-        guard end > start + 0.5, currentTime >= start else {
+        guard let window = resolveEffectiveAutomixWindow(
+            plan: plan,
+            currentTime: currentTime,
+            duration: duration,
+            latchIfEntered: true
+        ),
+        currentTime >= window.startSeconds else {
             if automixLiveStatus != nil {
                 automixLiveStatus = nil
                 if playbackFadeTask == nil {
@@ -299,6 +392,8 @@ extension ReChordPlayerEngine {
             return
         }
 
+        let start = window.startSeconds
+        let end = window.endSeconds
         let progress = min(max((currentTime - start) / (end - start), 0.0), 1.0)
         let nextStatus = plan.liveStatus(progress: progress)
         if let existing = automixLiveStatus {

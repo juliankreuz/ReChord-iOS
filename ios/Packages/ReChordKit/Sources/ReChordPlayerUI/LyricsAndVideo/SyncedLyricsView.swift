@@ -103,13 +103,12 @@ public struct SyncedLyricsView: View {
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let result = store.result, !result.lines.isEmpty {
-                    let resolved = store.resolvedLines(swapped: player.settings.swapTranslatedLyrics)
+                    let resolved = store.resolvedMultiLines(swapped: player.settings.swapTranslatedLyrics)
                     IsolatedSyncedLyricsScroller(
                         player: player,
                         result: result,
                         primaryLines: resolved.primary,
-                        subLines: resolved.subLines,
-                        subAlpha: store.subAlpha,
+                        subTracks: resolved.subTracks,
                         offsetMs: store.offsetMs,
                         style: player.settings.lyricsStyle,
                         accentColor: accentColor,
@@ -141,7 +140,7 @@ public struct SyncedLyricsView: View {
         .animation(.snappy, value: showOffsetControls)
         .sheet(isPresented: $showShareSheet) {
             if let song = player.currentSong, store.result != nil {
-                let shareLines = store.resolvedLines(swapped: player.settings.swapTranslatedLyrics).primary
+                let shareLines = store.resolvedMultiLines(swapped: player.settings.swapTranslatedLyrics).primary
                 LyricsShareCardSheet(song: song, lines: shareLines)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .preferredColorScheme(
@@ -290,8 +289,7 @@ private struct IsolatedSyncedLyricsScroller: View {
     let player: ReChordPlayerEngine
     let result: LyricsResult
     let primaryLines: [LyricLine]
-    let subLines: [LyricLine]?
-    let subAlpha: Double
+    let subTracks: [LyricsSubTrack]
     let offsetMs: Int64
     let style: LyricsStyle
     let accentColor: Color
@@ -300,6 +298,21 @@ private struct IsolatedSyncedLyricsScroller: View {
     @Binding var userScrollCooldownUntil: Date
 
     @State private var lastScrolledIndex: Int?
+
+    private func deduplicatedSubLines(for line: LyricLine, at index: Int) -> [(text: String, alpha: Double)] {
+        guard !subTracks.isEmpty else { return [] }
+        var out: [(text: String, alpha: Double)] = []
+        out.reserveCapacity(subTracks.count)
+        for track in subTracks {
+            guard index < track.lines.count else { continue }
+            let candidate = track.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty else { continue }
+            guard LyricsLineResolver.textDiffers(candidate, line.text) else { continue }
+            guard !out.contains(where: { !LyricsLineResolver.textDiffers(candidate, $0.text) }) else { continue }
+            out.append((candidate, track.alpha))
+        }
+        return out
+    }
 
     var body: some View {
         let positionMs = ReChordSafeMath.safeRoundedInt64(player.clock.currentTime * 1_000.0, min: 0, max: 86_400_000 * 7)
@@ -313,8 +326,7 @@ private struct IsolatedSyncedLyricsScroller: View {
                     ForEach(Array(primaryLines.enumerated()), id: \.element.id) { index, line in
                         let isActive = activeIdx == line.id
                         let isPast = (activeIdx ?? -1) > line.id
-                        let rawSub = (subLines != nil && index < (subLines?.count ?? 0)) ? subLines?[index].text : nil
-                        let subText = (rawSub != nil && !(rawSub?.isEmpty ?? true) && rawSub != line.text) ? rawSub : nil
+                        let subEntries = deduplicatedSubLines(for: line, at: index)
 
                         LyricLineRow(
                             line: line,
@@ -324,8 +336,7 @@ private struct IsolatedSyncedLyricsScroller: View {
                             style: style,
                             accentColor: accentColor,
                             blurUnfocused: blurUnfocused,
-                            subText: subText,
-                            subAlpha: subAlpha,
+                            subEntries: subEntries,
                             reduceAnimation: reduceAnimation
                         ) {
                             player.seek(to: Double(max(0, line.timeMs - offsetMs)) / 1_000.0)
@@ -366,8 +377,7 @@ private struct LyricLineRow: View {
     let style: LyricsStyle
     let accentColor: Color
     let blurUnfocused: Bool
-    let subText: String?
-    let subAlpha: Double
+    let subEntries: [(text: String, alpha: Double)]
     let reduceAnimation: Bool
     let onTap: () -> Void
 
@@ -403,10 +413,10 @@ private struct LyricLineRow: View {
                             .multilineTextAlignment(isTrailing ? .trailing : .leading)
                     }
 
-                    if let subText, !subText.isEmpty {
-                        Text(subText)
+                    ForEach(Array(subEntries.enumerated()), id: \.offset) { _, sub in
+                        Text(sub.text)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(accentColor.opacity(isActive ? max(0.74, subAlpha) : subAlpha * 0.62))
+                            .foregroundStyle(accentColor.opacity(isActive ? max(0.68, sub.alpha) : sub.alpha * 0.62))
                             .multilineTextAlignment(isTrailing ? .trailing : .leading)
                     }
                 }
@@ -755,13 +765,23 @@ private struct LyricsTranslationButton: View {
         .disabled(store.result == nil)
         .translationTask(translationConfig) { session in
             guard let result = store.result else { return }
-            let items = result.lines.filter { !$0.isGap }.map { ($0.id, $0.text) }
+            let expectedSongId = store.currentSongId
+            let expectedLines = result.lines
+            let items = expectedLines.filter { !$0.isGap }.map { ($0.id, $0.text) }
             guard !items.isEmpty else { return }
             let box = UncheckedTranslationBox(session: session)
             do {
                 let mapped = try await Self.translateBatch(box: box, items: items)
+                guard !Task.isCancelled,
+                      store.currentSongId == expectedSongId,
+                      store.result?.lines == expectedLines
+                else { return }
                 store.applyTranslatedLines(mapped)
             } catch {
+                guard !Task.isCancelled,
+                      store.currentSongId == expectedSongId,
+                      store.result?.lines == expectedLines
+                else { return }
                 store.showTranslation = false
             }
         }

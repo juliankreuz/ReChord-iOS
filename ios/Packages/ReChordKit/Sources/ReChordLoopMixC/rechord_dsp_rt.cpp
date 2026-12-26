@@ -1,4 +1,4 @@
-// ReChordLoopMixC — Lock-free SPSC ring, 15-slot RBJ biquad EQ + PeakLimiter, Spectrum Tap, and LoopMix bridge.
+// ReChordLoopMixC — Lock-free SPSC ring, 20-slot RBJ biquad EQ + PeakLimiter, Spectrum Tap, and LoopMix bridge.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 #include "rechord_dsp_rt.h"
@@ -16,7 +16,7 @@
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr size_t kMaxEqSlots = 15;
+constexpr size_t kMaxEqSlots = 20;
 constexpr float kLimiterCeiling = 0.985f;
 constexpr double kLimiterReleaseSeconds = 0.1;
 constexpr double kMinSampleRate = 8000.0;
@@ -151,6 +151,7 @@ struct EqSnapshot {
     float linear_gain = 1.0f;
     float limiter_release_coef = 1.0f;
     size_t slot_count = 0;
+    uint64_t topology_gen = 0;
     std::array<BiquadCoeffs, kMaxEqSlots> coeffs{};
 };
 
@@ -185,6 +186,7 @@ struct ReChordEqEngine {
     float cached_preamp_db = 0.0f;
     float cached_replay_gain_db = 0.0f;
     size_t cached_slot_count = 0;
+    uint64_t cached_topology_gen = 0;
     std::array<ReChordEqSlotC, kMaxEqSlots> cached_slots{};
 
     // Wait-free triple buffer: {writer_idx, ready_state >> 1, reader_idx} is always a permutation of {0, 1, 2}.
@@ -195,6 +197,7 @@ struct ReChordEqEngine {
 
     // Audio-thread-only state
     alignas(64) int reader_idx = 2;
+    uint64_t applied_topology_gen = 0;
     std::array<BiquadState, kMaxEqSlots> states{};
     float limiter_reduction = 1.0f;
 
@@ -216,6 +219,7 @@ struct ReChordEqEngine {
         target.linear_gain = (std::isfinite(lin) && lin >= 0.0f) ? lin : 1.0f;
         target.limiter_release_coef = compute_limiter_release_coef(cached_sample_rate);
         target.slot_count = std::min(cached_slot_count, kMaxEqSlots);
+        target.topology_gen = cached_topology_gen;
         for (size_t i = 0; i < target.slot_count; ++i) {
             target.coeffs[i] = compute_biquad(cached_slots[i], cached_sample_rate);
         }
@@ -549,12 +553,34 @@ void rechord_eq_update(
 ) {
     if (!eq) return;
     while (eq->control_lock.test_and_set(std::memory_order_acquire)) {}
+    const size_t next_slot_count = slots ? std::min(slot_count, kMaxEqSlots) : 0;
+    bool topology_changed = (!eq->cached_enabled && enabled) || (next_slot_count != eq->cached_slot_count);
+    if (!topology_changed && slots) {
+        for (size_t i = 0; i < next_slot_count; ++i) {
+            const ReChordEqSlotC& old_slot = eq->cached_slots[i];
+            const ReChordEqSlotC& new_slot = slots[i];
+            const bool old_freq_finite = std::isfinite(old_slot.frequency_hz);
+            const bool new_freq_finite = std::isfinite(new_slot.frequency_hz);
+            if (old_slot.kind != new_slot.kind ||
+                old_freq_finite != new_freq_finite ||
+                (old_freq_finite && std::abs(old_slot.frequency_hz - new_slot.frequency_hz) > 1.0f)) {
+                topology_changed = true;
+                break;
+            }
+        }
+    }
+    if (topology_changed) {
+        eq->cached_topology_gen += 1;
+    }
     eq->cached_enabled = enabled;
     eq->cached_preamp_db = preamp_db;
     eq->cached_replay_gain_db = replay_gain_db;
-    eq->cached_slot_count = slots ? std::min(slot_count, kMaxEqSlots) : 0;
-    for (size_t i = 0; i < eq->cached_slot_count; ++i) {
+    eq->cached_slot_count = next_slot_count;
+    for (size_t i = 0; i < next_slot_count; ++i) {
         eq->cached_slots[i] = slots[i];
+    }
+    for (size_t i = next_slot_count; i < kMaxEqSlots; ++i) {
+        eq->cached_slots[i] = ReChordEqSlotC{0, 0.0f, 0.0f, 0.707f};
     }
     eq->rebuild_and_publish_locked();
     eq->control_lock.clear(std::memory_order_release);
@@ -568,10 +594,7 @@ void rechord_eq_process_planar(
 ) {
     if (!eq || !left || !right || frame_count == 0) return;
 
-    if (eq->reset_requested.exchange(false, std::memory_order_acquire)) {
-        for (auto& st : eq->states) st.reset();
-        eq->limiter_reduction = 1.0f;
-    }
+    bool need_reset = eq->reset_requested.exchange(false, std::memory_order_acquire);
 
     // Strictly wait-free triple-buffer swap on the audio thread (zero locks, zero tearing).
     if (eq->ready_state.load(std::memory_order_acquire) & 1) {
@@ -580,6 +603,14 @@ void rechord_eq_process_planar(
     }
 
     const EqSnapshot& snap = eq->slots[eq->reader_idx];
+    if (snap.topology_gen != eq->applied_topology_gen) {
+        eq->applied_topology_gen = snap.topology_gen;
+        need_reset = true;
+    }
+    if (need_reset) {
+        for (auto& st : eq->states) st.reset();
+        eq->limiter_reduction = 1.0f;
+    }
 
     // True zero-modification passthrough when disabled / Pure Path
     if (!snap.enabled) {
@@ -588,6 +619,13 @@ void rechord_eq_process_planar(
 
     const float gain = snap.linear_gain;
     const size_t slot_count = snap.slot_count;
+    // Clear delay lines of any inactive slots (e.g. 12-band <-> Tone Pad swap or 0 dB crossing)
+    // while preserving active biquad states during smooth gain slider drags.
+    for (size_t s = 0; s < kMaxEqSlots; ++s) {
+        if (s >= slot_count || !snap.coeffs[s].active) {
+            eq->states[s].reset();
+        }
+    }
     const float rel = snap.limiter_release_coef;
     float red = eq->limiter_reduction;
     if (!std::isfinite(red) || red <= 0.0f || red > 1.0f) {

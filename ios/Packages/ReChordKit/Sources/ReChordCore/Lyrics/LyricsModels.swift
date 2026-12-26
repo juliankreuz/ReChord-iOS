@@ -171,22 +171,107 @@ public enum LyricsRomanizationResult: Sendable, Equatable {
     case unavailable
 }
 
+/// One secondary lyric track (romanization or translation) rendered beneath the primary line.
+public struct LyricsSubTrack: Sendable, Equatable {
+    public let lines: [LyricLine]
+    public let alpha: Double
+    public let isRomanization: Bool
+
+    public init(lines: [LyricLine], alpha: Double, isRomanization: Bool) {
+        self.lines = lines
+        self.alpha = alpha
+        self.isRomanization = isRomanization
+    }
+}
+
+/// Resolved primary lyric track plus 0, 1, or 2 secondary sub-tracks (romanization + translation).
+public struct ResolvedLyricsLines: Sendable, Equatable {
+    public let primary: [LyricLine]
+    public let subTracks: [LyricsSubTrack]
+
+    public init(primary: [LyricLine], subTracks: [LyricsSubTrack]) {
+        self.primary = primary
+        self.subTracks = subTracks
+    }
+}
+
 /// Resolves primary and secondary lyric tracks for Full Lyrics, Poster, and Share Cards.
-/// Matches Android `resolveLyricsLines(original, activeSecondary, swap)`.
+/// Matches Android `resolveLyricsLines(original, romanized, translated, swap)`.
 public enum LyricsLineResolver {
+    public static func textDiffers(_ lhs: String, _ rhs: String) -> Bool {
+        let a = lhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        return a.caseInsensitiveCompare(b) != .orderedSame
+    }
+
     public static func resolve(
         original: [LyricLine],
         activeSecondary: [LyricLine]?,
         swap: Bool
     ) -> (primary: [LyricLine], subLines: [LyricLine]?) {
-        guard let activeSecondary else { return (original, nil) }
+        guard let activeSecondary, !activeSecondary.isEmpty else { return (original, nil) }
         return swap ? (activeSecondary, original) : (original, activeSecondary)
+    }
+
+    /// Resolves up to 3 stacked tracks (primary + up to 2 sub-tracks) matching Android `v1.32.5`.
+    public static func resolveMulti(
+        original: [LyricLine],
+        romanized: [LyricLine]?,
+        translated: [LyricLine]?,
+        swap: Bool
+    ) -> ResolvedLyricsLines {
+        let rom = romanized?.isEmpty == false ? romanized : nil
+        let trans = translated?.isEmpty == false ? translated : nil
+        if let rom, let trans {
+            if swap {
+                return ResolvedLyricsLines(
+                    primary: trans,
+                    subTracks: [
+                        LyricsSubTrack(lines: original, alpha: 0.74, isRomanization: false),
+                        LyricsSubTrack(lines: rom, alpha: 0.62, isRomanization: true),
+                    ]
+                )
+            }
+            return ResolvedLyricsLines(
+                primary: original,
+                subTracks: [
+                    LyricsSubTrack(lines: rom, alpha: 0.74, isRomanization: true),
+                    LyricsSubTrack(lines: trans, alpha: 0.56, isRomanization: false),
+                ]
+            )
+        }
+        if let trans {
+            if swap {
+                return ResolvedLyricsLines(
+                    primary: trans,
+                    subTracks: [LyricsSubTrack(lines: original, alpha: 0.56, isRomanization: false)]
+                )
+            }
+            return ResolvedLyricsLines(
+                primary: original,
+                subTracks: [LyricsSubTrack(lines: trans, alpha: 0.56, isRomanization: false)]
+            )
+        }
+        if let rom {
+            if swap {
+                return ResolvedLyricsLines(
+                    primary: rom,
+                    subTracks: [LyricsSubTrack(lines: original, alpha: 0.74, isRomanization: false)]
+                )
+            }
+            return ResolvedLyricsLines(
+                primary: original,
+                subTracks: [LyricsSubTrack(lines: rom, alpha: 0.74, isRomanization: true)]
+            )
+        }
+        return ResolvedLyricsLines(primary: original, subTracks: [])
     }
 }
 
 public enum LyricsProviderKind: String, CaseIterable, Identifiable, Sendable, Codable {
     case auto
     case localLrc
+    case embedded
     case betterLyrics
     case lyricsPlus
     case simpMusic
@@ -198,6 +283,7 @@ public enum LyricsProviderKind: String, CaseIterable, Identifiable, Sendable, Co
         switch self {
         case .auto: return "Auto (Best)"
         case .localLrc: return "Local .lrc"
+        case .embedded: return "Embedded"
         case .betterLyrics: return "BetterLyrics"
         case .lyricsPlus: return "LyricsPlus"
         case .simpMusic: return "SimpMusic"

@@ -39,9 +39,12 @@ public enum AudioFidelity {
         public let outputBitDepth: Int?
         public let dspBypassed: Bool
         public let equalizerActive: Bool
+        public let equalizerMode: EqualizerMode
         public let replayGainActive: Bool
         public let crossfadeOrAutomixActive: Bool
         public let playbackRateModified: Bool
+        /// True when Speed, Pitch, or Concert Tuning (432 / 528 Hz) is active.
+        public let speedPitchActive: Bool
         public let isDSD: Bool
         public let isDoPActive: Bool
         /// System output volume (0...1). On iOS CoreAudio UAC2 USB DACs, this tracks the DAC's hardware
@@ -68,9 +71,11 @@ public enum AudioFidelity {
             outputBitDepth: Int? = nil,
             dspBypassed: Bool = false,
             equalizerActive: Bool = false,
+            equalizerMode: EqualizerMode = .manual,
             replayGainActive: Bool = false,
             crossfadeOrAutomixActive: Bool = false,
             playbackRateModified: Bool = false,
+            speedPitchActive: Bool = false,
             isDSD: Bool = false,
             isDoPActive: Bool = false,
             systemOutputVolume: Float = 1.0,
@@ -88,9 +93,11 @@ public enum AudioFidelity {
             self.outputBitDepth = outputBitDepth
             self.dspBypassed = dspBypassed
             self.equalizerActive = equalizerActive
+            self.equalizerMode = equalizerMode
             self.replayGainActive = replayGainActive
             self.crossfadeOrAutomixActive = crossfadeOrAutomixActive
             self.playbackRateModified = playbackRateModified
+            self.speedPitchActive = speedPitchActive
             self.isDSD = isDSD
             self.isDoPActive = isDoPActive
             self.systemOutputVolume = systemOutputVolume
@@ -127,6 +134,7 @@ public enum AudioFidelity {
     private static let loudnessPoints = 4
     private static let equalizerPoints = 8
     private static let automixPoints = 6
+    private static let speedPitchPoints = 8
     private static let speedPoints = 10
     private static let volumeAttenuationPoints = 4
 
@@ -166,14 +174,26 @@ public enum AudioFidelity {
                 deductions.append(Deduction(label: "ReplayGain / Loudness", points: loudnessPoints))
             }
             if inputs.equalizerActive {
-                activeEffects.append("12-Band Equalizer")
-                deductions.append(Deduction(label: "12-Band Equalizer", points: equalizerPoints))
+                let eqLabel: String
+                switch inputs.equalizerMode {
+                case .parametric:
+                    eqLabel = "Parametric EQ"
+                case .dynamic:
+                    eqLabel = "Tone Pad Equalizer"
+                case .manual:
+                    eqLabel = "12-Band Equalizer"
+                }
+                activeEffects.append(eqLabel)
+                deductions.append(Deduction(label: eqLabel, points: equalizerPoints))
             }
             if inputs.crossfadeOrAutomixActive {
                 activeEffects.append("Crossfade / AutoMix")
                 deductions.append(Deduction(label: "Crossfade / AutoMix", points: automixPoints))
             }
-            if inputs.playbackRateModified {
+            if inputs.speedPitchActive {
+                activeEffects.append("Speed & Pitch")
+                deductions.append(Deduction(label: "Speed & Pitch", points: speedPitchPoints))
+            } else if inputs.playbackRateModified {
                 activeEffects.append("Playback Speed")
                 deductions.append(Deduction(label: "Playback Speed", points: speedPoints))
             }

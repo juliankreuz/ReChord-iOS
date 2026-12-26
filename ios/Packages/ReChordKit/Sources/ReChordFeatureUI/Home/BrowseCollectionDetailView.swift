@@ -48,6 +48,7 @@ public struct BrowseCollectionDetailView: View {
     @State private var selectedSongKeys: Set<String> = []
     @State private var bulkPlaylistSongs: [Song]?
     @State private var showBulkRemoveConfirm = false
+    @State private var searchText = ""
     @Environment(\.dismiss) private var dismiss
 
     private var effectiveTitle: String {
@@ -63,8 +64,22 @@ public struct BrowseCollectionDetailView: View {
             })
     }
 
-    private var displayedSongs: [Song] {
+    private var baseSongs: [Song] {
         userAppliedSort ? sortedSongs : songs
+    }
+
+    private var trimmedSearchQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var displayedSongs: [Song] {
+        let query = trimmedSearchQuery
+        guard !query.isEmpty else { return baseSongs }
+        return baseSongs.filter { song in
+            song.title.localizedCaseInsensitiveContains(query)
+                || song.artist.localizedCaseInsensitiveContains(query)
+                || (song.albumName?.localizedCaseInsensitiveContains(query) ?? false)
+        }
     }
 
     private var alphabetIndexModel: AlphabetIndexModel {
@@ -243,7 +258,13 @@ public struct BrowseCollectionDetailView: View {
                                             if isSelecting {
                                                 toggleSelection(for: song)
                                             } else {
-                                                player.playCollection(displayedSongs, startIndex: index)
+                                                let resolved = DetailTrackPlaybackResolver.resolve(
+                                                    fullSongs: baseSongs,
+                                                    displayedSongs: displayedSongs,
+                                                    tappedIndex: index,
+                                                    preserveFullContext: !trimmedSearchQuery.isEmpty
+                                                )
+                                                player.playCollection(resolved.songs, startIndex: resolved.startIndex)
                                             }
                                         } label: {
                                             HStack(spacing: 12) {
@@ -438,6 +459,10 @@ public struct BrowseCollectionDetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .searchable(
+            text: $searchText,
+            prompt: Text(ReChordL10n.string("search_songs_placeholder", fallback: "Filter songs"))
+        )
         .toolbar {
             if isSelecting {
                 ToolbarItem(placement: .primaryAction) {

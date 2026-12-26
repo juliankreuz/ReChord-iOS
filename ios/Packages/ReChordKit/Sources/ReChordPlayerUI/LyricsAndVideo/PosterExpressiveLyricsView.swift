@@ -30,8 +30,7 @@ public struct PosterExpressiveLyricsView: View {
     public let tintSample: ArtworkTintSample?
     public let clock: PlaybackClock
     public let lyrics: LyricsResult
-    public let subLines: [LyricLine]?
-    public let subAlpha: Double
+    public let subTracks: [LyricsSubTrack]
     public let displayedLines: [LyricLine]?
     public let offsetMs: Int64
     public let isPlaying: Bool
@@ -50,6 +49,7 @@ public struct PosterExpressiveLyricsView: View {
         tintSample: ArtworkTintSample? = nil,
         clock: PlaybackClock,
         lyrics: LyricsResult,
+        subTracks: [LyricsSubTrack] = [],
         subLines: [LyricLine]? = nil,
         subAlpha: Double = 0.56,
         displayedLines: [LyricLine]? = nil,
@@ -67,8 +67,13 @@ public struct PosterExpressiveLyricsView: View {
         self.tintSample = tintSample
         self.clock = clock
         self.lyrics = lyrics
-        self.subLines = subLines
-        self.subAlpha = subAlpha
+        if !subTracks.isEmpty {
+            self.subTracks = subTracks
+        } else if let subLines, !subLines.isEmpty {
+            self.subTracks = [LyricsSubTrack(lines: subLines, alpha: subAlpha, isRomanization: false)]
+        } else {
+            self.subTracks = []
+        }
         self.displayedLines = displayedLines
         self.offsetMs = offsetMs
         self.isPlaying = isPlaying
@@ -95,8 +100,7 @@ public struct PosterExpressiveLyricsView: View {
     public var body: some View {
         let entries = PosterExpressiveMath.prepareLines(
             lines: lyrics.lines,
-            subLines: subLines,
-            subAlpha: subAlpha
+            subTracks: subTracks
         )
         let timed = entries.contains { $0.line.timeMs > 0 || $0.line.isWordSynced || $0.line.sungUntilMs != nil }
 
@@ -161,9 +165,10 @@ public struct PosterExpressiveLyricsView: View {
         let current = entries[min(activeIdx, entries.count - 1)]
         let next = (activeIdx + 1 < entries.count) ? entries[activeIdx + 1] : nil
         let fontSize = min(30, max(18, maxBase * 0.45))
-        let subFontSize = min(18, max(13, fontSize * 0.56))
+        let multiSub = current.subTexts.count > 1
+        let subFontSize = min(multiSub ? 16 : 18, max(multiSub ? 11 : 13, fontSize * (multiSub ? 0.48 : 0.56)))
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: multiSub ? 4 : 6) {
             Text(current.line.text)
                 .font(.system(size: fontSize, weight: .bold))
                 .tracking(-fontSize * 0.03)
@@ -171,12 +176,12 @@ public struct PosterExpressiveLyricsView: View {
                 .lineLimit(3)
                 .frame(maxWidth: stageWidth, alignment: .leading)
 
-            if let subText = current.subText, !subText.isEmpty {
-                Text(subText)
+            ForEach(Array(current.subTexts.enumerated()), id: \.offset) { _, sub in
+                Text(sub.text)
                     .font(.system(size: subFontSize, weight: .semibold))
                     .tracking(-subFontSize * 0.02)
-                    .foregroundStyle(inkColor.opacity(current.subAlpha))
-                    .lineLimit(2)
+                    .foregroundStyle(inkColor.opacity(sub.alpha))
+                    .lineLimit(multiSub ? 1 : 2)
                     .frame(maxWidth: stageWidth, alignment: .leading)
             }
 
@@ -186,7 +191,7 @@ public struct PosterExpressiveLyricsView: View {
                     .foregroundStyle(inkColor.opacity(0.42))
                     .lineLimit(2)
                     .frame(maxWidth: stageWidth, alignment: .leading)
-                    .padding(.top, current.subText == nil ? 0 : 2)
+                    .padding(.top, current.subTexts.isEmpty ? 0 : 2)
             }
         }
         .frame(width: stageWidth, height: stageHeight, alignment: .center)

@@ -245,6 +245,7 @@ struct UsbDacAudioSettingsSubmenu: View {
 struct PlaybackSettingsSubmenu: View {
     let player: ReChordPlayerEngine
     @Binding var showEqualizer: Bool
+    @Binding var showSpeedPitch: Bool
     @Binding var showPipeline: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -359,13 +360,33 @@ struct PlaybackSettingsSubmenu: View {
                     } label: {
                         ReChordSettingsRow(
                             icon: "slider.vertical.3",
-                            title: "12-Band Equalizer & Tone Pad",
+                            title: ReChordL10n.string("equalizer", fallback: "Equalizer"),
+                            subtitle: ReChordL10n.string("equalizer_peq_row_subtitle", fallback: "Tone Pad, 12-Band EQ, and 20-Band PEQ profiles"),
                             value: player.activeEqualizerStatusLabel,
                             showChevron: true,
                             colors: colors
                         )
                     }
                     .buttonStyle(.plain)
+
+                    ReChordRowDivider(colors: colors)
+
+                    Button {
+                        showSpeedPitch = true
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "gauge.with.needle",
+                            title: ReChordL10n.string("speed_pitch_title", fallback: "Speed & Pitch"),
+                            subtitle: player.isEffectivePurePathActive
+                                ? ReChordL10n.string("speed_pitch_bit_perfect_bypassed", fallback: "Bypassed while Direct USB Bit-Perfect output is active.")
+                                : ReChordL10n.string("speed_pitch_subtitle", fallback: "Playback tempo, semitone pitch, and A=432 Hz tuning"),
+                            value: player.activeSpeedPitchStatusLabel,
+                            showChevron: true,
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(player.isEffectivePurePathActive ? 0.50 : 1.0)
                 }
 
                 // Group 3: Transitions

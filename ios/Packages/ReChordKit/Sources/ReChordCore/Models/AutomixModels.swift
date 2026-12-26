@@ -352,3 +352,24 @@ public struct AutomixUpcomingSummary: Sendable, Equatable {
         abs(loudnessGainOutDb) >= 0.5 || abs(loudnessGainInDb) >= 0.5
     }
 }
+
+/// Effective AutoMix transition window after guarding against late-arriving plans, seeks, or
+/// duration updates past the originally planned mix-out cue (Android #140 `SmartArmWindow` parity).
+public struct SmartAutomixWindow: Sendable, Equatable {
+    public let startSeconds: Double
+    public let endSeconds: Double
+    public let fadeSeconds: Double
+    public let reanchored: Bool
+
+    public init(
+        startSeconds: Double,
+        endSeconds: Double,
+        fadeSeconds: Double,
+        reanchored: Bool = false
+    ) {
+        self.startSeconds = startSeconds
+        self.endSeconds = endSeconds
+        self.fadeSeconds = fadeSeconds
+        self.reanchored = reanchored
+    }
+}

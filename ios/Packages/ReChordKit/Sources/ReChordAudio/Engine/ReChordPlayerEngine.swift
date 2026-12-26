@@ -102,6 +102,40 @@ public final class ReChordPlayerEngine {
         settings.activeEqualizerLabel(for: activeFormat.routeKind)
     }
 
+    /// Effective playback speed after honoring Pure Path / USB Auto Pure Path bypass.
+    public var effectivePlaybackSpeed: Float {
+        isEffectivePurePathActive ? 1.0 : PlaybackTuning.clampSpeed(settings.playbackSpeed)
+    }
+
+    /// Effective pitch shift in cents (semitone offset + concert tuning) after honoring Pure Path bypass.
+    public var effectivePlaybackPitchCents: Float {
+        isEffectivePurePathActive ? 0.0 : settings.effectivePlaybackPitchCents
+    }
+
+    /// True when Speed, Pitch, or Concert Tuning is actively modifying playback.
+    public var isEffectiveSpeedPitchActive: Bool {
+        guard !isEffectivePurePathActive else { return false }
+        if usingRemoteTransport {
+            return abs(PlaybackTuning.clampSpeed(settings.playbackSpeed) - 1.0) >= 0.005
+        }
+        return settings.isPlaybackTuningActive
+    }
+
+    /// Route-aware Speed & Pitch status label ("Off", "Bypassed", or active summary).
+    public var activeSpeedPitchStatusLabel: String {
+        if isEffectivePurePathActive {
+            return "Bypassed"
+        }
+        if usingRemoteTransport {
+            let speed = PlaybackTuning.clampSpeed(settings.playbackSpeed)
+            if abs(speed - 1.0) >= 0.005 {
+                return PlaybackTuning.formatSpeed(speed)
+            }
+            return "Off"
+        }
+        return settings.activeSpeedPitchLabel(for: activeFormat.routeKind)
+    }
+
     /// Active audio decoder engine name for the Audio Pipeline pop-up.
     public var activeDecoderName: String {
         if activeFormat.isDSD {
@@ -172,7 +206,11 @@ public final class ReChordPlayerEngine {
     @ObservationIgnored var automixAnalysisCache: [String: TrackAnalysisResult] = [:]
     @ObservationIgnored var automixAnalysisCacheOrder: [String] = []
     @ObservationIgnored var automixActivePlan: AutoMixPlan? = nil
+    @ObservationIgnored var automixActiveWindow: SmartAutomixWindow? = nil
     @ObservationIgnored var automixTransitionTriggeredForSongId: String? = nil
+    @ObservationIgnored var automixArmRetryPair: String? = nil
+    @ObservationIgnored var automixArmRetryCount: Int = 0
+    @ObservationIgnored var automixArmRetryAfter: TimeInterval = 0
     @ObservationIgnored var isSleepTimerFadingOut: Bool = false
 
     /// Grace window before pausing `AVAudioEngine` and releasing `AVAudioSession` after user pauses
@@ -262,6 +300,7 @@ public final class ReChordPlayerEngine {
     // Mutated strictly on @MainActor; stopped/removed in deinit when no other references exist.
     @ObservationIgnored nonisolated(unsafe) var engine: AVAudioEngine?
     @ObservationIgnored var sourceNode: AVAudioSourceNode?
+    @ObservationIgnored var timePitchNode: AVAudioUnitTimePitch?
     @ObservationIgnored var engineSampleRate: Double = 48_000
     @ObservationIgnored nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
 

@@ -24,6 +24,7 @@ public struct SettingsView: View {
     @State var searchQuery = ""
     @State var showPipeline = false
     @State var showEqualizer = false
+    @State var showSpeedPitch = false
     @State var showSignIn = false
     @State var remoteLibraries: RemoteLibraryStore
     @State var jellyfin: JellyfinStore
@@ -165,6 +166,9 @@ public struct SettingsView: View {
             }
             .sheet(isPresented: $showEqualizer) {
                 EqualizerSheet(player: player)
+            }
+            .sheet(isPresented: $showSpeedPitch) {
+                SpeedAndPitchSheet(player: player)
             }
             .sheet(isPresented: $showSignIn) {
                 YouTubeSignInSheet(online: online)

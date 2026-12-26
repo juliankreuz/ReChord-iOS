@@ -9,6 +9,7 @@ import ReChordCore
 import ReChordLibrary
 import ReChordNetwork
 import ReChordDesignSystem
+import ReChordPlayerUI
 import SwiftUI
 
 // MARK: - Grouped Local Collection Model
@@ -40,6 +41,7 @@ struct LocalFolderOpenRequest: Identifiable {
 struct LocalTrackActions {
     let onEditTags: (Song) -> Void
     let onChangeArtwork: (Song) -> Void
+    let onSaveLyrics: (Song) -> Void
     let onUploadToWebDAV: ((Song) -> Void)?
     let onRemoveFromLibrary: (Song) -> Void
     let onDeleteFromDevice: (Song) -> Void
@@ -74,6 +76,7 @@ public struct LocalMusicView: View {
     @State var searchText = ""
     @State var editingTagSong: Song?
     @State var changeArtworkSong: Song?
+    @State var saveLyricsSong: Song?
     @State var webdavUploadSong: Song?
     @State var pendingDeleteSong: Song?
     @State var openFolderRequest: LocalFolderOpenRequest?
@@ -105,6 +108,7 @@ public struct LocalMusicView: View {
         LocalTrackActions(
             onEditTags: { editingTagSong = $0 },
             onChangeArtwork: { changeArtworkSong = $0 },
+            onSaveLyrics: { saveLyricsSong = $0 },
             onUploadToWebDAV: hasEnabledWebDAVServer ? { webdavUploadSong = $0 } : nil,
             onRemoveFromLibrary: { song in
                 library.removeSongFromLibrary(song)
@@ -592,6 +596,13 @@ public struct LocalMusicView: View {
             }
             .sheet(item: $infoSong) { song in
                 SongInfoSheet(song: song)
+            }
+            .sheet(item: $saveLyricsSong) { song in
+                SaveLocalLyricsSheet(
+                    song: song,
+                    library: library,
+                    isLocalOnlyMode: player.settings.appMode == .localOnly
+                )
             }
             .confirmationDialog(
                 ReChordL10n.string("local_delete_from_device", fallback: "Delete from device"),

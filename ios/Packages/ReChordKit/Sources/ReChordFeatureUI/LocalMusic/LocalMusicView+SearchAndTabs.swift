@@ -91,7 +91,16 @@ extension LocalMusicView {
                                         player: player,
                                         online: online,
                                         colors: colors,
-                                        actions: trackActions
+                                        actions: trackActions,
+                                        onPlay: {
+                                            let resolved = DetailTrackPlaybackResolver.resolve(
+                                                fullSongs: allSongs,
+                                                displayedSongs: matchedSongs,
+                                                tappedIndex: index,
+                                                preserveFullContext: true
+                                            )
+                                            player.playCollection(resolved.songs, startIndex: resolved.startIndex, shuffle: false)
+                                        }
                                     )
                                 }
                             } header: {

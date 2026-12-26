@@ -78,6 +78,7 @@ public enum WebDAVError: Error, Sendable {
     case httpStatus(Int)
     case parseFailed
     case crossOriginRedirectBlocked
+    case responseTooLarge
 }
 
 private final class WebDAVRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -212,13 +213,90 @@ public actor WebDAVClient {
         return "Basic \(data.base64EncodedString())"
     }
 
+    private static let maxPropfindBodyBytes = 16 * 1024 * 1024
+
+    private static func isTransientHTTPStatus(_ code: Int) -> Bool {
+        code == 502 || code == 503 || code == 504
+    }
+
+    private static func isSkippableSubdirStatus(_ code: Int) -> Bool {
+        code == 403 || code == 404 || code == 410
+    }
+
+    private static func isTransientNetworkError(_ error: URLError) -> Bool {
+        switch error.code {
+        case .timedOut,
+             .networkConnectionLost,
+             .cannotConnectToHost,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .resourceUnavailable,
+             .cannotLoadFromNetwork:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func directoryVisitKey(for url: URL) -> String {
+        guard let origin = normalizedOrigin(for: url) else {
+            return url.absoluteString
+        }
+        // RFC 3986 §6.2.2.1: scheme & host are case-insensitive (already lowercased in origin);
+        // POSIX/WebDAV directory paths are case-sensitive.
+        let path = normalizePath(url.standardized.path)
+        return "\(origin.scheme)://\(origin.host):\(origin.port)\(path)"
+    }
+
+    private static func isWithinRootPath(_ candidate: URL, rootPath: String) -> Bool {
+        let candidatePath = normalizePath(candidate.standardized.path)
+        if rootPath == "/" {
+            return true
+        }
+        return candidatePath == rootPath || candidatePath.hasPrefix(rootPath + "/")
+    }
+
+    private func fetchBoundedPropfind(request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        var finished = false
+        defer {
+            if !finished {
+                bytes.task.cancel()
+            }
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw WebDAVError.httpStatus(0)
+        }
+        guard (200...299).contains(http.statusCode) || http.statusCode == 207 else {
+            return (Data(), http)
+        }
+        if http.expectedContentLength > Int64(Self.maxPropfindBodyBytes) {
+            throw WebDAVError.responseTooLarge
+        }
+        var data = Data()
+        if http.expectedContentLength > 0 && http.expectedContentLength <= Int64(Self.maxPropfindBodyBytes) {
+            data.reserveCapacity(Int(http.expectedContentLength))
+        }
+        for try await byte in bytes {
+            if data.count >= Self.maxPropfindBodyBytes {
+                throw WebDAVError.responseTooLarge
+            }
+            data.append(byte)
+        }
+        finished = true
+        return (data, http)
+    }
+
     public func listDirectory(
         at url: URL,
         username: String = "",
         password: String = ""
     ) async throws -> [WebDAVEntry] {
         guard let origin = Self.normalizedOrigin(for: url),
-              ModuleSandboxPolicy.classifyHost(origin.host) != .alwaysBlocked else {
+              ModuleSandboxPolicy.classifyHost(origin.host) != .alwaysBlocked,
+              url.user == nil,
+              url.password == nil else {
             throw WebDAVError.invalidURL
         }
         var req = URLRequest(url: url)
@@ -241,14 +319,100 @@ public actor WebDAVClient {
         """
         req.httpBody = Data(body.utf8)
 
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else {
-            throw WebDAVError.httpStatus(0)
+        var lastError: Error?
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            do {
+                let (data, http) = try await fetchBoundedPropfind(request: req)
+                if (200...299).contains(http.statusCode) || http.statusCode == 207 {
+                    return Self.parsePropfindXML(data, baseURL: url)
+                }
+                let statusError = WebDAVError.httpStatus(http.statusCode)
+                if Self.isTransientHTTPStatus(http.statusCode) && attempt == 0 {
+                    lastError = statusError
+                    continue
+                }
+                throw statusError
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
+            } catch let urlErr as URLError where attempt == 0 && Self.isTransientNetworkError(urlErr) {
+                lastError = urlErr
+                continue
+            } catch {
+                throw error
+            }
         }
-        guard (200...299).contains(http.statusCode) || http.statusCode == 207 else {
-            throw WebDAVError.httpStatus(http.statusCode)
+        throw lastError ?? WebDAVError.httpStatus(503)
+    }
+
+    /// Recursively scans a WebDAV tree via bounded BFS, retrying transient 502/503/504/IO failures once per
+    /// directory, enforcing strict `rootURL` origin & path-prefix containment, and skipping inaccessible
+    /// subdirectories (403/404/410) without aborting the scan.
+    public func listAudioFilesRecursively(
+        at rootURL: URL,
+        username: String = "",
+        password: String = "",
+        maxFiles: Int = 10_000,
+        maxDirectories: Int = 5_000
+    ) async throws -> [WebDAVEntry] {
+        guard let origin = Self.normalizedOrigin(for: rootURL),
+              ModuleSandboxPolicy.classifyHost(origin.host) != .alwaysBlocked,
+              rootURL.user == nil,
+              rootURL.password == nil else {
+            throw WebDAVError.invalidURL
         }
-        return Self.parsePropfindXML(data, baseURL: url)
+        let cappedMax = max(1, maxFiles)
+        let cappedMaxDirs = max(1, maxDirectories)
+        let rootKey = Self.directoryVisitKey(for: rootURL)
+        let rootPath = Self.normalizePath(rootURL.standardized.path)
+        var dirs: [URL] = [rootURL]
+        var cursor = 0
+        var queuedKeys: Set<String> = [rootKey]
+        var visitedKeys: Set<String> = []
+        var foundAudio: [WebDAVEntry] = []
+        var seenAudioKeys: Set<String> = []
+
+        while cursor < dirs.count && foundAudio.count < cappedMax && visitedKeys.count < cappedMaxDirs {
+            try Task.checkCancellation()
+            let dir = dirs[cursor]
+            cursor += 1
+            let dirKey = Self.directoryVisitKey(for: dir)
+            guard visitedKeys.insert(dirKey).inserted else { continue }
+
+            let entries: [WebDAVEntry]
+            do {
+                entries = try await listDirectory(at: dir, username: username, password: password)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch WebDAVError.httpStatus(let code) where dirKey != rootKey && Self.isSkippableSubdirStatus(code) {
+                continue
+            } catch {
+                throw error
+            }
+
+            for entry in entries {
+                guard Self.sameOrigin(entry.url, rootURL),
+                      Self.isWithinRootPath(entry.url, rootPath: rootPath) else {
+                    continue
+                }
+                if entry.isDirectory {
+                    let subKey = Self.directoryVisitKey(for: entry.url)
+                    if queuedKeys.count < cappedMaxDirs && !visitedKeys.contains(subKey) && queuedKeys.insert(subKey).inserted {
+                        dirs.append(entry.url)
+                    }
+                } else if entry.isSupportedAudio {
+                    if seenAudioKeys.insert(entry.url.absoluteString).inserted {
+                        foundAudio.append(entry)
+                        if foundAudio.count >= cappedMax {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        return foundAudio
     }
 
     /// Sanitizes an upload filename to prevent path traversal (`/` / `\` / `..`) or empty segments.
@@ -351,11 +515,11 @@ public actor WebDAVClient {
     }
 
     private static func normalizePath(_ path: String) -> String {
-        var trimmed = path
+        var trimmed = path.isEmpty ? "/" : path
         while trimmed.count > 1 && trimmed.hasSuffix("/") {
             trimmed.removeLast()
         }
-        return trimmed.removingPercentEncoding ?? trimmed
+        return trimmed
     }
 
     public static func song(from entry: WebDAVEntry, server: RemoteServerConfig) -> Song {

@@ -103,6 +103,7 @@ extension ReChordPlayerEngine {
                 startFrame: startOutputFrame,
                 totalFrames: totalOutputFrames
             )
+            timePitchNode?.reset()
 
             usingRemoteTransport = false
             activeStreamSourceKind = resolved.sourceKind
@@ -224,6 +225,7 @@ extension ReChordPlayerEngine {
             startFrame: startOutputFrame,
             totalFrames: totalOutputFrames
         )
+        timePitchNode?.reset()
         decodeTask = Self.makeProgressiveDecodeTask(
             stream: stream,
             startOffset: safeOffset,
@@ -360,6 +362,7 @@ extension ReChordPlayerEngine {
                 startFrame: startOutputFrame,
                 totalFrames: totalOutputFrames
             )
+            timePitchNode?.reset()
 
             usingRemoteTransport = false
             activeStreamSourceKind = resolved.sourceKind
@@ -491,6 +494,7 @@ extension ReChordPlayerEngine {
             startFrame: startOutputFrame,
             totalFrames: totalOutputFrames
         )
+        timePitchNode?.reset()
         decodeTask = Self.makeWebMOpusDecodeTask(
             stream: stream,
             startOffset: safeOffset,

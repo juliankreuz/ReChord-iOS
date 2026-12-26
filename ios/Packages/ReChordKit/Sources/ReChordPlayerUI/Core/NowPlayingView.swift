@@ -55,6 +55,7 @@ public struct NowPlayingView: View {
     @State var showAudioPipeline = false
     @State var showListenTogether = false
     @State var showEqualizer = false
+    @State var showSpeedPitch = false
     @State var showQueue = false
     @State var showLyrics = false
     @State var showMusicVideo = false
@@ -69,6 +70,7 @@ public struct NowPlayingView: View {
     @State var playlistPickerSong: Song?
     @State var webdavUploadSong: Song?
     @State var changeArtworkSong: Song?
+    @State var saveLyricsSong: Song?
     @State var openFolderRequest: NowPlayingFolderRequest?
     @State var pendingDeleteSong: Song?
     @State var actionErrorMessage: String?
@@ -411,6 +413,12 @@ public struct NowPlayingView: View {
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
                 .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
+        .sheet(isPresented: $showSpeedPitch) {
+            SpeedAndPitchSheet(player: player)
+                .environment(\.rechordThemePreference, player.settings.preferredTheme)
+                .environment(\.rechordReduceDynamicBlur, reduceBlur)
+                .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
+        }
         .sheet(isPresented: $showSleepTimer) {
             SleepTimerSheet(player: player)
                 .environment(\.rechordThemePreference, player.settings.preferredTheme)
@@ -475,6 +483,17 @@ public struct NowPlayingView: View {
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
                 .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
             }
+        }
+        .sheet(item: $saveLyricsSong) { song in
+            SaveLocalLyricsSheet(
+                song: song,
+                library: library,
+                lyricsStore: lyricsStore,
+                isLocalOnlyMode: player.settings.appMode == .localOnly
+            )
+            .environment(\.rechordThemePreference, player.settings.preferredTheme)
+            .environment(\.rechordReduceDynamicBlur, reduceBlur)
+            .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
         .sheet(item: $openFolderRequest) { request in
             if let library {
@@ -582,6 +601,7 @@ public struct NowPlayingView: View {
                 showMusicVideo.toggle()
             },
             onOpenEqualizer: { showEqualizer = true },
+            onOpenSpeedPitch: { showSpeedPitch = true },
             onOpenAudioPipeline: { showAudioPipeline = true },
             onAddToPlaylist: (online != nil && isOnlineCatalogTrack && player.settings.appMode != .localOnly)
                 ? { if let song { playlistPickerSong = song } }
@@ -591,6 +611,7 @@ public struct NowPlayingView: View {
                 : nil,
             onEditTags: (canEditLocal && makeTagEditorSheet != nil) ? { if let song { editingTagSong = song } } : nil,
             onChangeArtwork: canEditLocal ? { if let song { changeArtworkSong = song } } : nil,
+            onSaveLyrics: isLocalTrack ? { if let song { saveLyricsSong = song } } : nil,
             onRemoveFromLibrary: (library != nil && isLocalTrack) ? {
                 if let song, let library {
                     library.removeSongFromLibrary(song)

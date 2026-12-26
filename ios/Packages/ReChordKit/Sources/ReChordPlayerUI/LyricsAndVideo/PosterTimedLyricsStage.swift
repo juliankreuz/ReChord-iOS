@@ -97,8 +97,9 @@ struct PosterTimedStage: View {
         while f > 0 {
             guard let exit = model.exitAts[f - 1] else { break }
             let wordCount = max(1, model.timedWords[f - 1].count)
+            let subCount = max(1, entries[f - 1].subTexts.count)
             let goneAt = exit
-                + Int64(Double(wordCount + 1) * PosterExpressiveMath.exitStaggerMs)
+                + Int64(Double(wordCount + subCount) * PosterExpressiveMath.exitStaggerMs)
                 + Int64(PosterExpressiveMath.exitDurationMs)
             if nowMs >= goneAt { break }
             f -= 1
@@ -129,8 +130,8 @@ struct PosterTimedStage: View {
         let layouts: [PosterMeasuredLayout] = chain.map { idx in
             PosterMeasuredLayout.measureLine(
                 words: model.timedWords[idx],
-                subText: entries[idx].subText,
-                subAlpha: entries[idx].subAlpha,
+                subTexts: entries[idx].subTexts,
+                isBackground: entries[idx].isBackground,
                 maxBase: maxBaseSize,
                 maxWidth: Double(stageSize.width),
                 maxHeight: Double(stageSize.height),
@@ -212,7 +213,7 @@ struct PosterTimedStage: View {
                 nowMs: nowMs,
                 isPlaying: isPlaying,
                 color: inkColor,
-                dimAlpha: layout.subText != nil ? 0.46 : 0.32,
+                dimAlpha: !layout.subCells.isEmpty ? 0.46 : 0.32,
                 reduceMotion: reduceMotion,
                 reduceBlur: reduceBlur
             )
@@ -322,8 +323,8 @@ struct PosterAnimatedLineBlock: View {
                 }
             }
 
-            if let subText = layout.subText, !subText.isEmpty {
-                let subOrder = layout.cells.count
+            ForEach(Array(layout.subCells.enumerated()), id: \.offset) { subIdx, subCell in
+                let subOrder = layout.cells.count + subIdx
                 let rawEnter = PosterExpressiveMath.wordEnterProgress(
                     order: subOrder,
                     timeMs: nowMs,
@@ -339,19 +340,19 @@ struct PosterAnimatedLineBlock: View {
                 let settledPaused = !isPlaying && nowMs >= enterAt && (exitAt == nil || nowMs < (exitAt ?? Int64.max))
                 let enter = settledPaused ? 1.0 : rawEnter
                 let exit = settledPaused ? 0.0 : rawExit
-                let alpha = max(0.0, min(1.0, enter * (1.0 - exit))) * layout.subAlpha
+                let alpha = max(0.0, min(1.0, enter * (1.0 - exit))) * subCell.alpha
                 let dy = (1.0 - enter) * 14.0 - exit * exit * 18.0
                 let subX = subOffsetX(for: layout)
                 if alpha > 0.005 {
-                    Text(subText)
-                        .font(.system(size: layout.subFontSize, weight: .semibold))
-                        .tracking(-layout.subFontSize * 0.02)
+                    Text(subCell.text)
+                        .font(.system(size: subCell.fontSize, weight: .semibold))
+                        .tracking(-subCell.fontSize * 0.02)
                         .foregroundStyle(color.opacity(alpha))
-                        .lineLimit(2)
+                        .lineLimit(subCell.maxLines)
                         .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(textAlign(for: layout.side))
                         .frame(width: layout.fitWidth, alignment: frameAlign(for: layout.side))
-                        .offset(x: subX, y: layout.subY + dy)
+                        .offset(x: subX, y: subCell.y + dy)
                 }
             }
         }

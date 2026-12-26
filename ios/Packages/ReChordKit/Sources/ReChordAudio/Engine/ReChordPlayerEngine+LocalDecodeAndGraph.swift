@@ -201,6 +201,7 @@ extension ReChordPlayerEngine {
             startFrame: startOutputFrame,
             totalFrames: totalOutputFrames
         )
+        timePitchNode?.reset()
 
         clock.currentTime = safeOffset
         syncDspSettings()
@@ -258,6 +259,7 @@ extension ReChordPlayerEngine {
         if let existing = engine,
            abs(engineSampleRate - sampleRate) < 1.0,
            requestedDirectOutputGraph == wantDirectOutput {
+            applyPlaybackTuningToNodes()
             if startImmediately && !existing.isRunning {
                 try existing.start()
             }
@@ -267,7 +269,7 @@ extension ReChordPlayerEngine {
 
         teardownEngine()
 
-        func buildEngine(directToOutput: Bool) throws -> (AVAudioEngine, AVAudioSourceNode, Double, Bool) {
+        func buildEngine(directToOutput: Bool) throws -> (AVAudioEngine, AVAudioSourceNode, AVAudioUnitTimePitch?, Double, Bool) {
             let newEngine = AVAudioEngine()
             let hwOutFormat = newEngine.outputNode.outputFormat(forBus: 0)
             let effectiveRate: Double = {
@@ -301,22 +303,32 @@ extension ReChordPlayerEngine {
                 && hwOutFormat.sampleRate.isFinite
                 && abs(hwOutFormat.sampleRate - effectiveRate) < 1.0
 
+            let attachedTimePitch: AVAudioUnitTimePitch?
             if canConnectDirect {
-                // Direct sourceNode -> outputNode bypasses AVAudioMixerNode completely (zero hidden mixer/SRC).
+                // Direct sourceNode -> outputNode bypasses AVAudioMixerNode and AVAudioUnitTimePitch completely.
                 newEngine.connect(node, to: newEngine.outputNode, format: stereoFormat)
+                attachedTimePitch = nil
             } else {
-                newEngine.connect(node, to: newEngine.mainMixerNode, format: stereoFormat)
+                let tp = AVAudioUnitTimePitch()
+                let tpActive = !isEffectivePurePathActive && settings.isPlaybackTuningActive
+                tp.rate = tpActive ? PlaybackTuning.clampSpeed(settings.playbackSpeed) : 1.0
+                tp.pitch = tpActive ? settings.effectivePlaybackPitchCents : 0.0
+                tp.bypass = !tpActive
+                newEngine.attach(tp)
+                newEngine.connect(node, to: tp, format: stereoFormat)
+                newEngine.connect(tp, to: newEngine.mainMixerNode, format: stereoFormat)
                 newEngine.mainMixerNode.outputVolume = 1.0
+                attachedTimePitch = tp
             }
 
             newEngine.prepare()
             if startImmediately {
                 try newEngine.start()
             }
-            return (newEngine, node, effectiveRate, canConnectDirect)
+            return (newEngine, node, attachedTimePitch, effectiveRate, canConnectDirect)
         }
 
-        let built: (AVAudioEngine, AVAudioSourceNode, Double, Bool)
+        let built: (AVAudioEngine, AVAudioSourceNode, AVAudioUnitTimePitch?, Double, Bool)
         do {
             built = try buildEngine(directToOutput: wantDirectOutput)
         } catch {
@@ -329,9 +341,10 @@ extension ReChordPlayerEngine {
 
         self.engine = built.0
         self.sourceNode = built.1
-        self.engineSampleRate = built.2
+        self.timePitchNode = built.2
+        self.engineSampleRate = built.3
         self.requestedDirectOutputGraph = wantDirectOutput
-        self.isDirectOutputGraphActive = built.3
+        self.isDirectOutputGraphActive = built.4
         syncOutputLatency()
 
         configChangeObserver = NotificationCenter.default.addObserver(
@@ -343,7 +356,7 @@ extension ReChordPlayerEngine {
                 self?.handleEngineConfigurationChange()
             }
         }
-        return built.2
+        return built.3
     }
 
     /// Constructs the real-time CoreAudio `AVAudioSourceNode` strictly outside `@MainActor` isolation.
@@ -469,9 +482,13 @@ extension ReChordPlayerEngine {
             configChangeObserver = nil
         }
         engine?.stop()
+        if let tp = timePitchNode {
+            engine?.detach(tp)
+        }
         if let node = sourceNode {
             engine?.detach(node)
         }
+        timePitchNode = nil
         sourceNode = nil
         engine = nil
         requestedDirectOutputGraph = false

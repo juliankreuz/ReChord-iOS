@@ -42,6 +42,8 @@ public enum EqLayout {
     public static let toneMid = 13
     public static let toneHigh = 14
     public static let slotCount = 15
+    /// Upper bound of active filter slots supported by the real-time SVF equalizer (15 fixed or up to 20 PEQ).
+    public static let maxSlots = 20
 
     public static let manualRangeDb: Float = 12.0
     public static let preampRangeDb: Float = 12.0
@@ -69,25 +71,91 @@ public enum EqLayout {
     }()
 }
 
-/// Rendered 15-slot EQ curve with computed make-up preamp attenuation.
+/// Rendered 15-slot (or up to 20-slot PEQ) EQ curve with computed make-up preamp attenuation.
 public struct EqCurve: Sendable, Equatable {
     public let gainsDb: [Float]
     public let qs: [Float]
     public let preampDb: Float
+    public let kinds: [FilterKind]
+    public let frequenciesHz: [Float]
 
     private static let makeupFraction: Float = 0.5
     private static let responsePoints = 96
 
-    public init(gainsDb: [Float], qs: [Float], preampDb: Float) {
+    public init(
+        gainsDb: [Float],
+        qs: [Float],
+        preampDb: Float,
+        kinds: [FilterKind] = EqLayout.slots.map(\.kind),
+        frequenciesHz: [Float] = EqLayout.slots.map(\.frequencyHz)
+    ) {
         self.gainsDb = gainsDb
         self.qs = qs
         self.preampDb = preampDb
+        self.kinds = kinds
+        self.frequenciesHz = frequenciesHz
+    }
+
+    public var activeSlotCount: Int {
+        min(EqLayout.maxSlots, min(gainsDb.count, min(qs.count, min(kinds.count, frequenciesHz.count))))
+    }
+
+    public var isEffectivelyFlat: Bool {
+        guard preampDb.isFinite, abs(preampDb) < 0.01 else { return false }
+        for idx in 0..<activeSlotCount where !gainsDb[idx].isFinite || abs(gainsDb[idx]) >= 0.01 {
+            return false
+        }
+        return true
     }
 
     public static let flat = EqCurve.of(
         gainsDb: Array(repeating: 0, count: EqLayout.slotCount),
         qs: Array(repeating: 0.707, count: EqLayout.slotCount)
     )
+
+    /// Renders an imported `PeqProfile` into an `EqCurve` backed by `EqLayout.maxSlots` (20) slots.
+    /// When `autoPreamp` is true and the profile's own preamp is 0 dB, applies automatic peak headroom
+    /// compensation; when the profile already specifies a non-zero preamp (AutoEQ / squig.link),
+    /// honors the profile preamp without double-attenuating.
+    public static func parametric(
+        profile: PeqProfile?,
+        autoPreamp: Bool = true
+    ) -> EqCurve {
+        guard let profile else { return .flat }
+        let count = min(profile.bands.count, EqLayout.maxSlots)
+        var gains = Array(repeating: Float(0), count: EqLayout.maxSlots)
+        var qs = Array(repeating: Float(0.707), count: EqLayout.maxSlots)
+        var kinds = Array(repeating: FilterKind.bell, count: EqLayout.maxSlots)
+        var freqs = Array(repeating: Float(1_000), count: EqLayout.maxSlots)
+        for i in 0..<count {
+            let band = profile.bands[i]
+            gains[i] = sanitizeDb(band.gainDb, range: 24.0)
+            qs[i] = band.q.isFinite ? max(0.1, min(20.0, band.q)) : 0.707
+            kinds[i] = band.kind
+            freqs[i] = band.frequencyHz.isFinite ? max(20.0, min(20_000.0, band.frequencyHz)) : 1_000.0
+        }
+        let profilePreamp = sanitizeDb(profile.preampDb, range: 24.0)
+        let effectivePreamp: Float
+        if autoPreamp && abs(profilePreamp) < 0.01 {
+            let computed = computePreamp(
+                gainsDb: gains,
+                qs: qs,
+                kinds: kinds,
+                frequenciesHz: freqs,
+                count: count
+            )
+            effectivePreamp = sanitizeDb(computed, range: 24.0)
+        } else {
+            effectivePreamp = profilePreamp
+        }
+        return EqCurve(
+            gainsDb: gains,
+            qs: qs,
+            preampDb: effectivePreamp,
+            kinds: kinds,
+            frequenciesHz: freqs
+        )
+    }
 
     public static func of(gainsDb: [Float], qs: [Float]) -> EqCurve {
         var normGains = Array(repeating: Float(0), count: EqLayout.slotCount)
@@ -239,6 +307,29 @@ public struct EqCurve: Sendable, Equatable {
         return -peak * makeupFraction
     }
 
+    private static func computePreamp(
+        gainsDb: [Float],
+        qs: [Float],
+        kinds: [FilterKind],
+        frequenciesHz: [Float],
+        count: Int
+    ) -> Float {
+        let clampedCount = min(count, min(gainsDb.count, min(qs.count, min(kinds.count, frequenciesHz.count))))
+        guard clampedCount > 0 else { return 0 }
+        var peak: Float = 0
+        for point in 0..<responsePoints {
+            let fraction = Double(point) / Double(responsePoints - 1)
+            let hz = Float(20.0 * pow(1_000.0, fraction))
+            var sum: Float = 0
+            for slot in 0..<clampedCount {
+                let filterSlot = FilterSlot(kind: kinds[slot], frequencyHz: frequenciesHz[slot])
+                sum += sectionGainDb(slot: filterSlot, gainDb: gainsDb[slot], q: qs[slot], hz: hz)
+            }
+            if sum.isFinite, sum > peak { peak = sum }
+        }
+        return -peak * makeupFraction
+    }
+
     private static func sanitizeDb(_ value: Float, range: Float) -> Float {
         guard value.isFinite else { return 0 }
         return max(-range, min(range, value))
@@ -335,5 +426,12 @@ public struct CustomEqualizerPreset: Codable, Sendable, Hashable, Identifiable {
         self.name = name
         self.bandsDb = bandsDb
         self.preampDb = preampDb
+    }
+
+    public func matches(bandsDb: [Float], preampDb: Float) -> Bool {
+        let normalized = EqCurve.migrateBands(self.bandsDb)
+        guard normalized.count == bandsDb.count else { return false }
+        guard abs(self.preampDb - preampDb) < 0.05 else { return false }
+        return zip(normalized, bandsDb).allSatisfy { abs($0 - $1) < 0.05 }
     }
 }

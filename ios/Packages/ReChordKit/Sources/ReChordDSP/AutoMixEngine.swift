@@ -151,6 +151,80 @@ public enum AutoMixPlanner {
     private static let maxLoudnessAttenuationDb = 6.0
     private static let defaultFilterSweep = 0.65
 
+    /// Minimum tail duration required to re-anchor a late AutoMix fade cleanly (Android #140 parity).
+    public static let minLateFadeSeconds: Double = 2.5
+    /// Maximum bounded retry attempts when arming an AutoMix pair fails (Android #140 parity).
+    public static let maxArmRetries: Int = 2
+    /// Cooldown between bounded AutoMix arm retries in seconds.
+    public static let armRetryCooldownSeconds: Double = 3.0
+    /// Extra grace window while an incoming stream is still buffering at the fade point.
+    public static let lateBufferGraceSeconds: Double = 3.0
+
+    /// Returns true when a failed AutoMix pair may be armed again under bounded retries + cooldown.
+    public static func canAttemptArm(attempts: Int, now: TimeInterval, retryAfter: TimeInterval) -> Bool {
+        guard now.isFinite, retryAfter.isFinite else { return false }
+        return attempts < maxArmRetries && now >= retryAfter
+    }
+
+    /// Determines whether an in-flight dual-deck AutoMix arming operation has timed out, granting a bounded grace
+    /// period while buffering before the fade point when enough track tail remains (pure Android #140 parity contract).
+    public static func shouldTimeoutArming(
+        now: TimeInterval,
+        armDeadline: TimeInterval,
+        atFadePoint: Bool,
+        fadePointReachedAt: TimeInterval,
+        isBuffering: Bool,
+        outgoingRemaining: Double
+    ) -> Bool {
+        guard now.isFinite, armDeadline.isFinite, outgoingRemaining.isFinite else { return true }
+        if now <= armDeadline { return false }
+        if !isBuffering { return true }
+        if !atFadePoint { return false }
+        if outgoingRemaining <= minLateFadeSeconds { return true }
+        let graceStart = (fadePointReachedAt.isFinite && fadePointReachedAt > 0) ? fadePointReachedAt : armDeadline
+        return now > graceStart + lateBufferGraceSeconds
+    }
+
+    /// Resolves the effective AutoMix fade window for the current playhead and track duration.
+    /// If playback has moved past the originally planned window (due to seeking, late analysis, or
+    /// duration refinement) while at least `minLateFadeSeconds` remains before track end, re-anchors
+    /// the blend smoothly into the remaining tail instead of skipping AutoMix silently.
+    public static func resolveEffectiveSmartWindow(
+        currentTime: Double,
+        duration: Double,
+        plannedStart: Double,
+        plannedEnd: Double,
+        plannedFade: Double
+    ) -> SmartAutomixWindow? {
+        guard currentTime.isFinite, duration.isFinite,
+              plannedStart.isFinite, plannedEnd.isFinite, plannedFade.isFinite,
+              duration > 0, plannedFade > 0 else {
+            return nil
+        }
+        let safeCurrent = max(0, currentTime)
+        let clampedEnd = min(max(plannedEnd, 0), duration)
+        let keepThreshold = min(minLateFadeSeconds, plannedFade)
+        if clampedEnd - safeCurrent >= keepThreshold {
+            let clampedStart = min(max(plannedStart, 0), clampedEnd)
+            return SmartAutomixWindow(
+                startSeconds: clampedStart,
+                endSeconds: clampedEnd,
+                fadeSeconds: plannedFade,
+                reanchored: false
+            )
+        }
+        let remainingToDuration = duration - safeCurrent
+        guard remainingToDuration >= minLateFadeSeconds else { return nil }
+        let effectiveFade = min(plannedFade, remainingToDuration)
+        let effectiveStart = max(safeCurrent, duration - effectiveFade)
+        return SmartAutomixWindow(
+            startSeconds: effectiveStart,
+            endSeconds: duration,
+            fadeSeconds: effectiveFade,
+            reanchored: true
+        )
+    }
+
     /// Computes attenuation-only loudness leveling (`outgoingGainDb`, `incomingGainDb`) in `[-6.0, 0.0]` dB.
     /// Only the louder side is attenuated so CoreAudio / AVAudioEngine never clips or boosts noise.
     public static func computeTransitionLoudnessMatchDb(

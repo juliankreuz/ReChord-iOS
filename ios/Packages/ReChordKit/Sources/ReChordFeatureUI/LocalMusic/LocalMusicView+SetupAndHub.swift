@@ -486,6 +486,7 @@ extension LocalMusicView {
                                             onUploadToWebDAV: trackActions.onUploadToWebDAV.map { handler in { handler(song) } },
                                             onEditTags: AudioTagEditor.canEditTags(for: song) ? { trackActions.onEditTags(song) } : nil,
                                             onChangeArtwork: AudioTagEditor.canEditTags(for: song) ? { trackActions.onChangeArtwork(song) } : nil,
+                                            onSaveLyrics: song.localURL != nil ? { trackActions.onSaveLyrics(song) } : nil,
                                             onRemoveFromLibrary: song.localURL != nil ? { trackActions.onRemoveFromLibrary(song) } : nil,
                                             onDeleteFromDevice: (song.localURL != nil && !song.isCueSplitTrack) ? { trackActions.onDeleteFromDevice(song) } : nil,
                                             onOpenFolder: song.localURL != nil ? { trackActions.onOpenFolder(song) } : nil,

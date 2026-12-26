@@ -207,8 +207,17 @@ extension ReChordPlayerEngine {
     func syncOutputLatency() {
         let sessionLatency = sessionSupervisor.currentRoute.outputLatencySeconds
         let sourceLatency = sourceNode?.outputPresentationLatency ?? 0
+        let timePitchLatency: TimeInterval = {
+            guard let tp = timePitchNode, !tp.bypass, tp.latency.isFinite else { return 0 }
+            return max(0, tp.latency)
+        }()
         let outputLatency = engine?.outputNode.presentationLatency ?? 0
-        let effectiveSeconds = max(0, max(sessionLatency, max(sourceLatency, outputLatency)))
+        // `sourceNode.outputPresentationLatency` already includes downstream node & hardware latency;
+        // add `timePitchNode.latency` only to `sessionLatency` and `outputLatency` so it is never double-counted.
+        let effectiveSeconds = max(
+            0,
+            max(sessionLatency + timePitchLatency, max(sourceLatency, outputLatency + timePitchLatency))
+        )
         renderState.setOutputLatencyUs(Int64((effectiveSeconds * 1_000_000.0).rounded()))
     }
 
@@ -233,6 +242,12 @@ extension ReChordPlayerEngine {
             wasPlayingBeforeInterruption = false
         }
         let wasAudiblyPlaying = isPlaying
+        if wasAudiblyPlaying && usingRemoteTransport && !isAppForeground && remotePlayer.audioPlayer != nil {
+            let live = remotePlayer.currentSeconds()
+            if live.isFinite && live > 0 {
+                clock.currentTime = clock.duration > 0 ? min(clock.duration, live) : live
+            }
+        }
         wantsPlayback = false
         playbackFadeTask?.cancel()
         playbackFadeTask = nil
@@ -378,6 +393,7 @@ extension ReChordPlayerEngine {
                     self.isAudioHardwareSuspendedForIdle = false
                     self.needsEngineReconfigureOnResume = false
                     self.updateActiveRouteSnapshot(with: route)
+                    self.syncDspSettings()
                     let willFade = self.settings.playbackFade && !self.isEffectivePurePathActive
                     self.beginPlaybackFadeInIfEnabled()
                     self.remotePlayer.play(resetVolume: !willFade)

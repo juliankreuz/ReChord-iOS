@@ -265,6 +265,9 @@ extension ReChordPlayerEngine {
             updateActiveRouteSnapshot(with: snapshot)
             // Always re-sync DSP immediately when entering/leaving a USB DAC so Auto Pure Path engages or restores EQ.
             syncDspSettings()
+            if currentSong != nil {
+                updateNowPlayingMetadata()
+            }
 
             if shouldPause {
                 if routeSwitched {
@@ -370,10 +373,14 @@ extension ReChordPlayerEngine {
     }
 
     func recomputeFidelity() {
-        // AVPlayer bypasses our AVAudioEngine DSP graph, so only count DSP penalties on the local/CoreAudio path.
+        // AVPlayer bypasses our AVAudioEngine EQ/ReplayGain/AutoMix graph, but still applies playback speed when not in Pure Path.
         let effectivePurePath = isEffectivePurePathActive
-        let bypass = effectivePurePath || usingRemoteTransport
-        let rgActive = !bypass
+        let coreAudioDspBypass = effectivePurePath || usingRemoteTransport
+        let speedModified = !effectivePurePath && abs(PlaybackTuning.clampSpeed(settings.playbackSpeed) - 1.0) >= 0.005
+        let remoteSpeedActive = usingRemoteTransport && speedModified
+        let speedPitchActive = !effectivePurePath && (usingRemoteTransport ? remoteSpeedActive : settings.isPlaybackTuningActive)
+        let dspBypassed = effectivePurePath || (usingRemoteTransport && !remoteSpeedActive)
+        let rgActive = !coreAudioDspBypass
             && activeLoudnessSource != nil
             && abs(activeLoudnessGainDb ?? 0) > 0.001
         let inputs = AudioFidelity.Inputs(
@@ -383,11 +390,13 @@ extension ReChordPlayerEngine {
             outputSampleRateHz: activeFormat.outputSampleRateHz,
             sourceBitDepth: activeFormat.sourceBitDepth,
             outputBitDepth: activeFormat.outputBitDepth,
-            dspBypassed: bypass,
-            equalizerActive: !bypass && settings.eqEnabled && settings.activeEqCurve != .flat,
+            dspBypassed: dspBypassed,
+            equalizerActive: !coreAudioDspBypass && settings.eqEnabled && !settings.activeEqCurve.isEffectivelyFlat,
+            equalizerMode: settings.eqMode,
             replayGainActive: rgActive,
-            crossfadeOrAutomixActive: !bypass && (settings.crossfadeSeconds > 0 || settings.automixEnabled),
-            playbackRateModified: false,
+            crossfadeOrAutomixActive: !coreAudioDspBypass && (settings.crossfadeSeconds > 0 || settings.automixEnabled),
+            playbackRateModified: speedModified,
+            speedPitchActive: speedPitchActive,
             isDSD: activeFormat.isDSD,
             isDoPActive: activeFormat.isDoPActive,
             systemOutputVolume: activeFormat.systemOutputVolume,
@@ -485,12 +494,13 @@ extension ReChordPlayerEngine {
                     } else {
                         // Adaptive low-power background polling for local/bit-perfect tracks:
                         // wakes at 1 Hz mid-track and tightens to 150-250 ms near mix-out or track end.
-                        let endRemaining = max(0, self.clock.duration - self.clock.currentTime)
+                        let speedScale = max(0.5, Double(self.effectivePlaybackSpeed))
+                        let endRemaining = max(0, self.clock.duration - self.clock.currentTime) / speedScale
                         let sleepMs: Int
                         if self.automixLiveStatus != nil {
                             sleepMs = 150
                         } else if let mixOut = self.automixActivePlan?.outgoingMixOutSeconds, mixOut > 0 {
-                            let untilMixOut = max(0, mixOut - self.clock.currentTime)
+                            let untilMixOut = max(0, mixOut - self.clock.currentTime) / speedScale
                             let effectiveRemaining = min(endRemaining, untilMixOut)
                             sleepMs = Int(min(1_000.0, max(200.0, effectiveRemaining * 500.0)))
                         } else {
@@ -503,13 +513,35 @@ extension ReChordPlayerEngine {
         }
     }
 
-    func updateNowPlayingMetadata() {
+    func updateNowPlayingMetadata(refreshLiveClock: Bool = true) {
         let song = currentSong
+        // Refresh live playhead before publishing Now Playing metadata so background route switches,
+        // Pure Path toggles, or speed changes never rewind Lock Screen elapsed time to a stale foreground value.
+        // Callers performing an explicit seek pass `refreshLiveClock: false` so an in-flight async AVPlayer.seek
+        // cannot overwrite `clock.currentTime` with the pre-seek position.
+        if refreshLiveClock && song != nil && isPlaying && !isBuffering {
+            if usingRemoteTransport {
+                if remotePlayer.audioPlayer != nil {
+                    let live = remotePlayer.currentSeconds()
+                    if live.isFinite && live > 0 {
+                        clock.currentTime = clock.duration > 0 ? min(clock.duration, live) : live
+                    }
+                }
+            } else {
+                let snap = renderState.playbackSnapshot()
+                if snap.isPlaying {
+                    let elapsed = max(0, snap.seconds)
+                    clock.currentTime = clock.duration > 0 ? min(clock.duration, elapsed) : elapsed
+                }
+            }
+        }
+        let activeRate = Double(effectivePlaybackSpeed)
         nowPlayingBridge.updateNowPlaying(
             song: song,
             elapsedSeconds: clock.currentTime,
             durationSeconds: clock.duration,
-            isPlaying: isPlaying
+            isPlaying: isPlaying,
+            playbackRate: activeRate
         )
         guard let song else {
             nowPlayingArtworkTask?.cancel()
@@ -533,6 +565,7 @@ extension ReChordPlayerEngine {
                     elapsedSeconds: self.clock.currentTime,
                     durationSeconds: self.clock.duration,
                     isPlaying: self.isPlaying,
+                    playbackRate: Double(self.effectivePlaybackSpeed),
                     artworkData: data
                 )
             } else {

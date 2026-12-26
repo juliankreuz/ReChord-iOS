@@ -47,7 +47,9 @@ extension ReChordPlayerEngine {
         automixLiveStatus = nil
         upcomingAutomixSummary = nil
         automixActivePlan = nil
+        automixActiveWindow = nil
         automixTransitionTriggeredForSongId = nil
+        resetAutomixArmRetries()
         isAnalyzingAutomix = false
         reconcileStopAfterTrackWithQueue()
         hasAttemptedFallbackForCurrentTrack = false
@@ -508,6 +510,7 @@ extension ReChordPlayerEngine {
             isDolbyAtmos: isAtmos
         )
         recomputeFidelity()
+        applyPlaybackTuningToNodes()
         remotePlayer.load(source: resolved, autoPlay: effectiveAutoPlay, startAtSeconds: startAtSeconds)
         isBuffering = false
         isPlaying = effectiveAutoPlay
@@ -515,7 +518,7 @@ extension ReChordPlayerEngine {
             onTrackStarted?(song)
         }
         startClockLoop()
-        updateNowPlayingMetadata()
+        updateNowPlayingMetadata(refreshLiveClock: startAtSeconds == nil)
     }
 
 }

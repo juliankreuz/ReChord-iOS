@@ -81,6 +81,51 @@ enum AudioPipelineFormatter {
         return formatted
     }
 
+    /// Formatted EQ preset text for the Audio Pipeline DSP stage (matches Android AudioPipelineDialog.kt v1.32.5).
+    static func eqPresetText(player: ReChordPlayerEngine) -> String {
+        if player.isEffectivePurePathActive || player.isUsingRemoteTransport {
+            return ReChordL10n.string("bypassed", fallback: "Bypassed")
+        }
+        guard player.settings.eqEnabled else {
+            return ReChordL10n.string("off", fallback: "Off")
+        }
+        switch player.settings.eqMode {
+        case .dynamic:
+            return ReChordL10n.string("equalizer_dynamic", fallback: "Tone Pad")
+        case .parametric:
+            if let active = player.settings.activePeqProfile {
+                return "PEQ · \(active.name)"
+            }
+            return ReChordL10n.string("equalizer_peq", fallback: "PEQ")
+        case .manual:
+            if let custom = player.settings.customEqPresets.first(where: {
+                $0.matches(bandsDb: player.settings.eqBandsDb, preampDb: player.settings.eqPreampDb)
+            }) {
+                return custom.name
+            }
+            return EqualizerPreset.matching(bandsDb: player.settings.eqBandsDb).displayName
+        }
+    }
+
+    /// Formatted Speed & Pitch text for the Audio Pipeline DSP stage.
+    static func speedPitchText(player: ReChordPlayerEngine) -> String {
+        if player.isEffectivePurePathActive {
+            return ReChordL10n.string("bypassed", fallback: "Bypassed")
+        }
+        if player.isUsingRemoteTransport {
+            let speed = PlaybackTuning.clampSpeed(player.settings.playbackSpeed)
+            if abs(speed - 1.0) >= 0.005 {
+                return PlaybackTuning.formatSpeed(speed)
+            }
+            return ReChordL10n.string("off", fallback: "Off")
+        }
+        return PlaybackTuning.formatSummary(
+            speed: player.settings.playbackSpeed,
+            semitones: player.settings.playbackPitchSemitones,
+            tuning: player.settings.concertTuning
+        )
+    }
+
     static func bitExactVerdict(assessment: AudioFidelity.Assessment, format: PlaybackAudioFormat) -> String {
         if assessment.isBitPerfectCandidate {
             if assessment.isMqaPassthrough {

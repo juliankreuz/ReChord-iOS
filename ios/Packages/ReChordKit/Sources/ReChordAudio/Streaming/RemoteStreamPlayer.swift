@@ -114,6 +114,7 @@ final class RemoteStreamPlayer {
     }
     private var loadGeneration: UInt64 = 0
     private var desiredPlayIntent: Bool = false
+    private(set) var desiredPlaybackRate: Float = 1.0
     private var isSpectrumEnabled: Bool = false
     private var currentSourceIsHLS: Bool = false
     private var activeTapContext: HeardBassTapContext?
@@ -166,8 +167,10 @@ final class RemoteStreamPlayer {
         }
         let asset = AVURLAsset(url: source.url, options: assetOptions)
         let item = AVPlayerItem(asset: asset)
+        item.audioTimePitchAlgorithm = .spectral
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
+        player.defaultRate = desiredPlaybackRate
 
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -344,6 +347,34 @@ final class RemoteStreamPlayer {
         audioPlayer?.volume = max(0, min(1, volume))
     }
 
+    /// Updates playback speed without auto-starting a paused `AVPlayer`.
+    /// Uses `AVPlayer.defaultRate` so subsequent `play()` calls preserve the configured rate
+    /// while keeping `automaticallyWaitsToMinimizeStalling` intact.
+    func setPlaybackSpeed(_ speed: Float) {
+        let clamped = PlaybackTuning.clampSpeed(speed)
+        desiredPlaybackRate = clamped
+        if let ap = audioPlayer {
+            ap.defaultRate = clamped
+            let isActive = desiredPlayIntent && (
+                ap.timeControlStatus == .playing
+                || ap.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                || ap.rate > 0
+            )
+            if isActive && abs(ap.rate - clamped) >= 0.001 {
+                ap.rate = clamped
+            }
+        }
+        if !videoSharesAudioPlayer, let vp = videoPlayer {
+            vp.defaultRate = clamped
+            let isVideoActive = vp.timeControlStatus == .playing
+                || vp.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                || vp.rate > 0
+            if isVideoActive && abs(vp.rate - clamped) >= 0.001 {
+                vp.rate = clamped
+            }
+        }
+    }
+
     func pause() {
         desiredPlayIntent = false
         activeTapContext?.analyzer.clear()
@@ -455,6 +486,7 @@ final class RemoteStreamPlayer {
             let vPlayer = AVPlayer(playerItem: vItem)
             vPlayer.isMuted = true // Audio-first: audio stream always drives sound
             vPlayer.automaticallyWaitsToMinimizeStalling = true
+            vPlayer.defaultRate = desiredPlaybackRate
 
             videoStatusObservation?.invalidate()
             let generation = loadGeneration

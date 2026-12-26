@@ -292,10 +292,26 @@ struct LyricsEngineTests {
         store.toggleRomanization()
         #expect(store.showingRomanization)
 
-        // Switching to translation disables romanization and sets subAlpha = 0.56
+        // Applying translation keeps romanization active simultaneously (v1.32.5 multi-track parity)
         store.applyTranslatedLines([0: "Racing into the night"])
         #expect(store.showingTranslation)
+        #expect(store.showingRomanization)
+        let multiNormal = store.resolvedMultiLines(swapped: false)
+        #expect(multiNormal.primary.first?.text == "夜に駆ける")
+        #expect(multiNormal.subTracks.count == 2)
+        #expect(multiNormal.subTracks[0].lines.first?.text == "Yoru ni kakeru")
+        #expect(multiNormal.subTracks[1].lines.first?.text == "Racing into the night")
+
+        let multiSwapped = store.resolvedMultiLines(swapped: true)
+        #expect(multiSwapped.primary.first?.text == "Racing into the night")
+        #expect(multiSwapped.subTracks.count == 2)
+        #expect(multiSwapped.subTracks[0].lines.first?.text == "夜に駆ける")
+        #expect(multiSwapped.subTracks[1].lines.first?.text == "Yoru ni kakeru")
+
+        // Turning off romanization leaves translation active with subAlpha = 0.56
+        store.toggleRomanization()
         #expect(!store.showingRomanization)
+        #expect(store.showingTranslation)
         #expect(abs(store.subAlpha - 0.56) < 1e-9)
         #expect(store.resolvedLines(swapped: false).subLines?.first?.text == "Racing into the night")
     }

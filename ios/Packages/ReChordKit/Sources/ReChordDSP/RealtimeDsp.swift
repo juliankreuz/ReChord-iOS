@@ -1,4 +1,4 @@
-// ReChordDSP — Real-time safe Swift wrappers for SPSC Ring Buffer, 15-slot EQ, and vDSP Spectrum Tap.
+// ReChordDSP — Real-time safe Swift wrappers for SPSC Ring Buffer, 20-slot EQ, and vDSP Spectrum Tap.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import Accelerate
@@ -6,7 +6,7 @@ import Foundation
 import ReChordCore
 import ReChordLoopMixC
 
-/// Real-time safe lock-free 15-slot Equalizer + PeakLimiter engine.
+/// Real-time safe lock-free 20-slot Equalizer (12-band + Tone Pad or up to 20-band PEQ) + PeakLimiter engine.
 /// Control thread calls `apply(...)`; audio thread calls `processPlanar(...)` without locks or allocations.
 public final class RealtimeEqualizer: @unchecked Sendable {
     public let rawHandle: OpaquePointer
@@ -37,22 +37,24 @@ public final class RealtimeEqualizer: @unchecked Sendable {
     }
 
     public func apply(enabled: Bool, curve: EqCurve, replayGainDb: Float = 0) {
+        let count = curve.activeSlotCount
         var cSlots: [ReChordEqSlotC] = []
-        cSlots.reserveCapacity(EqLayout.slotCount)
-        for i in 0..<EqLayout.slotCount {
-            let slot = EqLayout.slots[i]
-            let gain = i < curve.gainsDb.count ? curve.gainsDb[i] : 0
-            let q = i < curve.qs.count ? curve.qs[i] : 0.707
+        cSlots.reserveCapacity(count)
+        for i in 0..<count {
             cSlots.append(ReChordEqSlotC(
-                kind: slot.kind.rawValue,
-                frequency_hz: slot.frequencyHz,
-                gain_db: gain,
-                q: q
+                kind: curve.kinds[i].rawValue,
+                frequency_hz: curve.frequenciesHz[i],
+                gain_db: curve.gainsDb[i],
+                q: curve.qs[i]
             ))
         }
         withExtendedLifetime(self) {
-            cSlots.withUnsafeBufferPointer { ptr in
-                rechord_eq_update(rawHandle, enabled, curve.preampDb, replayGainDb, ptr.baseAddress, ptr.count)
+            if cSlots.isEmpty {
+                rechord_eq_update(rawHandle, enabled, curve.preampDb, replayGainDb, nil, 0)
+            } else {
+                cSlots.withUnsafeBufferPointer { ptr in
+                    rechord_eq_update(rawHandle, enabled, curve.preampDb, replayGainDb, ptr.baseAddress, ptr.count)
+                }
             }
         }
     }

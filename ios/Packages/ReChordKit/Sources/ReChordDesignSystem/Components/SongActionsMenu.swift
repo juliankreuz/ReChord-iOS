@@ -106,6 +106,7 @@ public struct SongActionsMenuItems: View {
     public var onToggleVideoMode: (() -> Void)?
     public var isVideoModeActive: Bool
     public var onOpenEqualizer: (() -> Void)?
+    public var onOpenSpeedPitch: (() -> Void)?
     public var onOpenAudioPipeline: (() -> Void)?
     public var isStopAfterTrack: Bool
     public var onStopAfterTrack: (() -> Void)?
@@ -116,6 +117,7 @@ public struct SongActionsMenuItems: View {
     public var onUploadToWebDAV: (() -> Void)?
     public var onEditTags: (() -> Void)?
     public var onChangeArtwork: (() -> Void)?
+    public var onSaveLyrics: (() -> Void)?
     public var onRemoveFromLibrary: (() -> Void)?
     public var onDeleteFromDevice: (() -> Void)?
     public var onOpenAlbum: (() -> Void)?
@@ -138,6 +140,7 @@ public struct SongActionsMenuItems: View {
         onToggleVideoMode: (() -> Void)? = nil,
         isVideoModeActive: Bool = false,
         onOpenEqualizer: (() -> Void)? = nil,
+        onOpenSpeedPitch: (() -> Void)? = nil,
         onOpenAudioPipeline: (() -> Void)? = nil,
         isStopAfterTrack: Bool = false,
         onStopAfterTrack: (() -> Void)? = nil,
@@ -148,6 +151,7 @@ public struct SongActionsMenuItems: View {
         onUploadToWebDAV: (() -> Void)? = nil,
         onEditTags: (() -> Void)? = nil,
         onChangeArtwork: (() -> Void)? = nil,
+        onSaveLyrics: (() -> Void)? = nil,
         onRemoveFromLibrary: (() -> Void)? = nil,
         onDeleteFromDevice: (() -> Void)? = nil,
         onOpenAlbum: (() -> Void)? = nil,
@@ -169,6 +173,7 @@ public struct SongActionsMenuItems: View {
         self.onToggleVideoMode = onToggleVideoMode
         self.isVideoModeActive = isVideoModeActive
         self.onOpenEqualizer = onOpenEqualizer
+        self.onOpenSpeedPitch = onOpenSpeedPitch
         self.onOpenAudioPipeline = onOpenAudioPipeline
         self.isStopAfterTrack = isStopAfterTrack
         self.onStopAfterTrack = onStopAfterTrack
@@ -179,6 +184,7 @@ public struct SongActionsMenuItems: View {
         self.onUploadToWebDAV = onUploadToWebDAV
         self.onEditTags = onEditTags
         self.onChangeArtwork = onChangeArtwork
+        self.onSaveLyrics = onSaveLyrics
         self.onRemoveFromLibrary = onRemoveFromLibrary
         self.onDeleteFromDevice = onDeleteFromDevice
         self.onOpenAlbum = onOpenAlbum
@@ -263,6 +269,12 @@ public struct SongActionsMenuItems: View {
             if let onOpenEqualizer {
                 Button(action: onOpenEqualizer) {
                     Label("\(ReChordL10n.string("equalizer", fallback: "Equalizer")) · \(player.activeEqualizerStatusLabel)", systemImage: "slider.vertical.3")
+                }
+            }
+
+            if let onOpenSpeedPitch {
+                Button(action: onOpenSpeedPitch) {
+                    Label("\(ReChordL10n.string("speed_pitch_title", fallback: "Speed & Pitch")) · \(player.activeSpeedPitchStatusLabel)", systemImage: "gauge.with.needle")
                 }
             }
 
@@ -437,6 +449,12 @@ public struct SongActionsMenuItems: View {
             }
         }
 
+        if let onSaveLyrics, song.localURL != nil {
+            Button(action: onSaveLyrics) {
+                Label(ReChordL10n.string("local_save_lyrics", fallback: "Save lyrics"), systemImage: "text.alignleft")
+            }
+        }
+
         if let onRemoveFromLibrary, song.localURL != nil {
             Button(action: onRemoveFromLibrary) {
                 Label(ReChordL10n.string("remove_from_library", fallback: "Remove from library"), systemImage: "minus.circle")
@@ -551,6 +569,7 @@ public struct SongRowOverflowButton: View {
     public var onUploadToWebDAV: (() -> Void)?
     public var onEditTags: (() -> Void)?
     public var onChangeArtwork: (() -> Void)?
+    public var onSaveLyrics: (() -> Void)?
     public var onRemoveFromLibrary: (() -> Void)?
     public var onDeleteFromDevice: (() -> Void)?
     public var onOpenAlbum: (() -> Void)?
@@ -574,6 +593,7 @@ public struct SongRowOverflowButton: View {
         onUploadToWebDAV: (() -> Void)? = nil,
         onEditTags: (() -> Void)? = nil,
         onChangeArtwork: (() -> Void)? = nil,
+        onSaveLyrics: (() -> Void)? = nil,
         onRemoveFromLibrary: (() -> Void)? = nil,
         onDeleteFromDevice: (() -> Void)? = nil,
         onOpenAlbum: (() -> Void)? = nil,
@@ -595,6 +615,7 @@ public struct SongRowOverflowButton: View {
         self.onUploadToWebDAV = onUploadToWebDAV
         self.onEditTags = onEditTags
         self.onChangeArtwork = onChangeArtwork
+        self.onSaveLyrics = onSaveLyrics
         self.onRemoveFromLibrary = onRemoveFromLibrary
         self.onDeleteFromDevice = onDeleteFromDevice
         self.onOpenAlbum = onOpenAlbum
@@ -621,6 +642,7 @@ public struct SongRowOverflowButton: View {
                 onUploadToWebDAV: onUploadToWebDAV,
                 onEditTags: onEditTags,
                 onChangeArtwork: onChangeArtwork,
+                onSaveLyrics: onSaveLyrics,
                 onRemoveFromLibrary: onRemoveFromLibrary,
                 onDeleteFromDevice: onDeleteFromDevice,
                 onOpenAlbum: onOpenAlbum,
