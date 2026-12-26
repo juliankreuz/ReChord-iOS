@@ -62,6 +62,8 @@ public struct DownloadedTrackRecord: Codable, Sendable, Equatable, Identifiable 
     public let customFolderBookmarkData: Data?
     /// Optional playlist identifier if downloaded as part of a synced playlist.
     public let playlistId: String?
+    /// Relative path inside `baseDirectory` to the persisted offline cover artwork sidecar (if any).
+    public let localArtworkRelativePath: String?
 
     public init(
         song: Song,
@@ -70,7 +72,8 @@ public struct DownloadedTrackRecord: Codable, Sendable, Equatable, Identifiable 
         downloadedAt: Date,
         saveMode: DownloadSaveMode? = nil,
         customFolderBookmarkData: Data? = nil,
-        playlistId: String? = nil
+        playlistId: String? = nil,
+        localArtworkRelativePath: String? = nil
     ) {
         self.song = song
         self.relativeFileName = relativeFileName
@@ -79,6 +82,7 @@ public struct DownloadedTrackRecord: Codable, Sendable, Equatable, Identifiable 
         self.saveMode = saveMode
         self.customFolderBookmarkData = customFolderBookmarkData
         self.playlistId = playlistId
+        self.localArtworkRelativePath = localArtworkRelativePath
     }
 }
 
@@ -120,12 +124,17 @@ public final class DownloadStore {
     /// Optional off-main-thread tag writer hook invoked on the staged file before atomic commit
     /// (wired by `ReChordAppContainer.swift` using `AudioTagEditor`, guarded by `AudioTagEditor.canWrite`).
     public var postDownloadTagHandler: (@Sendable (URL, Song) async -> Void)?
+    /// Full post-download metadata + cover-art embedding hook invoked on the staged file before atomic commit.
+    public var postDownloadTagWithArtworkHandler: (@Sendable (DownloadPostProcessContext) async -> Void)?
+    /// Optional main-actor callback fired after a downloaded audio file is committed to disk.
+    public var onDownloadCommitted: (@MainActor (URL) -> Void)?
     private var taskTokens: [String: UUID] = [:]
     private var preparingTokens: [String: UUID] = [:]
     private static let maxTrackedInactiveStates = 128
     private var hasHydratedFromDisk = false
     private var hydrationTask: Task<Void, Never>?
     private var pendingDeletedVideoIds: Set<String> = []
+    private var inFlightArtworkCounts: [String: Int] = [:]
     private var hasPendingMutationsBeforeHydration = false
     private var writesLocked = false
 
@@ -231,22 +240,35 @@ public final class DownloadStore {
               FileManager.default.fileExists(atPath: fileURL.path) else {
             return nil
         }
+        let offlineThumbURL: URL? = {
+            if let rel = record.localArtworkRelativePath, !rel.isEmpty,
+               let artURL = Self.safeChildURL(base: baseDirectory, relativePath: rel),
+               FileManager.default.fileExists(atPath: artURL.path) {
+                return artURL
+            }
+            return record.song.thumbnailURL
+        }()
         return Song(
             videoId: record.song.videoId,
             title: record.song.title,
             artist: record.song.artist,
-            thumbnailURL: record.song.thumbnailURL,
+            thumbnailURL: offlineThumbURL,
             durationSeconds: record.song.durationSeconds,
             albumName: record.song.albumName,
             albumArtist: record.song.albumArtist,
+            genre: record.song.genre,
             trackNumber: record.song.trackNumber,
+            discNumber: record.song.discNumber,
+            year: record.song.year,
             localURL: fileURL,
             sourceKind: .download,
             codecName: record.song.codecName,
             sampleRateHz: record.song.sampleRateHz,
             bitDepth: record.song.bitDepth,
             bitrateKbps: record.song.bitrateKbps,
-            dateAdded: record.downloadedAt
+            dateAdded: record.downloadedAt,
+            dateModified: record.downloadedAt,
+            fileSizeBytes: record.fileSizeBytes
         )
     }
 
@@ -402,6 +424,8 @@ public final class DownloadStore {
 
         let customSession = self.injectedSession
         let tagHandler = self.postDownloadTagHandler
+        let tagWithArtworkHandler = self.postDownloadTagWithArtworkHandler
+        let artworkBaseDir = self.baseDirectory
 
         let downloadTask = Task { [weak self] in
             defer {
@@ -488,7 +512,24 @@ public final class DownloadStore {
                 }
 
                 let ext = Self.fileExtension(for: effectiveStream.mimeType, fallbackCodec: effectiveStream.codecName)
-                let enrichedSong = Self.enrichSongMetadata(song, from: effectiveStream)
+                let enrichedSong = Self.enrichSongMetadata(song, from: effectiveStream, options: options)
+                let fetchedArtwork = await Self.fetchAndPersistDownloadArtwork(
+                    for: enrichedSong,
+                    stream: effectiveStream,
+                    baseDirectory: artworkBaseDir,
+                    session: customSession
+                )
+                let inFlightArtRel = fetchedArtwork?.relativePath ?? ""
+                if !inFlightArtRel.isEmpty {
+                    self.inFlightArtworkCounts[inFlightArtRel, default: 0] += 1
+                }
+                defer {
+                    if !inFlightArtRel.isEmpty {
+                        let remaining = (self.inFlightArtworkCounts[inFlightArtRel] ?? 1) - 1
+                        if remaining > 0 { self.inFlightArtworkCounts[inFlightArtRel] = remaining }
+                        else { self.inFlightArtworkCounts.removeValue(forKey: inFlightArtRel) }
+                    }
+                }
                 let metadata = DownloadPathTemplate.metadataFor(
                     song: enrichedSong,
                     explicitAlbumArtist: options.explicitAlbumArtist,
@@ -573,7 +614,16 @@ public final class DownloadStore {
                     } catch {
                         try fm.copyItem(at: tempURL, to: stagedURL)
                     }
-                    if let tagHandler {
+                    if let tagWithArtworkHandler {
+                        let ctx = DownloadPostProcessContext(
+                            stagedFileURL: stagedURL,
+                            song: enrichedSong,
+                            artworkData: fetchedArtwork?.data,
+                            artworkIsPng: fetchedArtwork?.isPng ?? false,
+                            localArtworkURL: fetchedArtwork?.fileURL
+                        )
+                        await tagWithArtworkHandler(ctx)
+                    } else if let tagHandler {
                         await tagHandler(stagedURL, enrichedSong)
                     }
                     stagedReady = true
@@ -628,6 +678,7 @@ public final class DownloadStore {
                 let attrs = try? fm.attributesOfItem(atPath: destination.path)
                 let fileSizeBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
 
+                let localArtRel = (fetchedArtwork?.relativePath.isEmpty == false) ? fetchedArtwork?.relativePath : nil
                 let record = DownloadedTrackRecord(
                     song: enrichedSong,
                     relativeFileName: finalRelativePath,
@@ -635,13 +686,15 @@ public final class DownloadStore {
                     downloadedAt: Date(),
                     saveMode: effectiveMode,
                     customFolderBookmarkData: effectiveBookmark,
-                    playlistId: playlistId
+                    playlistId: playlistId,
+                    localArtworkRelativePath: localArtRel
                 )
                 self.records.removeAll { $0.song.videoId == videoId }
                 self.records.insert(record, at: 0)
                 self.saveIndex()
                 self.trackedSongs.removeValue(forKey: videoId)
                 self.activeStates[videoId] = .completed(localURL: destination)
+                self.onDownloadCommitted?(destination)
             } catch is CancellationError {
                 if self.taskTokens[videoId] == token {
                     self.activeStates.removeValue(forKey: videoId)
@@ -685,6 +738,12 @@ public final class DownloadStore {
         records.removeAll { $0.song.videoId == videoId }
         activeStates.removeValue(forKey: videoId)
         trackedSongs.removeValue(forKey: videoId)
+        let activeArtworkPaths = Set(records.compactMap(\.localArtworkRelativePath))
+            .union(inFlightArtworkCounts.keys)
+        let artBaseDir = baseDirectory
+        Task.detached(priority: .utility) {
+            Self.reclaimOrphanedArtworkSidecars(keeping: activeArtworkPaths, baseDirectory: artBaseDir)
+        }
         if hasHydratedFromDisk {
             saveIndex()
         } else {
@@ -933,61 +992,5 @@ public final class DownloadStore {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? defaultDownloadsDirectory()
         return docs.appendingPathComponent("Downloads", isDirectory: true)
-    }
-
-    private static func fileExtension(for mimeType: String, fallbackCodec: String) -> String {
-        let lower = mimeType.lowercased()
-        if lower.contains("flac") { return "flac" }
-        if lower.contains("mp4") || lower.contains("aac") { return "m4a" }
-        if lower.contains("mpeg") || lower.contains("mp3") { return "mp3" }
-        if lower.contains("wav") { return "wav" }
-        if lower.contains("webm") || lower.contains("opus") { return "webm" }
-        return fallbackCodec.lowercased() == "flac" ? "flac" : "m4a"
-    }
-
-    private nonisolated static func enrichSongMetadata(_ song: Song, from stream: ResolvedStream) -> Song {
-        let resolvedCodec: String? = {
-            let trimmed = stream.codecName.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-            return song.codecName
-        }()
-        let resolvedBitrate: Int? = stream.bitrateKbps > 0 ? stream.bitrateKbps : song.bitrateKbps
-        let resolvedSampleRate: Int? = stream.sampleRateHz ?? song.sampleRateHz
-        let resolvedBitDepth: Int? = stream.bitDepth ?? song.bitDepth
-        return Song(
-            videoId: song.videoId,
-            title: song.title,
-            artist: song.artist,
-            thumbnailURL: song.thumbnailURL,
-            durationSeconds: song.durationSeconds,
-            artistId: song.artistId,
-            artists: song.artists,
-            albumId: song.albumId,
-            albumName: song.albumName,
-            albumArtist: song.albumArtist,
-            genre: song.genre,
-            trackNumber: song.trackNumber,
-            discNumber: song.discNumber,
-            year: song.year,
-            isVideo: song.isVideo,
-            isVideoOrigin: song.isVideoOrigin,
-            isExplicit: song.isExplicit,
-            setVideoId: song.setVideoId,
-            queueTier: song.queueTier,
-            queueEntryId: song.queueEntryId,
-            radioName: song.radioName,
-            localURL: song.localURL,
-            sourceKind: song.sourceKind,
-            codecName: resolvedCodec,
-            sampleRateHz: resolvedSampleRate,
-            bitDepth: resolvedBitDepth,
-            channelCount: song.channelCount,
-            bitrateKbps: resolvedBitrate,
-            replayGainTrackDb: song.replayGainTrackDb,
-            replayGainAlbumDb: song.replayGainAlbumDb,
-            cueStartSeconds: song.cueStartSeconds,
-            cueEndSeconds: song.cueEndSeconds,
-            dateAdded: song.dateAdded
-        )
     }
 }

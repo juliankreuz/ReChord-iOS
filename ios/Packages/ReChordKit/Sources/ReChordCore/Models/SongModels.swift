@@ -107,6 +107,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
     public let cueStartSeconds: Double?
     public let cueEndSeconds: Double?
     public let dateAdded: Date?
+    public let dateModified: Date?
+    public let fileSizeBytes: Int64?
     public let isMqa: Bool
     public let mqaOriginalSampleRateHz: Int?
 
@@ -144,6 +146,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         cueStartSeconds: Double? = nil,
         cueEndSeconds: Double? = nil,
         dateAdded: Date? = nil,
+        dateModified: Date? = nil,
+        fileSizeBytes: Int64? = nil,
         isMqa: Bool = false,
         mqaOriginalSampleRateHz: Int? = nil
     ) {
@@ -180,6 +184,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.cueStartSeconds = cueStartSeconds
         self.cueEndSeconds = cueEndSeconds
         self.dateAdded = dateAdded
+        self.dateModified = dateModified
+        self.fileSizeBytes = fileSizeBytes
         self.isMqa = isMqa
         self.mqaOriginalSampleRateHz = mqaOriginalSampleRateHz
     }
@@ -230,6 +236,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
             cueStartSeconds: cueStartSeconds,
             cueEndSeconds: cueEndSeconds,
             dateAdded: dateAdded,
+            dateModified: dateModified,
+            fileSizeBytes: fileSizeBytes,
             isMqa: isMqa,
             mqaOriginalSampleRateHz: mqaOriginalSampleRateHz
         )
@@ -319,6 +327,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.cueStartSeconds = rawCueStart.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
         self.cueEndSeconds = rawCueEnd.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
         self.dateAdded = try c.decodeIfPresent(Date.self, forKey: .dateAdded)
+        self.dateModified = try? c.decodeIfPresent(Date.self, forKey: .dateModified)
+        self.fileSizeBytes = try? c.decodeIfPresent(Int64.self, forKey: .fileSizeBytes)
         self.isMqa = (try? c.decodeIfPresent(Bool.self, forKey: .isMqa)) ?? false
         self.mqaOriginalSampleRateHz = try? c.decodeIfPresent(Int.self, forKey: .mqaOriginalSampleRateHz)
     }

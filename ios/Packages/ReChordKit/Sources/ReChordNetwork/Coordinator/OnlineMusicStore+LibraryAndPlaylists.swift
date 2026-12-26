@@ -72,7 +72,7 @@ extension OnlineMusicStore {
             var seen = youtubeLikedSongIds
             var merged = youtubeLikedSongs
             var addedAny = false
-            for song in page.songs where seen.insert(song.videoId).inserted {
+            for song in page.songs where !song.isVideo && seen.insert(song.videoId).inserted {
                 merged.append(song)
                 addedAny = true
             }
@@ -350,14 +350,19 @@ extension OnlineMusicStore {
         }
 
         let allShelves = homeShelves + exploreShelves
+        let nonVideoShelves = allShelves.filter { !$0.isVideoShelf }
 
         // 1. Latest Release / New Albums card
-        let releaseShelf = allShelves.first {
+        let releaseShelf = nonVideoShelves.first {
             let lower = $0.title.lowercased()
             return lower.contains("new release") || lower.contains("albums") || lower.contains("fresh")
         }
         if let releaseCol = releaseShelf?.items.compactMap({ item -> BrowseCollection? in
-            if case .collection(let c) = item, c.kind == .album { return c }
+            if case .collection(let c) = item,
+               c.kind == .album,
+               !BrowseShelf.isVideoCompilationCard(c) {
+                return c
+            }
             return nil
         }).first {
             if let key = normalizedArtKey(releaseCol.thumbnailURL) { usedImages.insert(key) }
@@ -372,9 +377,9 @@ extension OnlineMusicStore {
             ))
         }
 
-        // 2. Song Recommendations (from Quick Picks / Mixed / Daily Discover / Recents)
-        let songPool: [Song] = (homeShelves.flatMap(\.items) + (recentsShelf?.items ?? [])).compactMap { item in
-            if case .song(let s) = item { return s }
+        // 2. Song Recommendations (from Quick Picks / Mixed / Daily Discover / Recents — audio tracks only)
+        let songPool: [Song] = (homeShelves.filter { !$0.isVideoShelf }.flatMap(\.items) + (recentsShelf?.items ?? [])).compactMap { item in
+            if case .song(let s) = item, !s.isVideo { return s }
             return nil
         }
         var songPicksAdded = 0
@@ -393,9 +398,9 @@ extension OnlineMusicStore {
             songPicksAdded += 1
         }
 
-        // 3. Artist & Similar / Featured Playlists
-        let collectionPool: [BrowseCollection] = allShelves.flatMap(\.items).compactMap { item in
-            if case .collection(let c) = item { return c }
+        // 3. Artist & Similar / Featured Playlists (strictly excluding video shelves & video compilation cards)
+        let collectionPool: [BrowseCollection] = nonVideoShelves.flatMap(\.items).compactMap { item in
+            if case .collection(let c) = item, !BrowseShelf.isVideoCompilationCard(c) { return c }
             return nil
         }
         let artistOrMixPool = collectionPool.filter { $0.kind == .artist } + collectionPool.filter { $0.kind == .playlist }

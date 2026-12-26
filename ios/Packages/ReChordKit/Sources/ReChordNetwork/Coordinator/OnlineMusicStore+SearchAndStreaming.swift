@@ -182,9 +182,11 @@ extension OnlineMusicStore {
     static func extractUniqueSongs(from page: BrowsePage) -> [Song] {
         var seenVideoIds: Set<String> = []
         var songs: [Song] = []
-        for shelf in page.shelves {
+        for shelf in page.shelves where !shelf.isVideoShelf {
             for item in shelf.items {
-                if case .song(let song) = item, seenVideoIds.insert(song.videoId).inserted {
+                if case .song(let song) = item,
+                   !song.isVideo,
+                   seenVideoIds.insert(song.videoId).inserted {
                     songs.append(song)
                 }
             }
@@ -591,7 +593,17 @@ extension OnlineMusicStore {
             title: page.title,
             shelves: filterExplicitShelves(page.shelves, hideExplicit: true),
             continuationToken: page.continuationToken,
-            headerThumbnailURL: page.headerThumbnailURL
+            headerThumbnailURL: page.headerThumbnailURL,
+            isOwnedPlaylist: page.isOwnedPlaylist,
+            topSongs: filterExplicitSongs(page.topSongs, hideExplicit: true),
+            moreSongsBrowseId: page.moreSongsBrowseId,
+            description: page.description,
+            subscriberCountText: page.subscriberCountText,
+            monthlyListenerCount: page.monthlyListenerCount,
+            subscriptionChannelId: page.subscriptionChannelId,
+            isSubscribed: page.isSubscribed,
+            radioPlaylistId: page.radioPlaylistId,
+            shufflePlaylistId: page.shufflePlaylistId
         )
     }
 

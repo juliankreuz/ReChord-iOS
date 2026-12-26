@@ -502,6 +502,12 @@ public final class AppSettings {
     public var localHiResOnly: Bool {
         didSet { defaults.set(localHiResOnly, forKey: Keys.localHiResOnly) }
     }
+    public var localCategorySorts: [String: LocalMusicSort] {
+        didSet { saveCodable(localCategorySorts, forKey: Keys.localCategorySorts) }
+    }
+    public var localCategoryViewModes: [String: LocalViewMode] {
+        didSet { saveCodable(localCategoryViewModes, forKey: Keys.localCategoryViewModes) }
+    }
 
     // MARK: - Storage
     public var maxArtworkCacheMb: Int {
@@ -842,6 +848,8 @@ public final class AppSettings {
         self.localHubHiddenCategories = sanitizedHidden
         self.localViewMode = defaults.string(forKey: Keys.localViewMode).flatMap(LocalViewMode.init) ?? .list
         self.localHiResOnly = defaults.object(forKey: Keys.localHiResOnly) as? Bool ?? false
+        self.localCategorySorts = Self.loadCodable(defaults, forKey: Keys.localCategorySorts) ?? [:]
+        self.localCategoryViewModes = Self.loadCodable(defaults, forKey: Keys.localCategoryViewModes) ?? [:]
 
         self.maxArtworkCacheMb = defaults.object(forKey: Keys.maxArtworkCacheMb) as? Int ?? 128
         self.cacheStreamedAudio = defaults.object(forKey: Keys.cacheStreamedAudio) as? Bool ?? false

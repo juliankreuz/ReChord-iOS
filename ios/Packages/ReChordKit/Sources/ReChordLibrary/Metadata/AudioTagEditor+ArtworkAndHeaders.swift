@@ -4,7 +4,11 @@ import ImageIO
 import ReChordCore
 
 extension AudioTagEditor {
-    static func buildUpdatedFlacArtworkHeader(_ headerData: Data, jpegData: Data) throws -> Data {
+    static func buildUpdatedFlacArtworkHeader(
+        _ headerData: Data,
+        imageData: Data,
+        isPng: Bool = false
+    ) throws -> Data {
         let bytes = [UInt8](headerData)
         let flacStart = try locateFlacSignature(in: bytes)
 
@@ -46,8 +50,8 @@ extension AudioTagEditor {
             throw AudioTagEditorError.malformedContainer("FLAC container missing STREAMINFO or terminal metadata block.")
         }
 
-        let dims = imageDimensions(for: jpegData)
-        let mime = Data("image/jpeg".utf8)
+        let dims = imageDimensions(for: imageData)
+        let mime = Data((isPng ? "image/png" : "image/jpeg").utf8)
         var picturePayload = Data()
         picturePayload.append(contentsOf: encodeUInt32BE(3)) // Picture type 3: Cover (front)
         picturePayload.append(contentsOf: encodeUInt32BE(mime.count))
@@ -55,10 +59,10 @@ extension AudioTagEditor {
         picturePayload.append(contentsOf: encodeUInt32BE(0)) // Empty UTF-8 description
         picturePayload.append(contentsOf: encodeUInt32BE(dims.width))
         picturePayload.append(contentsOf: encodeUInt32BE(dims.height))
-        picturePayload.append(contentsOf: encodeUInt32BE(24)) // 24-bit color depth
+        picturePayload.append(contentsOf: encodeUInt32BE(isPng ? 32 : 24)) // Color depth
         picturePayload.append(contentsOf: encodeUInt32BE(0)) // Non-indexed
-        picturePayload.append(contentsOf: encodeUInt32BE(jpegData.count))
-        picturePayload.append(jpegData)
+        picturePayload.append(contentsOf: encodeUInt32BE(imageData.count))
+        picturePayload.append(imageData)
 
         guard picturePayload.count <= 0xFFFFFF else {
             throw AudioTagEditorError.malformedContainer("Picture block exceeds 16 MB FLAC limit.")
@@ -85,7 +89,11 @@ extension AudioTagEditor {
         return output
     }
 
-    static func buildUpdatedID3ArtworkHeader(_ existingHeaderData: Data, jpegData: Data) throws -> Data {
+    static func buildUpdatedID3ArtworkHeader(
+        _ existingHeaderData: Data,
+        imageData: Data,
+        isPng: Bool = false
+    ) throws -> Data {
         let bytes = [UInt8](existingHeaderData)
         var targetVersion: UInt8 = 4
         var preservedFrames = Data()
@@ -149,13 +157,13 @@ extension AudioTagEditor {
             }
         }
 
-        // APIC payload: encoding(0x00 ISO-8859-1) + "image/jpeg\0" + pictureType(0x03 front cover) + "\0" + jpegData
+        // APIC payload: encoding(0x00 ISO-8859-1) + mime + \0 + pictureType(0x03 front cover) + \0 + imageData
         var apicPayload = Data([0x00])
-        apicPayload.append(contentsOf: "image/jpeg".utf8)
+        apicPayload.append(contentsOf: (isPng ? "image/png" : "image/jpeg").utf8)
         apicPayload.append(0x00)
         apicPayload.append(0x03)
         apicPayload.append(0x00)
-        apicPayload.append(jpegData)
+        apicPayload.append(imageData)
 
         var frames = preservedFrames
         frames.append(contentsOf: "APIC".utf8)

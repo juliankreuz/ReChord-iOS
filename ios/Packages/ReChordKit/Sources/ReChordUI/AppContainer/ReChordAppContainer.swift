@@ -55,20 +55,71 @@ public final class ReChordAppContainer {
         onlineStore.hideExplicitContent = appSettings.hideExplicitContent
         onlineStore.qobuzEnabled = appSettings.qobuzEnabled
 
-        // Write FLAC Vorbis / MP3 ID3v2 tags onto newly downloaded tracks before atomic commit,
-        // strictly guarded by `AudioTagEditor.canWrite(url:)` so unsupported formats (.m4a/.webm) skip safely.
-        downloadStore.postDownloadTagHandler = { stagedURL, song in
+        // Write full metadata tags + normalized embedded cover artwork onto newly downloaded tracks
+        // across .flac, .mp3, .m4a, .mp4, and .webm before atomic commit.
+        downloadStore.postDownloadTagWithArtworkHandler = { context in
+            let stagedURL = context.stagedFileURL
+            let song = context.song
             guard AudioTagEditor.canWrite(url: stagedURL) else { return }
             let payload = AudioTagPayload(
                 title: song.title,
                 artist: song.artist,
-                album: song.albumName ?? ""
+                album: song.albumName ?? "",
+                year: song.year.map(String.init) ?? "",
+                trackNumber: song.trackNumber.map(String.init) ?? "",
+                albumArtist: song.albumArtist ?? "",
+                genre: song.genre ?? "",
+                discNumber: song.discNumber.map(String.init) ?? ""
             )
+            let normalizedCover = context.artworkData.flatMap { AudioTagEditor.normalizeCoverImage($0) }
             do {
-                try await AudioTagEditor.writeTags(payload, to: stagedURL, for: song)
+                try await AudioTagEditor.writeTagsAndArtwork(
+                    payload,
+                    artworkData: normalizedCover?.data ?? context.artworkData,
+                    artworkIsPng: normalizedCover?.isPng ?? context.artworkIsPng,
+                    to: stagedURL,
+                    for: song
+                )
+                await ArtworkCache.shared.invalidate(forAudioURL: stagedURL)
             } catch {
                 Logger(subsystem: "com.rechord.ios", category: "DownloadTagging")
-                    .warning("Post-download tag write skipped: \(error.localizedDescription, privacy: .public)")
+                    .warning("Post-download tag+artwork write skipped: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        // Invalidate cached thumbnails for committed downloads and refresh Local Music if the file
+        // was saved inside a configured local music directory.
+        downloadStore.onDownloadCommitted = { [weak localLibraryStore, weak appSettings] committedURL in
+            Task { @MainActor [weak localLibraryStore, weak appSettings] in
+                await ArtworkCache.shared.invalidate(forAudioURL: committedURL)
+                guard let library = localLibraryStore,
+                      let settings = appSettings,
+                      library.isConfigured,
+                      !library.isScanning else {
+                    return
+                }
+                let committedPath = LocalLibraryScanner.canonicalPath(for: committedURL)
+                let shouldRefresh: Bool = {
+                    if library.scanMode == .allFolders,
+                       let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                        let docsPath = LocalLibraryScanner.canonicalPath(for: docs)
+                        if committedPath.hasPrefix(docsPath + "/") || committedPath == docsPath {
+                            return true
+                        }
+                    }
+                    for folder in library.bookmarkedFolders {
+                        if let folderURL = library.resolveFolderURL(folder) {
+                            let folderPath = LocalLibraryScanner.canonicalPath(for: folderURL)
+                            if committedPath.hasPrefix(folderPath + "/") || committedPath == folderPath {
+                                return true
+                            }
+                        }
+                    }
+                    return false
+                }()
+                if shouldRefresh {
+                    library.refresh(minDurationSeconds: settings.effectiveLocalMinDurationSeconds)
+                }
             }
         }
 

@@ -171,6 +171,29 @@ extension InnerTubeClient {
         try await browse(browseId: TopPickMood.categoryBrowseId, params: params)
     }
 
+    /// Fetches and parses a YouTube Music artist page (`UC...` / `MPLA...`) with Top Songs (non-video),
+    /// ordered carousels (`Albums`, `Singles & EPs`, `Videos`, `Live performances`, `Featured on`,
+    /// `Playlists by <artist>`, `Fans might also like`), subscriber count, monthly listeners, and bio.
+    public func browseArtistPage(browseId: String) async throws -> BrowsePage {
+        let json = try await postMusic(endpoint: "browse", bodyExtras: ["browseId": browseId])
+        return InnerTubeParser.parseArtistPage(json, browseId: browseId)
+    }
+
+    /// Subscribes or unsubscribes the signed-in account to/from an artist channel (`UC...`).
+    public func setSubscribed(channelId: String, subscribed: Bool) async throws {
+        guard isSignedIn else { throw InnerTubeError.sessionExpired }
+        let cleanId = channelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return }
+        let endpoint = subscribed ? "subscription/subscribe" : "subscription/unsubscribe"
+        let json = try await postMusic(endpoint: endpoint, bodyExtras: ["channelIds": [cleanId]])
+        if let errorObj = json["error"] as? [String: Any] {
+            let message = (errorObj["message"] as? String)
+                ?? (errorObj["status"] as? String)
+                ?? "Subscription update failed"
+            throw InnerTubeError.unplayable(message)
+        }
+    }
+
     public func browseLibrary() async throws -> BrowsePage {
         let json = try await postMusic(endpoint: "browse", bodyExtras: ["browseId": "FEmusic_library_landing"])
         return InnerTubeParser.parseBrowsePage(json)
@@ -204,7 +227,7 @@ extension InnerTubeClient {
             do {
                 let items = try await self.browseLibraryItemsPaged(browseId: "FEmusic_liked_videos", maxPages: 5)
                 let songs: [Song] = items.compactMap { item in
-                    if case .song(let song) = item { return song }
+                    if case .song(let song) = item, !song.isVideo { return song }
                     return nil
                 }
                 return .success(songs)
@@ -221,14 +244,14 @@ extension InnerTubeClient {
                     do {
                         let items = try await self.browseLibraryItemsPaged(browseId: feed.id, maxPages: 10)
                         guard !items.isEmpty else { return (idx, .success(nil)) }
-                        let shelf = BrowseShelf(
+                        let rawShelf = BrowseShelf(
                             id: feed.id,
                             title: feed.title,
                             items: items,
                             layout: feed.layout,
                             moreBrowseId: feed.id
                         )
-                        return (idx, .success(shelf))
+                        return (idx, .success(rawShelf.isolatingVideos()))
                     } catch {
                         return (idx, .failure(error))
                     }
@@ -262,7 +285,7 @@ extension InnerTubeClient {
         switch likedOutcome {
         case .success(let liked):
             successCount += 1
-            likedSongs = liked.songs
+            likedSongs = liked.songs.filter { !$0.isVideo }
             likedContinuation = liked.continuation
         case .failure(let error):
             recordError(error)

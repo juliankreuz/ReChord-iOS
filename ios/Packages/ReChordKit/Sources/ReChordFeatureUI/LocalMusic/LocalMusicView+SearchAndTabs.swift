@@ -12,25 +12,29 @@ extension LocalMusicView {
 
     var groupedSearchView: some View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matchedArtists = artistGroups.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        let matcher = LocalSearchMatcher(query: query)
+        let matchedArtists = artistGroups.filter {
+            matcher.matchesGroup(title: $0.title, subtitle: $0.subtitle, songs: $0.songs)
+        }
         let matchedAlbums = albumGroups.filter {
-            $0.title.localizedCaseInsensitiveContains(query) || $0.subtitle.localizedCaseInsensitiveContains(query)
+            matcher.matchesGroup(title: $0.title, subtitle: $0.subtitle, songs: $0.songs)
         }
-        let matchedPlaylists = playlistGroups.filter { $0.title.localizedCaseInsensitiveContains(query) }
-        let matchedFolders = folderGroups.filter { $0.title.localizedCaseInsensitiveContains(query) }
-        let matchedSongs = allSongs.filter {
-            $0.title.localizedCaseInsensitiveContains(query)
-                || $0.artist.localizedCaseInsensitiveContains(query)
-                || ($0.albumName?.localizedCaseInsensitiveContains(query) ?? false)
-                || ($0.albumArtist?.localizedCaseInsensitiveContains(query) ?? false)
-                || ($0.genre?.localizedCaseInsensitiveContains(query) ?? false)
-                || LocalGenreSplitter.split($0.genre).contains { $0.localizedCaseInsensitiveContains(query) }
+        let matchedGenres = genreGroups.filter {
+            matcher.matches(fields: [$0.title, $0.subtitle])
         }
-        let isEmpty = matchedArtists.isEmpty && matchedAlbums.isEmpty && matchedPlaylists.isEmpty
-            && matchedFolders.isEmpty && matchedSongs.isEmpty
+        let matchedPlaylists = playlistGroups.filter {
+            matcher.matchesGroup(title: $0.title, subtitle: $0.subtitle, songs: $0.songs)
+        }
+        let matchedFolders = folderGroups.filter {
+            matcher.matchesGroup(title: $0.title, subtitle: $0.subtitle, songs: $0.songs)
+        }
+        let matchedSongs = allSongs.filter { matcher.matches(song: $0) }
+        let isEmpty = matchedArtists.isEmpty && matchedAlbums.isEmpty && matchedGenres.isEmpty
+            && matchedPlaylists.isEmpty && matchedFolders.isEmpty && matchedSongs.isEmpty
         let topSearchAnchorId: String? =
             !matchedArtists.isEmpty ? "local-search-artists" :
             !matchedAlbums.isEmpty ? "local-search-albums" :
+            !matchedGenres.isEmpty ? "local-search-genres" :
             !matchedPlaylists.isEmpty ? "local-search-playlists" :
             !matchedFolders.isEmpty ? "local-search-folders" :
             !matchedSongs.isEmpty ? "local-search-songs" : nil
@@ -59,6 +63,16 @@ extension LocalMusicView {
                             } header: {
                                 Text(ReChordL10n.string("albums", fallback: "Albums"))
                                     .id("local-search-albums")
+                            }
+                        }
+                        if !matchedGenres.isEmpty {
+                            Section {
+                                ForEach(matchedGenres.prefix(8)) { group in
+                                    searchGroupRow(group)
+                                }
+                            } header: {
+                                Text(ReChordL10n.string("local_tab_genres", fallback: "Genres"))
+                                    .id("local-search-genres")
                             }
                         }
                         if !matchedPlaylists.isEmpty {
@@ -188,8 +202,28 @@ extension LocalMusicView {
     // MARK: - 4. Classic Tabs Layout (Android LocalFolder.kt Parity)
 
     var tabsLayout: some View {
-        VStack(spacing: 0) {
+        let countText = Self.pluralize(allSongs.count, singular: "song", plural: "songs")
+        let summaryLine = LocalMusicSortEngine.formatPlaytime(for: allSongs).map { "\(countText) · \($0)" } ?? countText
+        return VStack(spacing: 0) {
             scanProgressBanner
+
+            HStack(spacing: 6) {
+                Text(ReChordL10n.string("audio_files_on_device", fallback: "Audio files on device"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .lineLimit(1)
+                Text("·")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                Text(summaryLine)
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(colors.onBackground)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 2)
 
             // Scrollable horizontal category pill strip across all visible categories
             ScrollView(.horizontal, showsIndicators: false) {
@@ -239,6 +273,7 @@ extension LocalMusicView {
 
     var tabsControlStrip: some View {
         let hiResActive = player.settings.localHiResOnly
+        let activeViewMode = player.settings.localViewMode(for: selectedTab)
         return HStack(spacing: 10) {
             Text(activeTabCountText)
                 .font(.system(size: 13, weight: .medium).monospacedDigit())
@@ -276,10 +311,10 @@ extension LocalMusicView {
             if selectedTab.supportsGridView {
                 Button {
                     withAnimation(.snappy(duration: 0.18)) {
-                        player.settings.localViewMode = player.settings.localViewMode.toggled
+                        player.settings.setLocalViewMode(activeViewMode.toggled, for: selectedTab)
                     }
                 } label: {
-                    Image(systemName: player.settings.localViewMode == .grid ? "list.bullet" : "square.grid.2x2")
+                    Image(systemName: activeViewMode == .grid ? "list.bullet" : "square.grid.2x2")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(colors.onBackground)
                         .frame(width: 30, height: 30)
@@ -288,7 +323,7 @@ extension LocalMusicView {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(
-                    player.settings.localViewMode == .grid
+                    activeViewMode == .grid
                         ? ReChordL10n.string("switch_to_list_view", fallback: "Switch to list view")
                         : ReChordL10n.string("switch_to_grid_view", fallback: "Switch to grid view")
                 )
@@ -302,108 +337,57 @@ extension LocalMusicView {
 
     var activeTabCountText: String {
         if selectedTab.supportsGridView {
-            let count = groupsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly).count
-            switch selectedTab {
-            case .albums: return Self.pluralize(count, singular: "album", plural: "albums")
-            case .artists, .albumArtists: return Self.pluralize(count, singular: "artist", plural: "artists")
-            case .genres: return Self.pluralize(count, singular: "genre", plural: "genres")
-            case .years: return Self.pluralize(count, singular: "year", plural: "years")
-            case .folders: return Self.pluralize(count, singular: "folder", plural: "folders")
-            case .playlists: return Self.pluralize(count, singular: "playlist", plural: "playlists")
-            default: return "\(count)"
+            let groups = groupsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
+            let base = LocalMusicLibraryQueries.countLabel(for: selectedTab, count: groups.count)
+            let allGroupSongs = groups.flatMap(\.songs)
+            if let playtime = LocalMusicSortEngine.formatPlaytime(for: allGroupSongs) {
+                return "\(base) · \(playtime)"
             }
+            return base
         }
-        let count = songsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly).count
-        return Self.pluralize(count, singular: "song", plural: "songs")
+        let songs = songsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
+        let base = LocalMusicLibraryQueries.countLabel(for: selectedTab, count: songs.count)
+        if let playtime = LocalMusicSortEngine.formatPlaytime(for: songs) {
+            return "\(base) · \(playtime)"
+        }
+        return base
     }
 
     @ViewBuilder
     var tabsSortButton: some View {
-        switch selectedTab {
-        case .songs, .hiRes:
-            let songs = songsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
-            let fields = LibrarySortEngine.availableSongFields(
-                for: songs,
-                activeField: player.settings.localSongsSort.field
+        let activeSort = player.settings.localSort(for: selectedTab)
+        let songsForSpecs: [Song] = selectedTab.supportsGridView
+            ? allSongs
+            : songsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
+        let specs = LocalMusicSortEngine.applicableCompactSpecs(
+            for: selectedTab,
+            songs: songsForSpecs,
+            activeSort: activeSort
+        )
+        if !specs.isEmpty {
+            LocalSortMenuButton(
+                specs: specs,
+                activeSort: activeSort,
+                onSelectSort: { player.settings.setLocalSort($0, for: selectedTab) },
+                colors: colors,
+                iconName: "arrow.up.arrow.down",
+                accessibilityText: ReChordL10n.string("sort_library", fallback: "Sort")
             )
-            LibrarySortMenuButton(
-                scope: .songs,
-                availableFields: fields,
-                selection: Binding(
-                    get: { player.settings.localSongsSort },
-                    set: { player.settings.localSongsSort = $0 }
-                ),
-                colors: colors
-            )
-        case .albums:
-            let fields = LibrarySortEngine.availableCollectionFields(
-                names: library.snapshot.albums.map(\.title),
-                artists: library.snapshot.albums.map(\.artist),
-                trackCounts: library.snapshot.albums.map { $0.songs.count },
-                activeField: player.settings.localAlbumsSort.field
-            )
-            LibrarySortMenuButton(
-                scope: .albums,
-                availableFields: fields,
-                selection: Binding(
-                    get: { player.settings.localAlbumsSort },
-                    set: { player.settings.localAlbumsSort = $0 }
-                ),
-                colors: colors
-            )
-        case .artists, .albumArtists, .genres, .playlists:
-            let groups = groupsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
-            let fields = LibrarySortEngine.availableCollectionFields(
-                names: groups.map(\.title),
-                trackCounts: groups.map { $0.songs.count },
-                activeField: player.settings.localArtistsSort.field
-            )
-            let scope: LibrarySortScope = {
-                switch selectedTab {
-                case .albumArtists: return .albumArtists
-                case .genres: return .genres
-                default: return .artists
-                }
-            }()
-            LibrarySortMenuButton(
-                scope: scope,
-                availableFields: fields,
-                selection: Binding(
-                    get: { player.settings.localArtistsSort },
-                    set: { player.settings.localArtistsSort = $0 }
-                ),
-                colors: colors
-            )
-        case .folders:
-            let groups = groupsForCategory(.folders, hiResFilter: player.settings.localHiResOnly)
-            let fields = LibrarySortEngine.availableCollectionFields(
-                names: groups.map(\.title),
-                trackCounts: groups.map { $0.songs.count },
-                activeField: player.settings.localFoldersSort.field
-            )
-            LibrarySortMenuButton(
-                scope: .folders,
-                availableFields: fields,
-                selection: Binding(
-                    get: { player.settings.localFoldersSort },
-                    set: { player.settings.localFoldersSort = $0 }
-                ),
-                colors: colors
-            )
-        case .years, .recentlyAdded, .recentlyPlayed, .mostPlayed:
-            EmptyView()
         }
     }
 
     @ViewBuilder
     var tabsActiveContent: some View {
+        let activeSort = player.settings.localSort(for: selectedTab)
+        let quickJumpField = LocalMusicLibraryQueries.quickJumpField(for: activeSort)
         if selectedTab.supportsGridView {
             let groups = groupsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
+            let activeViewMode = player.settings.localViewMode(for: selectedTab)
             if selectedTab == .folders {
                 LocalFoldersContentView(
                     groups: groups,
                     library: library,
-                    viewMode: player.settings.localViewMode,
+                    viewMode: activeViewMode,
                     gridColumnCount: gridColumnCount,
                     colors: colors,
                     onSelectGroup: { selectedGroup = $0 },
@@ -414,30 +398,19 @@ extension LocalMusicView {
                     groups: groups,
                     emptyTitle: "No \(localizedName(for: selectedTab)) Found",
                     emptySymbol: selectedTab.systemImage,
-                    viewMode: player.settings.localViewMode,
+                    viewMode: activeViewMode,
                     gridColumnCount: gridColumnCount,
                     colors: colors,
-                    ignoreArticles: player.settings.localIgnoreArticles,
+                    ignoreArticles: selectedTab.allowsArticleStripping ? player.settings.localIgnoreArticles : .none,
                     hapticsEnabled: player.settings.hapticFeedback,
-                    showAlphabetIndex: selectedTab != .years,
+                    showAlphabetIndex: quickJumpField != nil && selectedTab != .years,
                     isFavoriteArtist: { player.settings.isFavoriteLocalArtist($0.id) },
                     onToggleFavoriteArtist: { player.settings.toggleFavoriteLocalArtist($0.asFavoriteLocalArtist) },
                     onSelectGroup: { selectedGroup = $0 }
                 )
             }
         } else {
-            let raw = songsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
-            let isSortableTab = selectedTab == .songs || selectedTab == .hiRes
-            let sorted: [Song] = {
-                if isSortableTab {
-                    return LibrarySortEngine.sortSongs(
-                        raw,
-                        by: player.settings.localSongsSort,
-                        ignoreArticles: player.settings.localIgnoreArticles
-                    )
-                }
-                return raw
-            }()
+            let sorted = songsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
             if sorted.isEmpty {
                 ContentUnavailableView(
                     "No \(localizedName(for: selectedTab))",
@@ -447,14 +420,15 @@ extension LocalMusicView {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 let indexModel: AlphabetIndexModel = {
-                    guard isSortableTab,
-                          AlphabetIndexModel.supportsQuickJump(for: player.settings.localSongsSort.field) else {
+                    guard let quickJumpField,
+                          !selectedTab.sortOptions.isEmpty,
+                          AlphabetIndexModel.supportsQuickJump(for: quickJumpField) else {
                         return AlphabetIndexModel(sections: [])
                     }
-                    let labels = sorted.map { AlphabetIndexModel.label(for: $0, field: player.settings.localSongsSort.field) }
+                    let labels = sorted.map { AlphabetIndexModel.label(for: $0, field: quickJumpField) }
                     return AlphabetIndexModel.build(
                         from: labels,
-                        ignoreArticles: player.settings.localIgnoreArticles
+                        ignoreArticles: selectedTab.allowsArticleStripping ? player.settings.localIgnoreArticles : .none
                     )
                 }()
                 ScrollViewReader { proxy in
@@ -514,24 +488,29 @@ extension LocalMusicView {
         if category.supportsGridView {
             LocalCategoryGroupsScreen(
                 category: category,
-                groups: groupsForCategory(category, hiResFilter: false),
                 library: library,
                 player: player,
                 online: online,
                 gridColumnCount: gridColumnCount,
                 actions: trackActions,
-                onManageFolders: { openFolderPicker() }
+                onManageFolders: { openFolderPicker() },
+                onOpenSettings: onOpenSettings,
+                onOpenAccountMenu: onOpenAccountMenu,
+                onSwipeProfile: onSwipeProfile
             )
         } else {
             LocalSongListDetailView(
-                title: localizedName(for: category),
-                songs: songsForCategory(category, hiResFilter: false),
-                allowSorting: category == .songs || category == .hiRes,
+                category: category,
+                library: library,
+                stats: stats,
                 emptyDescription: emptyDescription(for: category),
-                emptySymbol: category.systemImage,
                 player: player,
                 online: online,
-                actions: trackActions
+                actions: trackActions,
+                onManageFolders: { openFolderPicker() },
+                onOpenSettings: onOpenSettings,
+                onOpenAccountMenu: onOpenAccountMenu,
+                onSwipeProfile: onSwipeProfile
             )
         }
     }

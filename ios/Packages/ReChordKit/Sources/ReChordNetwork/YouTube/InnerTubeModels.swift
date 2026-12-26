@@ -257,6 +257,11 @@ public enum BrowseItem: Sendable, Hashable, Identifiable {
         case .collection(let c): return c.thumbnailURL
         }
     }
+
+    public var isVideoItem: Bool {
+        if case .song(let song) = self { return song.isVideo }
+        return false
+    }
 }
 
 public enum BrowseCollectionKind: String, Sendable, Hashable {
@@ -286,6 +291,15 @@ public struct BrowseCollection: Sendable, Hashable, Identifiable {
         self.subtitle = subtitle
         self.thumbnailURL = thumbnailURL
         self.kind = kind
+    }
+
+    /// Extracts a 4-digit release year from `subtitle` (e.g. `"Album • 2024"` -> `2024`).
+    public var releaseYear: Int? {
+        let pattern = #"\b(19\d{2}|20\d{2})\b"#
+        guard let range = subtitle.range(of: pattern, options: .regularExpression) else {
+            return nil
+        }
+        return Int(subtitle[range])
     }
 }
 
@@ -335,6 +349,110 @@ public struct BrowseShelf: Sendable, Hashable, Identifiable {
         HomeSections.key(title: title, moreBrowseId: moreBrowseId, moreParams: moreParams)
     }
 
+    /// Single source of truth for titles that identify a dedicated video shelf.
+    public static func isVideoShelfTitle(_ title: String) -> Bool {
+        let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "videos"
+            || lower == "live performances"
+            || lower.contains("music video")
+            || lower.contains("video chart")
+            || lower.contains("recommended music video")
+            || lower.contains("top music video")
+            || lower.contains("live performance")
+    }
+
+    /// True when this shelf is a dedicated video shelf (`Videos`, `Live performances`, `Music videos`,
+    /// `Video charts`, etc.). Videos are strictly confined to these shelves and never mix into audio shelves.
+    public var isVideoShelf: Bool {
+        if Self.isVideoShelfTitle(title) {
+            return true
+        }
+        let songItems = items.compactMap { item -> Song? in
+            if case .song(let s) = item { return s }
+            return nil
+        }
+        return !songItems.isEmpty && songItems.count == items.count && songItems.allSatisfy(\.isVideo)
+    }
+
+    /// True when this shelf displays circular artist portraits (`Fans might also like`, `Artists`, `Subscriptions`).
+    public var isArtistCardShelf: Bool {
+        let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("fans might also like")
+            || lower.contains("similar artists")
+            || lower == "artists"
+            || lower == "subscriptions" {
+            return true
+        }
+        guard !items.isEmpty else { return false }
+        return items.allSatisfy { item in
+            if case .collection(let col) = item { return col.kind == .artist }
+            return false
+        }
+    }
+
+    /// Android `VIDEO_WORD` check (`\bvideos?\b`) identifying video-compilation browse cards
+    /// (excluding plain playlists/albums/artists with standard `VL`/`PL`/`MPRE`/`UC` IDs).
+    public static func isVideoCompilationCard(_ col: BrowseCollection) -> Bool {
+        if col.browseId.hasPrefix("VL")
+            || col.browseId.hasPrefix("PL")
+            || col.browseId.hasPrefix("MPRE")
+            || col.browseId.hasPrefix("UC")
+            || col.browseId.hasPrefix("MPLA") {
+            return false
+        }
+        let pattern = #"\bvideos?\b"#
+        return col.title.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+            || col.subtitle.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Hardlocks video isolation: dedicated video shelves remain intact, while non-video shelves
+    /// drop any `song.isVideo == true` items and video-compilation cards so videos never leak into audio shelves.
+    public func isolatingVideos() -> BrowseShelf? {
+        if isVideoShelf {
+            return self
+        }
+        let kept = items.filter { item in
+            switch item {
+            case .song(let song):
+                return !song.isVideo
+            case .collection(let col):
+                return !Self.isVideoCompilationCard(col)
+            }
+        }
+        guard !kept.isEmpty else { return nil }
+        if kept.count == items.count { return self }
+        return BrowseShelf(
+            id: id,
+            title: title,
+            subtitle: subtitle,
+            items: kept,
+            layout: layout,
+            subjectBrowseId: subjectBrowseId,
+            moreBrowseId: moreBrowseId,
+            moreParams: moreParams,
+            isTopCard: isTopCard
+        )
+    }
+
+    /// Selects an artist's featured/latest `MPRE` release across their discography shelves,
+    /// mirroring Android `List<HomeShelf>.topRelease()` (highest release year wins; ties preserve YouTube order).
+    public static func topRelease(from shelves: [BrowseShelf]) -> BrowseCollection? {
+        var best: BrowseCollection?
+        var bestYear: Int = Int.min
+        for shelf in shelves where !shelf.isVideoShelf {
+            for item in shelf.items {
+                guard case .collection(let col) = item,
+                      col.browseId.hasPrefix("MPRE") else { continue }
+                let year = col.releaseYear ?? Int.min + 1
+                if best == nil || year > bestYear {
+                    best = col
+                    bestYear = year
+                }
+            }
+        }
+        return best
+    }
+
     /// Whether this shelf is an artist- or album-specific spotlight shelf rather than a recurring Home category.
     public var isArtistOrAlbumShelf: Bool {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -382,19 +500,60 @@ public struct BrowsePage: Sendable, Equatable {
     /// True when the page's YouTube Music header/controls confirm the signed-in account owns/can edit this playlist,
     /// false when it is a read-only playlist, and nil for non-playlist pages.
     public let isOwnedPlaylist: Bool?
+    /// Artist page non-video Top Songs (`musicShelfRenderer`).
+    public let topSongs: [Song]
+    /// Artist page "Show all" browseId for Top Songs.
+    public let moreSongsBrowseId: String?
+    /// Artist or album description ("About the artist").
+    public let description: String?
+    /// Artist subscriber count text (e.g. `"1.2M subscribers"` or `"1.2M"`).
+    public let subscriberCountText: String?
+    /// Artist monthly listener count text (e.g. `"42.1M monthly audience"` / `"18.5M monthly listeners"`).
+    public let monthlyListenerCount: String?
+    /// Artist channelId used by `subscription/subscribe` & `subscription/unsubscribe`.
+    public let subscriptionChannelId: String?
+    /// Whether the signed-in account is currently subscribed to this artist.
+    public let isSubscribed: Bool?
+    /// Watch playlistId for artist Radio (`startRadioButton`).
+    public let radioPlaylistId: String?
+    /// Watch playlistId for artist Shuffle (`playButton`).
+    public let shufflePlaylistId: String?
 
     public init(
         title: String? = nil,
         shelves: [BrowseShelf] = [],
         continuationToken: String? = nil,
         headerThumbnailURL: URL? = nil,
-        isOwnedPlaylist: Bool? = nil
+        isOwnedPlaylist: Bool? = nil,
+        topSongs: [Song] = [],
+        moreSongsBrowseId: String? = nil,
+        description: String? = nil,
+        subscriberCountText: String? = nil,
+        monthlyListenerCount: String? = nil,
+        subscriptionChannelId: String? = nil,
+        isSubscribed: Bool? = nil,
+        radioPlaylistId: String? = nil,
+        shufflePlaylistId: String? = nil
     ) {
         self.title = title
         self.shelves = shelves
         self.continuationToken = continuationToken
         self.headerThumbnailURL = headerThumbnailURL
         self.isOwnedPlaylist = isOwnedPlaylist
+        self.topSongs = topSongs
+        self.moreSongsBrowseId = moreSongsBrowseId
+        self.description = description
+        self.subscriberCountText = subscriberCountText
+        self.monthlyListenerCount = monthlyListenerCount
+        self.subscriptionChannelId = subscriptionChannelId
+        self.isSubscribed = isSubscribed
+        self.radioPlaylistId = radioPlaylistId
+        self.shufflePlaylistId = shufflePlaylistId
+    }
+
+    /// Featured/newest `MPRE` release from this artist's discography shelves.
+    public var topRelease: BrowseCollection? {
+        BrowseShelf.topRelease(from: shelves)
     }
 }
 
@@ -476,7 +635,8 @@ public struct MoodGenreSection: Sendable, Hashable, Identifiable {
     }
 }
 
-/// Arranges Home feed shelves using Android's `HomeSections.arrange` visibility and editorial ordering.
+/// Arranges Home feed shelves using Android's `HomeSections.arrange` visibility and editorial ordering,
+/// while hardlocking video isolation on all non-video shelves.
 public enum HomeFeedArranger {
     public static func arrange(
         shelves: [BrowseShelf],
@@ -484,14 +644,16 @@ public enum HomeFeedArranger {
         hideVideos: Bool = false
     ) -> [BrowseShelf] {
         var seenKeys: Set<String> = []
-        let filtered = shelves.filter { shelf in
-            if hideVideos && shelf.title.localizedCaseInsensitiveContains("video") {
-                return false
+        let filtered: [BrowseShelf] = shelves.compactMap { shelf in
+            if hideVideos && shelf.isVideoShelf {
+                return nil
             }
-            guard shelf.isRecurringHomeShelf else { return false }
-            guard HomeSections.visible(shelf.sectionKey, overrides: overrides) else { return false }
-            let dedupeKey = "\(shelf.sectionKey)|\(shelf.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
-            return seenKeys.insert(dedupeKey).inserted
+            guard let isolated = shelf.isolatingVideos() else { return nil }
+            guard isolated.isRecurringHomeShelf else { return nil }
+            guard HomeSections.visible(isolated.sectionKey, overrides: overrides) else { return nil }
+            let dedupeKey = "\(isolated.sectionKey)|\(isolated.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+            guard seenKeys.insert(dedupeKey).inserted else { return nil }
+            return isolated
         }
         return filtered.sorted { lhs, rhs in
             HomeSections.editorialRank(for: lhs.sectionKey) < HomeSections.editorialRank(for: rhs.sectionKey)

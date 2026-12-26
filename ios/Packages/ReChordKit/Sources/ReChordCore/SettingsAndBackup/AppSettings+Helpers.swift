@@ -42,6 +42,48 @@ extension AppSettings {
         localHubHiddenCategories = []
     }
 
+    // MARK: - Per-Category Local Music Sort & View Mode (Android LocalMusicViewPrefs Parity)
+
+    /// Returns the persisted sort order for a Local Music category, falling back to legacy settings and category defaults.
+    public func localSort(for category: LocalMusicCategory) -> LocalMusicSort {
+        if let saved = localCategorySorts[category.rawValue] {
+            return saved
+        }
+        switch category {
+        case .songs:
+            return LocalMusicSort.fromLegacy(localSongsSort)
+        case .albums:
+            return LocalMusicSort.fromLegacy(localAlbumsSort)
+        case .artists, .albumArtists:
+            return LocalMusicSort.fromLegacy(localArtistsSort)
+        case .folders:
+            return LocalMusicSort.fromLegacy(localFoldersSort)
+        default:
+            return category.defaultSort
+        }
+    }
+
+    /// Persists a Local Music category's sort order.
+    public func setLocalSort(_ sort: LocalMusicSort, for category: LocalMusicCategory) {
+        var updated = localCategorySorts
+        updated[category.rawValue] = sort
+        localCategorySorts = updated
+    }
+
+    /// Returns the persisted List/Grid view mode for a Local Music category, falling back to `localViewMode`.
+    public func localViewMode(for category: LocalMusicCategory) -> LocalViewMode {
+        guard category.supportsGridView else { return .list }
+        return localCategoryViewModes[category.rawValue] ?? localViewMode
+    }
+
+    /// Persists List/Grid view mode for a Local Music category.
+    public func setLocalViewMode(_ mode: LocalViewMode, for category: LocalMusicCategory) {
+        guard category.supportsGridView else { return }
+        var updated = localCategoryViewModes
+        updated[category.rawValue] = mode
+        localCategoryViewModes = updated
+    }
+
     /// Returns whether the volume bar is hidden for the given Now Playing skin.
     public func hideVolumeBar(for skin: NowPlayingSkin) -> Bool {
         switch skin {
@@ -628,6 +670,8 @@ extension AppSettings {
         static let localHubHiddenCategories = "rechord.local.hubHiddenCategories"
         static let localViewMode = "rechord.local.viewMode"
         static let localHiResOnly = "rechord.local.hiResOnly"
+        static let localCategorySorts = "rechord.local.categorySorts"
+        static let localCategoryViewModes = "rechord.local.categoryViewModes"
 
         static let maxArtworkCacheMb = "rechord.storage.maxArtworkCacheMb"
         static let cacheStreamedAudio = "rechord.storage.cacheStreamedAudio"

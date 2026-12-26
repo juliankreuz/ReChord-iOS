@@ -225,7 +225,7 @@ extension OnlineMusicStore {
             }
             guard generation == homeLoadGeneration else { return }
 
-            let filteredRecents = filterSongsIfNeeded(recents)
+            let filteredRecents = filterSongsIfNeeded(recents.filter { !$0.isVideo })
             if !filteredRecents.isEmpty {
                 recentsShelf = BrowseShelf(
                     id: "recents",
@@ -236,7 +236,7 @@ extension OnlineMusicStore {
             } else {
                 recentsShelf = nil
             }
-            homeShelves = filterShelvesIfNeeded(shelves)
+            homeShelves = filterShelvesIfNeeded(shelves.compactMap { $0.isolatingVideos() })
             homeContinuationToken = nextToken
             rebuildTopPicks()
 
@@ -264,7 +264,7 @@ extension OnlineMusicStore {
             guard generation == homeLoadGeneration else { return }
             homeShelves = Self.mergeUniqueShelves(
                 existing: homeShelves,
-                incoming: filterShelvesIfNeeded(nextPage.shelves)
+                incoming: filterShelvesIfNeeded(nextPage.shelves.compactMap { $0.isolatingVideos() })
             )
             homeContinuationToken = nextPage.continuationToken
             rebuildTopPicks()
@@ -296,7 +296,7 @@ extension OnlineMusicStore {
         guard generation == exploreLoadGeneration else { return }
 
         if let page {
-            exploreShelves = filterShelvesIfNeeded(page.shelves)
+            exploreShelves = filterShelvesIfNeeded(page.shelves.compactMap { $0.isolatingVideos() })
         }
         if let moodSections, !moodSections.isEmpty {
             moodGenreSections = moodSections
@@ -317,16 +317,32 @@ extension OnlineMusicStore {
             return filterShelvesIfNeeded(cached)
         }
         let page = try await innerTube.browse(browseId: browseId, params: params)
+        let isolatedShelves = page.shelves.compactMap { $0.isolatingVideos() }
         if moodCategoryCache.count >= 48 {
             moodCategoryCache.removeAll()
         }
-        moodCategoryCache[cacheKey] = page.shelves
-        return filterShelvesIfNeeded(page.shelves)
+        moodCategoryCache[cacheKey] = isolatedShelves
+        return filterShelvesIfNeeded(isolatedShelves)
     }
 
     public func browseCollection(browseId: String, params: String? = nil) async throws -> BrowsePage {
         let page = try await innerTube.browse(browseId: browseId, params: params)
         return filterPageIfNeeded(page)
+    }
+
+    /// Fetches a full structured artist page (`UC...` / `MPLA...`) with Top Songs (non-video),
+    /// ordered discography/video/related carousels, subscriber & monthly listener counts, and bio.
+    public func browseArtistPage(browseId: String) async throws -> BrowsePage {
+        let page = try await innerTube.browseArtistPage(browseId: browseId)
+        return filterPageIfNeeded(page)
+    }
+
+    /// Subscribes or unsubscribes the signed-in account to/from an artist channel and refreshes Library.
+    public func setSubscribed(channelId: String, subscribed: Bool) async throws {
+        try await innerTube.setSubscribed(channelId: channelId, subscribed: subscribed)
+        Task { [weak self] in
+            await self?.loadLibrary(force: true)
+        }
     }
 
     /// Collects all unique `MPREb*` album/single release items referenced by an artist page's shelves.
@@ -460,7 +476,7 @@ extension OnlineMusicStore {
                         let page = try await client.browse(browseId: release.browseId)
                         let songs: [Song] = page.shelves.flatMap { shelf in
                             shelf.items.compactMap { item -> Song? in
-                                if case .song(let s) = item { return s }
+                                if case .song(let s) = item, !s.isVideo { return s }
                                 return nil
                             }
                         }

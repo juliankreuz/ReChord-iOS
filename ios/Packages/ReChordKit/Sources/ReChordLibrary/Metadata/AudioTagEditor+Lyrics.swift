@@ -15,7 +15,7 @@ extension AudioTagEditor {
         LyricsSerializer.wordLyricsTagField.uppercased(),
     ]
 
-    /// Returns true if the given song supports atomic lossless in-file lyrics embedding (standalone FLAC/MP3).
+    /// Returns true if the given song supports atomic lossless in-file lyrics embedding (`.flac`, `.mp3`, `.m4a`, `.mp4`, `.webm`).
     public static func canEmbedLyrics(for song: Song) -> Bool {
         guard !LyricsSerializer.isCueVirtualSlice(song), !song.isCueSplitTrack, let url = song.localURL else {
             return false
@@ -26,7 +26,7 @@ extension AudioTagEditor {
     // MARK: - Embedded Lyrics Reading
 
     /// Reads embedded lyrics off the main thread from FLAC (`RECHORD_LYRICS` / `LYRICS` / `UNSYNCEDLYRICS`),
-    /// MP3 (`TXXX:RECHORD_LYRICS` / `USLT`), or AVFoundation-supported containers (M4A/MP4/ALAC/WAV).
+    /// MP3 (`TXXX:RECHORD_LYRICS` / `USLT`), WebM/Matroska (`LYRICS`), MP4/M4A (`©lyr`), or AVFoundation-supported containers.
     /// Prefers word-timed `RECHORD_LYRICS` over standard lyrics. Fails closed (`nil`) on missing/corrupt data.
     public static func readEmbeddedLyrics(from url: URL) async -> String? {
         let ext = url.pathExtension.lowercased()
@@ -45,6 +45,20 @@ extension AudioTagEditor {
             }.value
             if let mp3Result {
                 return mp3Result
+            }
+        } else if ext == "webm" {
+            return await Task.detached(priority: .userInitiated) {
+                guard let rawLyrics = readMatroskaTags(from: url)?.lyrics else { return nil }
+                return sanitizedLyrics(rawLyrics)
+            }.value
+        } else if ext == "m4a" || ext == "mp4" {
+            let mp4Result: String? = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+                      let rawLyrics = readMP4Tags(data)?.lyrics else { return nil }
+                return sanitizedLyrics(rawLyrics)
+            }.value
+            if let mp4Result {
+                return mp4Result
             }
         }
         return await readLyricsViaAVAsset(url: url)
@@ -176,6 +190,21 @@ extension AudioTagEditor {
             return raw
         }()
         let expectedReadBack = cleanEnhanced ?? cleanPlain
+
+        if ext == "m4a" || ext == "mp4" || ext == "webm" {
+            var existingTags: AudioTagPayload = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
+                    return AudioTagPayload()
+                }
+                if ext == "webm" {
+                    return readMatroskaTags(data) ?? AudioTagPayload()
+                }
+                return readMP4Tags(data) ?? AudioTagPayload()
+            }.value
+            existingTags.lyrics = expectedReadBack
+            try await writeTagsAndArtwork(existingTags, artworkData: nil, to: url, for: song)
+            return
+        }
 
         try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default

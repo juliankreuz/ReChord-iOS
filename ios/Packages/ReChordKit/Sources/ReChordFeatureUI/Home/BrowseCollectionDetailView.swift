@@ -29,6 +29,10 @@ public struct BrowseCollectionDetailView: View {
     @State var songs: [Song] = []
     @State var sortedSongs: [Song] = []
     @State private var collectionShelves: [BrowseShelf] = []
+    @State private var artistPage: BrowsePage?
+    @State private var isSubscribedState: Bool?
+    @State private var isUpdatingSubscription = false
+    @State private var selectedArtistShelfForAll: BrowseShelf?
     @State private var resolvedHeaderThumbnailURL: URL?
     @State private var showArtistAllSongs = false
     @State private var nestedCollection: BrowseCollection?
@@ -189,6 +193,14 @@ public struct BrowseCollectionDetailView: View {
             .navigationDestination(item: $nestedCollection) { nested in
                 BrowseCollectionDetailView(collection: nested, player: player, online: online)
             }
+            .navigationDestination(item: $selectedArtistShelfForAll) { shelf in
+                ArtistShelfAllItemsView(
+                    shelf: shelf,
+                    artistTitle: effectiveTitle,
+                    player: player,
+                    online: online
+                )
+            }
             .navigationDestination(isPresented: $showArtistAllSongs) {
                 ArtistAllSongsView(
                     artistBrowseId: collection.browseId,
@@ -299,8 +311,30 @@ public struct BrowseCollectionDetailView: View {
                             .foregroundStyle(colors.onSurfaceVariant)
                             .listRowBackground(Color.clear)
                     } else {
+                        if collection.kind == .artist,
+                           trimmedSearchQuery.isEmpty,
+                           let featured = artistPage?.topRelease {
+                            Section {
+                                ArtistFeaturedAlbumCard(release: featured, colors: colors) {
+                                    nestedCollection = featured
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 6)
+                                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
+                                .listRowBackground(colors.background)
+                                .listRowSeparator(.hidden)
+                            }
+                        }
                         songsListSection(colors: colors, indexModelEmpty: indexModel.isEmpty)
                         nestedCollectionShelves(colors: colors)
+                        if collection.kind == .artist, trimmedSearchQuery.isEmpty {
+                            ArtistAboutSectionView(
+                                description: artistPage?.description,
+                                subscriberCountText: artistPage?.subscriberCountText,
+                                monthlyListenerCount: artistPage?.monthlyListenerCount,
+                                colors: colors
+                            )
+                        }
                     }
                 }
                 .listStyle(.plain)
@@ -330,7 +364,15 @@ public struct BrowseCollectionDetailView: View {
 
     @ViewBuilder
     private func heroHeaderSection(colors: ReChordColors) -> some View {
-        let headerSubtitle = effectiveHeaderSubtitle
+        let fallbackArtistSubtitle = collection.kind == .artist
+            ? (artistPage?.monthlyListenerCount ?? artistPage?.subscriberCountText ?? "")
+            : ""
+        let headerSubtitle = effectiveHeaderSubtitle.isEmpty ? fallbackArtistSubtitle : effectiveHeaderSubtitle
+        let artistChannelId: String? = {
+            guard collection.kind == .artist else { return nil }
+            let raw = artistPage?.subscriptionChannelId ?? collection.browseId
+            return raw.hasPrefix("UC") ? raw : nil
+        }()
         Section {
             DetailHeroHeader(
                 song: nil,
@@ -357,27 +399,78 @@ public struct BrowseCollectionDetailView: View {
                         .padding(.top, 2)
                 }
             } actionsContent: {
-                HStack(spacing: 12) {
-                    Button {
-                        player.playCollection(displayedSongs, startIndex: 0)
-                    } label: {
-                        Label("Play", systemImage: "play.fill")
-                    }
-                    .buttonStyle(ReChordActionButtonStyle(prominent: true))
-                    .disabled(displayedSongs.isEmpty)
+                VStack(spacing: 10) {
+                    HStack(spacing: 12) {
+                        Button {
+                            player.playCollection(displayedSongs, startIndex: 0)
+                        } label: {
+                            Label(ReChordL10n.string("play", fallback: "Play"), systemImage: "play.fill")
+                        }
+                        .buttonStyle(ReChordActionButtonStyle(prominent: true))
+                        .disabled(displayedSongs.isEmpty)
 
-                    Button {
-                        player.playCollection(displayedSongs, startIndex: 0, shuffle: true)
-                    } label: {
-                        Label("Shuffle", systemImage: "shuffle")
+                        Button {
+                            player.playCollection(displayedSongs, startIndex: 0, shuffle: true)
+                        } label: {
+                            Label(ReChordL10n.string("shuffle", fallback: "Shuffle"), systemImage: "shuffle")
+                        }
+                        .buttonStyle(ReChordActionButtonStyle(prominent: false))
+                        .disabled(displayedSongs.isEmpty)
                     }
-                    .buttonStyle(ReChordActionButtonStyle(prominent: false))
-                    .disabled(displayedSongs.isEmpty)
+
+                    if let channelId = artistChannelId, online.isSignedInToYouTube {
+                        let subscribed = isSubscribedState ?? false
+                        Button {
+                            toggleArtistSubscription(channelId: channelId)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: subscribed ? "checkmark" : "plus")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(
+                                    subscribed
+                                        ? ReChordL10n.string("subscribed", fallback: "Subscribed")
+                                        : ReChordL10n.string("subscribe", fallback: "Subscribe")
+                                )
+                                .font(.system(size: 14, weight: .semibold))
+                            }
+                            .foregroundStyle(subscribed ? colors.onBackground : colors.onPrimary)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            .background(
+                                Capsule().fill(subscribed ? colors.surfaceVariant : colors.primary)
+                            )
+                            .overlay {
+                                if subscribed {
+                                    Capsule().stroke(colors.outline, lineWidth: 0.75)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isUpdatingSubscription)
+                        .opacity(isUpdatingSubscription ? 0.65 : 1.0)
+                    }
                 }
             }
             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
+        }
+    }
+
+    private func toggleArtistSubscription(channelId: String) {
+        guard !isUpdatingSubscription else { return }
+        let previous = isSubscribedState ?? false
+        let target = !previous
+        isSubscribedState = target
+        isUpdatingSubscription = true
+        Task { @MainActor in
+            defer { isUpdatingSubscription = false }
+            do {
+                try await online.setSubscribed(channelId: channelId, subscribed: target)
+            } catch {
+                isSubscribedState = previous
+                statusBanner = error.localizedDescription
+            }
         }
     }
 
@@ -495,7 +588,15 @@ public struct BrowseCollectionDetailView: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            let page = try await online.browseCollection(browseId: collection.browseId)
+            let page: BrowsePage
+            if collection.kind == .artist {
+                page = try await online.browseArtistPage(browseId: collection.browseId)
+                artistPage = page
+                isSubscribedState = page.isSubscribed
+            } else {
+                page = try await online.browseCollection(browseId: collection.browseId)
+                artistPage = nil
+            }
             pageIsOwnedPlaylist = page.isOwnedPlaylist
             if collection.kind == .playlist {
                 online.recordPlaylistOwnership(playlistId: collection.browseId, isOwned: page.isOwnedPlaylist)
@@ -513,26 +614,35 @@ public struct BrowseCollectionDetailView: View {
                     playlistTitleOverride = loadedTitle
                 }
             }
-            songs = page.shelves.flatMap { shelf in
-                shelf.items.compactMap { item -> Song? in
-                    if case .song(let s) = item { return s }
-                    return nil
+            if collection.kind == .artist {
+                // Artist Top Songs are strictly non-video; ordered carousels (including Videos & Live performances)
+                // live in `collectionShelves` so videos stay isolated in their dedicated video shelves.
+                songs = page.topSongs.filter { !$0.isVideo }
+                collectionShelves = page.shelves
+            } else {
+                let rawSongs = page.shelves.flatMap { shelf in
+                    shelf.items.compactMap { item -> Song? in
+                        if case .song(let s) = item { return s }
+                        return nil
+                    }
                 }
-            }
-            collectionShelves = page.shelves.compactMap { shelf -> BrowseShelf? in
-                let cols = shelf.items.filter {
-                    if case .collection = $0 { return true }
-                    return false
+                songs = collection.kind == .album ? rawSongs.filter { !$0.isVideo } : rawSongs
+                collectionShelves = page.shelves.compactMap { shelf -> BrowseShelf? in
+                    let isolated = shelf.isolatingVideos() ?? shelf
+                    let cols = isolated.items.filter {
+                        if case .collection = $0 { return true }
+                        return false
+                    }
+                    guard !cols.isEmpty else { return nil }
+                    return BrowseShelf(
+                        id: shelf.id,
+                        title: shelf.title,
+                        items: cols,
+                        layout: shelf.layout,
+                        moreBrowseId: shelf.moreBrowseId,
+                        moreParams: shelf.moreParams
+                    )
                 }
-                guard !cols.isEmpty else { return nil }
-                return BrowseShelf(
-                    id: shelf.id,
-                    title: shelf.title,
-                    items: cols,
-                    layout: shelf.layout,
-                    moreBrowseId: shelf.moreBrowseId,
-                    moreParams: shelf.moreParams
-                )
             }
             if collection.kind == .playlist {
                 online.recordPlaylistMembership(playlistId: collection.browseId, songs: songs)
@@ -603,16 +713,20 @@ public struct BrowseCollectionDetailView: View {
             } header: {
                 if !collectionShelves.isEmpty || collection.kind == .artist {
                     HStack(spacing: 8) {
-                        Text(ReChordL10n.string("songs", fallback: "Songs"))
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(colors.onBackground)
+                        Text(
+                            collection.kind == .artist
+                                ? ReChordL10n.string("top_songs", fallback: "Top songs")
+                                : ReChordL10n.string("songs", fallback: "Songs")
+                        )
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(colors.onBackground)
                         Spacer()
                         if collection.kind == .artist {
                             Button {
                                 showArtistAllSongs = true
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(ReChordL10n.string("all_songs", fallback: "All songs"))
+                                    Text(ReChordL10n.string("show_all", fallback: "Show all"))
                                         .font(.system(size: 13, weight: .semibold))
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 11, weight: .semibold))
@@ -634,59 +748,78 @@ public struct BrowseCollectionDetailView: View {
 
     @ViewBuilder
     private func nestedCollectionShelves(colors: ReChordColors) -> some View {
-        ForEach(collectionShelves) { shelf in
-            let cols: [BrowseCollection] = shelf.items.compactMap { item in
-                if case .collection(let c) = item { return c }
-                return nil
+        if collection.kind == .artist {
+            ForEach(collectionShelves) { shelf in
+                ArtistCarouselShelfSection(
+                    shelf: shelf,
+                    colors: colors,
+                    onTapCollection: { nested in
+                        nestedCollection = nested
+                    },
+                    onTapVideo: { video, shelfVideos in
+                        let startIdx = shelfVideos.firstIndex(where: { $0.videoId == video.videoId }) ?? 0
+                        player.playCollection(shelfVideos, startIndex: startIdx)
+                    },
+                    onShowAll: { targetShelf in
+                        selectedArtistShelfForAll = targetShelf
+                    }
+                )
             }
-            if !cols.isEmpty {
-                Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: 14) {
-                            ForEach(cols) { nested in
-                                let isArtist = nested.kind == .artist
-                                Button {
-                                    nestedCollection = nested
-                                } label: {
-                                    VStack(alignment: isArtist ? .center : .leading, spacing: 6) {
-                                        SongArtworkView(
-                                            remoteURL: nested.thumbnailURL,
-                                            size: 140,
-                                            cornerRadius: isArtist ? 70 : 10,
-                                            placeholderSymbol: isArtist ? "person.fill" : "square.stack.fill",
-                                            showBorder: true
-                                        )
-                                        Text(nested.title)
-                                            .font(.system(size: 14, weight: .medium))
-                                            .foregroundStyle(colors.onBackground)
-                                            .lineLimit(1)
-                                            .multilineTextAlignment(isArtist ? .center : .leading)
-                                        if !nested.subtitle.isEmpty {
-                                            Text(nested.subtitle)
-                                                .font(.system(size: 12.5))
-                                                .foregroundStyle(colors.onSurfaceVariant)
+        } else {
+            ForEach(collectionShelves) { shelf in
+                let cols: [BrowseCollection] = shelf.items.compactMap { item in
+                    if case .collection(let c) = item { return c }
+                    return nil
+                }
+                if !cols.isEmpty {
+                    Section {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 14) {
+                                ForEach(cols) { nested in
+                                    let isArtist = nested.kind == .artist
+                                    Button {
+                                        nestedCollection = nested
+                                    } label: {
+                                        VStack(alignment: isArtist ? .center : .leading, spacing: 6) {
+                                            SongArtworkView(
+                                                remoteURL: nested.thumbnailURL,
+                                                size: 140,
+                                                cornerRadius: isArtist ? 70 : 10,
+                                                placeholderSymbol: isArtist ? "person.fill" : "square.stack.fill",
+                                                showBorder: true
+                                            )
+                                            Text(nested.title)
+                                                .font(.system(size: 14, weight: .medium))
+                                                .foregroundStyle(colors.onBackground)
                                                 .lineLimit(1)
                                                 .multilineTextAlignment(isArtist ? .center : .leading)
+                                            if !nested.subtitle.isEmpty {
+                                                Text(nested.subtitle)
+                                                    .font(.system(size: 12.5))
+                                                    .foregroundStyle(colors.onSurfaceVariant)
+                                                    .lineLimit(1)
+                                                    .multilineTextAlignment(isArtist ? .center : .leading)
+                                            }
                                         }
+                                        .frame(width: 140, alignment: isArtist ? .center : .leading)
                                     }
-                                    .frame(width: 140, alignment: isArtist ? .center : .leading)
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 4)
-                    }
-                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0))
-                    .listRowBackground(colors.background)
-                    .listRowSeparator(.hidden)
-                } header: {
-                    if !shelf.title.isEmpty {
-                        Text(shelf.title)
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(colors.onBackground)
-                            .textCase(nil)
+                            .padding(.horizontal, 16)
                             .padding(.vertical, 4)
+                        }
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0))
+                        .listRowBackground(colors.background)
+                        .listRowSeparator(.hidden)
+                    } header: {
+                        if !shelf.title.isEmpty {
+                            Text(shelf.title)
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(colors.onBackground)
+                                .textCase(nil)
+                                .padding(.vertical, 4)
+                        }
                     }
                 }
             }

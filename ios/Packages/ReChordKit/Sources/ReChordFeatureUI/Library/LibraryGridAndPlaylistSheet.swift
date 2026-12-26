@@ -262,11 +262,12 @@ struct LibraryShelfGridView: View {
                                 .lineLimit(1)
                                 .multilineTextAlignment(isCircular ? .center : .leading)
 
-                            if !isCircular, !item.subtitle.isEmpty {
+                            if !item.subtitle.isEmpty {
                                 Text(item.subtitle)
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(colors.onSurfaceVariant)
                                     .lineLimit(1)
+                                    .multilineTextAlignment(isCircular ? .center : .leading)
                             }
                         }
                     }

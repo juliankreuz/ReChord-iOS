@@ -61,7 +61,7 @@ extension LibraryView {
     // MARK: - 4b. Signed-In YouTube Music Shelves (Android LibraryScreen.kt Parity)
 
     var signedInYouTubeLibrarySection: some View {
-        let hasAnyContent = !online.libraryShelves.isEmpty || !online.librarySongs.isEmpty
+        let hasAnyContent = !online.libraryShelves.isEmpty
         let isExpired = online.sessionExpiredNotice != nil
             || (online.libraryError?.localizedCaseInsensitiveContains("expired") == true)
 
@@ -133,72 +133,6 @@ extension LibraryView {
                 ForEach(shelves) { shelf in
                     youtubeLibraryShelfRow(shelf)
                 }
-
-                if !online.librarySongs.isEmpty {
-                    youtubeLibrarySongsShelf(online.librarySongs)
-                }
-            }
-        }
-    }
-
-    func youtubeLibrarySongsShelf(_ songs: [Song]) -> some View {
-        let songsShelf = BrowseShelf(
-            id: "FEmusic_liked_videos",
-            title: "Songs",
-            items: songs.map { .song($0) },
-            layout: .carousel,
-            moreBrowseId: "FEmusic_liked_videos"
-        )
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Songs")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(colors.onBackground)
-                Spacer()
-                if songs.count > 6 {
-                    Button {
-                        selectedShelfForGrid = songsShelf
-                    } label: {
-                        Text("Show all")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(colors.onSurfaceVariant)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(Array(songs.prefix(12).enumerated()), id: \.offset) { index, song in
-                        Button {
-                            player.playCollection(songs, startIndex: index)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                SongArtworkView(song: song, size: 140, cornerRadius: 10)
-                                Text(song.title)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(colors.onBackground)
-                                    .lineLimit(1)
-                                Text(song.artist)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(colors.onSurfaceVariant)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: 140, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            SongActionsMenuItems(
-                                song: song,
-                                player: player,
-                                online: online,
-                                onOpenSongInfo: { infoSong = song }
-                            )
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
             }
         }
     }
@@ -341,11 +275,12 @@ extension LibraryView {
                     .lineLimit(1)
                     .multilineTextAlignment(circular ? .center : .leading)
 
-                if !circular, !item.subtitle.isEmpty {
+                if !item.subtitle.isEmpty {
                     Text(item.subtitle)
                         .font(.system(size: 12.5))
                         .foregroundStyle(colors.onSurfaceVariant)
                         .lineLimit(1)
+                        .multilineTextAlignment(circular ? .center : .leading)
                 }
             }
             .frame(width: 140, alignment: circular ? .center : .leading)

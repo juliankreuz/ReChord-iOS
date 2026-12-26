@@ -212,9 +212,13 @@ extension AudioTagEditor {
                 switch key {
                 case "TITLE": result.title = val
                 case "ARTIST": if result.artist.isEmpty { result.artist = val }
+                case "ALBUMARTIST", "ALBUM_ARTIST": if result.albumArtist.isEmpty { result.albumArtist = val }
                 case "ALBUM": result.album = val
                 case "DATE", "YEAR": if result.year.isEmpty { result.year = val }
                 case "TRACKNUMBER": result.trackNumber = val
+                case "DISCNUMBER": result.discNumber = val
+                case "GENRE": result.genre = val
+                case "LYRICS": result.lyrics = val
                 default: break
                 }
             } else {
@@ -233,11 +237,23 @@ extension AudioTagEditor {
         var comments: [Data] = []
         if !tags.title.isEmpty { comments.append(Data("TITLE=\(tags.title)".utf8)) }
         if !tags.artist.isEmpty { comments.append(Data("ARTIST=\(tags.artist)".utf8)) }
+        if !tags.albumArtist.isEmpty { comments.append(Data("ALBUMARTIST=\(tags.albumArtist)".utf8)) }
         if !tags.album.isEmpty { comments.append(Data("ALBUM=\(tags.album)".utf8)) }
         if !tags.year.isEmpty { comments.append(Data("DATE=\(tags.year)".utf8)) }
         if !tags.trackNumber.isEmpty { comments.append(Data("TRACKNUMBER=\(tags.trackNumber)".utf8)) }
+        if !tags.discNumber.isEmpty { comments.append(Data("DISCNUMBER=\(tags.discNumber)".utf8)) }
+        if !tags.genre.isEmpty { comments.append(Data("GENRE=\(tags.genre)".utf8)) }
+        if !tags.lyrics.isEmpty { comments.append(Data("LYRICS=\(tags.lyrics)".utf8)) }
         if let preserved = existing?.unmanagedComments {
-            comments.append(contentsOf: preserved)
+            for raw in preserved {
+                if !tags.lyrics.isEmpty,
+                   let str = String(data: raw, encoding: .utf8),
+                   let eq = str.firstIndex(of: "="),
+                   str[..<eq].uppercased() == "LYRICS" {
+                    continue
+                }
+                comments.append(raw)
+            }
         }
 
         appendUInt32LE(&data, UInt32(comments.count))
@@ -321,13 +337,20 @@ extension AudioTagEditor {
 
             if !isUnsupportedFrame && bodyStart < frameEnd {
                 let frameData = Data(bytes[bodyStart..<frameEnd])
-                if let text = decodeID3TextFrame(frameData) {
+                if frameId == "USLT" {
+                    if let lyr = decodeID3UsltFrame(frameData), result.lyrics.isEmpty {
+                        result.lyrics = lyr
+                    }
+                } else if let text = decodeID3TextFrame(frameData) {
                     switch frameId {
                     case "TIT2": result.title = text
                     case "TPE1": result.artist = text
+                    case "TPE2": result.albumArtist = text
                     case "TALB": result.album = text
                     case "TYER", "TDRC": if result.year.isEmpty { result.year = text }
                     case "TRCK": result.trackNumber = text
+                    case "TPOS": result.discNumber = text
+                    case "TCON": result.genre = text
                     default: break
                     }
                 }
@@ -338,7 +361,7 @@ extension AudioTagEditor {
     }
 
     /// Rewrites MP3 ID3v2.3/v2.4 tags while preserving every unmanaged frame (including `APIC` artwork,
-    /// `TPE2`, `TPOS`, `TCON`, `USLT`, `TXXX`, etc.) byte-for-byte. Fails closed on unsupported/malformed headers.
+    /// `TXXX`, etc.) byte-for-byte. Fails closed on unsupported/malformed headers.
     public static func rewriteID3v2(_ rawData: Data, tags: AudioTagPayload) throws -> Data {
         let bytes = [UInt8](rawData)
         var audioOffset = 0
@@ -425,8 +448,9 @@ extension AudioTagEditor {
                 guard frameSize > 0, offset + frameTotal <= end else {
                     throw AudioTagEditorError.malformedContainer("Truncated ID3v2 frame \(frameId).")
                 }
-                if !managedID3FrameIDs.contains(frameId) {
-                    // Copy unmanaged frame header + flags + payload verbatim (e.g., APIC, USLT, TXXX, TPE2, TPOS, TCON).
+                let dropForLyrics = (!tags.lyrics.isEmpty && frameId == "USLT")
+                if !managedID3FrameIDs.contains(frameId) && !dropForLyrics {
+                    // Copy unmanaged frame header + flags + payload verbatim (e.g., APIC, TXXX, existing USLT).
                     preservedFrames.append(contentsOf: bytes[offset..<(offset + frameTotal)])
                 }
                 offset += frameTotal
@@ -438,30 +462,20 @@ extension AudioTagEditor {
         let pairs: [(String, String)] = [
             ("TIT2", tags.title),
             ("TPE1", tags.artist),
+            ("TPE2", tags.albumArtist),
             ("TALB", tags.album),
             (yearFrameId, tags.year),
             ("TRCK", tags.trackNumber),
+            ("TPOS", tags.discNumber),
+            ("TCON", tags.genre),
         ]
         for (id, value) in pairs where !value.isEmpty {
-            let payload: Data
-            if targetVersion == 3 {
-                // Standard ID3v2.3 UTF-16 with LE BOM (full Unicode support)
-                var p = Data([0x01, 0xFF, 0xFE])
-                if let utf16 = value.data(using: .utf16LittleEndian) {
-                    p.append(utf16)
-                }
-                payload = p
-            } else {
-                payload = Data([0x03]) + Data(value.utf8) // ID3v2.4 UTF-8
-            }
-            frames.append(contentsOf: id.utf8)
-            if targetVersion == 4 {
-                frames.append(contentsOf: encodeSynchsafe(payload.count))
-            } else {
-                frames.append(contentsOf: encodeUInt32BE(payload.count))
-            }
-            frames.append(contentsOf: [0x00, 0x00])
-            frames.append(payload)
+            let payload = encodeID3TextPayload(value, targetVersion: targetVersion)
+            appendID3Frame(&frames, id: id, payload: payload, targetVersion: targetVersion)
+        }
+        if !tags.lyrics.isEmpty {
+            let usltPayload = encodeID3UsltPayload(tags.lyrics, targetVersion: targetVersion)
+            appendID3Frame(&frames, id: "USLT", payload: usltPayload, targetVersion: targetVersion)
         }
         frames.append(preservedFrames)
 
@@ -474,6 +488,86 @@ extension AudioTagEditor {
         output.append(contentsOf: encodeSynchsafe(frames.count))
         output.append(frames)
         return output
+    }
+
+    private static func encodeID3TextPayload(_ value: String, targetVersion: UInt8) -> Data {
+        if targetVersion == 3 {
+            var p = Data([0x01, 0xFF, 0xFE])
+            if let utf16 = value.data(using: .utf16LittleEndian) {
+                p.append(utf16)
+            }
+            return p
+        } else {
+            return Data([0x03]) + Data(value.utf8)
+        }
+    }
+
+    private static func encodeID3UsltPayload(_ lyrics: String, targetVersion: UInt8) -> Data {
+        if targetVersion == 3 {
+            // encoding (0x01 UTF-16) + "eng" + empty UTF-16LE descriptor (BOM + \0\0) + UTF-16LE lyrics
+            var p = Data([0x01])
+            p.append(contentsOf: "eng".utf8)
+            p.append(contentsOf: [0xFF, 0xFE, 0x00, 0x00, 0xFF, 0xFE])
+            if let utf16 = lyrics.data(using: .utf16LittleEndian) {
+                p.append(utf16)
+            }
+            return p
+        } else {
+            // encoding (0x03 UTF-8) + "eng" + empty descriptor (0x00) + UTF-8 lyrics
+            var p = Data([0x03])
+            p.append(contentsOf: "eng".utf8)
+            p.append(0x00)
+            p.append(Data(lyrics.utf8))
+            return p
+        }
+    }
+
+    private static func appendID3Frame(_ frames: inout Data, id: String, payload: Data, targetVersion: UInt8) {
+        frames.append(contentsOf: id.utf8)
+        if targetVersion == 4 {
+            frames.append(contentsOf: encodeSynchsafe(payload.count))
+        } else {
+            frames.append(contentsOf: encodeUInt32BE(payload.count))
+        }
+        frames.append(contentsOf: [0x00, 0x00])
+        frames.append(payload)
+    }
+
+    static func decodeID3UsltFrame(_ slice: Data) -> String? {
+        let bytes = [UInt8](slice)
+        // Minimum: 1 byte encoding + 3 bytes language + 1 byte descriptor terminator
+        guard bytes.count >= 5 else { return nil }
+        let encoding = bytes[0]
+        var pos = 4
+        if encoding == 0x01 || encoding == 0x02 {
+            // Skip 2-byte null-terminated content descriptor
+            while pos + 1 < bytes.count {
+                if bytes[pos] == 0x00 && bytes[pos + 1] == 0x00 {
+                    pos += 2
+                    break
+                }
+                pos += 2
+            }
+        } else {
+            while pos < bytes.count {
+                if bytes[pos] == 0x00 {
+                    pos += 1
+                    break
+                }
+                pos += 1
+            }
+        }
+        guard pos < bytes.count else { return nil }
+        let body = Data(bytes[pos..<bytes.count])
+        let str: String?
+        switch encoding {
+        case 0x00: str = String(data: body, encoding: .isoLatin1)
+        case 0x01: str = String(data: body, encoding: .utf16)
+        case 0x02: str = String(data: body, encoding: .utf16BigEndian)
+        case 0x03: str = String(data: body, encoding: .utf8)
+        default: str = String(data: body, encoding: .utf8)
+        }
+        return str?.trimmingCharacters(in: CharacterSet(charactersIn: "\0").union(.whitespacesAndNewlines))
     }
 
     static func isValidID3FrameID(_ id: String) -> Bool {
@@ -552,6 +646,7 @@ extension AudioTagEditor {
             case .commonKeyArtist: payload.artist = val
             case .commonKeyAlbumName: payload.album = val
             case .commonKeyCreationDate: payload.year = val
+            case .commonKeyType: payload.genre = val
             default: break
             }
         }

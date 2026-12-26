@@ -178,6 +178,8 @@ public actor LocalLibraryScanner {
                             cueStartSeconds: trackEntry.startSeconds,
                             cueEndSeconds: trackEntry.endSeconds,
                             dateAdded: baseMeta.dateAdded,
+                            dateModified: baseMeta.dateModified,
+                            fileSizeBytes: baseMeta.fileSizeBytes,
                             isMqa: baseMeta.isMqa,
                             mqaOriginalSampleRateHz: baseMeta.mqaOriginalSampleRateHz
                         ))
@@ -379,7 +381,12 @@ public actor LocalLibraryScanner {
         }
         guard let enumerator = FileManager.default.enumerator(
             at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .creationDateKey],
+            includingPropertiesForKeys: [
+                .isRegularFileKey,
+                .creationDateKey,
+                .contentModificationDateKey,
+                .fileSizeKey,
+            ],
             options: options
         ) else {
             return []
@@ -540,9 +547,10 @@ public actor LocalLibraryScanner {
 
         var isMqa = false
         var mqaOriginalSampleRateHz: Int?
+        let extLower = url.pathExtension.lowercased()
 
         // Fallback for FLAC files with leading padding/ID3v2 tags or missing AVAsset Vorbis metadata.
-        if url.pathExtension.lowercased() == "flac",
+        if extLower == "flac",
            let flacMeta = TolerantFlacMetadataParser.parse(fileURL: url) {
             codecName = "FLAC"
             if sampleRateHz == nil { sampleRateHz = flacMeta.sampleRateHz }
@@ -561,13 +569,34 @@ public actor LocalLibraryScanner {
                 isMqa = true
                 mqaOriginalSampleRateHz = flacMeta.mqaOriginalSampleRateHz
             }
+        } else if extLower == "webm",
+                  let mkvMeta = AudioTagEditor.readMatroskaTags(from: url) {
+            if title == fallbackTitle, !mkvMeta.title.isEmpty { title = mkvMeta.title }
+            if artist == "Unknown Artist", !mkvMeta.artist.isEmpty { artist = mkvMeta.artist }
+            if albumName == nil, !mkvMeta.album.isEmpty { albumName = mkvMeta.album }
+            if albumArtist == nil, !mkvMeta.albumArtist.isEmpty { albumArtist = mkvMeta.albumArtist }
+            if genre == nil, !mkvMeta.genre.isEmpty { genre = mkvMeta.genre }
+            if year == nil, let parsedYear = Self.parseYear(from: mkvMeta.year) { year = parsedYear }
+            if trackNumber == nil, let parsedTrack = Self.parseLeadingPositiveInt(from: mkvMeta.trackNumber) {
+                trackNumber = parsedTrack
+            }
+            if discNumber == nil, let parsedDisc = Self.parseLeadingPositiveInt(from: mkvMeta.discNumber) {
+                discNumber = parsedDisc
+            }
         }
 
         if artist == "Unknown Artist", let aa = albumArtist, !aa.isEmpty {
             artist = aa
         }
 
-        let dateAdded = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+        let resValues = try? url.resourceValues(forKeys: [
+            .creationDateKey,
+            .contentModificationDateKey,
+            .fileSizeKey,
+        ])
+        let dateAdded = resValues?.creationDate
+        let dateModified = resValues?.contentModificationDate ?? dateAdded
+        let fileSizeBytes = resValues?.fileSize.map(Int64.init)
         return Song(
             videoId: "local::\(url.standardizedFileURL.path)",
             title: title,
@@ -586,6 +615,8 @@ public actor LocalLibraryScanner {
             bitDepth: bitDepth,
             channelCount: channelCount,
             dateAdded: dateAdded,
+            dateModified: dateModified,
+            fileSizeBytes: fileSizeBytes,
             isMqa: isMqa,
             mqaOriginalSampleRateHz: mqaOriginalSampleRateHz
         )

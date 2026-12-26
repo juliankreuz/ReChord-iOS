@@ -43,13 +43,10 @@ struct LocalCollectionDetailView: View {
     var body: some View {
         let fullSongs = sortedSongs.isEmpty ? group.songs : sortedSongs
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let activeSongs: [Song] = trimmedQuery.isEmpty
+        let matcher = LocalSearchMatcher(query: trimmedQuery)
+        let activeSongs: [Song] = matcher.isEmpty
             ? fullSongs
-            : fullSongs.filter { song in
-                song.title.localizedCaseInsensitiveContains(trimmedQuery)
-                    || song.artist.localizedCaseInsensitiveContains(trimmedQuery)
-                    || (song.albumName?.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
-            }
+            : fullSongs.filter { matcher.matches(song: $0) }
         let useFullBleed = player.settings.fullBleedDetailArtwork
         List {
             Section {
@@ -173,28 +170,45 @@ struct LocalCollectionDetailView: View {
     }
 }
 
-// MARK: - Song List Detail View (Songs / Hi-Res / Recently Added / Recently Played / Most Played)
+// MARK: - Song List Detail View (Reactive · Songs / Hi-Res / Recently Added / Recently Played / Most Played)
 
 struct LocalSongListDetailView: View {
-    let title: String
-    let songs: [Song]
-    let allowSorting: Bool
+    let category: LocalMusicCategory
+    let library: LocalLibraryStore
+    let stats: ListeningStatsStore?
     let emptyDescription: String
-    let emptySymbol: String
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore?
     let actions: LocalTrackActions
+    let onManageFolders: () -> Void
+    let onOpenSettings: (() -> Void)?
+    let onOpenAccountMenu: (() -> Void)?
+    let onSwipeProfile: ((Bool) -> Bool)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
-    @State private var sortedSongs: [Song] = []
-    @State private var availableSortFields: [LibrarySortField] = [.title]
+    @State private var hiResOnly = false
     @State private var isSelecting = false
     @State private var selectedSongIds: Set<String> = []
     @State private var searchText = ""
+    @State private var isSearchPresented = false
+
+    private var title: String {
+        ReChordL10n.string(category.localizationKey, fallback: category.displayName)
+    }
+
+    private var activeSort: LocalMusicSort {
+        player.settings.localSort(for: category)
+    }
 
     private var activeSongs: [Song] {
-        sortedSongs.isEmpty ? songs : sortedSongs
+        LocalMusicLibraryQueries.songs(
+            for: category,
+            library: library,
+            stats: stats,
+            settings: player.settings,
+            hiResFilter: hiResOnly
+        )
     }
 
     private var trimmedSearchQuery: String {
@@ -202,25 +216,30 @@ struct LocalSongListDetailView: View {
     }
 
     private var displayedSongs: [Song] {
-        let query = trimmedSearchQuery
-        guard !query.isEmpty else { return activeSongs }
-        return activeSongs.filter { song in
-            song.title.localizedCaseInsensitiveContains(query)
-                || song.artist.localizedCaseInsensitiveContains(query)
-                || (song.albumName?.localizedCaseInsensitiveContains(query) ?? false)
-        }
+        let matcher = LocalSearchMatcher(query: trimmedSearchQuery)
+        guard !matcher.isEmpty else { return activeSongs }
+        return activeSongs.filter { matcher.matches(song: $0) }
+    }
+
+    private var applicableSpecs: [CompactLocalSortSpec] {
+        LocalMusicSortEngine.applicableCompactSpecs(
+            for: category,
+            songs: activeSongs,
+            activeSort: activeSort
+        )
     }
 
     private var alphabetIndexModel: AlphabetIndexModel {
-        guard allowSorting,
+        guard !category.sortOptions.isEmpty,
               trimmedSearchQuery.isEmpty,
-              AlphabetIndexModel.supportsQuickJump(for: player.settings.localSongsSort.field) else {
+              let field = LocalMusicLibraryQueries.quickJumpField(for: activeSort),
+              AlphabetIndexModel.supportsQuickJump(for: field) else {
             return AlphabetIndexModel(sections: [])
         }
-        let labels = displayedSongs.map { AlphabetIndexModel.label(for: $0, field: player.settings.localSongsSort.field) }
+        let labels = displayedSongs.map { AlphabetIndexModel.label(for: $0, field: field) }
         return AlphabetIndexModel.build(
             from: labels,
-            ignoreArticles: player.settings.localIgnoreArticles
+            ignoreArticles: category.allowsArticleStripping ? player.settings.localIgnoreArticles : .none
         )
     }
 
@@ -246,20 +265,6 @@ struct LocalSongListDetailView: View {
         }
     }
 
-    private func recomputeSort() {
-        guard allowSorting else {
-            sortedSongs = songs
-            return
-        }
-        let option = player.settings.localSongsSort
-        availableSortFields = LibrarySortEngine.availableSongFields(for: songs, activeField: option.field)
-        sortedSongs = LibrarySortEngine.sortSongs(
-            songs,
-            by: option,
-            ignoreArticles: player.settings.localIgnoreArticles
-        )
-    }
-
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
         let fullSongs = activeSongs
@@ -271,28 +276,27 @@ struct LocalSongListDetailView: View {
                 if currentSongs.isEmpty {
                     ContentUnavailableView(
                         isFiltering ? ReChordL10n.string("no_results", fallback: "No songs found") : "No \(title)",
-                        systemImage: isFiltering ? "magnifyingglass" : emptySymbol,
+                        systemImage: isFiltering ? "magnifyingglass" : category.systemImage,
                         description: isFiltering ? nil : Text(emptyDescription)
                     )
                 } else {
                     ScrollViewReader { proxy in
                         List {
-                            HStack(spacing: 12) {
-                                Button {
+                            LocalMusicCategoryHeader(
+                                category: category,
+                                itemCount: currentSongs.count,
+                                songs: currentSongs,
+                                isHiResFiltered: hiResOnly,
+                                colors: colors,
+                                onPlay: {
                                     player.playCollection(currentSongs, startIndex: 0, shuffle: false)
-                                } label: {
-                                    Label("Play", systemImage: "play.fill")
-                                }
-                                .buttonStyle(ReChordActionButtonStyle(prominent: true))
-
-                                Button {
+                                },
+                                onShuffle: {
                                     player.playCollection(currentSongs, startIndex: 0, shuffle: true)
-                                } label: {
-                                    Label("Shuffle", systemImage: "shuffle")
-                                }
-                                .buttonStyle(ReChordActionButtonStyle(prominent: false))
-                            }
-                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 10, trailing: 16))
+                                },
+                                onManageFolders: nil
+                            )
+                            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
 
@@ -346,11 +350,19 @@ struct LocalSongListDetailView: View {
         .navigationTitle(isSelecting ? "\(selectedSongs.count) selected" : title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        #endif
         .searchable(
             text: $searchText,
+            isPresented: $isSearchPresented,
+            placement: .navigationBarDrawer(displayMode: .automatic),
             prompt: Text(ReChordL10n.string("search_songs_placeholder", fallback: "Filter songs"))
         )
+        #else
+        .searchable(
+            text: $searchText,
+            isPresented: $isSearchPresented,
+            prompt: Text(ReChordL10n.string("search_songs_placeholder", fallback: "Filter songs"))
+        )
+        #endif
         .toolbar {
             if isSelecting {
                 ToolbarItem(placement: .primaryAction) {
@@ -372,31 +384,70 @@ struct LocalSongListDetailView: View {
                         exitSelection()
                     }
                 }
-            } else if allowSorting && !songs.isEmpty {
-                ToolbarItem(placement: .primaryAction) {
-                    LibrarySortMenuButton(
-                        scope: .songs,
-                        availableFields: availableSortFields,
-                        selection: Binding(
-                            get: { player.settings.localSongsSort },
-                            set: { player.settings.localSongsSort = $0 }
-                        ),
+            } else {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        isSearchPresented.toggle()
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(colors.onBackground)
+                    }
+                    .accessibilityLabel(ReChordL10n.string("search", fallback: "Search"))
+
+                    LocalSortMenuButton(
+                        specs: applicableSpecs,
+                        activeSort: activeSort,
+                        onSelectSort: { player.settings.setLocalSort($0, for: category) },
+                        showsHiResToggle: category != .hiRes,
+                        isHiResOnly: hiResOnly,
+                        onToggleHiRes: {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                hiResOnly.toggle()
+                            }
+                        },
                         colors: colors
-                    )
+                    ) {
+                        if applicableSpecs.isEmpty || category == .hiRes {
+                            if library.isConfigured {
+                                Button {
+                                    library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
+                                } label: {
+                                    Label(
+                                        ReChordL10n.string("local_refresh_index", fallback: "Refresh music library"),
+                                        systemImage: "arrow.clockwise"
+                                    )
+                                }
+                                .disabled(library.isScanning)
+                            }
+                            Button(action: onManageFolders) {
+                                Label(
+                                    ReChordL10n.string("local_manage_folders", fallback: "Manage folders"),
+                                    systemImage: "folder"
+                                )
+                            }
+                        }
+                    }
+
+                    if let action = onOpenAccountMenu ?? onOpenSettings {
+                        TopBarSettingsButton(
+                            isSignedIn: online?.isSignedInToYouTube ?? false,
+                            avatarURL: online?.activeAvatarURL,
+                            colors: colors,
+                            onSwipeProfile: onSwipeProfile,
+                            action: action
+                        )
+                    }
                 }
             }
         }
-        .onAppear { recomputeSort() }
-        .onChange(of: songs) { _, updatedSongs in
-            recomputeSort()
-            let validIds = Set(updatedSongs.map(\.id))
+        .onChange(of: fullSongs.map(\.id)) { _, updatedIds in
+            let validIds = Set(updatedIds)
             selectedSongIds.formIntersection(validIds)
-            if updatedSongs.isEmpty {
+            if updatedIds.isEmpty {
                 exitSelection()
             }
         }
-        .onChange(of: player.settings.localSongsSort) { _, _ in recomputeSort() }
-        .onChange(of: player.settings.localIgnoreArticles) { _, _ in recomputeSort() }
     }
 
     @ViewBuilder

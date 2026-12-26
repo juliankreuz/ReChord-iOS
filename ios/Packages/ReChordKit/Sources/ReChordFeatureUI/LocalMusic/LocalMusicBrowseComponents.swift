@@ -304,6 +304,80 @@ struct LocalFoldersContentView: View {
     let onManageFolders: () -> Void
 
     var body: some View {
+        if viewMode == .grid {
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: gridColumnCount)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if !groups.isEmpty {
+                        LazyVGrid(columns: columns, spacing: 16) {
+                            ForEach(groups) { group in
+                                Button {
+                                    onSelectGroup(group)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        GeometryReader { geo in
+                                            let side = geo.size.width
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .fill(colors.surfaceVariant)
+                                                    .frame(width: side, height: side)
+                                                SongArtworkView(
+                                                    song: group.songs.first,
+                                                    size: side,
+                                                    cornerRadius: 12,
+                                                    placeholderSymbol: "folder.fill"
+                                                )
+                                            }
+                                        }
+                                        .aspectRatio(1, contentMode: .fit)
+
+                                        Text(group.title)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(colors.onBackground)
+                                            .lineLimit(1)
+
+                                        Text(group.subtitle)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(colors.onSurfaceVariant)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    } else {
+                        Text(ReChordL10n.string("no_local_folders", fallback: "No folders with music in them"))
+                            .font(.system(size: 14))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 24)
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(ReChordL10n.string("local_music_folder", fallback: "Local music folder"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(colors.onSurfaceVariant)
+
+                        Button(action: onManageFolders) {
+                            Label(
+                                ReChordL10n.string("local_manage_folders", fallback: "Manage folders"),
+                                systemImage: "folder.badge.gearshape"
+                            )
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(colors.onBackground)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(colors.outline, lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+            }
+            .background(colors.background)
+        } else {
         List {
             if !groups.isEmpty {
                 Section(ReChordL10n.string("folders", fallback: "Folders")) {
@@ -394,32 +468,66 @@ struct LocalFoldersContentView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(colors.background)
+        }
     }
 }
 
-// MARK: - Hub Drilled-In Category Groups Screen
+// MARK: - Hub Drilled-In Category Groups Screen (Reactive · All 7 Grouped Categories)
 
 struct LocalCategoryGroupsScreen: View {
     let category: LocalMusicCategory
-    let groups: [LocalNamedGroup]
     let library: LocalLibraryStore
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore?
     let gridColumnCount: Int
     let actions: LocalTrackActions
     let onManageFolders: () -> Void
+    let onOpenSettings: (() -> Void)?
+    let onOpenAccountMenu: (() -> Void)?
+    let onSwipeProfile: ((Bool) -> Bool)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var selectedGroup: LocalNamedGroup?
     @State private var hiResOnly = false
+    @State private var searchText = ""
+    @State private var isSearchPresented = false
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
+    private var activeSort: LocalMusicSort {
+        player.settings.localSort(for: category)
+    }
+
+    private var activeViewMode: LocalViewMode {
+        player.settings.localViewMode(for: category)
+    }
+
+    private var reactiveGroups: [LocalNamedGroup] {
+        LocalMusicLibraryQueries.groups(
+            for: category,
+            library: library,
+            settings: player.settings,
+            hiResFilter: hiResOnly
+        )
+    }
+
     private var displayedGroups: [LocalNamedGroup] {
-        hiResOnly ? groups.filter { $0.isHiRes || $0.isLossless } : groups
+        let matcher = LocalSearchMatcher(query: searchText)
+        guard !matcher.isEmpty else { return reactiveGroups }
+        return reactiveGroups.filter { group in
+            matcher.matchesGroup(title: group.title, subtitle: group.subtitle, songs: group.songs)
+        }
+    }
+
+    private var applicableSpecs: [CompactLocalSortSpec] {
+        LocalMusicSortEngine.applicableCompactSpecs(
+            for: category,
+            songs: LocalMusicLibraryQueries.allSongs(from: library),
+            activeSort: activeSort
+        )
     }
 
     private var localizedCategoryTitle: String {
@@ -427,74 +535,110 @@ struct LocalCategoryGroupsScreen: View {
     }
 
     var body: some View {
-        Group {
-            if category == .folders {
-                LocalFoldersContentView(
-                    groups: displayedGroups,
-                    library: library,
-                    viewMode: player.settings.localViewMode,
-                    gridColumnCount: gridColumnCount,
-                    colors: colors,
-                    onSelectGroup: { selectedGroup = $0 },
-                    onManageFolders: onManageFolders
-                )
-            } else {
-                LocalCollectionBrowseContent(
-                    groups: displayedGroups,
-                    emptyTitle: "No \(localizedCategoryTitle) Found",
-                    emptySymbol: category.systemImage,
-                    viewMode: player.settings.localViewMode,
-                    gridColumnCount: gridColumnCount,
-                    colors: colors,
-                    ignoreArticles: player.settings.localIgnoreArticles,
-                    hapticsEnabled: player.settings.hapticFeedback,
-                    showAlphabetIndex: category != .years,
-                    isFavoriteArtist: { player.settings.isFavoriteLocalArtist($0.id) },
-                    onToggleFavoriteArtist: { player.settings.toggleFavoriteLocalArtist($0.asFavoriteLocalArtist) },
-                    onSelectGroup: { selectedGroup = $0 }
-                )
+        let currentGroups = displayedGroups
+        let aggregatedSongs = currentGroups.flatMap(\.songs)
+        let quickJumpEnabled = LocalMusicLibraryQueries.quickJumpField(for: activeSort) != nil
+            && category != .years
+            && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        VStack(spacing: 0) {
+            LocalMusicCategoryHeader(
+                category: category,
+                itemCount: currentGroups.count,
+                songs: aggregatedSongs,
+                isHiResFiltered: hiResOnly,
+                colors: colors,
+                onPlay: nil,
+                onShuffle: nil,
+                onManageFolders: (category == .folders || category == .playlists) ? onManageFolders : nil
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Divider().overlay(colors.outline.opacity(0.45))
+
+            Group {
+                if category == .folders {
+                    LocalFoldersContentView(
+                        groups: currentGroups,
+                        library: library,
+                        viewMode: activeViewMode,
+                        gridColumnCount: gridColumnCount,
+                        colors: colors,
+                        onSelectGroup: { selectedGroup = $0 },
+                        onManageFolders: onManageFolders
+                    )
+                } else {
+                    LocalCollectionBrowseContent(
+                        groups: currentGroups,
+                        emptyTitle: searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? "No \(localizedCategoryTitle) Found"
+                            : ReChordL10n.string("no_results", fallback: "No results"),
+                        emptySymbol: searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? category.systemImage
+                            : "magnifyingglass",
+                        viewMode: activeViewMode,
+                        gridColumnCount: gridColumnCount,
+                        colors: colors,
+                        ignoreArticles: category.allowsArticleStripping ? player.settings.localIgnoreArticles : .none,
+                        hapticsEnabled: player.settings.hapticFeedback,
+                        showAlphabetIndex: quickJumpEnabled,
+                        isFavoriteArtist: { player.settings.isFavoriteLocalArtist($0.id) },
+                        onToggleFavoriteArtist: { player.settings.toggleFavoriteLocalArtist($0.asFavoriteLocalArtist) },
+                        onSelectGroup: { selectedGroup = $0 }
+                    )
+                }
             }
         }
         .background(colors.background.ignoresSafeArea())
         .navigationTitle(localizedCategoryTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(
+            text: $searchText,
+            isPresented: $isSearchPresented,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: Text(ReChordL10n.string("search_this_folder", fallback: "Search this folder"))
+        )
+        #else
+        .searchable(
+            text: $searchText,
+            isPresented: $isSearchPresented,
+            prompt: Text(ReChordL10n.string("search_this_folder", fallback: "Search this folder"))
+        )
         #endif
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Menu {
-                    Button {
+                Button {
+                    isSearchPresented.toggle()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(colors.onBackground)
+                }
+                .accessibilityLabel(ReChordL10n.string("search", fallback: "Search"))
+
+                LocalSortMenuButton(
+                    specs: applicableSpecs,
+                    activeSort: activeSort,
+                    onSelectSort: { player.settings.setLocalSort($0, for: category) },
+                    supportsGridView: category.supportsGridView,
+                    viewMode: activeViewMode,
+                    onToggleViewMode: {
                         withAnimation(.snappy(duration: 0.18)) {
-                            player.settings.localViewMode = player.settings.localViewMode.toggled
+                            player.settings.setLocalViewMode(activeViewMode.toggled, for: category)
                         }
-                    } label: {
-                        let isGrid = player.settings.localViewMode == .grid
-                        Label(
-                            isGrid
-                                ? ReChordL10n.string("switch_to_list_view", fallback: "Switch to list view")
-                                : ReChordL10n.string("switch_to_grid_view", fallback: "Switch to grid view"),
-                            systemImage: isGrid ? "list.bullet" : "square.grid.2x2"
-                        )
-                    }
-
-                    if category != .playlists {
-                        Button {
-                            withAnimation(.snappy(duration: 0.18)) {
-                                hiResOnly.toggle()
-                            }
-                        } label: {
-                            if hiResOnly {
-                                Label(
-                                    ReChordL10n.string("local_filter_hi_res_only", fallback: "Hi-Res only"),
-                                    systemImage: "checkmark"
-                                )
-                            } else {
-                                Text(ReChordL10n.string("local_filter_hi_res_only", fallback: "Hi-Res only"))
-                            }
+                    },
+                    showsHiResToggle: category != .playlists,
+                    isHiResOnly: hiResOnly,
+                    onToggleHiRes: {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            hiResOnly.toggle()
                         }
-                    }
-
-                    if category == .folders {
+                    },
+                    colors: colors
+                ) {
+                    if category == .folders || category == .playlists {
                         Divider()
                         Button(action: onManageFolders) {
                             Label(
@@ -503,11 +647,17 @@ struct LocalCategoryGroupsScreen: View {
                             )
                         }
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .foregroundStyle(colors.onBackground)
                 }
-                .accessibilityLabel(ReChordL10n.string("local_more_actions", fallback: "More actions"))
+
+                if let action = onOpenAccountMenu ?? onOpenSettings {
+                    TopBarSettingsButton(
+                        isSignedIn: online?.isSignedInToYouTube ?? false,
+                        avatarURL: online?.activeAvatarURL,
+                        colors: colors,
+                        onSwipeProfile: onSwipeProfile,
+                        action: action
+                    )
+                }
             }
         }
         .navigationDestination(item: $selectedGroup) { group in

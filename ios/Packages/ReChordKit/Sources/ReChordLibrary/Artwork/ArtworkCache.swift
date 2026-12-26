@@ -367,6 +367,13 @@ public actor ArtworkCache {
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
+            if url.pathExtension.lowercased() == "webm" {
+                if let mkvArt = AudioTagEditor.extractMatroskaArtwork(from: url),
+                   mkvArt.count <= Self.maxRemoteArtworkBytes,
+                   let image = Self.downsample(data: mkvArt, maxPixelSize: boundedSize) {
+                    return .found(image)
+                }
+            }
             let asset = AVURLAsset(url: url)
             let metadata: [AVMetadataItem]
             do {
@@ -494,10 +501,10 @@ public actor ArtworkCache {
         return false
     }
 
-    /// Fetches, downsamples, and caches remote artwork (YouTube Music, Googleusercontent, Add-ons) with singleflight.
+    /// Fetches, downsamples, and caches remote artwork (or local `file://` image sidecars) with singleflight.
     public func thumbnail(forRemoteURL url: URL, maxPixelSize: Int = 256) async -> CGImage? {
         let boundedSize = max(32, maxPixelSize)
-        let effectiveURL = Self.normalizedRemoteURL(url, targetPixels: boundedSize)
+        let effectiveURL = url.isFileURL ? url : Self.normalizedRemoteURL(url, targetPixels: boundedSize)
         let key = Self.remoteCacheKey(for: url, maxPixelSize: boundedSize)
         if let hit = ramCache.object(forKey: key) {
             return hit
@@ -507,6 +514,27 @@ public actor ArtworkCache {
         }
 
         let generation = purgeGeneration
+        if url.isFileURL {
+            let fileTask = Task.detached(priority: .utility) { () -> CGImage? in
+                guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+                      data.count <= Self.maxRemoteArtworkBytes else {
+                    return nil
+                }
+                return Self.downsample(data: data, maxPixelSize: boundedSize)
+            }
+            inFlight[key] = fileTask
+            defer {
+                if inFlight[key] == fileTask {
+                    inFlight[key] = nil
+                }
+            }
+            let result = await fileTask.value
+            if let result, purgeGeneration == generation {
+                store(result, forKey: key)
+            }
+            return result
+        }
+
         let urlSession = self.session
         let headerBox = self.headerProviderBox
         let task = Task.detached(priority: .utility) { () -> CGImage? in

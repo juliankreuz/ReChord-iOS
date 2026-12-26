@@ -179,192 +179,51 @@ public struct LocalMusicView: View {
     }
 
     var allSongs: [Song] {
-        library.snapshot.songs
+        LocalMusicLibraryQueries.allSongs(from: library)
     }
 
     var hiResSongs: [Song] {
-        allSongs.filter { $0.isHiRes || $0.isLossless }
+        LocalMusicLibraryQueries.hiResSongs(from: library)
     }
 
     var artistGroups: [LocalNamedGroup] {
-        let grouped = Dictionary(grouping: allSongs) { song -> String in
-            let name = song.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-            return name.isEmpty ? "Unknown Artist" : name
-        }
-        return grouped.map { key, songs in
-            LocalNamedGroup(
-                id: "artist::\(key)",
-                title: key,
-                subtitle: Self.pluralize(songs.count, singular: "song", plural: "songs"),
-                songs: songs,
-                isCircularArtwork: true,
-                placeholderSymbol: "person.fill",
-                isHiRes: songs.contains(where: \.isHiRes),
-                isLossless: songs.contains(where: \.isLossless)
-            )
-        }
+        LocalMusicLibraryQueries.artistGroups(from: library)
     }
 
     var albumArtistGroups: [LocalNamedGroup] {
-        let grouped = Dictionary(grouping: allSongs) { song -> String in
-            let raw = (song.albumArtist?.isEmpty == false ? song.albumArtist : nil) ?? song.artist
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "Unknown Artist" : trimmed
-        }
-        return grouped.map { key, songs in
-            LocalNamedGroup(
-                id: "albumArtist::\(key)",
-                title: key,
-                subtitle: Self.pluralize(songs.count, singular: "song", plural: "songs"),
-                songs: songs,
-                isCircularArtwork: true,
-                placeholderSymbol: "person.2.fill",
-                isHiRes: songs.contains(where: \.isHiRes),
-                isLossless: songs.contains(where: \.isLossless)
-            )
-        }
+        LocalMusicLibraryQueries.albumArtistGroups(from: library)
     }
 
     var albumGroups: [LocalNamedGroup] {
-        library.snapshot.albums.map { album in
-            LocalNamedGroup(
-                id: "album::\(album.id)",
-                title: album.title,
-                subtitle: "\(album.artist) · \(Self.pluralize(album.songs.count, singular: "song", plural: "songs"))",
-                songs: album.songs,
-                isCircularArtwork: false,
-                placeholderSymbol: "square.stack",
-                isHiRes: album.isHiRes,
-                isLossless: album.isLossless
-            )
-        }
+        LocalMusicLibraryQueries.albumGroups(from: library)
     }
 
     var genreGroups: [LocalNamedGroup] {
-        var displayByLower: [String: String] = [:]
-        var songsByLower: [String: [Song]] = [:]
-
-        for song in allSongs {
-            let genres = LocalGenreSplitter.split(song.genre)
-            if genres.isEmpty {
-                let key = "__unknown__"
-                if displayByLower[key] == nil {
-                    displayByLower[key] = "Unknown Genre"
-                }
-                songsByLower[key, default: []].append(song)
-            } else {
-                for genre in genres {
-                    let key = genre.lowercased()
-                    if displayByLower[key] == nil {
-                        displayByLower[key] = genre
-                    }
-                    songsByLower[key, default: []].append(song)
-                }
-            }
-        }
-
-        return songsByLower.compactMap { key, songs in
-            guard let title = displayByLower[key] else { return nil }
-            return LocalNamedGroup(
-                id: "genre::\(key)",
-                title: title,
-                subtitle: Self.pluralize(songs.count, singular: "song", plural: "songs"),
-                songs: songs,
-                isCircularArtwork: false,
-                placeholderSymbol: "guitars",
-                isHiRes: songs.contains(where: \.isHiRes),
-                isLossless: songs.contains(where: \.isLossless)
-            )
-        }
+        LocalMusicLibraryQueries.genreGroups(from: library)
     }
 
     var yearGroups: [LocalNamedGroup] {
-        let grouped = Dictionary(grouping: allSongs) { song -> String in
-            if let y = song.year, y > 0 { return "\(y)" }
-            return "Unknown Year"
-        }
-        return grouped.map { key, songs in
-            LocalNamedGroup(
-                id: "year::\(key)",
-                title: key,
-                subtitle: Self.pluralize(songs.count, singular: "song", plural: "songs"),
-                songs: songs,
-                isCircularArtwork: false,
-                placeholderSymbol: "calendar",
-                isHiRes: songs.contains(where: \.isHiRes),
-                isLossless: songs.contains(where: \.isLossless)
-            )
-        }
+        LocalMusicLibraryQueries.yearGroups(from: library)
     }
 
     var folderGroups: [LocalNamedGroup] {
-        library.snapshot.directories.map { dir in
-            LocalNamedGroup(
-                id: "folder::\(dir.id)",
-                title: dir.name,
-                subtitle: Self.pluralize(dir.songs.count, singular: "song", plural: "songs"),
-                songs: dir.songs,
-                isCircularArtwork: false,
-                placeholderSymbol: "folder.fill",
-                isHiRes: dir.isHiRes,
-                isLossless: dir.isLossless
-            )
-        }
+        LocalMusicLibraryQueries.folderGroups(from: library)
     }
 
     var playlistGroups: [LocalNamedGroup] {
-        library.snapshot.playlists.map { pl in
-            LocalNamedGroup(
-                id: "playlist::\(pl.id)",
-                title: pl.name,
-                subtitle: Self.pluralize(pl.songs.count, singular: "song", plural: "songs"),
-                songs: pl.songs,
-                isCircularArtwork: false,
-                placeholderSymbol: "music.note.list",
-                isHiRes: pl.songs.contains(where: \.isHiRes),
-                isLossless: pl.songs.contains(where: \.isLossless)
-            )
-        }
+        LocalMusicLibraryQueries.playlistGroups(from: library)
     }
 
     var recentlyAddedSongs: [Song] {
-        allSongs.sorted { ($0.dateAdded ?? .distantPast) > ($1.dateAdded ?? .distantPast) }
+        LocalMusicLibraryQueries.recentlyAddedSongs(from: library)
     }
 
     var recentlyPlayedLocalSongs: [Song] {
-        guard let stats else { return [] }
-        let localById = Dictionary(allSongs.map { ($0.videoId, $0) }, uniquingKeysWith: { first, _ in first })
-        var seen = Set<String>()
-        var result: [Song] = []
-        for entry in stats.recentPlays {
-            if let local = localById[entry.song.videoId], seen.insert(local.videoId).inserted {
-                result.append(local)
-            } else if entry.song.sourceKind == .local, seen.insert(entry.song.videoId).inserted {
-                result.append(entry.song)
-            }
-        }
-        return result
+        LocalMusicLibraryQueries.recentlyPlayedSongs(from: library, stats: stats)
     }
 
     var mostPlayedLocalSongs: [Song] {
-        guard let stats else { return [] }
-        let localById = Dictionary(allSongs.map { ($0.videoId, $0) }, uniquingKeysWith: { first, _ in first })
-        var counts: [String: Int] = [:]
-        for bucket in stats.buckets {
-            for (videoId, entry) in bucket.tracks {
-                if localById[videoId] != nil {
-                    counts[videoId, default: 0] += entry.playCount
-                }
-            }
-        }
-        return counts
-            .sorted { lhs, rhs in
-                if lhs.value != rhs.value { return lhs.value > rhs.value }
-                let lt = localById[lhs.key]?.title ?? ""
-                let rt = localById[rhs.key]?.title ?? ""
-                return lt.localizedCaseInsensitiveCompare(rt) == .orderedAscending
-            }
-            .compactMap { localById[$0.key] }
+        LocalMusicLibraryQueries.mostPlayedSongs(from: library, stats: stats)
     }
 
     func categoryCountLabel(for category: LocalMusicCategory) -> String {
@@ -398,81 +257,22 @@ public struct LocalMusicView: View {
     }
 
     func songsForCategory(_ category: LocalMusicCategory, hiResFilter: Bool) -> [Song] {
-        let base: [Song]
-        switch category {
-        case .songs: base = allSongs
-        case .hiRes: base = hiResSongs
-        case .recentlyAdded: base = recentlyAddedSongs
-        case .recentlyPlayed: base = recentlyPlayedLocalSongs
-        case .mostPlayed: base = mostPlayedLocalSongs
-        default: base = allSongs
-        }
-        if hiResFilter && category != .hiRes {
-            return base.filter { $0.isHiRes || $0.isLossless }
-        }
-        return base
+        LocalMusicLibraryQueries.songs(
+            for: category,
+            library: library,
+            stats: stats,
+            settings: player.settings,
+            hiResFilter: hiResFilter
+        )
     }
 
     func groupsForCategory(_ category: LocalMusicCategory, hiResFilter: Bool) -> [LocalNamedGroup] {
-        let base: [LocalNamedGroup]
-        switch category {
-        case .albums: base = albumGroups
-        case .artists: base = artistGroups
-        case .albumArtists: base = albumArtistGroups
-        case .genres: base = genreGroups
-        case .years: base = yearGroups
-        case .folders: base = folderGroups
-        case .playlists: base = playlistGroups
-        default: base = []
-        }
-        let filtered = hiResFilter ? base.filter { $0.isHiRes || $0.isLossless } : base
-        return sortGroups(filtered, for: category)
-    }
-
-    func sortGroups(_ groups: [LocalNamedGroup], for category: LocalMusicCategory) -> [LocalNamedGroup] {
-        let ignore = player.settings.localIgnoreArticles
-        let option: LibrarySortOption
-        switch category {
-        case .albums: option = player.settings.localAlbumsSort
-        case .artists, .albumArtists, .genres, .playlists: option = player.settings.localArtistsSort
-        case .folders: option = player.settings.localFoldersSort
-        case .years:
-            return groups.sorted { lhs, rhs in
-                let ly = Int(lhs.title) ?? -1
-                let ry = Int(rhs.title) ?? -1
-                if ly != ry { return ly > ry }
-                return lhs.title < rhs.title
-            }
-        default:
-            option = LibrarySortOption(field: .title, direction: .ascending)
-        }
-
-        let ascending = option.direction == .ascending
-        return groups.sorted { lhs, rhs in
-            let cmp: ComparisonResult
-            switch option.field {
-            case .trackCount:
-                if lhs.songs.count != rhs.songs.count {
-                    cmp = lhs.songs.count < rhs.songs.count ? .orderedAscending : .orderedDescending
-                } else {
-                    cmp = LibrarySortEngine.sortKey(lhs.title, ignoreArticles: ignore)
-                        .localizedCaseInsensitiveCompare(LibrarySortEngine.sortKey(rhs.title, ignoreArticles: ignore))
-                }
-            case .artist:
-                let la = lhs.songs.first?.artist ?? lhs.subtitle
-                let ra = rhs.songs.first?.artist ?? rhs.subtitle
-                let artistCmp = LibrarySortEngine.sortKey(la, ignoreArticles: ignore)
-                    .localizedCaseInsensitiveCompare(LibrarySortEngine.sortKey(ra, ignoreArticles: ignore))
-                cmp = artistCmp != .orderedSame
-                    ? artistCmp
-                    : LibrarySortEngine.sortKey(lhs.title, ignoreArticles: ignore)
-                        .localizedCaseInsensitiveCompare(LibrarySortEngine.sortKey(rhs.title, ignoreArticles: ignore))
-            default:
-                cmp = LibrarySortEngine.sortKey(lhs.title, ignoreArticles: ignore)
-                    .localizedCaseInsensitiveCompare(LibrarySortEngine.sortKey(rhs.title, ignoreArticles: ignore))
-            }
-            return ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
-        }
+        LocalMusicLibraryQueries.groups(
+            for: category,
+            library: library,
+            settings: player.settings,
+            hiResFilter: hiResFilter
+        )
     }
 
     // MARK: - Body

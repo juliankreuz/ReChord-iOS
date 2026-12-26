@@ -11,7 +11,8 @@ extension LocalMusicView {
 
     var localMusicContextMenu: some View {
         let isHub = player.settings.localMusicLayout == .hub
-        let isGrid = player.settings.localViewMode == .grid
+        let activeTabViewMode = player.settings.localViewMode(for: selectedTab)
+        let isGrid = activeTabViewMode == .grid
         let canToggleHiRes = !isHub && selectedTab != .hiRes && selectedTab != .playlists
 
         return Menu {
@@ -32,7 +33,7 @@ extension LocalMusicView {
             if !isHub && selectedTab.supportsGridView {
                 Button {
                     withAnimation(.snappy(duration: 0.18)) {
-                        player.settings.localViewMode = player.settings.localViewMode.toggled
+                        player.settings.setLocalViewMode(activeTabViewMode.toggled, for: selectedTab)
                     }
                 } label: {
                     Label(
@@ -430,6 +431,17 @@ extension LocalMusicView {
                         .id("local-hub-top")
 
                     scanProgressBanner
+
+                    LocalMusicRootHeader(
+                        songs: allSongs,
+                        colors: colors,
+                        onPlay: {
+                            player.playCollection(allSongs, startIndex: 0, shuffle: false)
+                        },
+                        onShuffle: {
+                            player.playCollection(allSongs, startIndex: 0, shuffle: true)
+                        }
+                    )
 
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(visibleCategories) { category in

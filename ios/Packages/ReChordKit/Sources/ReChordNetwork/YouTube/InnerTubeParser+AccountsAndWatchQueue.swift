@@ -209,9 +209,32 @@ extension InnerTubeParser {
                let type = extractMusicVideoType(in: overlay) {
                 return type
             }
+            if let thumbOverlay = dict["musicItemThumbnailOverlayRenderer"] as? [String: Any],
+               let type = extractMusicVideoType(in: thumbOverlay) {
+                return type
+            }
+            if let content = dict["content"] as? [String: Any],
+               let type = extractMusicVideoType(in: content) {
+                return type
+            }
             if let flex = dict["flexColumns"] as? [Any] {
                 for col in flex {
                     if let type = extractMusicVideoType(in: col) {
+                        return type
+                    }
+                }
+            }
+            if let flexRenderer = dict["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any],
+               let type = extractMusicVideoType(in: flexRenderer) {
+                return type
+            }
+            if let text = dict["text"] as? [String: Any],
+               let type = extractMusicVideoType(in: text) {
+                return type
+            }
+            if let runs = dict["runs"] as? [Any] {
+                for run in runs {
+                    if let type = extractMusicVideoType(in: run) {
                         return type
                     }
                 }

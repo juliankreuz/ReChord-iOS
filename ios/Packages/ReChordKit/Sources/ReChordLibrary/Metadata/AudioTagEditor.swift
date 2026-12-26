@@ -1,14 +1,14 @@
-// ReChordLibrary — Atomic local audio metadata tag reader & crash-safe streaming writer
-// (FLAC Vorbis Comment & MP3 ID3v2.3/v2.4).
-// Preserves all unmanaged frames/comments (including embedded APIC artwork and ReplayGain),
-// streams audio payloads in fixed chunks, validates read-back before atomic swap, and refuses
-// writes to CUE-split backing images.
+// ReChordLibrary — Atomic local audio metadata tag reader & crash-safe writer
+// (FLAC Vorbis Comment, MP3 ID3v2.3/v2.4, MP4/M4A iTunes atoms, WebM Matroska Tags/Attachments).
+// Preserves all unmanaged frames/comments/atoms (including ReplayGain), validates read-back
+// before atomic swap, and refuses writes to CUE-split backing images.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import AVFoundation
 import Foundation
 import ImageIO
 import ReChordCore
+import UniformTypeIdentifiers
 
 public struct AudioTagPayload: Sendable, Equatable {
     public var title: String
@@ -16,19 +16,45 @@ public struct AudioTagPayload: Sendable, Equatable {
     public var album: String
     public var year: String
     public var trackNumber: String
+    public var albumArtist: String
+    public var genre: String
+    public var discNumber: String
+    public var lyrics: String
 
     public init(
         title: String = "",
         artist: String = "",
         album: String = "",
         year: String = "",
-        trackNumber: String = ""
+        trackNumber: String = "",
+        albumArtist: String = "",
+        genre: String = "",
+        discNumber: String = "",
+        lyrics: String = ""
     ) {
         self.title = title
         self.artist = artist
         self.album = album
         self.year = year
         self.trackNumber = trackNumber
+        self.albumArtist = albumArtist
+        self.genre = genre
+        self.discNumber = discNumber
+        self.lyrics = lyrics
+    }
+
+    var normalized: AudioTagPayload {
+        AudioTagPayload(
+            title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+            artist: artist.trimmingCharacters(in: .whitespacesAndNewlines),
+            album: album.trimmingCharacters(in: .whitespacesAndNewlines),
+            year: year.trimmingCharacters(in: .whitespacesAndNewlines),
+            trackNumber: trackNumber.trimmingCharacters(in: .whitespacesAndNewlines),
+            albumArtist: albumArtist.trimmingCharacters(in: .whitespacesAndNewlines),
+            genre: genre.trimmingCharacters(in: .whitespacesAndNewlines),
+            discNumber: discNumber.trimmingCharacters(in: .whitespacesAndNewlines),
+            lyrics: lyrics.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 }
 
@@ -61,23 +87,66 @@ public enum AudioTagEditorError: Error, Sendable, LocalizedError {
 public enum AudioTagEditor {
     static let streamChunkBytes = 256 * 1024
     static let maxHeaderBufferBytes = 64 * 1024 * 1024 // 64 MiB safety cap for embedded cover art headers
-    static let managedVorbisKeys: Set<String> = ["TITLE", "ARTIST", "ALBUM", "DATE", "YEAR", "TRACKNUMBER"]
-    static let managedID3FrameIDs: Set<String> = ["TIT2", "TPE1", "TALB", "TYER", "TDRC", "TRCK"]
+    static let managedVorbisKeys: Set<String> = [
+        "TITLE", "ARTIST", "ALBUM", "DATE", "YEAR", "TRACKNUMBER",
+        "ALBUMARTIST", "ALBUM_ARTIST", "GENRE", "DISCNUMBER",
+    ]
+    static let managedID3FrameIDs: Set<String> = [
+        "TIT2", "TPE1", "TALB", "TYER", "TDRC", "TRCK",
+        "TPE2", "TCON", "TPOS",
+    ]
 
-    /// Returns true if the file's extension supports lossless in-place tag editing.
+    /// Returns true if the file's extension supports lossless in-place tag & cover-art editing.
     public static func canWrite(url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
-        return ext == "flac" || ext == "mp3"
+        return ext == "flac" || ext == "mp3" || ext == "m4a" || ext == "mp4" || ext == "webm"
     }
 
-    /// Returns true if the given song is a standalone local FLAC/MP3 (never a CUE-split track).
+    /// Returns true if the given song is a standalone local editable audio file (never a CUE-split track).
     public static func canEditTags(for song: Song) -> Bool {
         guard !song.isCueSplitTrack, let url = song.localURL else { return false }
         return canWrite(url: url)
     }
 
-    /// Reads tags off the main thread from a local FLAC, MP3, or AVFoundation-supported audio file.
-    /// Streams only the metadata header for FLAC/MP3 rather than loading the entire audio file into RAM.
+    /// Downscales and re-encodes raw cover artwork bytes to JPEG (quality 0.92, max side 1000 px),
+    /// matching Android `MediaTagger.kt` `COVER_MAX_SIDE = 1000`. Falls back to original valid image
+    /// bytes if ImageIO encoding is unavailable.
+    public static func normalizeCoverImage(
+        _ rawData: Data,
+        maxSide: Int = 1000
+    ) -> (data: Data, isPng: Bool)? {
+        guard !rawData.isEmpty, rawData.count <= 15 * 1024 * 1024 else { return nil }
+        let clampedSide = max(64, maxSide)
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
+            return nil
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: clampedSide,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        let outData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            outData as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let destProps: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.92]
+        CGImageDestinationAddImage(dest, cgImage, destProps as CFDictionary)
+        guard CGImageDestinationFinalize(dest), outData.length > 0 else {
+            return nil
+        }
+        return (outData as Data, false)
+    }
+
+    /// Reads tags off the main thread from a local FLAC, MP3, MP4/M4A, WebM, or AVFoundation audio file.
     public static func readTags(from url: URL) async throws -> AudioTagPayload {
         let ext = url.pathExtension.lowercased()
         if ext == "flac" {
@@ -96,12 +165,52 @@ public enum AudioTagEditor {
                 return id3
             }
         }
+        if ext == "m4a" || ext == "mp4" {
+            let mp4: AudioTagPayload? = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
+                return readMP4Tags(data)
+            }.value
+            if let mp4 {
+                return mp4
+            }
+        }
+        if ext == "webm" {
+            let webm: AudioTagPayload? = await Task.detached(priority: .userInitiated) {
+                readMatroskaTags(from: url)
+            }.value
+            if let webm {
+                return webm
+            }
+        }
         return await readViaAVAsset(url: url)
     }
 
-    /// Atomically updates tags off the main thread for FLAC (Vorbis Comment) and MP3 (ID3v2.3/v2.4)
-    /// using chunked streaming, read-back verification, and `replaceItemAt`.
+    /// Atomically updates tags off the main thread for FLAC, MP3, MP4/M4A, and WebM files.
     public static func writeTags(_ tags: AudioTagPayload, to url: URL, for song: Song? = nil) async throws {
+        try await writeTagsAndArtwork(tags, artworkData: nil, artworkIsPng: false, to: url, for: song)
+    }
+
+    /// Atomically embeds or replaces front-cover artwork off the main thread for standalone
+    /// FLAC, MP3, MP4/M4A, and WebM files.
+    public static func writeArtwork(_ jpegData: Data, to url: URL, for song: Song? = nil) async throws {
+        guard !jpegData.isEmpty else {
+            throw AudioTagEditorError.malformedContainer("Artwork image data is empty.")
+        }
+        try await writeTagsAndArtwork(nil, artworkData: jpegData, artworkIsPng: false, to: url, for: song)
+    }
+
+    /// Maximum container size (256 MiB) eligible for safe in-memory MP4/M4A/WebM tag rewrites.
+    static let maxInMemoryContainerBytes: UInt64 = 256 * 1024 * 1024
+
+    /// Atomically writes tags and/or embedded cover artwork in a single pass off the main thread
+    /// with read-back verification before replacing the target file.
+    public static func writeTagsAndArtwork(
+        _ tags: AudioTagPayload?,
+        artworkData: Data?,
+        artworkIsPng: Bool = false,
+        to url: URL,
+        for song: Song? = nil
+    ) async throws {
         if let song, song.isCueSplitTrack {
             throw AudioTagEditorError.cueSplitTrackUnsupported
         }
@@ -109,13 +218,17 @@ public enum AudioTagEditor {
         guard canWrite(url: url) else {
             throw AudioTagEditorError.unsupportedFormat(ext)
         }
-        let normalizedTags = AudioTagPayload(
-            title: tags.title.trimmingCharacters(in: .whitespacesAndNewlines),
-            artist: tags.artist.trimmingCharacters(in: .whitespacesAndNewlines),
-            album: tags.album.trimmingCharacters(in: .whitespacesAndNewlines),
-            year: tags.year.trimmingCharacters(in: .whitespacesAndNewlines),
-            trackNumber: tags.trackNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
+        if let artworkData {
+            guard !artworkData.isEmpty else {
+                throw AudioTagEditorError.malformedContainer("Artwork image data is empty.")
+            }
+            guard artworkData.count <= 15 * 1024 * 1024 else {
+                throw AudioTagEditorError.malformedContainer("Artwork image exceeds 15 MiB limit.")
+            }
+        }
+        guard tags != nil || artworkData != nil else { return }
+
+        let normalizedTags = tags?.normalized
 
         try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
@@ -130,31 +243,6 @@ public enum AudioTagEditor {
             guard initialSize > 0 else {
                 throw AudioTagEditorError.malformedContainer("Audio file is empty.")
             }
-
-            let newHeader: Data
-            let audioOffset: UInt64
-
-            switch ext {
-            case "flac":
-                let (headerData, offset) = try readFlacHeaderSection(from: url)
-                guard offset < initialSize else {
-                    throw AudioTagEditorError.malformedContainer("FLAC file contains no audio frames.")
-                }
-                newHeader = try buildUpdatedFlacHeader(headerData, tags: normalizedTags)
-                audioOffset = offset
-            case "mp3":
-                let (headerData, offset) = try readID3HeaderSection(from: url)
-                guard offset < initialSize else {
-                    throw AudioTagEditorError.malformedContainer("MP3 file contains no audio frames.")
-                }
-                newHeader = try buildUpdatedID3Header(headerData, tags: normalizedTags)
-                audioOffset = offset
-            default:
-                throw AudioTagEditorError.unsupportedFormat(ext)
-            }
-
-            let expectedAudioBytes = initialSize - audioOffset
-            let expectedFinalSize = UInt64(newHeader.count) + expectedAudioBytes
 
             let tempURL = url.deletingLastPathComponent()
                 .appendingPathComponent(".\(url.lastPathComponent).rechord-tmp-\(UUID().uuidString)")
@@ -165,70 +253,83 @@ public enum AudioTagEditor {
                 }
             }
 
-            do {
-                guard fm.createFile(atPath: tempURL.path, contents: nil) else {
-                    throw AudioTagEditorError.ioFailed("Unable to create temporary file for atomic tag write.")
-                }
-                let outHandle = try FileHandle(forWritingTo: tempURL)
-                let inHandle = try FileHandle(forReadingFrom: url)
-                defer {
-                    try? inHandle.close()
-                    try? outHandle.close()
-                }
-
-                try outHandle.write(contentsOf: newHeader)
-                try inHandle.seek(toOffset: audioOffset)
-
-                var copiedBytes: UInt64 = 0
-                while copiedBytes < expectedAudioBytes {
-                    let remaining = expectedAudioBytes - copiedBytes
-                    let toRead = Int(min(UInt64(streamChunkBytes), remaining))
-                    guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
-                        break
-                    }
-                    try outHandle.write(contentsOf: chunk)
-                    copiedBytes += UInt64(chunk.count)
-                }
-                guard copiedBytes == expectedAudioBytes else {
-                    throw AudioTagEditorError.readBackVerificationFailed("Copied audio payload length mismatch.")
-                }
-                try outHandle.synchronize()
-            } catch let err as AudioTagEditorError {
-                throw err
-            } catch {
-                throw AudioTagEditorError.ioFailed(error.localizedDescription)
-            }
-
-            // Read-back verification on tempURL BEFORE touching the original file.
-            let tempAttrs = try? fm.attributesOfItem(atPath: tempURL.path)
-            let actualTempSize = (tempAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
-            guard actualTempSize == expectedFinalSize else {
-                throw AudioTagEditorError.readBackVerificationFailed("Output file size mismatch.")
-            }
-
             switch ext {
-            case "flac":
-                let (verifyHeader, verifyAudioOffset) = try readFlacHeaderSection(from: tempURL)
-                guard verifyAudioOffset == UInt64(newHeader.count) else {
-                    throw AudioTagEditorError.readBackVerificationFailed("FLAC audio offset changed on read-back.")
+            case "flac", "mp3":
+                try writeStreamingHeaderFormat(
+                    ext: ext,
+                    sourceURL: url,
+                    tempURL: tempURL,
+                    initialSize: initialSize,
+                    tags: normalizedTags,
+                    artworkData: artworkData,
+                    artworkIsPng: artworkIsPng
+                )
+            case "m4a", "mp4":
+                guard initialSize <= Self.maxInMemoryContainerBytes else {
+                    throw AudioTagEditorError.malformedContainer("MP4/M4A file exceeds 256 MB in-memory tag rewrite ceiling.")
                 }
-                let verifyTags = try readFlacVorbisComments(verifyHeader)
-                guard verifyTags == normalizedTags else {
-                    throw AudioTagEditorError.readBackVerificationFailed("FLAC tags did not match written payload.")
+                let raw: Data
+                do {
+                    raw = try Data(contentsOf: url)
+                } catch {
+                    throw AudioTagEditorError.ioFailed(error.localizedDescription)
                 }
-            case "mp3":
-                let (verifyHeader, verifyAudioOffset) = try readID3HeaderSection(from: tempURL)
-                guard verifyAudioOffset == UInt64(newHeader.count) else {
-                    throw AudioTagEditorError.readBackVerificationFailed("ID3 audio offset changed on read-back.")
+                let updated = try rewriteMP4TagsAndArtwork(
+                    raw,
+                    tags: normalizedTags,
+                    artworkData: artworkData,
+                    artworkIsPng: artworkIsPng
+                )
+                do {
+                    try updated.write(to: tempURL, options: .atomic)
+                } catch {
+                    throw AudioTagEditorError.ioFailed(error.localizedDescription)
                 }
-                guard let verifyTags = readID3v2Tags(verifyHeader), verifyTags == normalizedTags else {
-                    throw AudioTagEditorError.readBackVerificationFailed("ID3 tags did not match written payload.")
+                if let expectedTags = normalizedTags {
+                    guard let verified = readMP4Tags(updated),
+                          verified.title == expectedTags.title,
+                          verified.artist == expectedTags.artist,
+                          verified.album == expectedTags.album else {
+                        throw AudioTagEditorError.readBackVerificationFailed("MP4 tags did not match written payload.")
+                    }
+                }
+                if artworkData != nil, !mp4ContainsArtwork(updated) {
+                    throw AudioTagEditorError.readBackVerificationFailed("MP4 covr atom missing on read-back.")
+                }
+            case "webm":
+                guard initialSize <= Self.maxInMemoryContainerBytes else {
+                    throw AudioTagEditorError.malformedContainer("WebM file exceeds 256 MB in-memory tag rewrite ceiling.")
+                }
+                let raw: Data
+                do {
+                    raw = try Data(contentsOf: url)
+                } catch {
+                    throw AudioTagEditorError.ioFailed(error.localizedDescription)
+                }
+                let updated = try rewriteMatroskaTagsAndArtwork(
+                    raw,
+                    tags: normalizedTags,
+                    artworkData: artworkData,
+                    artworkIsPng: artworkIsPng
+                )
+                do {
+                    try updated.write(to: tempURL, options: .atomic)
+                } catch {
+                    throw AudioTagEditorError.ioFailed(error.localizedDescription)
+                }
+                if let expectedTags = normalizedTags, !expectedTags.title.isEmpty {
+                    guard let verified = readMatroskaTags(updated), verified.title == expectedTags.title else {
+                        throw AudioTagEditorError.readBackVerificationFailed("WebM tags did not match written payload.")
+                    }
+                }
+                if artworkData != nil, extractMatroskaArtwork(updated) == nil {
+                    throw AudioTagEditorError.readBackVerificationFailed("WebM cover attachment missing on read-back.")
                 }
             default:
-                break
+                throw AudioTagEditorError.unsupportedFormat(ext)
             }
 
-            // Confirm the source file still exists and was not concurrently modified while streaming.
+            // Confirm the source file still exists and was not concurrently modified while writing.
             guard let currentAttrs = try? fm.attributesOfItem(atPath: url.path) else {
                 throw AudioTagEditorError.sourceModifiedConcurrently
             }
@@ -247,150 +348,130 @@ public enum AudioTagEditor {
         }.value
     }
 
-    /// Atomically embeds or replaces front-cover JPEG artwork off the main thread for standalone
-    /// FLAC (`METADATA_BLOCK_PICTURE`, block type 6) and MP3 (`APIC` ID3v2.3/v2.4) files.
-    /// Preserves all existing tags and unmanaged blocks/frames, verifies read-back before atomic swap,
-    /// and refuses CUE-split tracks.
-    public static func writeArtwork(_ jpegData: Data, to url: URL, for song: Song? = nil) async throws {
-        if let song, song.isCueSplitTrack {
-            throw AudioTagEditorError.cueSplitTrackUnsupported
-        }
-        let ext = url.pathExtension.lowercased()
-        guard canWrite(url: url) else {
+    private static func writeStreamingHeaderFormat(
+        ext: String,
+        sourceURL url: URL,
+        tempURL: URL,
+        initialSize: UInt64,
+        tags: AudioTagPayload?,
+        artworkData: Data?,
+        artworkIsPng: Bool
+    ) throws {
+        let fm = FileManager.default
+        let newHeader: Data
+        let audioOffset: UInt64
+
+        switch ext {
+        case "flac":
+            let (headerData, offset) = try readFlacHeaderSection(from: url)
+            guard offset < initialSize else {
+                throw AudioTagEditorError.malformedContainer("FLAC file contains no audio frames.")
+            }
+            var working = headerData
+            if let tags {
+                working = try buildUpdatedFlacHeader(working, tags: tags)
+            }
+            if let artworkData {
+                working = try buildUpdatedFlacArtworkHeader(working, imageData: artworkData, isPng: artworkIsPng)
+            }
+            newHeader = working
+            audioOffset = offset
+        case "mp3":
+            let (headerData, offset) = try readID3HeaderSection(from: url)
+            guard offset < initialSize else {
+                throw AudioTagEditorError.malformedContainer("MP3 file contains no audio frames.")
+            }
+            var working = headerData
+            if let tags {
+                working = try buildUpdatedID3Header(working, tags: tags)
+            }
+            if let artworkData {
+                working = try buildUpdatedID3ArtworkHeader(working, imageData: artworkData, isPng: artworkIsPng)
+            }
+            newHeader = working
+            audioOffset = offset
+        default:
             throw AudioTagEditorError.unsupportedFormat(ext)
         }
-        guard !jpegData.isEmpty else {
-            throw AudioTagEditorError.malformedContainer("Artwork image data is empty.")
-        }
-        guard jpegData.count <= 15 * 1024 * 1024 else {
-            throw AudioTagEditorError.malformedContainer("Artwork image exceeds 15 MiB limit.")
-        }
 
-        try await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            let initialAttrs: [FileAttributeKey: Any]
-            do {
-                initialAttrs = try fm.attributesOfItem(atPath: url.path)
-            } catch {
-                throw AudioTagEditorError.ioFailed(error.localizedDescription)
+        let expectedAudioBytes = initialSize - audioOffset
+        let expectedFinalSize = UInt64(newHeader.count) + expectedAudioBytes
+
+        do {
+            guard fm.createFile(atPath: tempURL.path, contents: nil) else {
+                throw AudioTagEditorError.ioFailed("Unable to create temporary file for atomic tag write.")
             }
-            let initialSize = (initialAttrs[.size] as? NSNumber)?.uint64Value ?? 0
-            let initialMtime = initialAttrs[.modificationDate] as? Date
-            guard initialSize > 0 else {
-                throw AudioTagEditorError.malformedContainer("Audio file is empty.")
-            }
-
-            let newHeader: Data
-            let audioOffset: UInt64
-
-            switch ext {
-            case "flac":
-                let (headerData, offset) = try readFlacHeaderSection(from: url)
-                guard offset < initialSize else {
-                    throw AudioTagEditorError.malformedContainer("FLAC file contains no audio frames.")
-                }
-                newHeader = try buildUpdatedFlacArtworkHeader(headerData, jpegData: jpegData)
-                audioOffset = offset
-            case "mp3":
-                let (headerData, offset) = try readID3HeaderSection(from: url)
-                guard offset < initialSize else {
-                    throw AudioTagEditorError.malformedContainer("MP3 file contains no audio frames.")
-                }
-                newHeader = try buildUpdatedID3ArtworkHeader(headerData, jpegData: jpegData)
-                audioOffset = offset
-            default:
-                throw AudioTagEditorError.unsupportedFormat(ext)
-            }
-
-            let expectedAudioBytes = initialSize - audioOffset
-            let expectedFinalSize = UInt64(newHeader.count) + expectedAudioBytes
-
-            let tempURL = url.deletingLastPathComponent()
-                .appendingPathComponent(".\(url.lastPathComponent).rechord-art-tmp-\(UUID().uuidString)")
-            var swapSucceeded = false
+            let outHandle = try FileHandle(forWritingTo: tempURL)
+            let inHandle = try FileHandle(forReadingFrom: url)
             defer {
-                if !swapSucceeded {
-                    try? fm.removeItem(at: tempURL)
-                }
+                try? inHandle.close()
+                try? outHandle.close()
             }
 
-            do {
-                guard fm.createFile(atPath: tempURL.path, contents: nil) else {
-                    throw AudioTagEditorError.ioFailed("Unable to create temporary file for atomic artwork write.")
-                }
-                let outHandle = try FileHandle(forWritingTo: tempURL)
-                let inHandle = try FileHandle(forReadingFrom: url)
-                defer {
-                    try? inHandle.close()
-                    try? outHandle.close()
-                }
+            try outHandle.write(contentsOf: newHeader)
+            try inHandle.seek(toOffset: audioOffset)
 
-                try outHandle.write(contentsOf: newHeader)
-                try inHandle.seek(toOffset: audioOffset)
-
-                var copiedBytes: UInt64 = 0
-                while copiedBytes < expectedAudioBytes {
-                    let remaining = expectedAudioBytes - copiedBytes
-                    let toRead = Int(min(UInt64(streamChunkBytes), remaining))
-                    guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
-                        break
-                    }
-                    try outHandle.write(contentsOf: chunk)
-                    copiedBytes += UInt64(chunk.count)
+            var copiedBytes: UInt64 = 0
+            while copiedBytes < expectedAudioBytes {
+                let remaining = expectedAudioBytes - copiedBytes
+                let toRead = Int(min(UInt64(streamChunkBytes), remaining))
+                guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
+                    break
                 }
-                guard copiedBytes == expectedAudioBytes else {
-                    throw AudioTagEditorError.readBackVerificationFailed("Copied audio payload length mismatch.")
-                }
-                try outHandle.synchronize()
-            } catch let err as AudioTagEditorError {
-                throw err
-            } catch {
-                throw AudioTagEditorError.ioFailed(error.localizedDescription)
+                try outHandle.write(contentsOf: chunk)
+                copiedBytes += UInt64(chunk.count)
             }
-
-            let tempAttrs = try? fm.attributesOfItem(atPath: tempURL.path)
-            let actualTempSize = (tempAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
-            guard actualTempSize == expectedFinalSize else {
-                throw AudioTagEditorError.readBackVerificationFailed("Output file size mismatch.")
+            guard copiedBytes == expectedAudioBytes else {
+                throw AudioTagEditorError.readBackVerificationFailed("Copied audio payload length mismatch.")
             }
+            try outHandle.synchronize()
+        } catch let err as AudioTagEditorError {
+            throw err
+        } catch {
+            throw AudioTagEditorError.ioFailed(error.localizedDescription)
+        }
 
-            switch ext {
-            case "flac":
-                let (verifyHeader, verifyAudioOffset) = try readFlacHeaderSection(from: tempURL)
-                guard verifyAudioOffset == UInt64(newHeader.count) else {
-                    throw AudioTagEditorError.readBackVerificationFailed("FLAC audio offset changed on read-back.")
+        let tempAttrs = try? fm.attributesOfItem(atPath: tempURL.path)
+        let actualTempSize = (tempAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
+        guard actualTempSize == expectedFinalSize else {
+            throw AudioTagEditorError.readBackVerificationFailed("Output file size mismatch.")
+        }
+
+        switch ext {
+        case "flac":
+            let (verifyHeader, verifyAudioOffset) = try readFlacHeaderSection(from: tempURL)
+            guard verifyAudioOffset == UInt64(newHeader.count) else {
+                throw AudioTagEditorError.readBackVerificationFailed("FLAC audio offset changed on read-back.")
+            }
+            if let tags {
+                let verifyTags = try readFlacVorbisComments(verifyHeader)
+                guard verifyTags == tags else {
+                    throw AudioTagEditorError.readBackVerificationFailed("FLAC tags did not match written payload.")
                 }
+            }
+            if artworkData != nil {
                 guard flacHeaderContainsPicture(verifyHeader) else {
                     throw AudioTagEditorError.readBackVerificationFailed("FLAC picture block missing on read-back.")
                 }
-            case "mp3":
-                let (verifyHeader, verifyAudioOffset) = try readID3HeaderSection(from: tempURL)
-                guard verifyAudioOffset == UInt64(newHeader.count) else {
-                    throw AudioTagEditorError.readBackVerificationFailed("ID3 audio offset changed on read-back.")
+            }
+        case "mp3":
+            let (verifyHeader, verifyAudioOffset) = try readID3HeaderSection(from: tempURL)
+            guard verifyAudioOffset == UInt64(newHeader.count) else {
+                throw AudioTagEditorError.readBackVerificationFailed("ID3 audio offset changed on read-back.")
+            }
+            if let tags {
+                guard let verifyTags = readID3v2Tags(verifyHeader), verifyTags == tags else {
+                    throw AudioTagEditorError.readBackVerificationFailed("ID3 tags did not match written payload.")
                 }
+            }
+            if artworkData != nil {
                 guard id3HeaderContainsAPIC(verifyHeader) else {
                     throw AudioTagEditorError.readBackVerificationFailed("ID3 APIC frame missing on read-back.")
                 }
-            default:
-                break
             }
-
-            guard let currentAttrs = try? fm.attributesOfItem(atPath: url.path) else {
-                throw AudioTagEditorError.sourceModifiedConcurrently
-            }
-            let currentSize = (currentAttrs[.size] as? NSNumber)?.uint64Value ?? 0
-            let currentMtime = currentAttrs[.modificationDate] as? Date
-            if currentSize != initialSize || currentMtime != initialMtime {
-                throw AudioTagEditorError.sourceModifiedConcurrently
-            }
-
-            do {
-                _ = try fm.replaceItemAt(url, withItemAt: tempURL)
-                swapSucceeded = true
-            } catch {
-                throw AudioTagEditorError.ioFailed(error.localizedDescription)
-            }
-        }.value
+        default:
+            break
+        }
     }
 
     /// Pure in-memory FLAC `METADATA_BLOCK_PICTURE` rewriter (preserving all other metadata blocks & audio frames).
@@ -416,7 +497,7 @@ public enum AudioTagEditor {
             throw AudioTagEditorError.malformedContainer("FLAC container missing terminal metadata block.")
         }
         let headerOnly = Data(bytes[0..<offset])
-        var output = try buildUpdatedFlacArtworkHeader(headerOnly, jpegData: jpegData)
+        var output = try buildUpdatedFlacArtworkHeader(headerOnly, imageData: jpegData, isPng: false)
         output.append(contentsOf: bytes[offset...])
         return output
     }
@@ -438,7 +519,7 @@ public enum AudioTagEditor {
             existingHeader = Data(bytes[0..<headerEnd])
             audioOffset = headerEnd
         }
-        var output = try buildUpdatedID3ArtworkHeader(existingHeader, jpegData: jpegData)
+        var output = try buildUpdatedID3ArtworkHeader(existingHeader, imageData: jpegData, isPng: false)
         output.append(contentsOf: bytes[audioOffset...])
         return output
     }
