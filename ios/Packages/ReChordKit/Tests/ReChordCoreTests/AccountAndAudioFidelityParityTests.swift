@@ -1,7 +1,7 @@
 // ReChordCoreTests — Unit tests for ReChord v1.32.0 core parity.
 // Covers LocalGenreSplitter, FIFO Add-to-Queue / Play-Next QueueEngine rules,
 // global lyrics offset clamping & backup round-trip, SpeakerDriverGeometry.coneMoved,
-// ReChordVersion 1.32.0, and Song.isYouTubeTrack.
+// ReChordVersion 1.32.5, and Song.isYouTubeTrack.
 
 import Foundation
 import Testing
@@ -22,12 +22,13 @@ struct V132ParityTests {
 
     // MARK: - Version & Track Source Classification
 
-    @Test("ReChordVersion reports 1.32.4 fallback")
-    func versionIs1324() {
-        #expect(ReChordVersion.fallbackMarketingVersion == "1.32.4")
-        #expect(ReChordVersion.marketingVersion == "1.32.4")
-        #expect(ReChordVersion.userAgent == "ReChord/v1.32.4")
-        #expect(ReChordVersion.backupVersionName == "1.32.4-ios")
+    @Test("ReChordVersion reports 1.32.5 fallback")
+    func versionIs1325() {
+        #expect(ReChordVersion.fallbackMarketingVersion == "1.32.5")
+        #expect(ReChordVersion.marketingVersion == "1.32.5")
+        #expect(ReChordVersion.buildNumber == "4")
+        #expect(ReChordVersion.userAgent == "ReChord/v1.32.5")
+        #expect(ReChordVersion.backupVersionName == "1.32.5-ios")
     }
 
     @Test("Song.isYouTubeTrack distinguishes YouTube tracks from Jellyfin/WebDAV/SMB/local sources")

@@ -6,9 +6,9 @@ import Foundation
 /// Single source of truth for ReChord's version string across all targets.
 public enum ReChordVersion {
     /// Fallback marketing version when running inside SwiftPM unit tests without an app bundle.
-    public static let fallbackMarketingVersion = "1.32.4"
+    public static let fallbackMarketingVersion = "1.32.5"
 
-    /// Active marketing version (`CFBundleShortVersionString` from `Bundle.main`, or `1.32.4` in tests).
+    /// Active marketing version (`CFBundleShortVersionString` from `Bundle.main`, or `1.32.5` in tests).
     public static var marketingVersion: String {
         if let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -17,13 +17,13 @@ public enum ReChordVersion {
         return fallbackMarketingVersion
     }
 
-    /// Active build number (`CFBundleVersion` from `Bundle.main`, or `"3"` in tests).
+    /// Active build number (`CFBundleVersion` from `Bundle.main`, or `"4"` in tests).
     public static var buildNumber: String {
         if let raw = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return raw
         }
-        return "3"
+        return "4"
     }
 
     /// Build channel (`"prod"` or `"preview"`), read from `RECHORD_BUILD_CHANNEL` in `Info.plist`.

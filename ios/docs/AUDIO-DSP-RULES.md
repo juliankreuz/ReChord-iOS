@@ -3,7 +3,7 @@
 Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `AudioFidelity`, `StreamFormatProbe`, and `MusicVideoPlayerView`. Read alongside [AGENTS.md](../AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Ownership & Thread Boundaries
-- **Main / Control Thread (`@MainActor` / control callers):** `ReChordPlayerEngine`, `PlaybackClock`, `NowPlayingBridge`, `AudioSessionSupervisor` event delivery, queue mutations (`QueueEngine`, `SmartQueueOrderer`), and EQ parameter updates (`rechord_eq_update` hands off atomically to the audio thread).
+- **Main / Control Thread (`@MainActor` / control callers):** `ReChordPlayerEngine`, `PlaybackClock`, `NowPlayingBridge`, `AudioSessionSupervisor` event delivery, queue mutations (`QueueEngine`, `SmartQueueOrderer`), and EQ/PEQ parameter updates (`rechord_eq_update` hands off atomically to the audio thread).
 - **Background / Async Actors:** `StreamResolver`, `StreamFormatProbe`, `TrackAnalyzer` (offline analysis), `AudioTrackDecoder`, `ProgressiveLosslessStream`, `ProgressiveWebMOpusStream`, network stream probing, and artwork extraction. Never block the main thread on URL probing, decoding, or file I/O.
 - **Real-Time Audio / DSP Thread (Hard):** All `*_process`, `*_read`, and `*_write` functions inside `ReChordLoopMixC` (`rechord_dsp_rt.h`), `AudioRingBuffer`, `RealtimeEqualizer`, and `AVAudioEngine` render callbacks must be strictly:
   - **Lock-free** (no mutexes, `os_unfair_lock`, `DispatchQueue.sync`, or actor awaits).
@@ -12,9 +12,9 @@ Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `Aud
 - **Bass-Reactive Telemetry (`sampleBassEnergy()`):** `ReChordPlayerEngine.sampleBassEnergy()` feeds the **Speaker** Now Playing skin (`SpeakerSkinView`) from lock-free spectrum/FFT snapshots on the UI display loop—never add locks, allocations, or UI coupling inside real-time audio callbacks.
 
 ## Playback & Audio Session Discipline
-- **Dual-Deck Engine (`ReChordPlayerEngine`):** Keep gapless transitions, crossfade, AutoMix (`AutoMixPlanner` / `LoopMixRendererBridge` / `ReChordPlayerEngine+Automix`), Stop After This Track (`sleepTimerStopAfterEntryId` / `toggleStopAfterTrack`), and Seamless Quality Upgrade coordinated cleanly without retiring active audio prematurely or letting a spare/retired deck overwrite live playback metadata or `AudioOutputStatus`.
+- **Dual-Deck Engine (`ReChordPlayerEngine`):** Keep gapless transitions, crossfade, AutoMix (`AutoMixPlanner` / `LoopMixRendererBridge` / `ReChordPlayerEngine+Automix`), Stop After This Track (`sleepTimerStopAfterEntryId` / `toggleStopAfterTrack`), Speed/Pitch/Concert Tuning (`PlaybackTuning`, `AVAudioUnitTimePitch`), and Seamless Quality Upgrade coordinated cleanly without retiring active audio prematurely or letting a spare/retired deck overwrite live playback metadata or `AudioOutputStatus`.
 - **AutoMix Engine & Safety (`ReChordPlayerEngine+Automix`, `AutoMixEngine`, `SmartQueueOrderer`):**
-  - Support all 5 `AutomixStylePreset` curves (`auto`, `smooth`, `rise`, `clubBlend`, `fade`), loudness matching (ignoring unmeasured `0.0` LUFS sentinels), harmonic key-aware transitions, and Camelot circle-of-fifths `SmartQueueOrderer` sorting.
+  - Support all 5 `AutomixStylePreset` curves (`auto`, `smooth`, `rise`, `clubBlend`, `fade`), loudness matching (ignoring unmeasured `0.0` LUFS sentinels), harmonic key-aware transitions, late cue re-anchoring, monotonic ramp latching, direct-stream handoff, and Camelot circle-of-fifths `SmartQueueOrderer` sorting.
   - Downsample offline analysis PCM to 11,025 Hz mono (capped at 10 minutes), guard late async analysis tasks with `!Task.isCancelled`, bypass cleanly while Pure Path is active, and restore unity output volume whenever AutoMix disables, pauses, or switches queues.
 - **Direct Source Stream vs. Seamless Quality Upgrade:** Keep these paths distinct. Local file playback and `isVideoOrigin` tracks must stay isolated from online quality-upgrade races, speculative YouTube preloads must not poison `StreamAudioCache` when Direct Source Stream with enabled add-ons is active, and online quality badges must never flash before the active track's decoded format is confirmed.
 - **Remote Streaming Paths (`RemoteStreamPlayer`, `ProgressiveLosslessStream`, `ProgressiveWebMOpusStream`, `StreamFormatProbe`):**
@@ -42,7 +42,7 @@ Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `Aud
   - Free heap buffers returned by C functions via their matching bridge free function (e.g., `rechord_free_float_buffer` for `rechord_resample_mono`).
   - Header changes must stay pure C (`extern "C"`) and preserve repo-root `native/` compatibility.
 - **`ReChordLoopMixC` (`rechord_dsp_rt.h`):**
-  - Real-time lock-free SPSC stereo `Float32` ring buffer (`ReChordRingBuffer`), 15-slot biquad EQ + `PeakLimiter` (`ReChordEqEngine`), LoopMix renderer, and DSD decimator (`Accelerate`).
+  - Real-time lock-free SPSC stereo `Float32` ring buffer (`ReChordRingBuffer`), 20-slot SVF biquad EQ / Parametric EQ + `PeakLimiter` (`ReChordEqEngine`), LoopMix renderer, and DSD decimator (`Accelerate`).
   - Always validate frame counts, buffer pointers, and non-zero sample rates before processing.
   - Pair every `*_create` allocation with `*_destroy` in Swift `deinit`.
 
@@ -50,12 +50,12 @@ Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `Aud
 - Preserve exact `DsdFormat`, `DsdPcmDecimator`, `DsdFilter`, and `DoPFramer` container handling (`DSF` / `DFF`).
 - Follow ReChord's diagnostic fidelity policy (`../../docs/features/audio-fidelity-ui-optimization.md`):
   - The 0–100 `AudioFidelity` score assesses known alteration of **decoded PCM** (diagnostic only, never changes audio routing).
-  - Separate verification verdict from score: resampling, DSD-to-PCM conversion, active DSP, Bluetooth re-encoding, and precision narrowing lower the score; missing metadata blocks `VERIFIED` without inventing arbitrary deductions.
+  - Separate verification verdict from score: resampling, DSD-to-PCM conversion, active DSP (`12-Band Equalizer` / `Tone Pad Equalizer` / `Parametric EQ`, `Speed & Pitch`), Bluetooth re-encoding, and precision narrowing lower the score; missing metadata blocks `VERIFIED` without inventing arbitrary deductions.
   - Scope MQA unity-volume checks (`mqaNeedsUnityVolume`) strictly to USB bit-perfect candidates (`isUSBBitPerfectCandidate`), excluding `isMqaPassthrough` when software attenuation breaks MQA unfolding (`AudioPipelineVerdictHelpers`).
   - Always reflect the active output's confirmed format—never stale telemetry from a previous track or deck.
 
 ## Audio Tests to Run
 When modifying `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, or `ReChordLoopMixC`, run:
-- `ReChordAudioTests` (includes `WebMOpusStreamerTests` and `StopAfterAndAutomixEngineTests`)
-- `ReChordDSPTests` (includes `DsdAndAutoMixEngineTests` and `AutoMixV1324Tests`)
-- `ReChordCoreTests` (for `Equalizer`, `AudioFidelity`, `QueueEngine`, `SmartQueueOrderer`, `StreamFormatProbe`, `UpstreamV1324ParityTests`)
+- `ReChordAudioTests` (includes `WebMOpusStreamerTests`, `StopAfterAndAutomixEngineTests`, and `UpstreamV1325Phase2AudioTests`)
+- `ReChordDSPTests` (includes `DsdAndAutoMixEngineTests`, `AutoMixV1324Tests`, and `ParametricEqDspTests`)
+- `ReChordCoreTests` (for `Equalizer`, `PeqProfile`, `PlaybackTuning`, `AudioFidelity`, `QueueEngine`, `SmartQueueOrderer`, `StreamFormatProbe`, `UpstreamV1324ParityTests`, `UpstreamV1325Phase1Tests`)
