@@ -285,6 +285,7 @@ public struct ReChordRootView: View {
                     .environment(\.rechordReduceDynamicBlur, reduceDynamicBlur)
                     .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             }
+            .rechordOnboardingPresentation(settings: player.settings, online: online, listenTogether: listenTogether, reduceDynamicBlur: reduceDynamicBlur)
             .sheet(item: $activeDeepLinkSheet) { sheet in
                 deepLinkSheetContent(sheet)
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
@@ -338,7 +339,8 @@ public struct ReChordRootView: View {
                     store: listenTogether,
                     player: player,
                     avatarURL: online.activeAvatarURL,
-                    defaultDisplayName: online.activeAccountDisplayName
+                    defaultDisplayName: online.activeAccountDisplayName,
+                    isSignedIn: online.isSignedInToYouTube
                 )
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -371,7 +373,8 @@ public struct ReChordRootView: View {
                     defaultDisplayName: online.activeAccountDisplayName,
                     initialInviteCode: code,
                     initialInviteServerURL: serverURL,
-                    showDoneButton: true
+                    showDoneButton: true,
+                    isSignedIn: online.isSignedInToYouTube
                 )
                 .rechordInteractiveBackNavigation()
             }

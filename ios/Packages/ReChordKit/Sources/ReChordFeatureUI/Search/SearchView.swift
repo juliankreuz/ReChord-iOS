@@ -75,6 +75,11 @@ public struct SearchView: View {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    var hasEnabledAddonSources: Bool {
+        (online.qobuzEnabled && online.qobuz.isSignedIn && online.qobuz.canStream)
+            || online.addons.contains(where: \.enabled)
+    }
+
     var availableScopes: [OnlineMusicStore.SearchScope] {
         if player.settings.appMode == .localOnly {
             return [.local]
@@ -288,7 +293,7 @@ public struct SearchView: View {
             }
         }()
 
-        if scope == .addons && online.addons.filter(\.enabled).isEmpty {
+        if scope == .addons && !hasEnabledAddonSources {
             emptyStatePrompt(
                 symbol: "puzzlepiece.extension",
                 message: ReChordL10n.string(
@@ -367,13 +372,25 @@ public struct SearchView: View {
                         let isArtist = entry.type == .artist
                         let isPlayingCurrent = entry.song != nil && player.currentSong?.videoId == entry.song?.videoId
                         ZStack {
-                            SongArtworkView(
-                                remoteURL: entry.thumbnailURL.flatMap(URL.init(string:)),
-                                size: 52,
-                                cornerRadius: isArtist ? 26 : 8,
-                                placeholderSymbol: isArtist ? "person.fill" : "music.note",
-                                showBorder: true
-                            )
+                            if let historySong = entry.song {
+                                SongArtworkView(
+                                    song: historySong,
+                                    size: 52,
+                                    cornerRadius: isArtist ? 26 : 8,
+                                    placeholderSymbol: isArtist ? "person.fill" : "music.note",
+                                    showBorder: true
+                                )
+                            } else {
+                                SongArtworkView(
+                                    remoteURL: entry.thumbnailURL
+                                        .flatMap(URL.init(string:))
+                                        .map(CleartextGuard.upgradingPublicHTTPToHTTPS),
+                                    size: 52,
+                                    cornerRadius: isArtist ? 26 : 8,
+                                    placeholderSymbol: isArtist ? "person.fill" : "music.note",
+                                    showBorder: true
+                                )
+                            }
                             if isPlayingCurrent {
                                 SearchPlayingBarsOverlay(
                                     isPlaying: player.isPlaying,

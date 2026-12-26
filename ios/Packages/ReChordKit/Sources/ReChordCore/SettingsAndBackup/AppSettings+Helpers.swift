@@ -42,6 +42,11 @@ extension AppSettings {
         localHubHiddenCategories = []
     }
 
+    /// Effective minimum audio duration threshold for local music scanning (0 when non-music filtering is disabled).
+    public var effectiveLocalMinDurationSeconds: Int {
+        filterNonMusicAudio ? localMinDurationSeconds : 0
+    }
+
     /// Returns true when Pure Path (DSP bypass) is active for the given hardware route:
     /// either global Pure Path is turned on, or Auto Pure Path on USB DAC is active on a `.usbDAC` route.
     public func isPurePathEffective(for routeKind: AudioRouteKind) -> Bool {
@@ -397,6 +402,7 @@ extension AppSettings {
         static let mobileAudioQuality = "rechord.audio.mobileQuality"
         static let dolbyAtmosSpatial = "rechord.audio.dolbyAtmosSpatial"
         static let jioSaavnEnabled = "rechord.sources.jioSaavnEnabled"
+        static let sourceUpgradeSlackSeconds = "rechord.sources.upgradeSlackSeconds"
 
         static let downloadQuality = "rechord.downloads.quality"
         static let downloadWifiOnly = "rechord.downloads.wifiOnly"
@@ -481,6 +487,11 @@ extension AppSettings {
         static let swapTranslatedLyrics = "rechord.ui.swapTranslatedLyrics"
         static let globalLyricsOffsetMs = "rechord.lyrics.globalOffsetMs"
         static let preferredTheme = "rechord.ui.preferredTheme"
+        static let appFontStyle = "rechord.ui.appFontStyle"
+        static let disableBlendEffects = "rechord.ui.disableBlendEffects"
+        static let liquidGlassEnabled = "rechord.ui.liquidGlassEnabled"
+        static let artistSignaturesEnabled = "rechord.ui.artistSignaturesEnabled"
+        static let appIconOption = "rechord.ui.appIconOption"
         static let hideVolumeBar = "rechord.ui.hideVolumeBar"
         static let showTotalDuration = "rechord.ui.showTotalDuration"
         static let hideStatusBarInPlayer = "rechord.ui.hideStatusBarInPlayer"
@@ -503,7 +514,9 @@ extension AppSettings {
         static let preloadNextTrack = "rechord.perf.preloadNextTrack"
 
         static let localMusicLayout = "rechord.local.layout"
+        static let libraryScrollStyle = "rechord.local.scrollStyle"
         static let localIgnoreArticles = "rechord.local.ignoreArticles"
+        static let filterNonMusicAudio = "rechord.local.filterNonMusicAudio"
         static let localMinDurationSeconds = "rechord.local.minDurationSeconds"
         static let autoScanLocalOnLaunch = "rechord.local.autoScanLocalOnLaunch"
         static let localHubHiddenCategories = "rechord.local.hubHiddenCategories"
@@ -513,17 +526,26 @@ extension AppSettings {
         static let maxArtworkCacheMb = "rechord.storage.maxArtworkCacheMb"
         static let cacheStreamedAudio = "rechord.storage.cacheStreamedAudio"
         static let maxStreamAudioCacheMb = "rechord.storage.maxStreamAudioCacheMb"
+        static let streamAudioCacheUnlimited = "rechord.storage.streamAudioCacheUnlimited"
+        static let showCacheFolder = "rechord.storage.showCacheFolder"
+
+        static let replayGenresEnabled = "rechord.data.replayGenresEnabled"
 
         static let keepScreenOnMode = "rechord.misc.keepScreenOnMode"
         static let playNextOnSwipe = "rechord.misc.playNextOnSwipe"
         static let dontRepeatSongs = "rechord.misc.dontRepeatSongs"
         static let showQueueHistory = "rechord.misc.showQueueHistory"
         static let hideSongStatus = "rechord.misc.hideSongStatus"
+        static let smartVersionAlignment = "rechord.misc.smartVersionAlignment"
+        static let showBestPart = "rechord.misc.showBestPart"
         static let showNerdStats = "rechord.misc.showNerdStats"
         static let hapticFeedback = "rechord.misc.hapticFeedback"
         static let secureDnsMode = "rechord.misc.secureDnsMode"
         static let secureDnsCustomUrl = "rechord.misc.secureDnsCustomUrl"
         static let appLanguageCode = "rechord.lang.code"
+
+        static let appleWatchSyncEnabled = "rechord.watch.syncEnabled"
+        static let appleWatchShowLyrics = "rechord.watch.showLyrics"
 
         static let likedSongsSort = "rechord.sort.likedSongs"
         static let downloadsSort = "rechord.sort.downloads"
@@ -536,5 +558,7 @@ extension AppSettings {
         static let dislikedSongIds = "rechord.library.dislikedSongIds"
         static let pinnedPlaylistIds = "rechord.library.pinnedPlaylistIds"
         static let favoriteLocalArtists = "rechord.library.favoriteLocalArtists"
+        static let hasCompletedOnboarding = "rechord.onboarding.completed"
+        static let userDisplayName = "rechord.onboarding.displayName"
     }
 }

@@ -2,6 +2,7 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
+import ReChordCore
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -33,13 +34,15 @@ extension ArtworkCache {
         return (data, response)
     }
 
-    /// Upgrades tiny YouTube Music / Googleusercontent thumbnails (e.g. `=w60-h60`) to match requested size.
+    /// Upgrades public `http://` artwork URLs to `https://` for iOS ATS compatibility and upgrades
+    /// tiny YouTube Music / Googleusercontent thumbnails (e.g. `=w60-h60`) to match requested size.
     /// Only rewrites resize directives on the URL path, never mutating `?query=` parameters.
     public static func normalizedRemoteURL(_ url: URL, targetPixels: Int) -> URL {
-        guard let host = url.host?.lowercased(),
+        let secureURL = CleartextGuard.upgradingPublicHTTPToHTTPS(url)
+        guard let host = secureURL.host?.lowercased(),
               host.contains("googleusercontent.com") || host.contains("ggpht.com"),
-              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url
+              var comps = URLComponents(url: secureURL, resolvingAgainstBaseURL: false) else {
+            return secureURL
         }
         let path = comps.percentEncodedPath
         let desired = targetPixels >= 512 ? 720 : (targetPixels >= 240 ? 544 : 256)
@@ -48,10 +51,10 @@ extension ArtworkCache {
             let suffix = String(path[eqRange.upperBound...])
             if (suffix.contains("w") && suffix.contains("h")) || suffix.hasPrefix("s") {
                 comps.percentEncodedPath = String(path[..<eqRange.lowerBound]) + "=w\(desired)-h\(desired)-l90-rj"
-                return comps.url ?? url
+                return comps.url ?? secureURL
             }
         }
-        return url
+        return secureURL
     }
 
     /// Downsamples raw image bytes using `ImageIO` into a native sRGB premultiplied BGRA8 `CGImage` ready for 120Hz GPU display.

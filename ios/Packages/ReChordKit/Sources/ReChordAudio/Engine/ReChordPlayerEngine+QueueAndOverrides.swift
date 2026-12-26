@@ -25,8 +25,7 @@ extension ReChordPlayerEngine {
         settings.appMode == .localOnly
     }
 
-    /// Immediately purges online tracks and stops/blocks online playback when switching to Local Only mode
-    /// (matches Android `QueueAutoplay.purgeOnlineTracksForLocalOnlyMode()`).
+    /// Immediately kills active playback and purges online tracks when switching to Local Only mode.
     public func purgeOnlineTracksForLocalOnlyMode() {
         autoplayRefillTask?.cancel()
         autoplayRefillTask = nil
@@ -50,19 +49,16 @@ extension ReChordPlayerEngine {
             song.queueTier != .autoplay && Self.isLocallyPlayable(song)
         }
 
-        if keptItems.count == queue.items.count && !previousWasOnline {
-            return
-        }
+        // Always kill active audio playback when switching to Local Only mode so music
+        // never keeps playing in the background across mode transitions.
+        stop()
+        lastError = nil
 
         if keptItems.isEmpty {
             queue = QueueState(repeatMode: queue.repeatMode)
-            stop()
-            lastError = nil
             return
         }
 
-        // Preserve the currently playing local track if it survived; otherwise point at the first
-        // remaining local track in a paused state without unexpectedly auto-starting audio.
         let newIndex: Int
         if let previousSong,
            !previousWasOnline,
@@ -79,14 +75,9 @@ extension ReChordPlayerEngine {
             repeatMode: queue.repeatMode
         )
 
-        if previousWasOnline {
-            // Stop the active online transport cleanly and settle paused on the remaining local track.
-            stop()
-            lastError = nil
-            if let surviving = currentSong {
-                clock.reset(duration: surviving.durationSeconds ?? 0)
-                updateNowPlayingMetadata()
-            }
+        if let surviving = currentSong {
+            clock.reset(duration: surviving.durationSeconds ?? 0)
+            updateNowPlayingMetadata()
         }
         reconcileStopAfterTrackWithQueue()
         refreshAutomixPlanIfNeeded()

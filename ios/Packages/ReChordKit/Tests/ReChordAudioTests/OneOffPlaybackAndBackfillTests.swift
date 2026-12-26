@@ -66,4 +66,36 @@ struct FiveFixesAudioTests {
         #expect(unchanged.artist == "The Weeknd")
         #expect(engine.currentSong?.artist == "The Weeknd")
     }
+
+    @Test("ReChordPlayerEngine.backfillMetadataIfNeeded inherits and upgrades resolved artwork URLs across sources")
+    @MainActor
+    func backfillInheritsAndUpgradesArtworkURL() throws {
+        let suiteName = "com.rechord.tests.backfill.art.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        let engine = ReChordPlayerEngine(settings: settings, deferAudioSetup: true)
+
+        // 1. Missing thumbnail inherits resolved HTTPS-upgraded artwork URL
+        let artless = Song(videoId: "art1", title: "Track One", artist: "Artist", thumbnailURL: nil)
+        engine.playOneOff(artless)
+        let streamURL = try #require(URL(string: "https://example.com/audio.flac"))
+        let httpCover = try #require(URL(string: "http://static.qobuz.com/images/covers/ab/cd/cover_600.jpg"))
+        let resolvedQobuz = RemoteAudioSource(
+            url: streamURL,
+            sourceKind: .qobuz,
+            resolvedArtworkURL: httpCover
+        )
+        let filled = engine.backfillMetadataIfNeeded(for: artless, from: resolvedQobuz)
+        #expect(filled.thumbnailURL?.absoluteString == "https://static.qobuz.com/images/covers/ab/cd/cover_600.jpg")
+        #expect(engine.currentSong?.thumbnailURL?.absoluteString == "https://static.qobuz.com/images/covers/ab/cd/cover_600.jpg")
+
+        // 2. Qobuz/Addon upgrade replaces lower-res YouTube cover with hi-res Qobuz cover
+        let ytCover = try #require(URL(string: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"))
+        let ytSong = Song(videoId: "dQw4w9WgXcQ", title: "Track Two", artist: "Artist", thumbnailURL: ytCover)
+        engine.playOneOff(ytSong)
+        let upgraded = engine.backfillMetadataIfNeeded(for: ytSong, from: resolvedQobuz)
+        #expect(upgraded.thumbnailURL?.absoluteString == "https://static.qobuz.com/images/covers/ab/cd/cover_600.jpg")
+    }
 }

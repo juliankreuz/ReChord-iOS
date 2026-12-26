@@ -184,10 +184,15 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.mqaOriginalSampleRateHz = mqaOriginalSampleRateHz
     }
 
-    /// Returns a copy of this track with updated title/artist metadata while preserving all audio, queue, and local fields.
-    public func withMetadata(title: String? = nil, artist: String? = nil) -> Song {
+    /// Returns a copy of this track with updated title/artist/artwork metadata while preserving all audio, queue, and local fields.
+    public func withMetadata(
+        title: String? = nil,
+        artist: String? = nil,
+        thumbnailURL: URL? = nil
+    ) -> Song {
         let resolvedTitle = title ?? self.title
         let resolvedArtist = artist ?? self.artist
+        let resolvedThumbnailURL = thumbnailURL ?? self.thumbnailURL
         let resolvedArtists: [ArtistRef] = (self.artists.isEmpty && !resolvedArtist.isEmpty && resolvedArtist.caseInsensitiveCompare("Unknown Artist") != .orderedSame)
             ? [ArtistRef(name: resolvedArtist, browseId: self.artistId)]
             : self.artists
@@ -195,7 +200,7 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
             videoId: videoId,
             title: resolvedTitle,
             artist: resolvedArtist,
-            thumbnailURL: thumbnailURL,
+            thumbnailURL: resolvedThumbnailURL,
             durationSeconds: durationSeconds,
             artistId: artistId,
             artists: resolvedArtists,
@@ -234,6 +239,26 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
     /// Tag writers and file deleters must never mutate the shared backing image from a CUE-split track.
     public var isCueSplitTrack: Bool {
         cueStartSeconds != nil || cueEndSeconds != nil || videoId.hasPrefix("cue::")
+    }
+
+    /// Best remote artwork URL for this track: upgrades public HTTP URLs to HTTPS,
+    /// and falls back to YouTube's standard `hqdefault.jpg` cover for YouTube tracks missing an inline thumbnail.
+    public var effectiveThumbnailURL: URL? {
+        if let thumbnailURL {
+            return CleartextGuard.upgradingPublicHTTPToHTTPS(thumbnailURL)
+        }
+        guard isYouTubeTrack else { return nil }
+        let trimmed = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (8...16).contains(trimmed.count),
+              trimmed.unicodeScalars.allSatisfy({ scalar in
+                  (scalar.value >= 0x30 && scalar.value <= 0x39)
+                      || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                      || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                      || scalar == "-" || scalar == "_"
+              }) else {
+            return nil
+        }
+        return URL(string: "https://i.ytimg.com/vi/\(trimmed)/hqdefault.jpg")
     }
 
     /// True when this track originates from YouTube (not local, SMB, WebDAV, Jellyfin, JioSaavn, or addon).

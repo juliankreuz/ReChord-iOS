@@ -283,7 +283,13 @@ public final class QobuzStore {
                           let streamURL = URL(string: fileUrl.url) else {
                         return .resolved(nil)
                     }
-                    return .resolved(Self.makeResolvedStream(from: fileUrl, url: streamURL))
+                    return .resolved(Self.makeResolvedStream(
+                        from: fileUrl,
+                        url: streamURL,
+                        artworkURL: matched.bestArtworkURL,
+                        title: matched.fullTitle,
+                        artist: matched.bestArtist
+                    ))
                 } catch let err as QobuzError {
                     if case .authExpired(let msg) = err {
                         return .authExpired(msg)
@@ -315,9 +321,47 @@ public final class QobuzStore {
         }
     }
 
+    /// Searches Qobuz tracks and maps them to `Song` entries with HTTPS album artwork
+    /// (matches Android `SearchViewModelDelegate` Qobuz + Add-on search parity).
+    public func searchSongs(query: String, limit: Int = 20) async throws -> [Song] {
+        guard isSignedIn, canStream else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let gen = sessionGeneration
+        do {
+            let tracks = try await client.searchTracks(query: trimmed, limit: limit)
+            return tracks.filter(\.streamable).map { track in
+                let srHz = track.maximumSamplingRate.map { Int(($0 * 1000.0).rounded()) }
+                return Song(
+                    videoId: "qobuz:\(track.id)",
+                    title: track.fullTitle,
+                    artist: track.bestArtist,
+                    thumbnailURL: track.bestArtworkURL,
+                    durationSeconds: track.duration > 0 ? Double(track.duration) : nil,
+                    albumName: track.album?.title,
+                    isExplicit: track.parentalWarning,
+                    sourceKind: .qobuz,
+                    codecName: preferredQuality == .mp3_320 ? "MP3" : "FLAC",
+                    sampleRateHz: srHz,
+                    bitDepth: track.maximumBitDepth
+                )
+            }
+        } catch let err as QobuzError {
+            if case .authExpired(let msg) = err, sessionGeneration == gen {
+                errorMessage = msg
+                canStream = false
+                defaults.set(false, forKey: Keys.canStream)
+            }
+            throw err
+        }
+    }
+
     private nonisolated static func makeResolvedStream(
         from fileUrl: QobuzFileUrlResponse,
-        url streamURL: URL
+        url streamURL: URL,
+        artworkURL: URL? = nil,
+        title: String? = nil,
+        artist: String? = nil
     ) -> ResolvedStream {
         let mimeType = fileUrl.isLossless ? "audio/flac" : "audio/mpeg"
         let bitrateKbps: Int = {
@@ -336,7 +380,10 @@ public final class QobuzStore {
             bitDepth: fileUrl.resolvedBitDepth,
             expiresAt: Date().addingTimeInterval(110),
             sourceKind: .qobuz,
-            sourceName: "Qobuz"
+            sourceName: "Qobuz",
+            resolvedAuthor: artist,
+            resolvedTitle: title,
+            resolvedArtworkURL: artworkURL
         )
     }
 

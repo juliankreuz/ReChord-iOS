@@ -322,7 +322,7 @@ public struct QobuzTrack: Codable, Sendable, Equatable {
             if let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty,
                let url = URL(string: raw) {
-                return url
+                return CleartextGuard.upgradingPublicHTTPToHTTPS(url)
             }
         }
         return nil

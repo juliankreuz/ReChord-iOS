@@ -36,14 +36,19 @@ extension OnlineMusicStore {
         case .jiosaavn:
             return filterSongsIfNeeded(await jioSaavn.searchSongs(query: trimmed, limit: 20))
         case .addons:
-            var results: [Song] = []
+            var sourceLists: [[Song]] = []
+            if qobuzEnabled && qobuz.isSignedIn && qobuz.canStream,
+               let qobuzTracks = try? await qobuz.searchSongs(query: trimmed, limit: 20),
+               !qobuzTracks.isEmpty {
+                sourceLists.append(qobuzTracks)
+            }
             for config in addons where config.enabled {
                 let client = clientFor(config)
-                if let tracks = try? await client.search(query: trimmed, configId: config.id) {
-                    results.append(contentsOf: tracks)
+                if let tracks = try? await client.search(query: trimmed, configId: config.id), !tracks.isEmpty {
+                    sourceLists.append(tracks)
                 }
             }
-            return filterSongsIfNeeded(results)
+            return filterSongsIfNeeded(Self.interleaveSearchLists(sourceLists))
         case .local:
             return []
         }
@@ -81,16 +86,31 @@ extension OnlineMusicStore {
             return filterSongsIfNeeded(await jioSaavn.searchSongs(query: trimmed, limit: 20))
         case .addons:
             let enabled = addons.filter(\.enabled)
-            guard !enabled.isEmpty else { return [] }
-            var results: [Song] = []
+            let qobuzActive = qobuzEnabled && qobuz.isSignedIn && qobuz.canStream
+            guard qobuzActive || !enabled.isEmpty else { return [] }
+            var sourceLists: [[Song]] = []
             var firstError: Error?
             var succeededAny = false
+            if qobuzActive {
+                do {
+                    let qobuzTracks = try await qobuz.searchSongs(query: trimmed, limit: 20)
+                    succeededAny = true
+                    if !qobuzTracks.isEmpty {
+                        sourceLists.append(qobuzTracks)
+                    }
+                } catch {
+                    if error is CancellationError { throw error }
+                    if firstError == nil { firstError = error }
+                }
+            }
             for config in enabled {
                 let client = clientFor(config)
                 do {
                     let tracks = try await client.search(query: trimmed, configId: config.id)
                     succeededAny = true
-                    results.append(contentsOf: tracks)
+                    if !tracks.isEmpty {
+                        sourceLists.append(tracks)
+                    }
                 } catch {
                     if error is CancellationError { throw error }
                     if firstError == nil { firstError = error }
@@ -99,7 +119,7 @@ extension OnlineMusicStore {
             if !succeededAny, let firstError {
                 throw firstError
             }
-            return filterSongsIfNeeded(results)
+            return filterSongsIfNeeded(Self.interleaveSearchLists(sourceLists))
         case .youtube, .local:
             return await search(query: trimmed, scope: scope)
         }
@@ -141,6 +161,24 @@ extension OnlineMusicStore {
         return false
     }
 
+    /// Round-robin interleaves results from Qobuz and enabled add-ons while deduplicating by `videoId`
+    /// (matches Android `SearchViewModelDelegate` multi-source interleaving).
+    nonisolated static func interleaveSearchLists(_ lists: [[Song]]) -> [Song] {
+        guard !lists.isEmpty else { return [] }
+        let maxCount = lists.map(\.count).max() ?? 0
+        var seenIds: Set<String> = []
+        var merged: [Song] = []
+        for idx in 0..<maxCount {
+            for list in lists where idx < list.count {
+                let song = list[idx]
+                if seenIds.insert(song.videoId).inserted {
+                    merged.append(song)
+                }
+            }
+        }
+        return merged
+    }
+
     static func extractUniqueSongs(from page: BrowsePage) -> [Song] {
         var seenVideoIds: Set<String> = []
         var songs: [Song] = []
@@ -163,7 +201,8 @@ extension OnlineMusicStore {
     ) -> String {
         if dolbyAtmos { return "ATMOS" }
         switch quality {
-        case .auto, .high: return "HI_RES_LOSSLESS"
+        case .lossless: return "HI_RES_LOSSLESS"
+        case .high: return "HIGH"
         case .medium: return "HIGH"
         case .low: return "LOW"
         }
@@ -174,7 +213,7 @@ extension OnlineMusicStore {
         directSourceStream: Bool = true,
         qualityTier: String = "LOSSLESS",
         inParty: Bool = false,
-        preferAudioOnly: Bool = false,
+        preferAudioOnly: Bool = true,
         ignoreExistingDownload: Bool = false,
         isSpeculativePreload: Bool = false
     ) async throws -> ResolvedStream {
@@ -307,7 +346,7 @@ extension OnlineMusicStore {
     public func resolveYouTubeFallback(
         for song: Song,
         includeVideo: Bool = false,
-        preferAudioOnly: Bool = false,
+        preferAudioOnly: Bool = true,
         preferOpus: Bool = true,
         maxKbps: Int = Int.max,
         bypassCache: Bool = false
@@ -349,7 +388,8 @@ extension OnlineMusicStore {
             videoURL: base.videoURL,
             videoHeaders: base.videoHeaders,
             resolvedAuthor: base.resolvedAuthor,
-            resolvedTitle: base.resolvedTitle
+            resolvedTitle: base.resolvedTitle,
+            resolvedArtworkURL: base.resolvedArtworkURL
         )
     }
 
@@ -357,7 +397,7 @@ extension OnlineMusicStore {
     public func resolveYouTubeMP4Fallback(
         for song: Song,
         includeVideo: Bool = false,
-        preferAudioOnly: Bool = false,
+        preferAudioOnly: Bool = true,
         bypassCache: Bool = false
     ) async throws -> ResolvedStream {
         try await resolveYouTubeFallback(
@@ -452,7 +492,7 @@ extension OnlineMusicStore {
         for seed: Song,
         existingQueue: [Song] = [],
         limit: Int = 25,
-        preferAudioOnly: Bool = false,
+        preferAudioOnly: Bool = true,
         inParty: Bool = false
     ) async -> [Song] {
         guard !isLocalOnlyMode,

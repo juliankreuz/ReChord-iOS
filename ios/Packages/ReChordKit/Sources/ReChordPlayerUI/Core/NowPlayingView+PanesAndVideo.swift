@@ -312,14 +312,46 @@ extension NowPlayingView {
                 }
                 .padding(10)
             } else {
+                let canResolveVideo = player.currentSong?.isYouTubeTrack == true
+                    && player.settings.appMode != .localOnly
                 ZStack {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(Color.black.opacity(0.55))
-                    ProgressView("Attaching Music Video…")
-                        .tint(.white)
-                        .foregroundStyle(.white)
+                    if canResolveVideo {
+                        ProgressView("Attaching Music Video…")
+                            .tint(.white)
+                            .foregroundStyle(.white)
+                    } else {
+                        VStack(spacing: 8) {
+                            Image(systemName: "video.slash")
+                                .font(.system(size: 24, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.70))
+                            Text(
+                                ReChordL10n.string(
+                                    "video_missing",
+                                    fallback: "No music video available"
+                                )
+                            )
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                        }
+                    }
                 }
                 .frame(width: fitted.width, height: fitted.height)
+                .overlay(alignment: .bottomTrailing) {
+                    Button {
+                        showMusicVideo = false
+                    } label: {
+                        Label("Audio", systemImage: "music.note")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.62), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(10)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .center)

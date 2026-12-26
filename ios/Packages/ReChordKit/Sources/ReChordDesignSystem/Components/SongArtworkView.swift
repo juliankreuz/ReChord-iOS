@@ -38,7 +38,7 @@ public struct SongArtworkView: View {
         onImageLoaded: ((CGImage?) -> Void)? = nil
     ) {
         self.song = song
-        self.remoteURL = song?.thumbnailURL
+        self.remoteURL = song?.effectiveThumbnailURL
         self.size = size
         self.cornerRadius = cornerRadius
         self.placeholderSymbol = placeholderSymbol
@@ -76,7 +76,10 @@ public struct SongArtworkView: View {
     }
 
     private var effectiveRemoteURL: URL? {
-        remoteURL ?? song?.thumbnailURL
+        if let remoteURL {
+            return CleartextGuard.upgradingPublicHTTPToHTTPS(remoteURL)
+        }
+        return song?.effectiveThumbnailURL
     }
 
     private var targetPixels: Int {

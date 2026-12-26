@@ -244,7 +244,7 @@ public actor AddonClient {
                 videoId: "addon:\(configId):\(track.id)",
                 title: track.title,
                 artist: track.artist?.isEmpty == false ? (track.artist ?? "Unknown Artist") : "Unknown Artist",
-                thumbnailURL: track.artwork.flatMap(URL.init(string:)),
+                thumbnailURL: track.artwork.flatMap(URL.init(string:)).map { CleartextGuard.upgradingPublicHTTPToHTTPS($0) },
                 durationSeconds: track.duration,
                 albumName: track.album,
                 sourceKind: .addon,
@@ -263,7 +263,8 @@ public actor AddonClient {
     public func resolveStream(
         trackId: String,
         tier: String = "LOSSLESS",
-        addonName: String? = nil
+        addonName: String? = nil,
+        artworkURL: URL? = nil
     ) async throws -> ResolvedStream {
         let trimmedTrackId = trackId.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasForbiddenTrackIdChars = trimmedTrackId.contains("/")
@@ -310,7 +311,8 @@ public actor AddonClient {
             declaredSampleRate: response.sampleRate,
             declaredBitDepth: response.bitDepth,
             declaredBitrateKbps: response.bitrateKbps,
-            addonName: addonName ?? manifest?.name
+            addonName: addonName ?? manifest?.name,
+            resolvedArtworkURL: artworkURL
         )
     }
 

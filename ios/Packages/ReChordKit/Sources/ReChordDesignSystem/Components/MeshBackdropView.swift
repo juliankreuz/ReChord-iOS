@@ -184,7 +184,11 @@ public struct DynamicMeshBackdropView: View {
     }
 
     public var body: some View {
-        Group {
+        ZStack {
+            // Unconditional opaque base prevents underlying tabs/Settings from bleeding
+            // through during track-to-track artwork/mesh cross-fades.
+            Color(red: 0.04, green: 0.04, blue: 0.05)
+
             if reduceBlur {
                 ZStack {
                     LinearGradient(

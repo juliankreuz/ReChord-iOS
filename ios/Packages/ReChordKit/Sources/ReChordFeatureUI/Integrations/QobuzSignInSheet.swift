@@ -669,22 +669,6 @@ private struct QobuzLoginWebView: UIViewRepresentable {
     })();
     """
 
-    private static let applyViewportScript = """
-    (function(){
-      try {
-        var m = document.querySelector('meta[name="viewport"]');
-        if (!m && document.head) {
-          m = document.createElement('meta');
-          m.name = 'viewport';
-          document.head.appendChild(m);
-        }
-        if (m) {
-          m.setAttribute('content', 'width=1280, initial-scale=0.35, minimum-scale=0.2, maximum-scale=3.0, user-scalable=yes');
-        }
-      } catch (e) {}
-    })();
-    """
-
     private static let inspectDomScript = """
     (function(){
       try {
@@ -708,6 +692,22 @@ private struct QobuzLoginWebView: UIViewRepresentable {
     })()
     """
 
+    /// Qobuz's web player renders a full-screen `.mobileOverlay` ("needs a screen size
+    /// at least 1024 pixels wide") on top of its mobile-friendly login form at phone widths.
+    /// Hide only that blocker while keeping native `.mobile` scale and responsive form inputs.
+    private static let mobileOverlayBypassScript = """
+    (function(){
+      try {
+        var id = '__rechord_qobuz_mobile_css';
+        if (document.getElementById(id)) return;
+        var style = document.createElement('style');
+        style.id = id;
+        style.textContent = '.mobileOverlay, [class*="mobileOverlay"] { display: none !important; visibility: hidden !important; pointer-events: none !important; }';
+        (document.head || document.documentElement).appendChild(style);
+      } catch (e) {}
+    })();
+    """
+
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
@@ -716,12 +716,17 @@ private struct QobuzLoginWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.defaultWebpagePreferences.preferredContentMode = .mobile
         let userContent = WKUserContentController()
         userContent.addUserScript(WKUserScript(
             source: Self.hookScriptSource,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
+        ))
+        userContent.addUserScript(WKUserScript(
+            source: Self.mobileOverlayBypassScript,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
         ))
         userContent.add(context.coordinator, name: "rechordQobuz")
         config.userContentController = userContent
@@ -729,7 +734,6 @@ private struct QobuzLoginWebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        webView.customUserAgent = QobuzBundleExtractor.desktopUserAgent
         webView.allowsBackForwardNavigationGestures = true
         context.coordinator.attach(webView)
         webView.load(URLRequest(url: Self.loginURL))
@@ -863,7 +867,6 @@ private struct QobuzLoginWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             parent.onLoadingChanged(false)
-            webView.evaluateJavaScript(QobuzLoginWebView.applyViewportScript, completionHandler: nil)
             if let urlStr = webView.url?.absoluteString, QobuzBundleExtractor.isGeoBlockedURL(urlStr) {
                 parent.onGeoBlocked()
             }

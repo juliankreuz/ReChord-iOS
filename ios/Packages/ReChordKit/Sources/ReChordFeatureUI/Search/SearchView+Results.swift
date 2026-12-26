@@ -151,8 +151,8 @@ extension SearchView {
 
             if !richResults.songs.isEmpty {
                 Section {
-                    ForEach(Array(richResults.songs.enumerated()), id: \.offset) { _, song in
-                        songResultRow(song, recordHistory: true)
+                    ForEach(indexedSongs(richResults.songs)) { entry in
+                        songResultRow(entry.song, recordHistory: true)
                             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 8))
                             .listRowBackground(colors.background)
                             .listRowSeparatorTint(colors.outline.opacity(0.6))
@@ -252,8 +252,8 @@ extension SearchView {
     @ViewBuilder
     var flatSongsResultsBody: some View {
         List {
-            ForEach(Array(flatSongs.enumerated()), id: \.offset) { _, song in
-                songResultRow(song, recordHistory: scope != .local)
+            ForEach(indexedSongs(flatSongs)) { entry in
+                songResultRow(entry.song, recordHistory: scope != .local)
                     .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 8))
                     .listRowBackground(colors.background)
                     .listRowSeparatorTint(colors.outline.opacity(0.6))
@@ -290,13 +290,23 @@ extension SearchView {
                 } label: {
                     HStack(spacing: 14) {
                         ZStack {
-                            SongArtworkView(
-                                remoteURL: item.thumbnailURL,
-                                size: 72,
-                                cornerRadius: isArtist ? 36 : 10,
-                                placeholderSymbol: isArtist ? "person.fill" : "music.note",
-                                showBorder: true
-                            )
+                            if case .song(let topSong) = item {
+                                SongArtworkView(
+                                    song: topSong,
+                                    size: 72,
+                                    cornerRadius: 10,
+                                    placeholderSymbol: "music.note",
+                                    showBorder: true
+                                )
+                            } else {
+                                SongArtworkView(
+                                    remoteURL: item.thumbnailURL.map(CleartextGuard.upgradingPublicHTTPToHTTPS),
+                                    size: 72,
+                                    cornerRadius: isArtist ? 36 : 10,
+                                    placeholderSymbol: isArtist ? "person.fill" : "music.note",
+                                    showBorder: true
+                                )
+                            }
                             if isPlayingCurrent {
                                 SearchPlayingBarsOverlay(
                                     isPlaying: player.isPlaying,
@@ -550,7 +560,7 @@ extension SearchView {
         } label: {
             HStack(spacing: 12) {
                 SongArtworkView(
-                    remoteURL: collection.thumbnailURL,
+                    remoteURL: collection.thumbnailURL.map(CleartextGuard.upgradingPublicHTTPToHTTPS),
                     size: 52,
                     cornerRadius: isArtist ? 26 : 8,
                     placeholderSymbol: isArtist ? "person.fill" : "square.stack.fill",
@@ -613,7 +623,7 @@ extension SearchView {
                 browseId: albumId,
                 title: title,
                 subtitle: song.artist,
-                thumbnailURL: song.thumbnailURL,
+                thumbnailURL: song.effectiveThumbnailURL,
                 kind: .album
             )
             navPath.append(col)
@@ -628,7 +638,7 @@ extension SearchView {
                 browseId: artistId,
                 title: name,
                 subtitle: ReChordL10n.string("artist", fallback: "Artist"),
-                thumbnailURL: song.thumbnailURL,
+                thumbnailURL: song.effectiveThumbnailURL,
                 kind: .artist
             )
             navPath.append(col)
@@ -663,4 +673,13 @@ extension SearchView {
             .padding(.vertical, 4)
     }
 
+    func indexedSongs(_ songs: [Song]) -> [IndexedSearchSong] {
+        songs.enumerated().map { IndexedSearchSong(offset: $0.offset, song: $0.element) }
+    }
+}
+
+struct IndexedSearchSong: Identifiable {
+    let offset: Int
+    let song: Song
+    var id: String { "\(song.videoId)#\(offset)" }
 }

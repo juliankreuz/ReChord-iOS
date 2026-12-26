@@ -254,7 +254,7 @@ public struct SongActionsMenuItems: View {
                 }
             }
 
-            if let onToggleVideoMode, player.hasActiveVideoTrack {
+            if let onToggleVideoMode {
                 Button(action: onToggleVideoMode) {
                     Label(
                         ReChordL10n.string("video_mode", fallback: "Video mode"),

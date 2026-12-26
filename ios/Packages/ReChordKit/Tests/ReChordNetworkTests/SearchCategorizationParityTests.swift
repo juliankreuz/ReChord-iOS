@@ -196,4 +196,34 @@ struct SearchCategorizationParityTests {
         #expect(merged.continuationToken == "TOK_3")
         #expect(merged.topResult != nil)
     }
+
+    @Test("OnlineMusicStore.interleaveSearchLists merges Qobuz and add-on results round-robin without duplicates")
+    func interleaveSearchListsRoundRobinDeduplicates() {
+        let q1 = Song(videoId: "qobuz:1", title: "Q1", artist: "A", sourceKind: .qobuz)
+        let q2 = Song(videoId: "qobuz:2", title: "Q2", artist: "A", sourceKind: .qobuz)
+        let a1 = Song(videoId: "addon:1", title: "A1", artist: "B", sourceKind: .addon)
+        let aDup = Song(videoId: "qobuz:1", title: "Q1 Dup", artist: "A", sourceKind: .addon)
+        let a2 = Song(videoId: "addon:2", title: "A2", artist: "B", sourceKind: .addon)
+
+        let interleaved = OnlineMusicStore.interleaveSearchLists([[q1, q2], [a1, aDup, a2]])
+        #expect(interleaved.map(\.videoId) == ["qobuz:1", "addon:1", "qobuz:2", "addon:2"])
+    }
+
+    @Test("QobuzTrack.bestArtworkURL upgrades HTTP cover links to HTTPS for iOS ATS")
+    func qobuzTrackBestArtworkUpgradesHTTP() throws {
+        let json = """
+        {
+          "id": 9001,
+          "title": "Lossless Track",
+          "album": {
+            "title": "Master Album",
+            "image": {
+              "large": "http://static.qobuz.com/images/covers/aa/bb/cover_600.jpg"
+            }
+          }
+        }
+        """
+        let track = try JSONDecoder().decode(QobuzTrack.self, from: Data(json.utf8))
+        #expect(track.bestArtworkURL?.absoluteString == "https://static.qobuz.com/images/covers/aa/bb/cover_600.jpg")
+    }
 }

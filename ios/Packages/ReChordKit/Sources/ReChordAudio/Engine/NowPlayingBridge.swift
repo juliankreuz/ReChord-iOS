@@ -43,6 +43,11 @@ public final class NowPlayingBridge {
     private var cachedArtwork: MPMediaItemArtwork?
     #endif
 
+    /// Optional closure consulted before publishing Now Playing updates to Apple Watch.
+    public var watchSyncEnabledProvider: (@MainActor () -> Bool)?
+    /// Optional closure consulted before including lyrics in Apple Watch Now Playing payloads.
+    public var watchShowLyricsProvider: (@MainActor () -> Bool)?
+
     public init() {}
 
     deinit {
@@ -59,6 +64,16 @@ public final class NowPlayingBridge {
         UIApplication.shared.beginReceivingRemoteControlEvents()
         #endif
         commandTokens = Self.registerRemoteCommands(on: MPRemoteCommandCenter.shared(), handlers: handlers)
+        AppleWatchBridge.shared.onRemoteCommand = { command in
+            switch command {
+            case "play": handlers.play()
+            case "pause": handlers.pause()
+            case "togglePlayPause": handlers.togglePlayPause()
+            case "next": handlers.next()
+            case "previous": handlers.previous()
+            default: break
+            }
+        }
     }
 
     public func unregisterRemoteCommands() {
@@ -68,6 +83,7 @@ public final class NowPlayingBridge {
             command.removeTarget(token)
         }
         commandTokens.removeAll()
+        AppleWatchBridge.shared.onRemoteCommand = nil
         #if os(iOS)
         UIApplication.shared.endReceivingRemoteControlEvents()
         #endif
@@ -140,6 +156,14 @@ public final class NowPlayingBridge {
             cachedArtwork = nil
             #endif
             infoCenter.nowPlayingInfo = nil
+            if watchSyncEnabledProvider?() ?? true {
+                AppleWatchBridge.shared.syncNowPlaying(
+                    song: nil,
+                    isPlaying: false,
+                    positionSeconds: 0,
+                    durationSeconds: 0
+                )
+            }
             #if os(macOS)
             infoCenter.playbackState = .stopped
             #endif
@@ -169,6 +193,15 @@ public final class NowPlayingBridge {
             playbackRate: playbackRate,
             artwork: resolvedArtwork
         )
+        if watchSyncEnabledProvider?() ?? true {
+            AppleWatchBridge.shared.syncNowPlaying(
+                song: song,
+                isPlaying: isPlaying,
+                positionSeconds: elapsedSeconds,
+                durationSeconds: durationSeconds,
+                includeLyrics: watchShowLyricsProvider?() ?? true
+            )
+        }
         #if os(macOS)
         infoCenter.playbackState = isPlaying ? .playing : .paused
         #endif

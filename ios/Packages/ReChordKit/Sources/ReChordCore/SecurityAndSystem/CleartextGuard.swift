@@ -40,6 +40,19 @@ public enum CleartextGuard: Sendable {
         return isPrivateOrLocalHost(encodedHost)
     }
 
+    /// Upgrades cleartext `http://` URLs targeting public internet hosts to `https://`
+    /// so iOS App Transport Security does not silently drop remote covers or assets,
+    /// while leaving HTTPS and private/LAN hosts (`CleartextGuard.isAllowed`) untouched.
+    public static func upgradingPublicHTTPToHTTPS(_ url: URL) -> URL {
+        guard url.scheme?.lowercased() == "http",
+              !isAllowed(url),
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        comps.scheme = "https"
+        return comps.url ?? url
+    }
+
     /// Returns `true` when `rawHost` is a private LAN, Tailscale/CGNAT,
     /// loopback, link-local, or local-network hostname, using pure parsing with
     /// zero DNS lookups.

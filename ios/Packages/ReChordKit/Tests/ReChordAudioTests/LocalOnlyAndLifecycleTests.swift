@@ -121,6 +121,34 @@ struct LocalOnlyAndLifecycleTests {
         #expect(!engine2.isPlaying)
     }
 
+    @Test("purgeOnlineTracksForLocalOnlyMode unconditionally stops active playback even for a local track")
+    @MainActor
+    func purgeStopsActiveLocalPlaybackUnconditionally() {
+        let suite = "rechord.test.localonly.stopall.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppSettings(defaults: defaults)
+        settings.appMode = .onlineAndLocal
+        let engine = ReChordPlayerEngine(settings: settings, deferAudioSetup: true)
+
+        let local1 = Self.makeLocalSong(id: "loc-active")
+        engine.addToQueue(local1)
+        engine.wantsPlayback = true
+        engine.isPlaying = true
+        engine.isBuffering = true
+        engine.lastError = "Stale stream error"
+
+        settings.appMode = .localOnly
+        engine.purgeOnlineTracksForLocalOnlyMode()
+
+        #expect(!engine.isPlaying)
+        #expect(!engine.wantsPlayback)
+        #expect(!engine.isBuffering)
+        #expect(engine.lastError == nil)
+        #expect(engine.queue.items.map(\.videoId) == ["loc-active"])
+    }
+
     @Test("AudioSessionSupervisor, RemoteStreamPlayer, and ReChordPlayerEngine deallocate cleanly without retain cycles")
     @MainActor
     func audioComponentsDeallocateWithoutLeaks() {

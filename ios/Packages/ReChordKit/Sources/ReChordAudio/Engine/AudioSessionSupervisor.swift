@@ -47,6 +47,11 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
 /// Abstract CoreAudio session seam so native UAC2 sample-rate switching can be deterministically unit-tested.
 internal protocol AudioSessionBackend: Sendable {
     func configurePlaybackCategory() throws
+    /// Route-aware playback category configuration: uses `.default` route-sharing policy on
+    /// clock-switchable direct hardware routes (USB DAC, wired, HDMI) so iOS CoreAudio does not
+    /// pin the hardware clock at 48 kHz via `.longFormAudio`, while keeping `.longFormAudio`
+    /// on AirPlay, Bluetooth, speaker, and CarPlay routes.
+    func configurePlaybackCategory(useDirectHardwarePolicy: Bool) throws
     func setPreferredSampleRate(_ sampleRate: Double) throws
     func setActive(_ active: Bool, notifyOthers: Bool) throws
     func readSnapshot(requestedSampleRateHz: Int?) -> AudioRouteSnapshot
@@ -57,16 +62,24 @@ internal protocol AudioSessionBackend: Sendable {
 }
 
 extension AudioSessionBackend {
+    func configurePlaybackCategory(useDirectHardwarePolicy: Bool) throws {
+        try configurePlaybackCategory()
+    }
     func probeHardwareOutputSampleRateHz() -> Int? { nil }
 }
 
 private struct SystemAudioSessionBackend: AudioSessionBackend {
     func configurePlaybackCategory() throws {
+        try configurePlaybackCategory(useDirectHardwarePolicy: false)
+    }
+
+    func configurePlaybackCategory(useDirectHardwarePolicy: Bool) throws {
         #if os(iOS)
+        let policy: AVAudioSession.RouteSharingPolicy = useDirectHardwarePolicy ? .default : .longFormAudio
         try AVAudioSession.sharedInstance().setCategory(
             .playback,
             mode: .default,
-            policy: .longFormAudio,
+            policy: policy,
             options: []
         )
         #endif
@@ -84,7 +97,14 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
             try AVAudioSession.sharedInstance().setActive(true)
         } else {
             let options: AVAudioSession.SetActiveOptions = notifyOthers ? .notifyOthersOnDeactivation : []
-            try AVAudioSession.sharedInstance().setActive(false, options: options)
+            do {
+                try AVAudioSession.sharedInstance().setActive(false, options: options)
+            } catch let error as NSError where
+                error.domain == NSOSStatusErrorDomain
+                && error.code == AVAudioSession.ErrorCode.isBusy.rawValue {
+                // Per Apple AVFAudio docs, deactivating with running objects stops them and
+                // still transitions the audio session to inactive while reporting `.isBusy`.
+            }
         }
         #endif
     }
@@ -132,7 +152,9 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
     func probeHardwareOutputSampleRateHz() -> Int? {
         #if os(iOS)
         let probeEngine = AVAudioEngine()
+        probeEngine.prepare()
         let rate = probeEngine.outputNode.outputFormat(forBus: 0).sampleRate
+        probeEngine.stop()
         guard rate.isFinite, rate >= 8_000, rate <= 1_536_000 else { return nil }
         return Int(rate.rounded())
         #else
@@ -550,7 +572,7 @@ public final class AudioSessionSupervisor {
                         didDeactivateBeforeRequest = true
                     }
                 }
-                try backend.configurePlaybackCategory()
+                try backend.configurePlaybackCategory(useDirectHardwarePolicy: true)
                 try? backend.setPreferredSampleRate(Double(targetRate))
                 try backend.setActive(true, notifyOthers: false)
                 sessionStateLock.withLock { $0 = true }
@@ -602,7 +624,8 @@ public final class AudioSessionSupervisor {
                 return after
             }
 
-            try backend.configurePlaybackCategory()
+            let useDirectPolicy = validPreferredRate != nil && before.routeKind.supportsNativeClockSwitching
+            try backend.configurePlaybackCategory(useDirectHardwarePolicy: useDirectPolicy)
             if let targetRate = validPreferredRate {
                 // Hardware already appears at the requested rate (or rate is known unsupported on this DAC).
                 if !knownUnsupportedRate {

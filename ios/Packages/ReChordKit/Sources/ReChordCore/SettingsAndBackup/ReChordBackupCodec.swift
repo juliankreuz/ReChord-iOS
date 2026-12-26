@@ -111,6 +111,10 @@ public enum ReChordBackupCodec {
     public static func exportSnapshot(settings: AppSettings, stats: ListeningStatsStore) -> ReChordBackupFile {
         var map: [String: BackupPrefValue] = [:]
         map["appMode"] = .string(settings.appMode.rawValue)
+        map["hasCompletedOnboarding"] = .bool(settings.hasCompletedOnboarding)
+        if !settings.userDisplayName.isEmpty {
+            map["userDisplayName"] = .string(settings.userDisplayName)
+        }
         map["directSourceStream"] = .bool(settings.directSourceStream)
         map["seamlessQualityUpgrade"] = .bool(settings.seamlessQualityUpgrade)
         map["wifiAudioQuality"] = .string(settings.wifiAudioQuality.rawValue)
@@ -204,6 +208,8 @@ public enum ReChordBackupCodec {
         map["fullBleedDetailArtwork"] = .bool(settings.fullBleedDetailArtwork)
         map["detailMeshBackground"] = .bool(settings.detailMeshBackground)
         map["qobuzEnabled"] = .bool(settings.qobuzEnabled)
+        map["jioSaavnEnabled"] = .bool(settings.jioSaavnEnabled)
+        map["appIconOption"] = .string(settings.appIconOption.rawValue)
         map["animatedCoverArt"] = .bool(settings.animatedCoverArt)
         map["posterAnimatedArtwork"] = .bool(settings.posterAnimatedArtwork)
         map["canvasOverCellular"] = .bool(settings.canvasOverCellular)
@@ -213,15 +219,29 @@ public enum ReChordBackupCodec {
         map["preloadNextTrack"] = .bool(settings.preloadNextTrack)
         map["localMusicLayout"] = .string(settings.localMusicLayout.rawValue)
         map["localIgnoreArticles"] = .string(settings.localIgnoreArticles.rawValue)
+        map["libraryScrollStyle"] = .string(settings.libraryScrollStyle.rawValue)
+        map["filterNonMusicAudio"] = .bool(settings.filterNonMusicAudio)
         map["localMinDurationSeconds"] = .int(settings.localMinDurationSeconds)
         map["autoScanLocalOnLaunch"] = .bool(settings.autoScanLocalOnLaunch)
         map["maxArtworkCacheMb"] = .int(settings.maxArtworkCacheMb)
         map["cacheStreamedAudio"] = .bool(settings.cacheStreamedAudio)
         map["maxStreamAudioCacheMb"] = .int(settings.maxStreamAudioCacheMb)
+        map["streamAudioCacheUnlimited"] = .bool(settings.streamAudioCacheUnlimited)
+        map["showCacheFolder"] = .bool(settings.showCacheFolder)
+        map["sourceUpgradeSlackSeconds"] = .int(settings.sourceUpgradeSlackSeconds)
+        map["appFontStyle"] = .string(settings.appFontStyle.rawValue)
+        map["disableBlendEffects"] = .bool(settings.disableBlendEffects)
+        map["liquidGlassEnabled"] = .bool(settings.liquidGlassEnabled)
+        map["artistSignaturesEnabled"] = .bool(settings.artistSignaturesEnabled)
+        map["replayGenresEnabled"] = .bool(settings.replayGenresEnabled)
         map["keepScreenOnMode"] = .string(settings.keepScreenOnMode.rawValue)
+        map["smartVersionAlignment"] = .bool(settings.smartVersionAlignment)
+        map["showBestPart"] = .bool(settings.showBestPart)
         map["showNerdStats"] = .bool(settings.showNerdStats)
         map["hapticFeedback"] = .bool(settings.hapticFeedback)
         map["appLanguageCode"] = .string(settings.appLanguageCode)
+        map["appleWatchSyncEnabled"] = .bool(settings.appleWatchSyncEnabled)
+        map["appleWatchShowLyrics"] = .bool(settings.appleWatchShowLyrics)
         if !settings.favoriteLocalArtists.isEmpty {
             map["favorite_local_artists_json"] = .string(FavoriteLocalArtist.encodeJSONString(settings.favoriteLocalArtists))
         }
@@ -237,10 +257,12 @@ public enum ReChordBackupCodec {
     ) -> BackupImportSummary {
         let s = file.settings
         if let v = s["appMode"]?.stringValue.flatMap(AppMode.init) { settings.appMode = v }
+        if let v = s["hasCompletedOnboarding"]?.boolValue { settings.hasCompletedOnboarding = v }
+        if let v = s["userDisplayName"]?.stringValue { settings.userDisplayName = v }
         if let v = s["directSourceStream"]?.boolValue { settings.directSourceStream = v }
         if let v = s["seamlessQualityUpgrade"]?.boolValue { settings.seamlessQualityUpgrade = v }
-        if let v = s["wifiAudioQuality"]?.stringValue.flatMap(StreamingAudioQuality.init) { settings.wifiAudioQuality = v }
-        if let v = s["mobileAudioQuality"]?.stringValue.flatMap(StreamingAudioQuality.init) { settings.mobileAudioQuality = v }
+        if let v = StreamingAudioQuality.fromStored(s["wifiAudioQuality"]?.stringValue) { settings.wifiAudioQuality = v }
+        if let v = StreamingAudioQuality.fromStored(s["mobileAudioQuality"]?.stringValue) { settings.mobileAudioQuality = v }
         if let v = s["dolbyAtmosSpatial"]?.boolValue { settings.dolbyAtmosSpatial = v }
         if let v = s["downloadQuality"]?.stringValue.flatMap(DownloadQuality.init) { settings.downloadQuality = v }
         if let v = s["downloadWifiOnly"]?.boolValue { settings.downloadWifiOnly = v }
@@ -410,6 +432,8 @@ public enum ReChordBackupCodec {
         if let v = (s["fullBleedDetailArtwork"] ?? s["full_bleed_detail_artwork"])?.boolValue { settings.fullBleedDetailArtwork = v }
         if let v = (s["detailMeshBackground"] ?? s["detail_mesh_background"])?.boolValue { settings.detailMeshBackground = v }
         if let v = (s["qobuzEnabled"] ?? s["qobuz_enabled"])?.boolValue { settings.qobuzEnabled = v }
+        if let v = (s["jioSaavnEnabled"] ?? s["jiosaavn_enabled"])?.boolValue { settings.jioSaavnEnabled = v }
+        if let v = s["appIconOption"]?.stringValue.flatMap(AppIconOption.init) { settings.appIconOption = v }
         if let v = (s["animatedCoverArt"] ?? s["animated_canvas"])?.boolValue { settings.animatedCoverArt = v }
         if let v = (s["posterAnimatedArtwork"] ?? s["poster_animated_artwork"])?.boolValue { settings.posterAnimatedArtwork = v }
         if let v = (s["canvasOverCellular"] ?? s["canvas_over_cellular"])?.boolValue { settings.canvasOverCellular = v }
@@ -419,6 +443,8 @@ public enum ReChordBackupCodec {
         if let v = s["preloadNextTrack"]?.boolValue { settings.preloadNextTrack = v }
         if let v = s["localMusicLayout"]?.stringValue.flatMap(LocalMusicLayout.init) { settings.localMusicLayout = v }
         if let v = s["localIgnoreArticles"]?.stringValue.flatMap(LocalIgnoreArticlesMode.init) { settings.localIgnoreArticles = v }
+        if let v = s["libraryScrollStyle"]?.stringValue.flatMap(LibraryScrollStyle.init) { settings.libraryScrollStyle = v }
+        if let v = s["filterNonMusicAudio"]?.boolValue { settings.filterNonMusicAudio = v }
         if let v = s["localMinDurationSeconds"]?.intValue {
             settings.localMinDurationSeconds = max(0, min(600, v))
         }
@@ -430,10 +456,22 @@ public enum ReChordBackupCodec {
         if let v = s["maxStreamAudioCacheMb"]?.intValue {
             settings.maxStreamAudioCacheMb = AppSettings.clampStreamAudioCacheMb(v)
         }
+        if let v = s["streamAudioCacheUnlimited"]?.boolValue { settings.streamAudioCacheUnlimited = v }
+        if let v = s["showCacheFolder"]?.boolValue { settings.showCacheFolder = v }
+        if let v = s["sourceUpgradeSlackSeconds"]?.intValue { settings.sourceUpgradeSlackSeconds = max(0, min(30, v)) }
+        if let v = s["appFontStyle"]?.stringValue.flatMap(AppFontStyle.init) { settings.appFontStyle = v }
+        if let v = s["disableBlendEffects"]?.boolValue { settings.disableBlendEffects = v }
+        if let v = s["liquidGlassEnabled"]?.boolValue { settings.liquidGlassEnabled = v }
+        if let v = s["artistSignaturesEnabled"]?.boolValue { settings.artistSignaturesEnabled = v }
+        if let v = s["replayGenresEnabled"]?.boolValue { settings.replayGenresEnabled = v }
         if let v = s["keepScreenOnMode"]?.stringValue.flatMap(KeepScreenOnMode.init) { settings.keepScreenOnMode = v }
+        if let v = s["smartVersionAlignment"]?.boolValue { settings.smartVersionAlignment = v }
+        if let v = s["showBestPart"]?.boolValue { settings.showBestPart = v }
         if let v = s["showNerdStats"]?.boolValue { settings.showNerdStats = v }
         if let v = s["hapticFeedback"]?.boolValue { settings.hapticFeedback = v }
         if let v = s["appLanguageCode"]?.stringValue { settings.appLanguageCode = v }
+        if let v = s["appleWatchSyncEnabled"]?.boolValue { settings.appleWatchSyncEnabled = v }
+        if let v = s["appleWatchShowLyrics"]?.boolValue { settings.appleWatchShowLyrics = v }
         if let rawFavs = (s["favorite_local_artists_json"] ?? s["favoriteLocalArtists"])?.stringValue,
            let decodedFavs = FavoriteLocalArtist.decodeJSONStringStrict(rawFavs) {
             settings.favoriteLocalArtists = decodedFavs

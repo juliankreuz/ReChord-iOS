@@ -501,6 +501,12 @@ public final class ReChordPlayerEngine {
         guard !hasBootstrappedAudioSystem else { return }
         hasBootstrappedAudioSystem = true
         setupObservers()
+        nowPlayingBridge.watchSyncEnabledProvider = { [weak self] in
+            self?.settings.appleWatchSyncEnabled ?? true
+        }
+        nowPlayingBridge.watchShowLyricsProvider = { [weak self] in
+            self?.settings.appleWatchShowLyrics ?? true
+        }
         nowPlayingBridge.configureRemoteCommands(RemoteCommandHandlers(
             play: { [weak self] in self?.resume() },
             pause: { [weak self] in self?.pause() },

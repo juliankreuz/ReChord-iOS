@@ -60,6 +60,7 @@ public struct NowPlayingView: View {
     @State var showLyrics = false
     @State var showMusicVideo = false
     @State var isVideoReady = false
+    @State var lastVideoTrackId: String?
     @State var showSleepTimer = false
     @State var showSongInfo = false
     @State var showLyricsOffsetSheet = false
@@ -249,7 +250,6 @@ public struct NowPlayingView: View {
                     reduceMotion: reduceMotion,
                     reduceDynamicBlur: reduceBlur,
                     onOpenListenTogether: (listenTogether != nil && makeListenTogetherSheet != nil) ? { showListenTogether = true } : nil,
-                    onOpenAudioPipeline: { showAudioPipeline = true },
                     onDismiss: { showAudioOutput = false }
                 )
                 .zIndex(105)
@@ -302,14 +302,18 @@ public struct NowPlayingView: View {
             if player.settings.syncedLyricsEnabled {
                 lyricsStore.loadIfNeeded(for: player.currentSong)
             }
-            if let song = player.currentSong,
-               song.isVideo,
-               !player.settings.preferAudioOnly,
-               !player.isInListenTogetherParty {
-                showMusicVideo = true
-            } else if !player.hasActiveVideoTrack {
-                showMusicVideo = false
-                isVideoReady = false
+            let currentTrackId = player.currentSong?.id
+            if currentTrackId != lastVideoTrackId {
+                lastVideoTrackId = currentTrackId
+                if let song = player.currentSong,
+                   song.isVideo,
+                   !player.settings.preferAudioOnly,
+                   !player.isInListenTogetherParty {
+                    showMusicVideo = true
+                } else if !player.hasActiveVideoTrack {
+                    showMusicVideo = false
+                    isVideoReady = false
+                }
             }
             player.setVideoDisplayActive(showMusicVideo && !showLyrics && !showQueue)
             player.setSpectrumActive(shouldRunSpectrum)
@@ -317,14 +321,14 @@ public struct NowPlayingView: View {
             if let nextTrack = player.queue.nextSong {
                 await ArtworkCache.shared.prefetch(
                     forAudioURL: nextTrack.localURL,
-                    remoteURL: nextTrack.thumbnailURL,
+                    remoteURL: nextTrack.effectiveThumbnailURL,
                     maxPixelSize: 1024
                 )
             }
             if let prevTrack = player.queue.previousSong {
                 await ArtworkCache.shared.prefetch(
                     forAudioURL: prevTrack.localURL,
-                    remoteURL: prevTrack.thumbnailURL,
+                    remoteURL: prevTrack.effectiveThumbnailURL,
                     maxPixelSize: 1024
                 )
             }

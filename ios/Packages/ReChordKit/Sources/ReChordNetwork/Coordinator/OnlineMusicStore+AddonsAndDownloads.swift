@@ -10,7 +10,7 @@ extension OnlineMusicStore {
         for song: Song,
         qualityTier: String = "LOSSLESS",
         inParty: Bool = false,
-        preferAudioOnly: Bool = false,
+        preferAudioOnly: Bool = true,
         allowVideo: Bool = false
     ) async -> ResolvedStream? {
         let keepAsMusicVideo = !allowVideo && (song.isVideoOrigin || (song.isVideo && !preferAudioOnly))

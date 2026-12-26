@@ -1,10 +1,11 @@
-// Settings — Local Music, Your Data & About/Credits category submenus.
+// Settings — Local Music, Backup and Restore & About/Credits category submenus.
 import ReChordAudio
 import ReChordCore
 import ReChordLibrary
 import ReChordNetwork
 import ReChordDesignSystem
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Category 6: Local Music (Android SettingsLocalMusicSection Parity)
 
@@ -15,8 +16,9 @@ struct LocalMusicSettingsSubmenu: View {
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var folderPickerRequest: LocalFolderPickerRequest?
     @State private var showClearIndexConfirm = false
-
-    private let minDurationChoices = [0, 15, 30, 60]
+    @State private var minDurationSlider: Double = 0
+    @State private var isEditingMinDurationSlider = false
+    @State private var didSyncMinDurationSlider = false
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
@@ -69,6 +71,30 @@ struct LocalMusicSettingsSubmenu: View {
 
                     ReChordRowDivider(colors: colors)
 
+                    // Library scroll style (A–Z / Scroll bar)
+                    VStack(spacing: 0) {
+                        ReChordSettingsRow(
+                            icon: "list.bullet.indent",
+                            title: ReChordL10n.string("library_scroll_style_title", fallback: "Library fast scroll"),
+                            subtitle: ReChordL10n.string(
+                                "library_scroll_style_subtitle",
+                                fallback: "Choose between the A–Z letter index or a continuous scroll bar"
+                            ),
+                            colors: colors
+                        )
+                        monochromeSegmentedControl(
+                            options: LibraryScrollStyle.allCases.map { $0.displayName },
+                            selectedIndex: LibraryScrollStyle.allCases.firstIndex(of: settings.libraryScrollStyle) ?? 0,
+                            colors: colors
+                        ) { idx in
+                            withAnimation(.snappy(duration: 0.2)) {
+                                settings.libraryScrollStyle = LibraryScrollStyle.allCases[idx]
+                            }
+                        }
+                    }
+
+                    ReChordRowDivider(colors: colors)
+
                     // Ignore leading articles (Off / The / The, A, An)
                     VStack(spacing: 0) {
                         ReChordSettingsRow(
@@ -98,41 +124,81 @@ struct LocalMusicSettingsSubmenu: View {
 
                     ReChordRowDivider(colors: colors)
 
-                    // Ignore short audio (Android local_min_duration_title)
-                    HStack {
-                        ReChordSettingsRow(
-                            icon: "clock",
-                            title: ReChordL10n.string("local_min_duration_title", fallback: "Ignore short audio"),
-                            subtitle: minDurationLabel(settings.localMinDurationSeconds),
-                            colors: colors
-                        )
-                        Menu {
-                            ForEach(minDurationChoices, id: \.self) { sec in
-                                Button(minDurationLabel(sec)) {
-                                    settings.localMinDurationSeconds = sec
-                                    if let library, library.isConfigured {
-                                        library.refresh(minDurationSeconds: sec)
-                                    }
+                    // Filter non-music audio + Ignore short audio stepped slider (0...120 s)
+                    ReChordSettingsToggleRow(
+                        icon: "line.3.horizontal.decrease.circle",
+                        title: ReChordL10n.string("filter_non_music_audio", fallback: "Filter non-music audio"),
+                        subtitle: ReChordL10n.string(
+                            "filter_non_music_audio_subtitle",
+                            fallback: "Hide voice memos, ringtones, and short recordings"
+                        ),
+                        isOn: Binding(
+                            get: { settings.filterNonMusicAudio },
+                            set: { newValue in
+                                settings.filterNonMusicAudio = newValue
+                                if let library, library.isConfigured {
+                                    library.refresh(minDurationSeconds: settings.effectiveLocalMinDurationSeconds)
                                 }
                             }
-                        } label: {
-                            Text(
-                                settings.localMinDurationSeconds == 0
-                                    ? ReChordL10n.string("local_min_duration_off", fallback: "Off")
-                                    : "\(settings.localMinDurationSeconds)s"
-                            )
-                            .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(colors.onSurfaceVariant)
-                            .padding(.trailing, 16)
+                        ),
+                        colors: colors
+                    )
+
+                    if settings.filterNonMusicAudio {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "clock")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .frame(width: 20, height: 20)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ReChordL10n.string("local_min_duration_title", fallback: "Ignore short audio"))
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(colors.onBackground)
+                                    Text(minDurationLabel(Int(minDurationSlider.rounded())))
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                }
+                                Spacer(minLength: 8)
+                                Text(
+                                    Int(minDurationSlider.rounded()) == 0
+                                        ? ReChordL10n.string("local_min_duration_off", fallback: "Off")
+                                        : "\(Int(minDurationSlider.rounded()))s"
+                                )
+                                .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(colors.onBackground)
+                            }
+
+                            Slider(value: $minDurationSlider, in: 0...120, step: 5) {
+                                Text(ReChordL10n.string("local_min_duration_title", fallback: "Ignore short audio"))
+                            } onEditingChanged: { editing in
+                                isEditingMinDurationSlider = editing
+                                if !editing {
+                                    commitMinDurationSlider()
+                                }
+                            }
+                            .onChange(of: minDurationSlider) { _, _ in
+                                if didSyncMinDurationSlider && !isEditingMinDurationSlider {
+                                    commitMinDurationSlider()
+                                }
+                            }
+                            .tint(colors.primary)
                         }
+                        .padding(.leading, 52)
+                        .padding(.trailing, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 12)
                     }
 
                     ReChordRowDivider(colors: colors)
 
                     ReChordSettingsToggleRow(
                         icon: "arrow.triangle.2.circlepath",
-                        title: "Auto-Scan on Launch",
-                        subtitle: "Detect newly added files in ReChord folders automatically",
+                        title: ReChordL10n.string("auto_scan_on_launch", fallback: "Auto-scan on launch"),
+                        subtitle: ReChordL10n.string(
+                            "auto_scan_on_launch_subtitle",
+                            fallback: "Detect newly added files in ReChord folders automatically"
+                        ),
                         isOn: Binding(
                             get: { settings.autoScanLocalOnLaunch },
                             set: { settings.autoScanLocalOnLaunch = $0 }
@@ -144,7 +210,7 @@ struct LocalMusicSettingsSubmenu: View {
                         ReChordRowDivider(colors: colors)
 
                         Button {
-                            library.forceFullRescan(minDurationSeconds: settings.localMinDurationSeconds)
+                            library.forceFullRescan(minDurationSeconds: settings.effectiveLocalMinDurationSeconds)
                         } label: {
                             ReChordSettingsRow(
                                 icon: "arrow.clockwise",
@@ -197,11 +263,15 @@ struct LocalMusicSettingsSubmenu: View {
         }
         .background(colors.background.ignoresSafeArea())
         .navigationTitle(ReChordL10n.string("local_music", fallback: "Local Music"))
+        .onAppear {
+            minDurationSlider = Double(min(120, max(0, settings.localMinDurationSeconds)))
+            didSyncMinDurationSlider = true
+        }
         .sheet(item: $folderPickerRequest) { request in
             if let library {
                 LocalFolderPickerSheet(
                     library: library,
-                    minDurationSeconds: settings.localMinDurationSeconds,
+                    minDurationSeconds: settings.effectiveLocalMinDurationSeconds,
                     initialModeOverride: request.initialMode
                 )
                 .presentationDetents([.medium, .large])
@@ -223,6 +293,15 @@ struct LocalMusicSettingsSubmenu: View {
                 "local_clear_library_confirm_message",
                 fallback: "This only clears ReChord's local index and cached thumbnails. Your audio files will not be deleted."
             ))
+        }
+    }
+
+    private func commitMinDurationSlider() {
+        let sec = Int(minDurationSlider.rounded())
+        guard sec != settings.localMinDurationSeconds else { return }
+        settings.localMinDurationSeconds = sec
+        if let library, library.isConfigured {
+            library.refresh(minDurationSeconds: settings.effectiveLocalMinDurationSeconds)
         }
     }
 
@@ -275,7 +354,7 @@ struct LocalMusicSettingsSubmenu: View {
     }
 }
 
-// MARK: - Category 8: Your Data
+// MARK: - Category 8: Backup and Restore (Android SettingsYourDataSection Parity)
 
 struct YourDataSettingsSubmenu: View {
     let player: ReChordPlayerEngine
@@ -283,13 +362,25 @@ struct YourDataSettingsSubmenu: View {
     let stats: ListeningStatsStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
-    @State private var showClearConfirm = false
+
+    @State private var exportDocument: ReChordBackupDocument?
+    @State private var showExporter = false
+    @State private var showPreImportAlert = false
+    @State private var showImporter = false
+    @State private var pendingImportFile: ReChordBackupFile?
+    @State private var showRestoreConfirm = false
+    @State private var statusMessage: String?
+    @State private var showResetSheet = false
+    @State private var resetIncludeLocalHistory = false
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
         ScrollView {
             VStack(spacing: 0) {
-                ReChordSettingsGroup(header: "History & Portability", colors: colors) {
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("replay", fallback: "Replay"),
+                    colors: colors
+                ) {
                     NavigationLink {
                         ReplayStatsView(
                             stats: stats,
@@ -298,51 +389,126 @@ struct YourDataSettingsSubmenu: View {
                     } label: {
                         ReChordSettingsRow(
                             icon: "chart.bar",
-                            title: "Replay & Listening Stats",
-                            value: "\(stats.summary.totalPlays) plays",
+                            title: ReChordL10n.string("replay", fallback: "Replay"),
+                            subtitle: ReChordL10n.string("replay_subtitle", fallback: "View your top songs, artists, and monthly recaps"),
+                            value: "\(stats.summary.totalPlays)",
                             showChevron: true,
                             colors: colors
                         )
                     }
                     .buttonStyle(.plain)
+
                     ReChordRowDivider(colors: colors)
+
                     NavigationLink {
                         ListeningHistoryView(player: player, online: online, stats: stats)
                     } label: {
                         ReChordSettingsRow(
                             icon: "clock.arrow.circlepath",
-                            title: "Listening History",
+                            title: ReChordL10n.string("listening_history", fallback: "Listening history"),
                             value: "\(stats.recentPlays.count)",
                             showChevron: true,
                             colors: colors
                         )
                     }
                     .buttonStyle(.plain)
+
                     ReChordRowDivider(colors: colors)
-                    NavigationLink {
-                        BackupAndRestoreView(settings: player.settings, stats: stats, player: player)
+
+                    ReChordSettingsToggleRow(
+                        icon: "guitars",
+                        title: ReChordL10n.string("work_out_genres", fallback: "Work out genres"),
+                        subtitle: ReChordL10n.string(
+                            "work_out_genres_subtitle",
+                            fallback: "Analyze your listening history to group tracks by genre in Replay"
+                        ),
+                        isOn: Binding(
+                            get: { player.settings.replayGenresEnabled },
+                            set: { player.settings.replayGenresEnabled = $0 }
+                        ),
+                        colors: colors
+                    )
+                }
+
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("your_data", fallback: "Backup and Restore"),
+                    footer: ReChordL10n.string(
+                        "backup_restore_footer",
+                        fallback: "Exports all preferences (excluding Keychain secrets) and Replay history in ReChord Backup v1 JSON format via Files or iCloud Drive."
+                    ),
+                    colors: colors
+                ) {
+                    Button {
+                        let snapshot = ReChordBackupCodec.exportSnapshot(settings: player.settings, stats: stats)
+                        if let data = try? ReChordBackupCodec.encode(snapshot) {
+                            exportDocument = ReChordBackupDocument(data: data)
+                            showExporter = true
+                        }
                     } label: {
                         ReChordSettingsRow(
-                            icon: "externaldrive",
-                            title: "Backup & Restore (v1)",
-                            subtitle: "Cross-platform JSON backup for Android & iOS",
+                            icon: "square.and.arrow.up",
+                            title: ReChordL10n.string("export_backup", fallback: "Export backup"),
+                            subtitle: ReChordL10n.string(
+                                "export_backup_subtitle",
+                                fallback: "Save settings and Replay stats to Files or iCloud Drive"
+                            ),
                             showChevron: true,
                             colors: colors
                         )
                     }
                     .buttonStyle(.plain)
+
+                    ReChordRowDivider(colors: colors)
+
+                    Button {
+                        showPreImportAlert = true
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "square.and.arrow.down",
+                            title: ReChordL10n.string("import_backup", fallback: "Import backup"),
+                            subtitle: ReChordL10n.string(
+                                "import_backup_subtitle",
+                                fallback: "Restore a ReChord v1 backup from Files or iCloud Drive"
+                            ),
+                            showChevron: true,
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    if let statusMessage {
+                        ReChordRowDivider(colors: colors)
+                        HStack(spacing: 12) {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 16))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                            Text(statusMessage)
+                                .font(.system(size: 13))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
                 }
 
-                ReChordSettingsGroup(header: "Reset", colors: colors) {
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("reset", fallback: "Reset"),
+                    colors: colors
+                ) {
                     Button {
-                        showClearConfirm = true
+                        resetIncludeLocalHistory = false
+                        showResetSheet = true
                     } label: {
-                        Text("Clear Replay & Listening History")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(ReChordPalette.accentRed)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
+                        ReChordSettingsRow(
+                            icon: "trash",
+                            title: ReChordL10n.string("reset_listening_stats", fallback: "Reset listening stats"),
+                            subtitle: ReChordL10n.string(
+                                "reset_listening_stats_subtitle",
+                                fallback: "Clear Replay totals with an option to clear local history"
+                            ),
+                            colors: colors
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -350,12 +516,187 @@ struct YourDataSettingsSubmenu: View {
             .padding(.bottom, 24)
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Your Data")
-        .confirmationDialog("Clear all local Replay stats and listening history?", isPresented: $showClearConfirm, titleVisibility: .visible) {
-            Button("Clear All Listening Data", role: .destructive) {
-                stats.clearAll()
+        .navigationTitle(ReChordL10n.string("your_data", fallback: "Backup and Restore"))
+        .fileExporter(
+            isPresented: $showExporter,
+            document: exportDocument,
+            contentType: .json,
+            defaultFilename: ReChordBackupCodec.suggestedFilename()
+        ) { result in
+            switch result {
+            case .success(let url):
+                statusMessage = "Exported backup to \(url.lastPathComponent)."
+            case .failure(let error):
+                statusMessage = "Export failed: \(error.localizedDescription)"
             }
-            Button("Cancel", role: .cancel) {}
+        }
+        .alert(
+            ReChordL10n.string("import_backup_title", fallback: "Import a backup?"),
+            isPresented: $showPreImportAlert
+        ) {
+            Button(ReChordL10n.string("choose_file", fallback: "Choose file")) {
+                showImporter = true
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        } message: {
+            Text(ReChordL10n.string(
+                "import_backup_warning",
+                fallback: "This replaces this device's settings and listening history with the contents of the file. Export the current data first if you want to keep it."
+            ))
+        }
+        .fileImporter(
+            isPresented: $showImporter,
+            allowedContentTypes: [.json],
+            allowsMultipleSelection: false
+        ) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            statusMessage = ReChordL10n.string("reading_backup", fallback: "Reading backup file…")
+            Task {
+                let outcome: Result<ReChordBackupFile, Error> = await Task.detached(priority: .userInitiated) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        let maxBackupBytes = 32 * 1024 * 1024
+                        if let fileSize = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                           fileSize > maxBackupBytes {
+                            throw BackupError.invalidFormat
+                        }
+                        let handle = try FileHandle(forReadingFrom: url)
+                        defer { try? handle.close() }
+                        let data = try handle.read(upToCount: maxBackupBytes + 1) ?? Data()
+                        guard !data.isEmpty, data.count <= maxBackupBytes else {
+                            throw BackupError.invalidFormat
+                        }
+                        let decoded = try ReChordBackupCodec.decode(data)
+                        return .success(decoded)
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+
+                switch outcome {
+                case .success(let decoded):
+                    pendingImportFile = decoded
+                    showRestoreConfirm = true
+                    statusMessage = nil
+                case .failure(let error):
+                    statusMessage = "Import rejected: \(error.localizedDescription)"
+                }
+            }
+        }
+        .confirmationDialog(
+            ReChordL10n.string("restore_backup_title", fallback: "Restore ReChord backup?"),
+            isPresented: $showRestoreConfirm,
+            titleVisibility: .visible,
+            presenting: pendingImportFile
+        ) { file in
+            Button(ReChordL10n.string("restore_merge_history", fallback: "Merge listening history & restore settings")) {
+                applyBackup(file, mode: .merge)
+            }
+            Button(ReChordL10n.string("restore_replace_history", fallback: "Replace listening history & restore settings"), role: .destructive) {
+                applyBackup(file, mode: .replace)
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {
+                pendingImportFile = nil
+            }
+        } message: { file in
+            Text("Backup from \(file.versionName) (\(file.exportedAt)) contains \(file.settings.count) settings and \(file.listening.count) Replay month(s).")
+        }
+        .sheet(isPresented: $showResetSheet) {
+            ResetListeningStatsSheet(
+                includeLocalHistory: $resetIncludeLocalHistory,
+                colors: colors
+            ) {
+                if resetIncludeLocalHistory {
+                    stats.clearAll()
+                } else {
+                    stats.replaceAll(with: [])
+                }
+                showResetSheet = false
+            }
+            .presentationDetents([.height(300), .medium])
+            .presentationDragIndicator(.visible)
+        }
+    }
+
+    @MainActor
+    private func applyBackup(_ file: ReChordBackupFile, mode: BackupListeningRestoreMode) {
+        let summary = ReChordBackupCodec.apply(file, to: player.settings, stats: stats, listeningMode: mode)
+        pendingImportFile = nil
+        player.syncDspSettings()
+        let cacheLimitMb = player.settings.maxArtworkCacheMb
+        let streamLimitMb = player.settings.maxStreamAudioCacheMb
+        let streamUnlimited = player.settings.streamAudioCacheUnlimited
+        let dnsMode = player.settings.secureDnsMode
+        let dnsCustomUrl = player.settings.secureDnsCustomUrl
+        Task {
+            await ArtworkCache.shared.updateDiskCacheLimit(megabytes: cacheLimitMb)
+            if streamUnlimited {
+                await StreamAudioCache.shared.updateMaxBytes(Int64.max / 2)
+            } else {
+                await StreamAudioCache.shared.updateMaxMegabytes(streamLimitMb)
+            }
+            _ = await SecureDnsManager.shared.applyAsync(mode: dnsMode, customUrl: dnsCustomUrl)
+        }
+        let actionVerb = mode == .merge ? "merged" : "replaced"
+        statusMessage = "Restored \(summary.settingsCount) settings & \(actionVerb) \(summary.months) Replay month(s)."
+    }
+}
+
+private struct ResetListeningStatsSheet: View {
+    @Binding var includeLocalHistory: Bool
+    let colors: ReChordColors
+    let onConfirm: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(ReChordL10n.string(
+                    "reset_listening_stats_warning",
+                    fallback: "This permanently clears all ReChord Replay listening stats and taste history stored on this device. Your songs, playlists, and settings stay untouched."
+                ))
+                .font(.system(size: 14.5))
+                .foregroundStyle(colors.onSurfaceVariant)
+
+                Toggle(isOn: $includeLocalHistory) {
+                    Text(ReChordL10n.string(
+                        "reset_listening_stats_include_local",
+                        fallback: "Also reset Local Music play history"
+                    ))
+                    .font(.system(size: 15.5, weight: .medium))
+                    .foregroundStyle(colors.onBackground)
+                }
+                .tint(colors.isDark ? Color(white: 0.45) : .black)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                Button(role: .destructive) {
+                    onConfirm()
+                } label: {
+                    Text(ReChordL10n.string("reset_listening_stats", fallback: "Reset listening stats"))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(ReChordPalette.accentRed, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .background(colors.background.ignoresSafeArea())
+            .navigationTitle(ReChordL10n.string("reset_listening_stats", fallback: "Reset listening stats"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(ReChordL10n.string("cancel", fallback: "Cancel")) { dismiss() }
+                }
+            }
         }
     }
 }
@@ -511,7 +852,7 @@ struct AboutAndCreditsSettingsSubmenu: View {
         ReChordCreditEntry(
             title: "ReChord iOS Source Code",
             license: "GPL-3.0",
-            description: "Complete Corresponding Source for ReChord Unofficial iOS on GitHub.",
+            description: "Complete Corresponding Source for ReChord iOS on GitHub.",
             url: "https://github.com/juliankreuz/ReChord-iOS"
         ),
         ReChordCreditEntry(

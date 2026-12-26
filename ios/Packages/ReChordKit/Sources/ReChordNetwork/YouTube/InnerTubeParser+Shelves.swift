@@ -249,6 +249,7 @@ extension InnerTubeParser {
         let subtitleRaw = flexColumnText(flexColumns, index: 1) ?? ""
         let subtitleParts = splitMetadataParts(subtitleRaw)
         let thumbURL = extractBestThumbnailURL(item["thumbnail"])
+            ?? extractBestThumbnailURL(item["thumbnailRenderer"])
         let isExplicit = hasExplicitBadge(item)
 
         func resolvedTrackMetadata() -> (artist: String, albumName: String?, refs: (artists: [ArtistRef], albumId: String?, albumTitle: String?), duration: Double?) {
@@ -356,6 +357,7 @@ extension InnerTubeParser {
         guard let title = runsText(item["title"]), !title.isEmpty else { return nil }
         let subtitle = runsText(item["subtitle"]) ?? ""
         let thumbURL = extractBestThumbnailURL(item["thumbnailRenderer"])
+            ?? extractBestThumbnailURL(item["thumbnail"])
 
         // Check `navigationEndpoint.browseEndpoint.browseId` BEFORE overlay `watchEndpoint.videoId`
         // so album/playlist/artist cards with a play-button overlay are never misclassified as songs.
@@ -405,6 +407,8 @@ extension InnerTubeParser {
         let subtitle = runsText(card["subtitle"]) ?? ""
         let parts = splitMetadataParts(subtitle)
         let thumbURL = extractBestThumbnailURL(card["thumbnail"])
+            ?? extractBestThumbnailURL(card["thumbnailRenderer"])
+            ?? extractBestThumbnailURL((card["header"] as? [String: Any])?["thumbnail"])
 
         if let videoId = extractCardVideoId(from: card) {
             let duration = parseDurationText(parts.last)

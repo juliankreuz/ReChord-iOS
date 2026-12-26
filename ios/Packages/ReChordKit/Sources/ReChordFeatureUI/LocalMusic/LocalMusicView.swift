@@ -133,7 +133,7 @@ public struct LocalMusicView: View {
         }
         await ArtworkCache.shared.invalidate(forAudioURL: url)
         artworkReloadNonce &+= 1
-        library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+        library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
     }
 
     public init(
@@ -545,7 +545,7 @@ public struct LocalMusicView: View {
                     selectedTab = first
                 }
                 if library.isConfigured && !library.isScanning && allSongs.isEmpty && player.settings.autoScanLocalOnLaunch {
-                    library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                    library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
                 }
             }
             .onChange(of: player.settings.localHubHiddenCategories) { _, _ in
@@ -556,7 +556,7 @@ public struct LocalMusicView: View {
             .sheet(item: $folderPickerRequest) { request in
                 LocalFolderPickerSheet(
                     library: library,
-                    minDurationSeconds: player.settings.localMinDurationSeconds,
+                    minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds,
                     initialModeOverride: request.initialMode
                 )
                 .presentationDetents([.medium, .large])
@@ -572,7 +572,7 @@ public struct LocalMusicView: View {
                 if AudioTagEditor.canEditTags(for: song) {
                     TagEditorSheet(song: song, library: library) {
                         artworkReloadNonce &+= 1
-                        library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                        library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
                     }
                 }
             }

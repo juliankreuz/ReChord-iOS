@@ -18,16 +18,14 @@ struct ReChordVersionTests {
         #expect(ReChordVersion.resolveBuildChannel(infoChannel: "unknown", bundleIdentifier: "com.music.rechord") == "prod")
     }
 
-    @Test("Display label keeps exact Prod colophon and clearly labels Preview builds")
+    @Test("Display label formats Prod and Preview builds cleanly without Unofficial prefix")
     func displayLabelFormatting() {
-        #expect(
-            ReChordVersion.displayLabel(marketingVersion: "1.32.3", isPreview: false)
-                == "ReChord Unofficial 1.32.3"
-        )
-        #expect(
-            ReChordVersion.displayLabel(marketingVersion: "1.32.3", isPreview: true)
-                == "ReChord Unofficial 1.32.3 Preview"
-        )
+        let prodLabel = ReChordVersion.displayLabel(marketingVersion: "1.32.3", isPreview: false)
+        let previewLabel = ReChordVersion.displayLabel(marketingVersion: "1.32.3", isPreview: true)
+        #expect(prodLabel == "ReChord 1.32.3")
+        #expect(previewLabel == "ReChord 1.32.3 Preview")
+        #expect(!prodLabel.localizedCaseInsensitiveContains("unofficial"))
+        #expect(!previewLabel.localizedCaseInsensitiveContains("unofficial"))
         #expect(ReChordVersion.userAgent.hasPrefix("ReChord/v"))
         #expect(ReChordVersion.backupVersionName.hasSuffix("-ios"))
     }

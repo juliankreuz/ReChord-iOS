@@ -19,7 +19,6 @@ public struct AudioOutputDrawerOverlay: View {
     public let reduceMotion: Bool
     public let reduceDynamicBlur: Bool
     public let onOpenListenTogether: (() -> Void)?
-    public let onOpenAudioPipeline: () -> Void
     public let onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
@@ -38,7 +37,6 @@ public struct AudioOutputDrawerOverlay: View {
         reduceMotion: Bool = false,
         reduceDynamicBlur: Bool = false,
         onOpenListenTogether: (() -> Void)? = nil,
-        onOpenAudioPipeline: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.player = player
@@ -46,7 +44,6 @@ public struct AudioOutputDrawerOverlay: View {
         self.reduceMotion = reduceMotion
         self.reduceDynamicBlur = reduceDynamicBlur
         self.onOpenListenTogether = onOpenListenTogether
-        self.onOpenAudioPipeline = onOpenAudioPipeline
         self.onDismiss = onDismiss
     }
 
@@ -94,14 +91,6 @@ public struct AudioOutputDrawerOverlay: View {
             return ReChordL10n.format("listen_together_in_party", fallback: "In a party · %@", "Live")
         }
         return ReChordL10n.string("listen_together_subtitle", fallback: "Share a code and play the same music, in time")
-    }
-
-    private var pipelineSubtitle: String {
-        let summary = player.activeOutputFormatSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !summary.isEmpty {
-            return summary
-        }
-        return ReChordL10n.string("audio_pipeline_subtitle", fallback: "Inspect signal chain & audio fidelity")
     }
 
     public var body: some View {
@@ -260,9 +249,6 @@ public struct AudioOutputDrawerOverlay: View {
 
                     // 4. Volume control card
                     volumeCard
-
-                    // 5. Audio Pipeline row (opens centered frosted AudioPipelinePopupOverlay)
-                    audioPipelineRow
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, max(20, bottomSafeInset + 14))
@@ -477,55 +463,6 @@ public struct AudioOutputDrawerOverlay: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
         )
-    }
-
-    private var audioPipelineRow: some View {
-        Button {
-            ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
-            dismissAnimated {
-                onOpenAudioPipeline()
-            }
-        } label: {
-            HStack(spacing: 13) {
-                ZStack {
-                    Circle()
-                        .fill(.white.opacity(0.08))
-                        .frame(width: 38, height: 38)
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.88))
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(ReChordL10n.string("audio_pipeline", fallback: "Audio Pipeline"))
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text(pipelineSubtitle)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.white.opacity(0.58))
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.42))
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(.white.opacity(0.065))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .buttonStyle(.plain)
     }
 
     private func resetDrawerDragOffset() {

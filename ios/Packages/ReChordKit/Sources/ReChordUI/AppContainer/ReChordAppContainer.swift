@@ -238,7 +238,11 @@ public final class ReChordAppContainer {
                 && !nextSong.isVideoOrigin
                 && !(nextSong.isVideo && !appSettings.preferAudioOnly)
             if appSettings.cacheStreamedAudio && !isCellular && !resolved.url.isFileURL && !skipCacheToPreserveAddonLossless {
-                await StreamAudioCache.shared.updateMaxMegabytes(appSettings.maxStreamAudioCacheMb)
+                if appSettings.streamAudioCacheUnlimited {
+                    await StreamAudioCache.shared.updateMaxBytes(Int64.max / 2)
+                } else {
+                    await StreamAudioCache.shared.updateMaxMegabytes(appSettings.maxStreamAudioCacheMb)
+                }
                 _ = await StreamAudioCache.shared.cacheRemoteStreamIfEligible(
                     source: Self.makeRemoteSource(from: resolved),
                     videoId: nextSong.videoId
@@ -343,7 +347,12 @@ public final class ReChordAppContainer {
         guard !didRunPostLaunchBootstrap else { return }
         didRunPostLaunchBootstrap = true
         await ArtworkCache.shared.updateDiskCacheLimit(megabytes: settings.maxArtworkCacheMb)
-        await StreamAudioCache.shared.updateMaxMegabytes(settings.maxStreamAudioCacheMb)
+        if settings.streamAudioCacheUnlimited {
+            await StreamAudioCache.shared.updateMaxBytes(Int64.max / 2)
+        } else {
+            await StreamAudioCache.shared.updateMaxMegabytes(settings.maxStreamAudioCacheMb)
+        }
+        AppleWatchBridge.shared.activateIfSupported()
         online.hideExplicitContent = settings.hideExplicitContent
         online.qobuzEnabled = settings.qobuzEnabled
         await online.applyContentLocale(
@@ -471,7 +480,8 @@ public final class ReChordAppContainer {
             videoURL: resolved.videoURL,
             videoHeaders: resolved.videoHeaders,
             resolvedAuthor: resolved.resolvedAuthor,
-            resolvedTitle: resolved.resolvedTitle
+            resolvedTitle: resolved.resolvedTitle,
+            resolvedArtworkURL: resolved.resolvedArtworkURL
         )
     }
 }

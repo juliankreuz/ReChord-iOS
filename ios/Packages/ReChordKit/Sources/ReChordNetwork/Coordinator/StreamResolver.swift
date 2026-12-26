@@ -303,7 +303,8 @@ public actor StreamResolver {
                             videoURL: verifiedVideo?.url,
                             videoHeaders: verifiedVideo?.headers,
                             resolvedAuthor: videoDetailsMeta.author,
-                            resolvedTitle: videoDetailsMeta.title
+                            resolvedTitle: videoDetailsMeta.title,
+                            resolvedArtworkURL: videoDetailsMeta.artworkURL
                         )
                         if !preferOpus || candidate.isOpus {
                             return stream
@@ -323,7 +324,8 @@ public actor StreamResolver {
                     includeVideo: includeVideo,
                     hasDeferredFallback: deferredFallback != nil,
                     resolvedAuthor: videoDetailsMeta.author,
-                    resolvedTitle: videoDetailsMeta.title
+                    resolvedTitle: videoDetailsMeta.title,
+                    resolvedArtworkURL: videoDetailsMeta.artworkURL
                 ) {
                     if !preferOpus || cipherStream.codecName == "OPUS" {
                         return cipherStream
@@ -360,7 +362,8 @@ public actor StreamResolver {
                             videoURL: videoChoice?.url,
                             videoHeaders: videoChoice?.headers,
                             resolvedAuthor: videoDetailsMeta.author,
-                            resolvedTitle: videoDetailsMeta.title
+                            resolvedTitle: videoDetailsMeta.title,
+                            resolvedArtworkURL: videoDetailsMeta.artworkURL
                         )
                         if !preferOpus {
                             return hlsStream
@@ -405,7 +408,8 @@ public actor StreamResolver {
                 includeVideo: includeVideo,
                 hasDeferredFallback: false,
                 resolvedAuthor: stsMeta.author,
-                resolvedTitle: stsMeta.title
+                resolvedTitle: stsMeta.title,
+                resolvedArtworkURL: stsMeta.artworkURL
             ) {
                 return solved
             }
@@ -413,9 +417,9 @@ public actor StreamResolver {
         throw lastError
     }
 
-    internal static func extractVideoDetailsMetadata(from json: [String: Any]) -> (author: String?, title: String?) {
+    internal static func extractVideoDetailsMetadata(from json: [String: Any]) -> (author: String?, title: String?, artworkURL: URL?) {
         guard let details = json["videoDetails"] as? [String: Any] else {
-            return (nil, nil)
+            return (nil, nil, nil)
         }
         var author = (details["author"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let raw = author, !raw.isEmpty {
@@ -431,7 +435,25 @@ public actor StreamResolver {
         }
         let rawTitle = (details["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = (rawTitle?.isEmpty == false) ? rawTitle : nil
-        return (author, title)
+        let artworkURL: URL? = {
+            guard let thumbContainer = details["thumbnail"] as? [String: Any],
+                  let thumbnails = thumbContainer["thumbnails"] as? [[String: Any]],
+                  !thumbnails.isEmpty else {
+                return nil
+            }
+            let best = thumbnails.max { lhs, rhs in
+                let lw = lhs["width"] as? Int ?? 0
+                let rw = rhs["width"] as? Int ?? 0
+                return lw < rw
+            }
+            guard let raw = (best?["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let parsed = URL(string: raw.hasPrefix("//") ? "https:\(raw)" : raw) else {
+                return nil
+            }
+            return CleartextGuard.upgradingPublicHTTPToHTTPS(parsed)
+        }()
+        return (author, title, artworkURL)
     }
 
     private func resolveCipherCandidates(
@@ -443,7 +465,8 @@ public actor StreamResolver {
         includeVideo: Bool,
         hasDeferredFallback: Bool,
         resolvedAuthor: String? = nil,
-        resolvedTitle: String? = nil
+        resolvedTitle: String? = nil,
+        resolvedArtworkURL: URL? = nil
     ) async -> ResolvedStream? {
         var cipherFormats: [(rawCipher: String, dict: [String: Any])] = []
         for fmt in formats {
@@ -504,7 +527,8 @@ public actor StreamResolver {
                     videoURL: verifiedVideo?.url,
                     videoHeaders: verifiedVideo?.headers,
                     resolvedAuthor: resolvedAuthor,
-                    resolvedTitle: resolvedTitle
+                    resolvedTitle: resolvedTitle,
+                    resolvedArtworkURL: resolvedArtworkURL
                 )
             }
         }

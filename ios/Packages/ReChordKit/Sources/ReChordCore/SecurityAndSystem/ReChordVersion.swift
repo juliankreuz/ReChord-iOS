@@ -74,7 +74,7 @@ public enum ReChordVersion {
     /// Pure display-label formatter preserving exact Prod colophon wording while distinguishing Preview builds.
     public static func displayLabel(marketingVersion: String, isPreview: Bool) -> String {
         isPreview
-            ? "ReChord Unofficial \(marketingVersion) Preview"
-            : "ReChord Unofficial \(marketingVersion)"
+            ? "ReChord \(marketingVersion) Preview"
+            : "ReChord \(marketingVersion)"
     }
 }

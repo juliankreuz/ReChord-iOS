@@ -414,14 +414,14 @@ public struct VinylSkinView: View {
             if let nextTrack = nextSong {
                 await ArtworkCache.shared.prefetch(
                     forAudioURL: nextTrack.localURL,
-                    remoteURL: nextTrack.thumbnailURL,
+                    remoteURL: nextTrack.effectiveThumbnailURL,
                     maxPixelSize: 1024
                 )
             }
             if let prevTrack = previousSong {
                 await ArtworkCache.shared.prefetch(
                     forAudioURL: prevTrack.localURL,
-                    remoteURL: prevTrack.thumbnailURL,
+                    remoteURL: prevTrack.effectiveThumbnailURL,
                     maxPixelSize: 1024
                 )
             }

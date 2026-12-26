@@ -40,6 +40,8 @@ public struct ListenTogetherView: View {
     public let initialInviteCode: String?
     public let initialInviteServerURL: String?
     public let showDoneButton: Bool
+    public let isSignedIn: Bool
+    public let onSignIn: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -62,7 +64,9 @@ public struct ListenTogetherView: View {
         defaultDisplayName: String? = nil,
         initialInviteCode: String? = nil,
         initialInviteServerURL: String? = nil,
-        showDoneButton: Bool = false
+        showDoneButton: Bool = false,
+        isSignedIn: Bool = true,
+        onSignIn: (() -> Void)? = nil
     ) {
         self.store = store
         self.player = player
@@ -71,6 +75,8 @@ public struct ListenTogetherView: View {
         self.initialInviteCode = initialInviteCode
         self.initialInviteServerURL = initialInviteServerURL
         self.showDoneButton = showDoneButton
+        self.isSignedIn = isSignedIn
+        self.onSignIn = onSignIn
     }
 
     private var colors: ReChordColors {
@@ -90,6 +96,10 @@ public struct ListenTogetherView: View {
     public var body: some View {
         ScrollView {
             VStack(spacing: 0) {
+                if !isSignedIn && !store.inParty {
+                    signInGateSection
+                }
+
                 serverHealthSection
 
                 if store.inParty {
@@ -120,8 +130,9 @@ public struct ListenTogetherView: View {
         .task {
             await store.refreshServerStatus()
         }
-        .task(id: initialInviteCode) {
-            guard !didHandleInitialInvite,
+        .task(id: "\(initialInviteCode ?? "")-\(isSignedIn)") {
+            guard isSignedIn,
+                  !didHandleInitialInvite,
                   let code = initialInviteCode,
                   !code.isEmpty else {
                 return
@@ -228,10 +239,49 @@ public struct ListenTogetherView: View {
         }
     }
 
+    // MARK: - Google Account Sign-In Gate
+
+    private var signInGateSection: some View {
+        ReChordSettingsGroup(
+            header: ReChordL10n.string("account_required", fallback: "Account required"),
+            footer: ReChordL10n.string(
+                "listen_together_sign_in_footer",
+                fallback: "Listening together needs a Google account, so everyone in the party can see who else is in it."
+            ),
+            topSpacing: 14,
+            colors: colors
+        ) {
+            if let onSignIn {
+                Button {
+                    onSignIn()
+                } label: {
+                    ReChordSettingsRow(
+                        icon: "person.crop.circle",
+                        title: ReChordL10n.string("sign_in_with_google", fallback: "Sign in with Google"),
+                        subtitle: ReChordL10n.string("not_signed_in", fallback: "Not signed in"),
+                        showChevron: true,
+                        colors: colors
+                    )
+                }
+                .buttonStyle(.plain)
+            } else {
+                ReChordSettingsRow(
+                    icon: "person.crop.circle",
+                    title: ReChordL10n.string("sign_in_with_google", fallback: "Sign in with Google"),
+                    subtitle: ReChordL10n.string(
+                        "listen_together_sign_in_settings_hint",
+                        fallback: "Sign in under Settings › Account & Integrations"
+                    ),
+                    colors: colors
+                )
+            }
+        }
+    }
+
     // MARK: - Top Server Health Row
 
     private var serverHealthSection: some View {
-        ReChordSettingsGroup(topSpacing: 14, colors: colors) {
+        ReChordSettingsGroup(topSpacing: (!isSignedIn && !store.inParty) ? 18 : 14, colors: colors) {
             Button {
                 Task { await store.refreshServerStatus() }
             } label: {
@@ -289,6 +339,8 @@ public struct ListenTogetherView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .disabled(!isSignedIn)
+                .opacity(isSignedIn ? 1.0 : 0.45)
 
                 Button {
                     activeSheet = .joinCode
@@ -308,6 +360,8 @@ public struct ListenTogetherView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .disabled(!isSignedIn)
+                .opacity(isSignedIn ? 1.0 : 0.45)
             }
             .padding(.horizontal, 20)
             .padding(.top, 4)

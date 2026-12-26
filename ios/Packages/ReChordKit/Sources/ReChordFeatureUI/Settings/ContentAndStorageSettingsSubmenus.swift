@@ -243,7 +243,7 @@ struct HomeSectionsSettingsSubmenu: View {
     }
 }
 
-// MARK: - Category 7: Storage
+// MARK: - Category 7: Storage (Android SettingsStorageSection Parity)
 
 struct StorageSettingsSubmenu: View {
     let settings: AppSettings
@@ -253,40 +253,150 @@ struct StorageSettingsSubmenu: View {
 
     @State private var artworkCacheBytes: Int64 = 0
     @State private var streamCacheBytes: Int64 = 0
+    @State private var sliderIndex: Double = 0
+    @State private var lastSyncedStopIndex: Int?
+    @State private var isEditingSlider = false
+    @State private var didSyncInitialSlider = false
     @State private var clearedBanner = false
     @State private var streamClearedBanner = false
+    @State private var showClearSongCacheConfirm = false
 
-    private let cacheLimitsMb = [64, 128, 256, 512]
-    private let streamCacheLimitsMb = [256, 512, 1024, 2048, 4096]
+    /// 9 stepped stops: Off (0), 128 MB … 10 GB, plus Unlimited (index 8).
+    private static let cacheStopsMb: [Int] = [0, 128, 256, 512, 1024, 2048, 4096, 10240]
+    private static let unlimitedIndex = 8
+
+    private var isLocalOnly: Bool {
+        settings.appMode == .localOnly
+    }
+
+    private var currentStopIndex: Int {
+        min(Self.unlimitedIndex, max(0, Int(sliderIndex.rounded())))
+    }
+
+    private var currentLimitLabel: String {
+        if currentStopIndex == 0 {
+            return ReChordL10n.string("local_min_duration_off", fallback: "Off")
+        }
+        if currentStopIndex >= Self.unlimitedIndex {
+            return ReChordL10n.string("song_cache_unlimited", fallback: "Unlimited")
+        }
+        return formatLimitMb(Self.cacheStopsMb[currentStopIndex])
+    }
+
+    private var showLargeCacheWarning: Bool {
+        currentStopIndex >= 6 // 4 GB, 10 GB, or Unlimited
+    }
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
         ScrollView {
             VStack(spacing: 0) {
-                ReChordSettingsGroup(header: "Cache Usage", colors: colors) {
-                    ReChordSettingsRow(
-                        icon: "photo.stack",
-                        title: "Artwork Cache",
-                        subtitle: clearedBanner ? "Cache cleared" : "Downsampled local & remote album covers",
-                        value: formatBytes(artworkCacheBytes),
-                        colors: colors
-                    )
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("storage", fallback: "Storage"),
+                    footer: ReChordL10n.string(
+                        "storage_downloads_untouched_footer",
+                        fallback: "Clearing caches frees temporary space without touching your Offline Library downloads or local music files."
+                    ),
+                    colors: colors
+                ) {
+                    if !isLocalOnly {
+                        ReChordSettingsToggleRow(
+                            icon: "folder.badge.questionmark",
+                            title: ReChordL10n.string("show_cache_folder", fallback: "Show cache folder"),
+                            subtitle: ReChordL10n.string(
+                                "show_cache_folder_subtitle",
+                                fallback: "Include ReChord's stream cache folder when browsing Local Music"
+                            ),
+                            isOn: Binding(
+                                get: { settings.showCacheFolder },
+                                set: { settings.showCacheFolder = $0 }
+                            ),
+                            colors: colors
+                        )
+                        ReChordRowDivider(colors: colors)
+                    }
+
+                    // Song cache limit stepped slider (Off, 128 MB … 10 GB · Unlimited)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 14) {
+                            Image(systemName: "internaldrive")
+                                .font(.system(size: 18))
+                                .foregroundStyle(colors.onBackground)
+                                .frame(width: 22, height: 22)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ReChordL10n.string("song_cache_limit", fallback: "Song cache limit"))
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(colors.onBackground)
+                                Text("\(formatBytes(streamCacheBytes)) \(ReChordL10n.string("storage_used_suffix", fallback: "used"))")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            Text(currentLimitLabel)
+                                .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(colors.onBackground)
+                        }
+
+                        Slider(
+                            value: $sliderIndex,
+                            in: 0...Double(Self.unlimitedIndex),
+                            step: 1
+                        ) {
+                            Text(ReChordL10n.string("song_cache_limit", fallback: "Song cache limit"))
+                        } onEditingChanged: { editing in
+                            isEditingSlider = editing
+                            if !editing {
+                                commitSliderStop()
+                            }
+                        }
+                        .onChange(of: sliderIndex) { _, _ in
+                            if didSyncInitialSlider && !isEditingSlider && currentStopIndex != lastSyncedStopIndex {
+                                commitSliderStop()
+                            }
+                        }
+                        .tint(colors.primary)
+                        .padding(.leading, 36)
+
+                        if showLargeCacheWarning {
+                            Text(ReChordL10n.string(
+                                "song_cache_large_warning",
+                                fallback: "Large or unlimited caches can use significant storage on your device."
+                            ))
+                            .font(.system(size: 12))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .padding(.leading, 36)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+
                     ReChordRowDivider(colors: colors)
-                    ReChordSettingsRow(
-                        icon: "waveform.and.magnifyingglass",
-                        title: "Stream Audio Cache",
-                        subtitle: streamClearedBanner ? "Stream cache cleared" : "Recently streamed online audio kept for instant replay",
-                        value: formatBytes(streamCacheBytes),
-                        colors: colors
-                    )
+
+                    // Clear song cache (with confirmation alert)
+                    Button {
+                        showClearSongCacheConfirm = true
+                    } label: {
+                        ReChordSettingsRow(
+                            icon: "trash",
+                            title: ReChordL10n.string("clear_song_cache", fallback: "Clear song cache"),
+                            subtitle: streamClearedBanner
+                                ? ReChordL10n.string("song_cache_cleared", fallback: "Song cache cleared")
+                                : ReChordL10n.string(
+                                    "clear_song_cache_subtitle",
+                                    fallback: "Remove cached online streams kept for instant replay"
+                                ),
+                            value: formatBytes(streamCacheBytes),
+                            colors: colors
+                        )
+                    }
+                    .buttonStyle(.plain)
+
                     ReChordRowDivider(colors: colors)
-                    ReChordSettingsRow(
-                        icon: "arrow.down.doc",
-                        title: "Downloaded Tracks",
-                        value: "\(online.downloads.records.count) files",
-                        colors: colors
-                    )
-                    ReChordRowDivider(colors: colors)
+
+                    // Clear image cache
                     Button {
                         Task {
                             await ArtworkCache.shared.purgeAll()
@@ -294,108 +404,97 @@ struct StorageSettingsSubmenu: View {
                             clearedBanner = true
                         }
                     } label: {
-                        Text("Clear Artwork Cache")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(ReChordPalette.accentRed)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
+                        ReChordSettingsRow(
+                            icon: "photo.stack",
+                            title: ReChordL10n.string("clear_image_cache", fallback: "Clear image cache"),
+                            subtitle: clearedBanner
+                                ? ReChordL10n.string("image_cache_cleared", fallback: "Image cache cleared")
+                                : ReChordL10n.string(
+                                    "clear_image_cache_subtitle",
+                                    fallback: "Remove cached album covers and artist artwork"
+                                ),
+                            value: formatBytes(artworkCacheBytes),
+                            colors: colors
+                        )
                     }
                     .buttonStyle(.plain)
-                    ReChordRowDivider(colors: colors)
-                    Button {
-                        Task {
-                            await StreamAudioCache.shared.clearAll()
-                            streamCacheBytes = await StreamAudioCache.shared.diskUsageBytes()
-                            streamClearedBanner = true
-                        }
-                    } label: {
-                        Text("Clear Stream Cache")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(ReChordPalette.accentRed)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                ReChordSettingsGroup(header: "Cache Policy", colors: colors) {
-                    ForEach(Array(cacheLimitsMb.enumerated()), id: \.element) { idx, mb in
-                        if idx > 0 {
-                            ReChordRowDivider(startInset: 16, colors: colors)
-                        }
-                        Button {
-                            settings.maxArtworkCacheMb = mb
-                            Task {
-                                await ArtworkCache.shared.updateDiskCacheLimit(megabytes: mb)
-                            }
-                        } label: {
-                            HStack {
-                                Text("Max Artwork Cache: \(mb) MB")
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(colors.onBackground)
-                                Spacer()
-                                if settings.maxArtworkCacheMb == mb {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(colors.primary)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                ReChordSettingsGroup(header: "Stream Cache", colors: colors) {
-                    ReChordSettingsToggleRow(
-                        icon: "internaldrive",
-                        title: "Cache Recently Streamed Audio",
-                        subtitle: "Keep recent online tracks ready for instant replay",
-                        isOn: Binding(
-                            get: { settings.cacheStreamedAudio },
-                            set: { settings.cacheStreamedAudio = $0 }
-                        ),
-                        colors: colors
-                    )
-                    ForEach(Array(streamCacheLimitsMb.enumerated()), id: \.element) { _, mb in
-                        ReChordRowDivider(startInset: 16, colors: colors)
-                        Button {
-                            settings.maxStreamAudioCacheMb = mb
-                            Task {
-                                await StreamAudioCache.shared.updateMaxMegabytes(mb)
-                                streamCacheBytes = await StreamAudioCache.shared.diskUsageBytes()
-                            }
-                        } label: {
-                            HStack {
-                                Text("Max Stream Cache: \(formatLimitMb(mb))")
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(colors.onBackground)
-                                Spacer()
-                                if settings.maxStreamAudioCacheMb == mb {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(colors.primary)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
                 }
             }
             .padding(.bottom, 24)
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Storage")
+        .navigationTitle(ReChordL10n.string("storage", fallback: "Storage"))
         .task {
+            syncSliderFromSettings()
+            didSyncInitialSlider = true
             artworkCacheBytes = await ArtworkCache.shared.diskUsageBytes()
             streamCacheBytes = await StreamAudioCache.shared.diskUsageBytes()
+        }
+        .alert(
+            ReChordL10n.string("clear_song_cache_title", fallback: "Clear song cache?"),
+            isPresented: $showClearSongCacheConfirm
+        ) {
+            Button(ReChordL10n.string("clear", fallback: "Clear"), role: .destructive) {
+                Task {
+                    await StreamAudioCache.shared.clearAll()
+                    streamCacheBytes = await StreamAudioCache.shared.diskUsageBytes()
+                    streamClearedBanner = true
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        } message: {
+            Text(ReChordL10n.string(
+                "clear_song_cache_warning",
+                fallback: "All cached songs will be deleted. They will stream again the next time you play them."
+            ))
+        }
+    }
+
+    private func syncSliderFromSettings() {
+        let resolved: Int
+        if !settings.cacheStreamedAudio {
+            resolved = 0
+        } else if settings.streamAudioCacheUnlimited {
+            resolved = Self.unlimitedIndex
+        } else {
+            let target = settings.maxStreamAudioCacheMb
+            let positiveStops = Array(Self.cacheStopsMb.dropFirst())
+            if let exact = positiveStops.firstIndex(of: target) {
+                resolved = exact + 1
+            } else {
+                let nearest = positiveStops.enumerated().min {
+                    abs($0.element - target) < abs($1.element - target)
+                }?.offset ?? 2
+                resolved = nearest + 1
+            }
+        }
+        lastSyncedStopIndex = resolved
+        sliderIndex = Double(resolved)
+    }
+
+    private func commitSliderStop() {
+        let stop = currentStopIndex
+        guard stop != lastSyncedStopIndex else { return }
+        lastSyncedStopIndex = stop
+        if stop == 0 {
+            settings.cacheStreamedAudio = false
+            settings.streamAudioCacheUnlimited = false
+        } else if stop >= Self.unlimitedIndex {
+            settings.cacheStreamedAudio = true
+            settings.streamAudioCacheUnlimited = true
+            Task {
+                await StreamAudioCache.shared.updateMaxBytes(Int64.max / 2)
+                streamCacheBytes = await StreamAudioCache.shared.diskUsageBytes()
+            }
+        } else {
+            let mb = Self.cacheStopsMb[stop]
+            settings.cacheStreamedAudio = true
+            settings.streamAudioCacheUnlimited = false
+            settings.maxStreamAudioCacheMb = mb
+            Task {
+                await StreamAudioCache.shared.updateMaxMegabytes(mb)
+                streamCacheBytes = await StreamAudioCache.shared.diskUsageBytes()
+            }
         }
     }
 

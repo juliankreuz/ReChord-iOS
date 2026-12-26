@@ -20,16 +20,7 @@ extension NowPlayingLayoutPickerView {
     ) -> some View {
         let scale = cardWidth / stageWidth
         let cardShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-        let sampleSong = player.currentSong ?? Song(
-            videoId: "preview",
-            title: "Midnight Echoes",
-            artist: "ReChord Studio",
-            durationSeconds: 234,
-            albumName: "Master Tape",
-            codecName: "FLAC",
-            sampleRateHz: 96_000,
-            bitDepth: 24
-        )
+        let sampleSong = previewSong
 
         return ZStack {
             miniatureStage(for: skin, song: sampleSong, landscape: landscape)
@@ -50,7 +41,7 @@ extension NowPlayingLayoutPickerView {
 
     @ViewBuilder
     func miniatureStage(for skin: NowPlayingSkin, song: Song, landscape: Bool) -> some View {
-        let activeTint = player.settings.dynamicArtworkTint ? tintSample : ArtworkTintSample.neutral
+        let activeTint = player.settings.dynamicArtworkTint ? effectiveTintSample : ArtworkTintSample.neutral
         ZStack(alignment: .top) {
             LinearGradient(
                 colors: [
@@ -209,7 +200,7 @@ extension NowPlayingLayoutPickerView {
 
     @ViewBuilder
     func miniVinylPreview(song: Song, landscape: Bool) -> some View {
-        let activeTint = player.settings.dynamicArtworkTint ? tintSample : ArtworkTintSample.neutral
+        let activeTint = player.settings.dynamicArtworkTint ? effectiveTintSample : ArtworkTintSample.neutral
         let showRotate = PlayerOrientationController.isRotationAvailable
         if landscape {
             HStack(spacing: 0) {
@@ -257,7 +248,7 @@ extension NowPlayingLayoutPickerView {
 
     @ViewBuilder
     func miniPosterPreview(song: Song, landscape: Bool) -> some View {
-        let activeTint: ArtworkTintSample? = player.settings.dynamicArtworkTint ? tintSample : nil
+        let activeTint: ArtworkTintSample? = player.settings.dynamicArtworkTint ? effectiveTintSample : nil
         let showRotate = PlayerOrientationController.isRotationAvailable
         if landscape {
             HStack(spacing: 0) {
@@ -355,7 +346,7 @@ extension NowPlayingLayoutPickerView {
 
     @ViewBuilder
     func miniTapePreview(song: Song, landscape: Bool) -> some View {
-        let activeTint: ArtworkTintSample? = player.settings.dynamicArtworkTint ? tintSample : nil
+        let activeTint: ArtworkTintSample? = player.settings.dynamicArtworkTint ? effectiveTintSample : nil
         let showRotate = PlayerOrientationController.isRotationAvailable
         if landscape {
             HStack(spacing: 0) {

@@ -18,7 +18,7 @@ extension NowPlayingView {
 
     var backdropTintTaskKey: String {
         let song = player.currentSong
-        return "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(song?.thumbnailURL?.absoluteString ?? "")|\(player.settings.dynamicArtworkTint)|\(artworkReloadNonce)"
+        return "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(song?.effectiveThumbnailURL?.absoluteString ?? "")|\(player.settings.dynamicArtworkTint)|\(artworkReloadNonce)"
     }
 
     var dynamicLyricAccent: Color {
@@ -27,27 +27,31 @@ extension NowPlayingView {
 
     var backdropLayer: some View {
         let effectiveTint = player.settings.dynamicArtworkTint ? tintSample : .neutral
-        return DynamicMeshBackdropView(
-            tint: effectiveTint,
-            reduceBlur: reduceBlur
-        )
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: effectiveTint)
+        return ZStack {
+            Color(red: 0.04, green: 0.04, blue: 0.05)
+            DynamicMeshBackdropView(
+                tint: effectiveTint,
+                reduceBlur: reduceBlur
+            )
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: effectiveTint)
+        }
     }
 
     func updateBackdropTint(for song: Song?) async {
+        let effectiveURL = song?.effectiveThumbnailURL
         guard player.settings.dynamicArtworkTint,
               let song,
-              song.localURL != nil || song.thumbnailURL != nil else {
+              song.localURL != nil || effectiveURL != nil else {
             if !Task.isCancelled {
                 tintSample = .neutral
             }
             return
         }
         // Hold the previous song's palette while the new artwork decodes (zero neutral flash between skips).
-        let key = "v3:\(song.localURL?.absoluteString ?? song.thumbnailURL?.absoluteString ?? song.videoId)"
+        let key = "v3:\(song.localURL?.absoluteString ?? effectiveURL?.absoluteString ?? song.videoId)"
         if let cgImage = await ArtworkCache.shared.thumbnail(
             forAudioURL: song.localURL,
-            remoteURL: song.thumbnailURL,
+            remoteURL: effectiveURL,
             maxPixelSize: 160
         ) {
             let sample = await ArtworkCache.shared.tintSample(forKey: key, image: cgImage)

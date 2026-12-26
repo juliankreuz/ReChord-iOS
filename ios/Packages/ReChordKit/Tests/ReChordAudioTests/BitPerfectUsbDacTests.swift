@@ -12,6 +12,7 @@ import Testing
 private final class MockAudioSessionBackend: AudioSessionBackend, @unchecked Sendable {
     enum Op: Equatable, Sendable {
         case configurePlayback
+        case configurePlaybackPolicy(directHardware: Bool)
         case setPreferredSampleRate(Int)
         case setActive(Bool, notifyOthers: Bool)
         case waitForSettle
@@ -59,6 +60,13 @@ private final class MockAudioSessionBackend: AudioSessionBackend, @unchecked Sen
 
     func configurePlaybackCategory() throws {
         lock.withLock { $0.ops.append(.configurePlayback) }
+    }
+
+    func configurePlaybackCategory(useDirectHardwarePolicy: Bool) throws {
+        lock.withLock {
+            $0.ops.append(.configurePlayback)
+            $0.ops.append(.configurePlaybackPolicy(directHardware: useDirectHardwarePolicy))
+        }
     }
 
     func setPreferredSampleRate(_ sampleRate: Double) throws {
@@ -694,5 +702,30 @@ struct BitPerfectUsbDacTests {
         )
         #expect(pausedInfo[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 0.0)
         #expect(pausedInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] as? Double == 1.0)
+    }
+
+    @Test("Direct hardware routes (USB DAC, wired) use default routing policy while speaker/AirPlay/Bluetooth retain longFormAudio")
+    @MainActor
+    func routeAwareAudioSessionPolicySelection() async {
+        // USB DAC must use direct hardware policy (.default) so CoreAudio honors 44.1 kHz instead of locking to 48 kHz
+        let usbBackend = MockAudioSessionBackend { state in
+            state.routeKind = .usbDAC
+            state.hardwareSampleRateHz = 48_000
+        }
+        let usbSupervisor = AudioSessionSupervisor(backend: usbBackend)
+        _ = await usbSupervisor.activateAsync(preferredSampleRateHz: 44_100, matchNativeRate: true)
+        #expect(usbBackend.recordedOps.contains(.configurePlaybackPolicy(directHardware: true)))
+
+        // AirPlay / Speaker / Bluetooth keep longFormAudio policy (directHardware == false)
+        for routeKind in [AudioRouteKind.speaker, .airPlay, .bluetooth] {
+            let backend = MockAudioSessionBackend { state in
+                state.routeKind = routeKind
+                state.hardwareSampleRateHz = 48_000
+            }
+            let supervisor = AudioSessionSupervisor(backend: backend)
+            _ = await supervisor.activateAsync(preferredSampleRateHz: 44_100, matchNativeRate: true)
+            #expect(backend.recordedOps.contains(.configurePlaybackPolicy(directHardware: false)))
+            #expect(!backend.recordedOps.contains(.configurePlaybackPolicy(directHardware: true)))
+        }
     }
 }

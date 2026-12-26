@@ -296,11 +296,15 @@ extension ReChordNetworkTests {
         #expect(streamResp.bitrateKbps == 950)
         #expect(!streamResp.encrypted)
 
+        let tierLossless = OnlineMusicStore.addonQualityTier(for: .lossless, dolbyAtmos: false)
         let tierHigh = OnlineMusicStore.addonQualityTier(for: .high, dolbyAtmos: false)
         let tierMed = OnlineMusicStore.addonQualityTier(for: .medium, dolbyAtmos: false)
-        let tierAtmos = OnlineMusicStore.addonQualityTier(for: .high, dolbyAtmos: true)
-        #expect(tierHigh == "HI_RES_LOSSLESS")
+        let tierLow = OnlineMusicStore.addonQualityTier(for: .low, dolbyAtmos: false)
+        let tierAtmos = OnlineMusicStore.addonQualityTier(for: .lossless, dolbyAtmos: true)
+        #expect(tierLossless == "HI_RES_LOSSLESS")
+        #expect(tierHigh == "HIGH")
         #expect(tierMed == "HIGH")
+        #expect(tierLow == "LOW")
         #expect(tierAtmos == "ATMOS")
     }
 

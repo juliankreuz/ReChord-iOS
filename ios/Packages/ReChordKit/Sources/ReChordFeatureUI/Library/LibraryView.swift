@@ -323,7 +323,7 @@ public struct LibraryView: View {
                     if library.isConfigured
                         && !library.isScanning
                         && library.snapshot.songs.isEmpty {
-                        library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                        library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
                     }
                 }
             }
@@ -398,7 +398,7 @@ public struct LibraryView: View {
                     && !library.isScanning
                     && library.snapshot.songs.isEmpty
                     && player.settings.autoScanLocalOnLaunch {
-                    library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                    library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
                 }
             }
             .onChange(of: online.authRevision) { _, _ in

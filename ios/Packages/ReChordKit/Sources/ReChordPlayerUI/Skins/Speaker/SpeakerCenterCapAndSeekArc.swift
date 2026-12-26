@@ -28,7 +28,7 @@ struct SpeakerCenterCapView: View, Equatable {
 
     nonisolated static func == (lhs: SpeakerCenterCapView, rhs: SpeakerCenterCapView) -> Bool {
         lhs.song?.id == rhs.song?.id &&
-            lhs.song?.thumbnailURL == rhs.song?.thumbnailURL &&
+            lhs.song?.effectiveThumbnailURL == rhs.song?.effectiveThumbnailURL &&
             lhs.song?.localURL == rhs.song?.localURL &&
             lhs.swapOutgoingSong?.id == rhs.swapOutgoingSong?.id &&
             lhs.capDiameter == rhs.capDiameter &&

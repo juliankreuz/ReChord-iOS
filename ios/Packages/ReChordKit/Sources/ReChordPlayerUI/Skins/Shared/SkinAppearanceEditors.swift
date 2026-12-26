@@ -20,6 +20,16 @@ public struct VinylAppearanceEditorView: View {
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var selectedTab: Int = 0 // 0 = Finishes, 1 = Custom color
     @State private var customHexDraft: String = ""
+    @State private var extractedTintSample: ArtworkTintSample? = nil
+
+    private var effectiveTintSample: ArtworkTintSample {
+        if tintSample != .neutral { return tintSample }
+        return extractedTintSample ?? .neutral
+    }
+
+    private var artworkTaskKey: String {
+        "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(song?.effectiveThumbnailURL?.absoluteString ?? "")"
+    }
 
     private let customPresets: [(name: String, hex: String)] = [
         ("Charcoal", "1A1A1E"),
@@ -79,13 +89,32 @@ public struct VinylAppearanceEditorView: View {
                 customHexDraft = hex
             }
         }
+        .task(id: artworkTaskKey) {
+            guard tintSample == .neutral, let song else {
+                extractedTintSample = nil
+                return
+            }
+            guard song.localURL != nil || song.effectiveThumbnailURL != nil else {
+                extractedTintSample = nil
+                return
+            }
+            if let img = await ArtworkCache.shared.thumbnail(
+                forAudioURL: song.localURL,
+                remoteURL: song.effectiveThumbnailURL,
+                maxPixelSize: 256
+            ) {
+                extractedTintSample = ArtworkCache.extractTintSample(from: img)
+            } else {
+                extractedTintSample = nil
+            }
+        }
     }
 
     private func showcaseCard(landscape: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         return ZStack {
             LinearGradient(
-                colors: [tintSample.primary.opacity(0.75), Color(white: 0.06)],
+                colors: [effectiveTintSample.primary.opacity(0.75), Color(white: 0.06)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -97,7 +126,7 @@ public struct VinylAppearanceEditorView: View {
                 wholeDisc: landscape ? settings.vinylFullDisc : false,
                 customColorHex: settings.vinylCustomColorHex,
                 landscape: landscape,
-                tintSample: tintSample,
+                tintSample: effectiveTintSample,
                 previewOnly: true
             )
         }
@@ -126,7 +155,7 @@ public struct VinylAppearanceEditorView: View {
                             settings.vinylFinish = finish
                         } label: {
                             VStack(spacing: 8) {
-                                VinylFinishSwatch(finish: finish, tintSample: tintSample, size: 56)
+                                VinylFinishSwatch(finish: finish, tintSample: effectiveTintSample, size: 56)
                                 Text(finish.displayName)
                                     .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
                                     .foregroundStyle(colors.onBackground)
@@ -359,14 +388,18 @@ public struct SpeakerAppearanceEditorView: View {
         .onAppear {
             customHexDraft = settings.speakerCustomColorHex ?? ""
         }
-        .task(id: song?.id) {
+        .task(id: "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(song?.effectiveThumbnailURL?.absoluteString ?? "")") {
             guard tintSample == .neutral, let song else {
+                extractedTintSample = nil
+                return
+            }
+            guard song.localURL != nil || song.effectiveThumbnailURL != nil else {
                 extractedTintSample = nil
                 return
             }
             if let img = await ArtworkCache.shared.thumbnail(
                 forAudioURL: song.localURL,
-                remoteURL: song.thumbnailURL,
+                remoteURL: song.effectiveThumbnailURL,
                 maxPixelSize: 256
             ) {
                 extractedTintSample = ArtworkCache.extractTintSample(from: img)
@@ -591,6 +624,16 @@ public struct TapeDeckAppearanceEditorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var customHexDraft: String = ""
+    @State private var extractedTintSample: ArtworkTintSample? = nil
+
+    private var effectiveTintSample: ArtworkTintSample? {
+        if let tintSample, tintSample != .neutral { return tintSample }
+        return extractedTintSample
+    }
+
+    private var artworkTaskKey: String {
+        "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(song?.effectiveThumbnailURL?.absoluteString ?? "")"
+    }
 
     private let customPresets: [(name: String, hex: String)] = [
         ("Silver", "C2C2C2"),
@@ -645,13 +688,35 @@ public struct TapeDeckAppearanceEditorView: View {
         .onAppear {
             customHexDraft = settings.tapeDeckCustomColorHex ?? ""
         }
+        .task(id: artworkTaskKey) {
+            guard (tintSample == nil || tintSample == .neutral), let song else {
+                extractedTintSample = nil
+                return
+            }
+            guard song.localURL != nil || song.effectiveThumbnailURL != nil else {
+                extractedTintSample = nil
+                return
+            }
+            if let img = await ArtworkCache.shared.thumbnail(
+                forAudioURL: song.localURL,
+                remoteURL: song.effectiveThumbnailURL,
+                maxPixelSize: 256
+            ) {
+                extractedTintSample = ArtworkCache.extractTintSample(from: img)
+            } else {
+                extractedTintSample = nil
+            }
+        }
     }
 
     private func showcaseCard(landscape: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         return ZStack {
             LinearGradient(
-                colors: [Color(white: 0.14), Color(white: 0.05)],
+                colors: [
+                    effectiveTintSample?.primary.opacity(0.60) ?? Color(white: 0.14),
+                    Color(white: 0.05)
+                ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -664,7 +729,7 @@ public struct TapeDeckAppearanceEditorView: View {
                 wholeReels: settings.tapeDeckWholeReels,
                 reelsLevel: settings.tapeDeckReelsLevel,
                 landscape: landscape,
-                tintSample: tintSample,
+                tintSample: effectiveTintSample,
                 previewOnly: true
             )
         }

@@ -308,7 +308,8 @@ extension ReChordPlayerEngine {
         }
     }
 
-    /// Backfills missing or `"Unknown Artist"` track metadata using `videoDetails` returned during stream resolution.
+    /// Backfills missing or `"Unknown Artist"` track metadata and inherits cover art from
+    /// resolved stream providers (YouTube `videoDetails`, Qobuz, or Add-ons).
     @discardableResult
     internal func backfillMetadataIfNeeded(for song: Song, from resolved: RemoteAudioSource) -> Song {
         let needsArtist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -320,9 +321,20 @@ extension ReChordPlayerEngine {
         let validTitle: String? = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
         let nextArtist: String? = needsArtist ? validAuthor : nil
         let nextTitle: String? = needsTitle ? validTitle : nil
-        guard nextArtist != nil || nextTitle != nil else { return song }
+        let resolvedArtwork = resolved.resolvedArtworkURL.map { CleartextGuard.upgradingPublicHTTPToHTTPS($0) }
+        let shouldInheritArtwork: Bool = {
+            guard let resolvedArtwork else { return false }
+            if song.thumbnailURL == nil { return true }
+            if (resolved.sourceKind == .qobuz || resolved.sourceKind == .addon)
+                && song.thumbnailURL != resolvedArtwork {
+                return true
+            }
+            return false
+        }()
+        let nextArtwork: URL? = shouldInheritArtwork ? resolvedArtwork : nil
+        guard nextArtist != nil || nextTitle != nil || nextArtwork != nil else { return song }
 
-        let updated = song.withMetadata(title: nextTitle, artist: nextArtist)
+        let updated = song.withMetadata(title: nextTitle, artist: nextArtist, thumbnailURL: nextArtwork)
         if let idx = queue.currentIndex,
            queue.items.indices.contains(idx),
            queue.items[idx].videoId == song.videoId {
@@ -361,12 +373,13 @@ extension ReChordPlayerEngine {
                 self.resolveTask = nil
                 self.manualQualityOverrides[song.videoId] = .upgraded
             }
+            let effectiveSong = self.backfillMetadataIfNeeded(for: song, from: upgraded)
             let resumePos = self.clock.currentTime
             let wasPlaying = self.wantsPlayback
             let activeSeamless = self.isPlaying && self.wantsPlayback
             await self.activateAndPlayRemote(
                 resolved: upgraded,
-                for: song,
+                for: effectiveSong,
                 startAtSeconds: resumePos > 0.5 ? resumePos : nil,
                 notifyStarted: false,
                 autoPlay: manualRequest ? wasPlaying : activeSeamless,
@@ -390,8 +403,13 @@ extension ReChordPlayerEngine {
         guard settings.cacheStreamedAudio, !source.url.isFileURL else { return }
         streamCacheTask?.cancel()
         let maxMb = settings.maxStreamAudioCacheMb
+        let isUnlimited = settings.streamAudioCacheUnlimited
         streamCacheTask = Task(priority: .utility) { [weak self] in
-            await StreamAudioCache.shared.updateMaxMegabytes(maxMb)
+            if isUnlimited {
+                await StreamAudioCache.shared.updateMaxBytes(Int64.max / 2)
+            } else {
+                await StreamAudioCache.shared.updateMaxMegabytes(maxMb)
+            }
             guard !Task.isCancelled else { return }
             _ = await StreamAudioCache.shared.cacheRemoteStreamIfEligible(source: source, videoId: videoId)
             await MainActor.run { [weak self] in
@@ -482,6 +500,7 @@ extension ReChordPlayerEngine {
         decodeTask?.cancel()
         decodeTask = nil
         renderState.setPlaying(false)
+        remotePlayer.stop()
         teardownEngine()
         usingRemoteTransport = true
 

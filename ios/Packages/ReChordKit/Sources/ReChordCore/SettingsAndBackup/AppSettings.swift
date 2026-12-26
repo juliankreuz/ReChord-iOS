@@ -16,9 +16,17 @@ public final class AppSettings {
     /// Keys whose persisted JSON failed to decode at launch and are write-locked to prevent clobbering.
     public var corruptedKeys: Set<String> { lockedCorruptKeys }
 
-    // MARK: - App Mode (Online & Local vs Local Only)
+    // MARK: - App Mode & Onboarding (Online & Local vs Local Only)
     public var appMode: AppMode {
         didSet { defaults.set(appMode.rawValue, forKey: Keys.appMode) }
+    }
+    /// True once the listener has completed the initial welcome/onboarding flow.
+    public var hasCompletedOnboarding: Bool {
+        didSet { defaults.set(hasCompletedOnboarding, forKey: Keys.hasCompletedOnboarding) }
+    }
+    /// Listener display name captured during onboarding (shared with Listen Together).
+    public var userDisplayName: String {
+        didSet { defaults.set(userDisplayName, forKey: Keys.userDisplayName) }
     }
 
     // MARK: - Account & Scrobbling (non-secret preferences; tokens live exclusively in KeychainStore)
@@ -75,6 +83,16 @@ public final class AppSettings {
     }
     public var jioSaavnEnabled: Bool {
         didSet { defaults.set(jioSaavnEnabled, forKey: Keys.jioSaavnEnabled) }
+    }
+    public var sourceUpgradeSlackSeconds: Int {
+        didSet {
+            let clamped = max(0, min(30, sourceUpgradeSlackSeconds))
+            if sourceUpgradeSlackSeconds != clamped {
+                sourceUpgradeSlackSeconds = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.sourceUpgradeSlackSeconds)
+        }
     }
 
     // MARK: - Downloads
@@ -426,6 +444,21 @@ public final class AppSettings {
     public var preferredTheme: AppThemePreference {
         didSet { defaults.set(preferredTheme.rawValue, forKey: Keys.preferredTheme) }
     }
+    public var appFontStyle: AppFontStyle {
+        didSet { defaults.set(appFontStyle.rawValue, forKey: Keys.appFontStyle) }
+    }
+    public var disableBlendEffects: Bool {
+        didSet { defaults.set(disableBlendEffects, forKey: Keys.disableBlendEffects) }
+    }
+    public var liquidGlassEnabled: Bool {
+        didSet { defaults.set(liquidGlassEnabled, forKey: Keys.liquidGlassEnabled) }
+    }
+    public var artistSignaturesEnabled: Bool {
+        didSet { defaults.set(artistSignaturesEnabled, forKey: Keys.artistSignaturesEnabled) }
+    }
+    public var appIconOption: AppIconOption {
+        didSet { defaults.set(appIconOption.rawValue, forKey: Keys.appIconOption) }
+    }
     public var hideVolumeBar: Bool {
         didSet { defaults.set(hideVolumeBar, forKey: Keys.hideVolumeBar) }
     }
@@ -490,8 +523,14 @@ public final class AppSettings {
     public var localMusicLayout: LocalMusicLayout {
         didSet { defaults.set(localMusicLayout.rawValue, forKey: Keys.localMusicLayout) }
     }
+    public var libraryScrollStyle: LibraryScrollStyle {
+        didSet { defaults.set(libraryScrollStyle.rawValue, forKey: Keys.libraryScrollStyle) }
+    }
     public var localIgnoreArticles: LocalIgnoreArticlesMode {
         didSet { defaults.set(localIgnoreArticles.rawValue, forKey: Keys.localIgnoreArticles) }
+    }
+    public var filterNonMusicAudio: Bool {
+        didSet { defaults.set(filterNonMusicAudio, forKey: Keys.filterNonMusicAudio) }
     }
     public var localMinDurationSeconds: Int {
         didSet { defaults.set(localMinDurationSeconds, forKey: Keys.localMinDurationSeconds) }
@@ -526,12 +565,21 @@ public final class AppSettings {
             defaults.set(clamped, forKey: Keys.maxStreamAudioCacheMb)
         }
     }
+    public var streamAudioCacheUnlimited: Bool {
+        didSet { defaults.set(streamAudioCacheUnlimited, forKey: Keys.streamAudioCacheUnlimited) }
+    }
+    public var showCacheFolder: Bool {
+        didSet { defaults.set(showCacheFolder, forKey: Keys.showCacheFolder) }
+    }
 
     public nonisolated static func clampStreamAudioCacheMb(_ value: Int) -> Int {
         max(128, min(10_240, value))
     }
 
-    // MARK: - Miscellaneous & Language
+    // MARK: - Backup & Replay, Miscellaneous, Language & Apple Watch
+    public var replayGenresEnabled: Bool {
+        didSet { defaults.set(replayGenresEnabled, forKey: Keys.replayGenresEnabled) }
+    }
     public var keepScreenOnMode: KeepScreenOnMode {
         didSet { defaults.set(keepScreenOnMode.rawValue, forKey: Keys.keepScreenOnMode) }
     }
@@ -547,6 +595,12 @@ public final class AppSettings {
     public var hideSongStatus: Bool {
         didSet { defaults.set(hideSongStatus, forKey: Keys.hideSongStatus) }
     }
+    public var smartVersionAlignment: Bool {
+        didSet { defaults.set(smartVersionAlignment, forKey: Keys.smartVersionAlignment) }
+    }
+    public var showBestPart: Bool {
+        didSet { defaults.set(showBestPart, forKey: Keys.showBestPart) }
+    }
     public var showNerdStats: Bool {
         didSet { defaults.set(showNerdStats, forKey: Keys.showNerdStats) }
     }
@@ -561,6 +615,12 @@ public final class AppSettings {
     }
     public var appLanguageCode: String {
         didSet { defaults.set(appLanguageCode, forKey: Keys.appLanguageCode) }
+    }
+    public var appleWatchSyncEnabled: Bool {
+        didSet { defaults.set(appleWatchSyncEnabled, forKey: Keys.appleWatchSyncEnabled) }
+    }
+    public var appleWatchShowLyrics: Bool {
+        didSet { defaults.set(appleWatchShowLyrics, forKey: Keys.appleWatchShowLyrics) }
     }
 
     // MARK: - Library & Local Sort Preferences
@@ -605,6 +665,8 @@ public final class AppSettings {
         self.defaults = defaults
 
         self.appMode = defaults.string(forKey: Keys.appMode).flatMap(AppMode.init) ?? .onlineAndLocal
+        self.hasCompletedOnboarding = defaults.object(forKey: Keys.hasCompletedOnboarding) as? Bool ?? false
+        self.userDisplayName = defaults.string(forKey: Keys.userDisplayName) ?? ""
         self.listenBrainzEnabled = defaults.object(forKey: Keys.listenBrainzEnabled) as? Bool ?? false
         self.scrobblePrimaryArtistOnly = defaults.object(forKey: Keys.scrobblePrimaryArtistOnly) as? Bool ?? false
         self.discordRpcEnabled = defaults.object(forKey: Keys.discordRpcEnabled) as? Bool ?? false
@@ -620,10 +682,11 @@ public final class AppSettings {
         let resolvedSeamless = resolvedDirect ? false : (savedSeamless ?? false)
         self.directSourceStream = resolvedDirect
         self.seamlessQualityUpgrade = resolvedSeamless
-        self.wifiAudioQuality = defaults.string(forKey: Keys.wifiAudioQuality).flatMap(StreamingAudioQuality.init) ?? .high
-        self.mobileAudioQuality = defaults.string(forKey: Keys.mobileAudioQuality).flatMap(StreamingAudioQuality.init) ?? .medium
+        self.wifiAudioQuality = StreamingAudioQuality.fromStored(defaults.string(forKey: Keys.wifiAudioQuality)) ?? .lossless
+        self.mobileAudioQuality = StreamingAudioQuality.fromStored(defaults.string(forKey: Keys.mobileAudioQuality)) ?? .medium
         self.dolbyAtmosSpatial = defaults.object(forKey: Keys.dolbyAtmosSpatial) as? Bool ?? false
-        self.jioSaavnEnabled = defaults.object(forKey: Keys.jioSaavnEnabled) as? Bool ?? true
+        self.jioSaavnEnabled = defaults.object(forKey: Keys.jioSaavnEnabled) as? Bool ?? false
+        self.sourceUpgradeSlackSeconds = max(0, min(30, defaults.object(forKey: Keys.sourceUpgradeSlackSeconds) as? Int ?? 5))
 
         self.downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .high
         self.downloadWifiOnly = defaults.object(forKey: Keys.downloadWifiOnly) as? Bool ?? true
@@ -707,7 +770,7 @@ public final class AppSettings {
         self.contentLanguage = defaults.string(forKey: Keys.contentLanguage) ?? "System"
         self.contentRegion = defaults.string(forKey: Keys.contentRegion) ?? "Auto"
         self.hideExplicitContent = defaults.object(forKey: Keys.hideExplicitContent) as? Bool ?? false
-        self.preferAudioOnly = defaults.object(forKey: Keys.preferAudioOnly) as? Bool ?? false
+        self.preferAudioOnly = defaults.object(forKey: Keys.preferAudioOnly) as? Bool ?? true
         self.hideHomeVideos = defaults.object(forKey: Keys.hideHomeVideos) as? Bool ?? false
         var loadedHomeOverrides: [String: Bool] = Self.loadCodableGuarded(defaults, forKey: Keys.homeSectionOverrides, corruptKeys: &corruptKeys) ?? [:]
         let legacyShowRadio = defaults.object(forKey: Keys.showHomeRadio) as? Bool
@@ -741,6 +804,11 @@ public final class AppSettings {
             defaults.object(forKey: Keys.globalLyricsOffsetMs) as? Int ?? 0
         )
         self.preferredTheme = defaults.string(forKey: Keys.preferredTheme).flatMap(AppThemePreference.init) ?? .system
+        self.appFontStyle = defaults.string(forKey: Keys.appFontStyle).flatMap(AppFontStyle.init) ?? .default
+        self.disableBlendEffects = defaults.object(forKey: Keys.disableBlendEffects) as? Bool ?? false
+        self.liquidGlassEnabled = defaults.object(forKey: Keys.liquidGlassEnabled) as? Bool ?? true
+        self.artistSignaturesEnabled = defaults.object(forKey: Keys.artistSignaturesEnabled) as? Bool ?? true
+        self.appIconOption = defaults.string(forKey: Keys.appIconOption).flatMap(AppIconOption.init) ?? .default
         self.hideVolumeBar = defaults.object(forKey: Keys.hideVolumeBar) as? Bool ?? false
         self.showTotalDuration = defaults.object(forKey: Keys.showTotalDuration) as? Bool ?? false
         self.hideStatusBarInPlayer = defaults.object(forKey: Keys.hideStatusBarInPlayer) as? Bool ?? false
@@ -763,7 +831,9 @@ public final class AppSettings {
         self.preloadNextTrack = defaults.object(forKey: Keys.preloadNextTrack) as? Bool ?? true
 
         self.localMusicLayout = defaults.string(forKey: Keys.localMusicLayout).flatMap(LocalMusicLayout.init) ?? .hub
+        self.libraryScrollStyle = defaults.string(forKey: Keys.libraryScrollStyle).flatMap(LibraryScrollStyle.init) ?? .alphabet
         self.localIgnoreArticles = defaults.string(forKey: Keys.localIgnoreArticles).flatMap(LocalIgnoreArticlesMode.init) ?? .the
+        self.filterNonMusicAudio = defaults.object(forKey: Keys.filterNonMusicAudio) as? Bool ?? true
         self.localMinDurationSeconds = defaults.object(forKey: Keys.localMinDurationSeconds) as? Int ?? 15
         self.autoScanLocalOnLaunch = defaults.object(forKey: Keys.autoScanLocalOnLaunch) as? Bool ?? true
         let loadedHiddenLocal: [String] = Self.loadLossyArray(defaults, forKey: Keys.localHubHiddenCategories, corruptKeys: &corruptKeys) ?? []
@@ -781,17 +851,24 @@ public final class AppSettings {
         self.maxStreamAudioCacheMb = Self.clampStreamAudioCacheMb(
             defaults.object(forKey: Keys.maxStreamAudioCacheMb) as? Int ?? 512
         )
+        self.streamAudioCacheUnlimited = defaults.object(forKey: Keys.streamAudioCacheUnlimited) as? Bool ?? false
+        self.showCacheFolder = defaults.object(forKey: Keys.showCacheFolder) as? Bool ?? false
 
+        self.replayGenresEnabled = defaults.object(forKey: Keys.replayGenresEnabled) as? Bool ?? true
         self.keepScreenOnMode = defaults.string(forKey: Keys.keepScreenOnMode).flatMap(KeepScreenOnMode.init) ?? .off
         self.playNextOnSwipe = defaults.object(forKey: Keys.playNextOnSwipe) as? Bool ?? true
         self.dontRepeatSongs = defaults.object(forKey: Keys.dontRepeatSongs) as? Bool ?? false
         self.showQueueHistory = defaults.object(forKey: Keys.showQueueHistory) as? Bool ?? true
         self.hideSongStatus = defaults.object(forKey: Keys.hideSongStatus) as? Bool ?? false
+        self.smartVersionAlignment = defaults.object(forKey: Keys.smartVersionAlignment) as? Bool ?? true
+        self.showBestPart = defaults.object(forKey: Keys.showBestPart) as? Bool ?? true
         self.showNerdStats = defaults.object(forKey: Keys.showNerdStats) as? Bool ?? false
         self.hapticFeedback = defaults.object(forKey: Keys.hapticFeedback) as? Bool ?? true
         self.secureDnsMode = SecureDnsMode.fromStored(defaults.string(forKey: Keys.secureDnsMode))
         self.secureDnsCustomUrl = defaults.string(forKey: Keys.secureDnsCustomUrl) ?? ""
         self.appLanguageCode = defaults.string(forKey: Keys.appLanguageCode) ?? "system"
+        self.appleWatchSyncEnabled = defaults.object(forKey: Keys.appleWatchSyncEnabled) as? Bool ?? true
+        self.appleWatchShowLyrics = defaults.object(forKey: Keys.appleWatchShowLyrics) as? Bool ?? true
 
         self.likedSongsSort = Self.loadCodable(defaults, forKey: Keys.likedSongsSort)
             ?? LibrarySortOption(field: .dateAdded, direction: .descending)

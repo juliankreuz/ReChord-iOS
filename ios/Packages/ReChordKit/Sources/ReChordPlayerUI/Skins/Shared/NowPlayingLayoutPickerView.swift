@@ -34,6 +34,36 @@ public struct NowPlayingLayoutPickerView: View {
         return extractedTintSample ?? .neutral
     }
 
+    /// Inherits artwork and metadata from the active track first, then the queue,
+    /// then liked songs (covering Qobuz, YouTube Music, Add-ons, and Local tracks)
+    /// before falling back to a studio sample track.
+    var previewSong: Song {
+        if let current = player.currentSong {
+            return current
+        }
+        if let queued = player.queue.items.first(where: { $0.localURL != nil || $0.effectiveThumbnailURL != nil }) {
+            return queued
+        }
+        if let liked = player.settings.likedSongs.first(where: { $0.localURL != nil || $0.effectiveThumbnailURL != nil }) {
+            return liked
+        }
+        return Song(
+            videoId: "preview",
+            title: "Midnight Echoes",
+            artist: "ReChord Studio",
+            durationSeconds: 234,
+            albumName: "Master Tape",
+            codecName: "FLAC",
+            sampleRateHz: 96_000,
+            bitDepth: 24
+        )
+    }
+
+    var previewArtworkTaskKey: String {
+        let song = previewSong
+        return "\(song.videoId)|\(song.localURL?.absoluteString ?? "")|\(song.effectiveThumbnailURL?.absoluteString ?? "")"
+    }
+
     public init(
         player: ReChordPlayerEngine,
         tintSample: ArtworkTintSample = .neutral,
@@ -184,8 +214,8 @@ public struct NowPlayingLayoutPickerView: View {
             NavigationStack {
                 VinylAppearanceEditorView(
                     settings: player.settings,
-                    song: player.currentSong,
-                    tintSample: tintSample
+                    song: previewSong,
+                    tintSample: effectiveTintSample
                 )
                 .rechordInteractiveBackNavigation()
             }
@@ -197,8 +227,8 @@ public struct NowPlayingLayoutPickerView: View {
             NavigationStack {
                 TapeDeckAppearanceEditorView(
                     settings: player.settings,
-                    song: player.currentSong,
-                    tintSample: tintSample
+                    song: previewSong,
+                    tintSample: effectiveTintSample
                 )
                 .rechordInteractiveBackNavigation()
             }
@@ -210,7 +240,7 @@ public struct NowPlayingLayoutPickerView: View {
             NavigationStack {
                 SpeakerAppearanceEditorView(
                     settings: player.settings,
-                    song: player.currentSong,
+                    song: previewSong,
                     tintSample: effectiveTintSample
                 )
                 .rechordInteractiveBackNavigation()
@@ -219,14 +249,19 @@ public struct NowPlayingLayoutPickerView: View {
             .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
             .presentationDragIndicator(.visible)
         }
-        .task(id: player.currentSong?.id) {
-            guard tintSample == .neutral, let song = player.currentSong else {
+        .task(id: previewArtworkTaskKey) {
+            guard tintSample == .neutral else {
+                extractedTintSample = nil
+                return
+            }
+            let song = previewSong
+            guard song.localURL != nil || song.effectiveThumbnailURL != nil else {
                 extractedTintSample = nil
                 return
             }
             if let img = await ArtworkCache.shared.thumbnail(
                 forAudioURL: song.localURL,
-                remoteURL: song.thumbnailURL,
+                remoteURL: song.effectiveThumbnailURL,
                 maxPixelSize: 256
             ) {
                 extractedTintSample = ArtworkCache.extractTintSample(from: img)

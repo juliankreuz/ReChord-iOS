@@ -34,38 +34,82 @@ public enum AppMode: String, Codable, Sendable, CaseIterable, Identifiable {
     }
 }
 
-/// Streaming audio quality ceiling (matching Android Wi-Fi / Mobile quality pickers).
+/// Streaming audio quality ceiling (matching Android `AudioQuality` 4-rung ladder).
 public enum StreamingAudioQuality: String, Codable, Sendable, CaseIterable, Identifiable {
-    case auto
+    case lossless
     case high
     case medium
     case low
 
     public var id: String { rawValue }
 
-    public var displayName: String {
-        switch self {
-        case .auto: return "Auto"
-        case .high: return "High (Lossless / 256+ kbps)"
-        case .medium: return "Normal (128 kbps)"
-        case .low: return "Data Saver (64 kbps)"
+    /// Best-first ordering for picker screens, matching Android `AudioQuality.entries.reversed()`.
+    public static var bestFirst: [StreamingAudioQuality] {
+        [.lossless, .high, .medium, .low]
+    }
+
+    /// Backward-compatible decoder mapping legacy `"auto"` values cleanly to `.lossless`.
+    public static func fromStored(_ raw: String?) -> StreamingAudioQuality? {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "lossless", "auto": return .lossless
+        case "high": return .high
+        case "medium", "normal": return .medium
+        case "low": return .low
+        default: return nil
         }
     }
 
-    public var shortLabel: String {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let resolved = Self.fromStored(raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown StreamingAudioQuality value: \(raw)"
+            )
+        }
+        self = resolved
+    }
+
+    public var displayName: String {
         switch self {
-        case .auto: return "Auto"
+        case .lossless: return "Lossless"
         case .high: return "High"
-        case .medium: return "Normal"
+        case .medium: return "Medium"
         case .low: return "Low"
         }
     }
 
+    public var shortLabel: String { displayName }
+
+    public var detail: String {
+        switch self {
+        case .lossless: return "Your addons, bit-exact where available"
+        case .high: return "Up to 320 kbps where available, YouTube fallback"
+        case .medium: return "Best available · ~171 kbps Opus"
+        case .low: return "~64 kbps · smallest download"
+        }
+    }
+
+    public var hourlyEstimate: String {
+        switch self {
+        case .lossless: return "300+ MB/hr"
+        case .high: return "144 MB/hr"
+        case .medium: return "77 MB/hr"
+        case .low: return "29 MB/hr"
+        }
+    }
+
+    public var permitsLossless: Bool {
+        self == .lossless
+    }
+
     public var maxKbps: Int {
         switch self {
-        case .auto, .high: return Int.max
-        case .medium: return 160
-        case .low: return 72
+        case .lossless, .high: return Int.max
+        case .medium: return 171
+        case .low: return 64
         }
     }
 }
@@ -375,5 +419,96 @@ public enum PlaylistPrivacy: String, Codable, Sendable, CaseIterable, Identifiab
         case .unlisted: return "link"
         case .public: return "globe"
         }
+    }
+}
+
+/// Typeface rendering preference matching Android `AppFont`.
+public enum AppFontStyle: String, Codable, Sendable, CaseIterable, Identifiable {
+    case `default`
+    case legacy
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .default: return "Default"
+        case .legacy: return "Legacy"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .default: return "Lighter weights and open spacing"
+        case .legacy: return "Tighter tracking and heavier weights"
+        }
+    }
+}
+
+/// Fast-scroll rail style for Local Music & Library lists matching Android `LibraryScrollStyle`.
+public enum LibraryScrollStyle: String, Codable, Sendable, CaseIterable, Identifiable {
+    case alphabet
+    case scrollBar
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .alphabet: return "A–Z"
+        case .scrollBar: return "Scroll bar"
+        }
+    }
+}
+
+/// iOS-native alternate app icons (squircle variants matching Android's non-OEM ReChord icons).
+public enum AppIconOption: String, Codable, Sendable, CaseIterable, Identifiable {
+    case `default` = "default"
+    case monochrome = "AppIconMonochrome"
+    case liquidGlass = "AppIconLiquidGlass"
+    case liquidGlassDark = "AppIconLiquidGlassDark"
+    case liquidGlassClear = "AppIconLiquidGlassClear"
+    case liquidGlassClearDark = "AppIconLiquidGlassClearDark"
+    case neonSilver = "AppIconNeonSilver"
+    case neonCyan = "AppIconNeonCyan"
+    case neonViolet = "AppIconNeonViolet"
+
+    public var id: String { rawValue }
+
+    /// Value passed to `UIApplication.shared.setAlternateIconName(_:)` (`nil` restores the primary icon).
+    public var alternateIconName: String? {
+        self == .default ? nil : rawValue
+    }
+
+    /// Preview asset name bundled in `Assets.xcassets` for the in-app icon picker grid.
+    public var previewImageName: String {
+        switch self {
+        case .default: return "AppIconPreviewDefault"
+        case .monochrome: return "AppIconPreviewMonochrome"
+        case .liquidGlass: return "AppIconPreviewLiquidGlass"
+        case .liquidGlassDark: return "AppIconPreviewLiquidGlassDark"
+        case .liquidGlassClear: return "AppIconPreviewLiquidGlassClear"
+        case .liquidGlassClearDark: return "AppIconPreviewLiquidGlassClearDark"
+        case .neonSilver: return "AppIconPreviewNeonSilver"
+        case .neonCyan: return "AppIconPreviewNeonCyan"
+        case .neonViolet: return "AppIconPreviewNeonViolet"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .default: return "Default"
+        case .monochrome: return "Monochrome"
+        case .liquidGlass: return "Liquid Glass"
+        case .liquidGlassDark: return "Liquid Glass Dark"
+        case .liquidGlassClear: return "Liquid Glass Clear"
+        case .liquidGlassClearDark: return "Liquid Glass Clear Dark"
+        case .neonSilver: return "Neon Silver"
+        case .neonCyan: return "Neon Cyan"
+        case .neonViolet: return "Neon Violet"
+        }
+    }
+
+    public static func fromAlternateIconName(_ name: String?) -> AppIconOption {
+        guard let name, !name.isEmpty else { return .default }
+        return AppIconOption(rawValue: name) ?? .default
     }
 }

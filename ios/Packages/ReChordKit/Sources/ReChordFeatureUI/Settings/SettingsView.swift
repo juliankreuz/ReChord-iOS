@@ -26,6 +26,7 @@ public struct SettingsView: View {
     @State var showEqualizer = false
     @State var showSpeedPitch = false
     @State var showSignIn = false
+    @State var showJioSaavnConfirm = false
     @State var remoteLibraries: RemoteLibraryStore
     @State var jellyfin: JellyfinStore
     @State var statsStore: ListeningStatsStore
@@ -107,7 +108,7 @@ public struct SettingsView: View {
                     // Top Group 3: Audio quality / Source (exact Android SettingsSheet order & sub-rows)
                     audioQualityAndSourcesGroup
 
-                    // Group 4: All 12 Categories in exact Android SettingsCategory order (clean 1-line rows)
+                    // Group 4: All Categories in exact Android SettingsCategory order (clean 1-line rows)
                     let rows = buildCategoryEntries()
                     if !rows.isEmpty {
                         ReChordSettingsGroup(colors: colors) {
@@ -120,16 +121,72 @@ public struct SettingsView: View {
                         }
                     }
 
-                    // Group 5: Support the developer (Android SupportDeveloperGroup parity)
-                    let supportTitle = ReChordL10n.string("support_developer", fallback: "Support the developer")
-                    let supportSubtitle = ReChordL10n.string("support_developer_subtitle", fallback: "Buy me a coffee")
-                    if matches(supportTitle, supportSubtitle, "Support the developer", "Support", "Developer", "Coffee", "Buy me a coffee", "Donate", "Tip") {
+                    // Group 5: Apple Watch (between Credits and Support the developer)
+                    let watchTitle = ReChordL10n.string("apple_watch", fallback: "Apple Watch")
+                    let watchSubtitle = ReChordL10n.string("apple_watch_hub_subtitle", fallback: "Companion status and Now Playing sync")
+                    if matches(watchTitle, watchSubtitle, "Apple Watch", "Watch", "Wearable", "Companion", "Wrist", "WatchConnectivity") {
                         ReChordSettingsGroup(colors: colors) {
-                            if let supportURL = URL(string: "https://buymeacoffee.com/dabestakoh") {
+                            NavigationLink {
+                                AppleWatchSettingsView(settings: player.settings)
+                            } label: {
+                                ReChordSettingsRow(
+                                    icon: "applewatch",
+                                    title: watchTitle,
+                                    subtitle: watchSubtitle,
+                                    value: AppleWatchBridge.shared.status.shortLabel,
+                                    showChevron: true,
+                                    colors: colors
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // Group 6: Support the developers (Core & Android + iOS)
+                    let supportTitle = ReChordL10n.string(
+                        "support_developer",
+                        fallback: "Support the core and Android developer"
+                    )
+                    let supportIOSTitle = ReChordL10n.string(
+                        "support_ios_developer",
+                        fallback: "Support the iOS developer"
+                    )
+                    let supportSubtitle = ReChordL10n.string(
+                        "support_developer_subtitle",
+                        fallback: "Buy me a coffee"
+                    )
+                    let showCoreSupport = matches(
+                        supportTitle, supportSubtitle,
+                        "Support the core and Android developer", "Support the developer",
+                        "Core", "Android", "Support", "Developer", "Coffee", "Buy me a coffee", "Donate", "Tip"
+                    )
+                    let showIOSSupport = matches(
+                        supportIOSTitle, supportSubtitle,
+                        "Support the iOS developer", "iOS", "Apple",
+                        "Support", "Developer", "Coffee", "Buy me a coffee", "Donate", "Tip"
+                    )
+                    if showCoreSupport || showIOSSupport {
+                        ReChordSettingsGroup(colors: colors) {
+                            if showCoreSupport, let supportURL = URL(string: "https://buymeacoffee.com/dabestakoh") {
                                 Link(destination: supportURL) {
                                     ReChordSettingsRow(
                                         icon: "heart",
                                         title: supportTitle,
+                                        subtitle: supportSubtitle,
+                                        showChevron: true,
+                                        colors: colors
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if showCoreSupport && showIOSSupport {
+                                ReChordRowDivider(colors: colors)
+                            }
+                            if showIOSSupport, let iosSupportURL = URL(string: "https://buymeacoffee.com/juliankreuz") {
+                                Link(destination: iosSupportURL) {
+                                    ReChordSettingsRow(
+                                        icon: "heart",
+                                        title: supportIOSTitle,
                                         subtitle: supportSubtitle,
                                         showChevron: true,
                                         colors: colors
@@ -172,6 +229,23 @@ public struct SettingsView: View {
             }
             .sheet(isPresented: $showSignIn) {
                 YouTubeSignInSheet(online: online)
+            }
+            .alert(
+                ReChordL10n.string("enable_jiosaavn", fallback: "Enable JioSaavn?"),
+                isPresented: $showJioSaavnConfirm
+            ) {
+                Button(ReChordL10n.string("enable", fallback: "Enable")) {
+                    player.settings.jioSaavnEnabled = true
+                }
+                Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+            } message: {
+                Text(ReChordL10n.string(
+                    "jiosaavn_mismatch_warning",
+                    fallback: "May match the wrong version of a song. Enable at your own risk."
+                ))
+            }
+            .task {
+                AppleWatchBridge.shared.refresh()
             }
             .rechordInteractiveBackNavigation()
         }
@@ -275,18 +349,24 @@ public struct SettingsView: View {
                             store: listenTogether,
                             player: player,
                             avatarURL: online.activeAvatarURL,
-                            defaultDisplayName: online.activeAccountDisplayName
+                            defaultDisplayName: online.activeAccountDisplayName,
+                            isSignedIn: online.isSignedInToYouTube,
+                            onSignIn: { showSignIn = true }
                         )
                     } label: {
                         ReChordSettingsRow(
                             icon: "person.2",
                             title: partyTitle,
-                            subtitle: inListenTogetherParty
-                                ? "In party · \(listenTogether.party.roomCode)"
-                                : ReChordL10n.string("listen_together_subtitle", fallback: "Share a code and play the same music, in time"),
-                            badge: inListenTogetherParty && listenTogether.party.members.count > 1
-                                ? "\(listenTogether.party.members.count)"
-                                : nil,
+                            subtitle: !online.isSignedInToYouTube
+                                ? ReChordL10n.string("listen_together_sign_in_prompt", fallback: "Sign in with Google to create or join a party")
+                                : (inListenTogetherParty
+                                    ? "In party · \(listenTogether.party.roomCode)"
+                                    : ReChordL10n.string("listen_together_subtitle", fallback: "Share a code and play the same music, in time")),
+                            badge: !online.isSignedInToYouTube
+                                ? ReChordL10n.string("sign_in", fallback: "Sign in")
+                                : (inListenTogetherParty && listenTogether.party.members.count > 1
+                                    ? "\(listenTogether.party.members.count)"
+                                    : nil),
                             showChevron: true,
                             colors: colors
                         )

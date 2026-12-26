@@ -15,7 +15,8 @@ extension AddonClient {
         declaredSampleRate: Int?,
         declaredBitDepth: Int?,
         declaredBitrateKbps: Int?,
-        addonName: String?
+        addonName: String?,
+        resolvedArtworkURL: URL? = nil
     ) async throws -> ResolvedStream {
         guard await isURLAllowedWithDNS(streamURL) else {
             throw AddonError.invalidBaseURL
@@ -55,7 +56,8 @@ extension AddonClient {
             sampleRateHz: sampleRate,
             bitDepth: bitDepth,
             sourceKind: .addon,
-            sourceName: addonName
+            sourceName: addonName,
+            resolvedArtworkURL: resolvedArtworkURL.map { CleartextGuard.upgradingPublicHTTPToHTTPS($0) }
         )
     }
 

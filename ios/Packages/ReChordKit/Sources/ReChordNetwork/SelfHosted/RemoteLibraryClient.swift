@@ -24,6 +24,8 @@ public struct RemoteServerConfig: Identifiable, Codable, Sendable, Hashable {
     public var name: String
     public var kind: RemoteServerProtocol
     public var baseURL: String
+    public var smbShare: String
+    public var smbBasePath: String
     public var username: String
     public var enabled: Bool
 
@@ -32,6 +34,8 @@ public struct RemoteServerConfig: Identifiable, Codable, Sendable, Hashable {
         name: String,
         kind: RemoteServerProtocol,
         baseURL: String,
+        smbShare: String = "",
+        smbBasePath: String = "",
         username: String = "",
         enabled: Bool = true
     ) {
@@ -39,8 +43,26 @@ public struct RemoteServerConfig: Identifiable, Codable, Sendable, Hashable {
         self.name = name
         self.kind = kind
         self.baseURL = baseURL
+        self.smbShare = smbShare
+        self.smbBasePath = smbBasePath
         self.username = username
         self.enabled = enabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, kind, baseURL, smbShare, smbBasePath, username, enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.kind = try c.decode(RemoteServerProtocol.self, forKey: .kind)
+        self.baseURL = try c.decode(String.self, forKey: .baseURL)
+        self.smbShare = try c.decodeIfPresent(String.self, forKey: .smbShare) ?? ""
+        self.smbBasePath = try c.decodeIfPresent(String.self, forKey: .smbBasePath) ?? ""
+        self.username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     }
 
     public var keychainAccount: String { "rechord.remote.password.\(id)" }

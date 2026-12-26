@@ -10,106 +10,156 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
-// MARK: - Category 9: Miscellaneous
+// MARK: - Category 9: Miscellaneous (Android SettingsMiscellaneousSection Parity)
 
 struct MiscellaneousSettingsSubmenu: View {
     let settings: AppSettings
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
 
+    private var isLocalOnly: Bool {
+        settings.appMode == .localOnly
+    }
+
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
         ScrollView {
             VStack(spacing: 0) {
-                ReChordSettingsGroup(header: "Keep Screen On", colors: colors) {
-                    ForEach(Array(KeepScreenOnMode.allCases.enumerated()), id: \.element.id) { idx, mode in
-                        if idx > 0 {
-                            ReChordRowDivider(startInset: 16, colors: colors)
-                        }
-                        Button {
-                            settings.keepScreenOnMode = mode
-                        } label: {
-                            HStack {
-                                Text(mode.displayName)
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(colors.onBackground)
-                                Spacer()
-                                if settings.keepScreenOnMode == mode {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(colors.primary)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                ReChordSettingsGroup(header: "Queue & Gestures", colors: colors) {
+                ReChordSettingsGroup(
+                    header: ReChordL10n.string("miscellaneous", fallback: "Miscellaneous"),
+                    colors: colors
+                ) {
                     ReChordSettingsToggleRow(
                         icon: "hand.draw",
-                        title: "Play Next on Swipe",
-                        subtitle: "Swiping a track queues it next instead of at the end",
+                        title: ReChordL10n.string("play_next_on_swipe", fallback: "Play next on swipe"),
+                        subtitle: ReChordL10n.string(
+                            "play_next_on_swipe_subtitle",
+                            fallback: "Swiping a track queues it next instead of at the end"
+                        ),
                         isOn: Binding(
                             get: { settings.playNextOnSwipe },
                             set: { settings.playNextOnSwipe = $0 }
                         ),
                         colors: colors
                     )
+
+                    if !isLocalOnly {
+                        ReChordRowDivider(colors: colors)
+                        ReChordSettingsToggleRow(
+                            icon: "repeat.1",
+                            title: ReChordL10n.string("dont_repeat_songs", fallback: "Don't repeat songs"),
+                            subtitle: ReChordL10n.string(
+                                "dont_repeat_songs_subtitle",
+                                fallback: "Avoid re-adding recently played tracks in auto-generated queues"
+                            ),
+                            isOn: Binding(
+                                get: { settings.dontRepeatSongs },
+                                set: { settings.dontRepeatSongs = $0 }
+                            ),
+                            colors: colors
+                        )
+                    }
+
                     ReChordRowDivider(colors: colors)
                     ReChordSettingsToggleRow(
-                        icon: "repeat.1",
-                        title: "Don't Repeat Songs",
-                        subtitle: "Avoid re-adding recently played tracks in auto-generated queues",
+                        icon: "rectangle.topthird.inset.filled",
+                        title: ReChordL10n.string("hide_status_bar_in_player", fallback: "Hide status bar in player"),
+                        subtitle: ReChordL10n.string(
+                            "hide_status_bar_in_player_subtitle",
+                            fallback: "Full-bleed immersive Now Playing view"
+                        ),
                         isOn: Binding(
-                            get: { settings.dontRepeatSongs },
-                            set: { settings.dontRepeatSongs = $0 }
+                            get: { settings.hideStatusBarInPlayer },
+                            set: { settings.hideStatusBarInPlayer = $0 }
                         ),
                         colors: colors
                     )
+
                     ReChordRowDivider(colors: colors)
                     ReChordSettingsToggleRow(
                         icon: "clock.arrow.circlepath",
-                        title: "Show Queue History",
-                        subtitle: "Keep previously played tracks visible above the current song",
+                        title: ReChordL10n.string("show_queue_history", fallback: "Show queue history"),
+                        subtitle: ReChordL10n.string(
+                            "show_queue_history_subtitle",
+                            fallback: "Keep previously played tracks visible above the current song"
+                        ),
                         isOn: Binding(
                             get: { settings.showQueueHistory },
                             set: { settings.showQueueHistory = $0 }
                         ),
                         colors: colors
                     )
-                }
 
-                ReChordSettingsGroup(header: "Player & Interface", colors: colors) {
-                    ReChordSettingsToggleRow(
-                        icon: "info.square",
-                        title: "Show Nerd Stats in Now Playing",
-                        subtitle: "Display live codec, sample rate, and output route telemetry",
-                        isOn: Binding(
-                            get: { settings.showNerdStats },
-                            set: { settings.showNerdStats = $0 }
-                        ),
-                        colors: colors
-                    )
                     ReChordRowDivider(colors: colors)
                     ReChordSettingsToggleRow(
                         icon: "eye.slash",
-                        title: "Hide Song Status",
-                        subtitle: "Hide the \"Playing from …\" origin label in Now Playing",
+                        title: ReChordL10n.string("hide_song_status", fallback: "Hide song status"),
+                        subtitle: ReChordL10n.string(
+                            "hide_song_status_subtitle",
+                            fallback: "Hide the \"Playing from …\" origin label in Now Playing"
+                        ),
                         isOn: Binding(
                             get: { settings.hideSongStatus },
                             set: { settings.hideSongStatus = $0 }
                         ),
                         colors: colors
                     )
+
+                    if !isLocalOnly {
+                        ReChordRowDivider(colors: colors)
+                        ReChordSettingsToggleRow(
+                            icon: "waveform.badge.magnifyingglass",
+                            title: ReChordL10n.string("smart_version_alignment", fallback: "Smart version alignment"),
+                            subtitle: ReChordL10n.string(
+                                "smart_version_alignment_subtitle",
+                                fallback: "Align playhead position when switching between audio and music video versions"
+                            ),
+                            isOn: Binding(
+                                get: { settings.smartVersionAlignment },
+                                set: { settings.smartVersionAlignment = $0 }
+                            ),
+                            colors: colors
+                        )
+
+                        ReChordRowDivider(colors: colors)
+                        ReChordSettingsToggleRow(
+                            icon: "sparkles",
+                            title: ReChordL10n.string("show_best_part", fallback: "Show best part"),
+                            subtitle: ReChordL10n.string(
+                                "show_best_part_subtitle",
+                                fallback: "Highlight the most replayed section on the scrubber when available"
+                            ),
+                            isOn: Binding(
+                                get: { settings.showBestPart },
+                                set: { settings.showBestPart = $0 }
+                            ),
+                            colors: colors
+                        )
+                    }
+
+                    ReChordRowDivider(colors: colors)
+                    ReChordSettingsToggleRow(
+                        icon: "info.square",
+                        title: ReChordL10n.string("show_nerd_stats", fallback: "Show nerd stats"),
+                        subtitle: ReChordL10n.string(
+                            "show_nerd_stats_subtitle",
+                            fallback: "Display live codec, sample rate, and output route telemetry"
+                        ),
+                        isOn: Binding(
+                            get: { settings.showNerdStats },
+                            set: { settings.showNerdStats = $0 }
+                        ),
+                        colors: colors
+                    )
+
                     ReChordRowDivider(colors: colors)
                     ReChordSettingsToggleRow(
                         icon: "hand.tap",
-                        title: "Haptic Feedback",
-                        subtitle: "Subtle tactile confirmation on transport and scrubber actions",
+                        title: ReChordL10n.string("haptic_feedback", fallback: "Haptic feedback"),
+                        subtitle: ReChordL10n.string(
+                            "haptic_feedback_subtitle",
+                            fallback: "Subtle tactile confirmation on transport and scrubber actions"
+                        ),
                         isOn: Binding(
                             get: { settings.hapticFeedback },
                             set: { settings.hapticFeedback = $0 }
@@ -118,37 +168,39 @@ struct MiscellaneousSettingsSubmenu: View {
                     )
                 }
 
-                ReChordSettingsGroup(
-                    header: ReChordL10n.string("network", fallback: "Network"),
-                    footer: ReChordL10n.string(
-                        "secure_dns_footer",
-                        fallback: "Encrypts DNS lookups over HTTPS inside ReChord without changing system settings. Local and LAN addresses stay on system DNS."
-                    ),
-                    colors: colors
-                ) {
-                    NavigationLink {
-                        SecureDnsSettingsView(settings: settings)
-                    } label: {
-                        ReChordSettingsRow(
-                            icon: "lock.shield",
-                            title: ReChordL10n.string("secure_dns", fallback: "Secure DNS"),
-                            subtitle: settings.secureDnsMode == .off
-                                ? "DNS-over-HTTPS"
-                                : (settings.secureDnsMode == .custom && !settings.secureDnsCustomUrl.isEmpty
-                                    ? settings.secureDnsCustomUrl
-                                    : (settings.secureDnsMode.endpointURLString ?? settings.secureDnsMode.displayName)),
-                            value: settings.secureDnsMode.displayName,
-                            showChevron: true,
-                            colors: colors
-                        )
+                if !isLocalOnly {
+                    ReChordSettingsGroup(
+                        header: ReChordL10n.string("network", fallback: "Network"),
+                        footer: ReChordL10n.string(
+                            "secure_dns_footer",
+                            fallback: "Encrypts DNS lookups over HTTPS inside ReChord without changing system settings. Local and LAN addresses stay on system DNS."
+                        ),
+                        colors: colors
+                    ) {
+                        NavigationLink {
+                            SecureDnsSettingsView(settings: settings)
+                        } label: {
+                            ReChordSettingsRow(
+                                icon: "lock.shield",
+                                title: ReChordL10n.string("secure_dns", fallback: "Secure DNS"),
+                                subtitle: settings.secureDnsMode == .off
+                                    ? "DNS-over-HTTPS"
+                                    : (settings.secureDnsMode == .custom && !settings.secureDnsCustomUrl.isEmpty
+                                        ? settings.secureDnsCustomUrl
+                                        : (settings.secureDnsMode.endpointURLString ?? settings.secureDnsMode.displayName)),
+                                value: settings.secureDnsMode.displayName,
+                                showChevron: true,
+                                colors: colors
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(.bottom, 24)
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Miscellaneous")
+        .navigationTitle(ReChordL10n.string("miscellaneous", fallback: "Miscellaneous"))
     }
 }
 

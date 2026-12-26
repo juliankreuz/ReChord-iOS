@@ -351,14 +351,12 @@ public struct NowPlayingContextMenuOverlay: View {
             dismissAnimated { callbacks.onOpenLayoutPicker() }
         }
 
-        if player.hasActiveVideoTrack {
-            menuRow(
-                title: ReChordL10n.string("video_mode", fallback: "Video mode"),
-                systemImage: isVideoModeActive ? "music.note" : "play.rectangle",
-                trailingValue: isVideoModeActive ? "On" : nil
-            ) {
-                dismissAnimated { callbacks.onToggleVideoMode() }
-            }
+        menuRow(
+            title: ReChordL10n.string("video_mode", fallback: "Video mode"),
+            systemImage: isVideoModeActive ? "music.note" : "play.rectangle",
+            trailingValue: isVideoModeActive ? "On" : nil
+        ) {
+            dismissAnimated { callbacks.onToggleVideoMode() }
         }
 
         let eqStatus = player.settings.activeEqualizerMenuStatus(for: player.activeFormat.routeKind)

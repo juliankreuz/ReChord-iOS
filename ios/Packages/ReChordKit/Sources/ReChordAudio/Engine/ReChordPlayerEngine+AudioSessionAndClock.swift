@@ -48,7 +48,12 @@ extension ReChordPlayerEngine {
                 let currentEngineRate = Int(engineSampleRate.rounded())
                 if forceRateRenegotiation
                     || abs(currentHardwareRate - targetRate) >= 1
-                    || (engine != nil && abs(currentEngineRate - targetRate) >= 1) {
+                    || (engine != nil && abs(currentEngineRate - targetRate) >= 1)
+                    || usingRemoteTransport {
+                    if usingRemoteTransport {
+                        remotePlayer.stop()
+                        usingRemoteTransport = false
+                    }
                     teardownEngine()
                 }
             }

@@ -87,17 +87,16 @@ private struct NowPlayingSheetPresentationModifier: ViewModifier, Animatable {
         }()
 
         ZStack {
-            // Lightweight backing shadow shape avoids offscreen alpha-shadow passes on live Canvas/video content.
-            if detachFraction > 0.01 {
-                sheetShape
-                    .fill(Color.black)
-                    .shadow(
-                        color: .black.opacity(0.32 * detachFraction),
-                        radius: 18,
-                        y: -4
-                    )
-                    .allowsHitTesting(false)
-            }
+            // Unconditional opaque backing guarantees Home, Library, Local, Search, and Settings
+            // never peek through during Previous/Next track transitions; shadow only activates while dragging.
+            sheetShape
+                .fill(Color(red: 0.04, green: 0.04, blue: 0.05))
+                .shadow(
+                    color: detachFraction > 0.01 ? .black.opacity(0.32 * detachFraction) : .clear,
+                    radius: detachFraction > 0.01 ? 18 : 0,
+                    y: detachFraction > 0.01 ? -4 : 0
+                )
+                .allowsHitTesting(false)
 
             content
                 .clipShape(sheetShape)
@@ -184,14 +183,14 @@ private struct DockFlyingCoverImage: View {
     @State private var loadedKey: String = ""
 
     private var requestKey: String {
-        "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(song?.thumbnailURL?.absoluteString ?? "")|\(artworkReloadNonce)"
+        "\(song?.videoId ?? "")|\(song?.localURL?.absoluteString ?? "")|\(song?.effectiveThumbnailURL?.absoluteString ?? "")|\(artworkReloadNonce)"
     }
 
     var body: some View {
         let key = requestKey
         let syncExact = ArtworkCache.shared.cachedThumbnailSync(
             forAudioURL: song?.localURL,
-            remoteURL: song?.thumbnailURL,
+            remoteURL: song?.effectiveThumbnailURL,
             maxPixelSize: 1024,
             allowSmallerFallback: false
         )
@@ -200,13 +199,13 @@ private struct DockFlyingCoverImage: View {
             if loadedKey == key, let highResImage { return highResImage }
             return ArtworkCache.shared.cachedThumbnailSync(
                 forAudioURL: song?.localURL,
-                remoteURL: song?.thumbnailURL,
+                remoteURL: song?.effectiveThumbnailURL,
                 maxPixelSize: 1024,
                 allowSmallerFallback: true
             )
         }()
         let useWidescreenVideoFit = (!squareVideoThumbnails && song?.isVideo == true)
-        let hasArtSource = song?.localURL != nil || song?.thumbnailURL != nil
+        let hasArtSource = song?.localURL != nil || song?.effectiveThumbnailURL != nil
 
         ZStack {
             Rectangle()
@@ -252,7 +251,7 @@ private struct DockFlyingCoverImage: View {
             }
             let loaded = await ArtworkCache.shared.thumbnail(
                 forAudioURL: song?.localURL,
-                remoteURL: song?.thumbnailURL,
+                remoteURL: song?.effectiveThumbnailURL,
                 maxPixelSize: 1024
             )
             guard !Task.isCancelled else { return }

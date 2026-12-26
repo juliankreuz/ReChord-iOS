@@ -75,7 +75,7 @@ extension LocalMusicView {
 
             if library.isConfigured {
                 Button {
-                    library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                    library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
                 } label: {
                     Label(
                         ReChordL10n.string("local_refresh_index", fallback: "Refresh music library"),
@@ -85,7 +85,7 @@ extension LocalMusicView {
                 .disabled(library.isScanning)
 
                 Button {
-                    library.forceFullRescan(minDurationSeconds: player.settings.localMinDurationSeconds)
+                    library.forceFullRescan(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
                 } label: {
                     Label(
                         ReChordL10n.string("local_full_rescan", fallback: "Full rescan"),
@@ -159,7 +159,7 @@ extension LocalMusicView {
 
                     VStack(spacing: 10) {
                         Button {
-                            library.startScanAll(minDurationSeconds: player.settings.localMinDurationSeconds)
+                            library.startScanAll(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "magnifyingglass")
@@ -291,7 +291,7 @@ extension LocalMusicView {
                     Spacer().frame(height: 10)
 
                     Button {
-                        library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+                        library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "arrow.clockwise")
@@ -316,7 +316,7 @@ extension LocalMusicView {
             .frame(maxWidth: .infinity)
         }
         .refreshable {
-            library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+            library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
         }
     }
 
@@ -503,7 +503,7 @@ extension LocalMusicView {
             .padding(.bottom, 32)
         }
         .refreshable {
-            library.refresh(minDurationSeconds: player.settings.localMinDurationSeconds)
+            library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
         }
         .onChange(of: scrollToTopToken) { _, _ in
             if effectiveReduceMotion {

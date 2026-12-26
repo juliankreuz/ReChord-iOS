@@ -14,29 +14,56 @@ import UIKit
 
 struct AudioQualityPickerView: View {
     let title: String
+    var isCellular: Bool = false
+    var hapticsEnabled: Bool = true
     @Binding var selection: StreamingAudioQuality
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+
+    private var footerText: String {
+        if isCellular {
+            return ReChordL10n.string(
+                "mobile_audio_quality_footer",
+                fallback: "Applies when streaming on mobile data. Lower quality saves data and reduces buffering on weak connections."
+            )
+        }
+        return ReChordL10n.string(
+            "wifi_audio_quality_footer",
+            fallback: "Applies when streaming over Wi-Fi. Downloaded and local lossless files always play at their original resolution."
+        )
+    }
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
         ScrollView {
             ReChordSettingsGroup(
                 header: title,
-                footer: "Higher quality uses more data. Downloaded and local lossless files always play at their original resolution.",
+                footer: footerText,
                 colors: colors
             ) {
-                ForEach(Array(StreamingAudioQuality.allCases.enumerated()), id: \.element.id) { idx, option in
+                ForEach(Array(StreamingAudioQuality.bestFirst.enumerated()), id: \.element.id) { idx, option in
                     if idx > 0 {
                         ReChordRowDivider(startInset: 16, colors: colors)
                     }
                     Button {
                         selection = option
+                        #if os(iOS)
+                        if hapticsEnabled {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        }
+                        #endif
+                        dismiss()
                     } label: {
-                        HStack {
-                            Text(option.displayName)
-                                .font(.system(size: 16))
-                                .foregroundStyle(colors.onBackground)
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.displayName)
+                                    .font(.system(size: 16, weight: .regular))
+                                    .foregroundStyle(colors.onBackground)
+                                Text("\(option.detail) · \(option.hourlyEstimate)")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                            }
                             Spacer()
                             if selection == option {
                                 Image(systemName: "checkmark")
@@ -105,13 +132,18 @@ struct DownloadsSettingsSubmenu: View {
                             selection: Binding(
                                 get: { player.settings.downloadQuality },
                                 set: { player.settings.downloadQuality = $0 }
-                            )
+                            ),
+                            hapticsEnabled: player.settings.hapticFeedback
                         )
                     } label: {
+                        let perTrackSuffix = ReChordL10n.string(
+                            "download_quality_per_track_suffix",
+                            fallback: "per track, whatever the connection"
+                        )
                         ReChordSettingsRow(
                             icon: "music.note",
                             title: ReChordL10n.string("download_quality", fallback: "Download quality"),
-                            subtitle: ReChordL10n.string("download_quality_dialog_subtitle", fallback: "For files kept on this device"),
+                            subtitle: "\(player.settings.downloadQuality.perTrackEstimate) \(perTrackSuffix)",
                             value: player.settings.downloadQuality.displayName,
                             showChevron: true,
                             colors: colors
@@ -223,25 +255,6 @@ struct DownloadsSettingsSubmenu: View {
                         colors: colors
                     )
                 }
-
-                ReChordSettingsGroup(
-                    header: ReChordL10n.string("offline_library", fallback: "Offline Library"),
-                    colors: colors
-                ) {
-                    NavigationLink {
-                        DownloadsLibraryView(player: player, downloads: online.downloads, online: online)
-                    } label: {
-                        ReChordSettingsRow(
-                            icon: "arrow.down.circle",
-                            title: ReChordL10n.string("manage_downloads", fallback: "Manage Downloads"),
-                            subtitle: ReChordL10n.string("manage_downloads_subtitle", fallback: "View and play saved offline tracks"),
-                            value: "\(online.downloads.records.count)",
-                            showChevron: true,
-                            colors: colors
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
             }
             .padding(.bottom, 24)
         }
@@ -254,17 +267,20 @@ struct DownloadsSettingsSubmenu: View {
 
 struct DownloadQualityPickerView: View {
     @Binding var selection: DownloadQuality
+    var hapticsEnabled: Bool = true
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
 
     var body: some View {
         let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
+        let perTrackLabel = ReChordL10n.string("per_track_suffix", fallback: "per track")
         ScrollView {
             ReChordSettingsGroup(
                 header: ReChordL10n.string("download_quality", fallback: "Download quality"),
                 footer: ReChordL10n.string(
-                    "download_quality_footer",
-                    fallback: "Lossless downloads preserve FLAC/ALAC when available from your configured sources and fall back to the highest available stream otherwise."
+                    "download_quality_dialog_subtitle",
+                    fallback: "For files kept on this device"
                 ),
                 colors: colors
             ) {
@@ -274,13 +290,19 @@ struct DownloadQualityPickerView: View {
                     }
                     Button {
                         selection = option
+                        #if os(iOS)
+                        if hapticsEnabled {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        }
+                        #endif
+                        dismiss()
                     } label: {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(option.displayName)
                                     .font(.system(size: 16, weight: .regular))
                                     .foregroundStyle(colors.onBackground)
-                                Text("\(option.detail) · \(option.perTrackEstimate)")
+                                Text("\(option.detail) · \(option.perTrackEstimate) \(perTrackLabel)")
                                     .font(.system(size: 13))
                                     .foregroundStyle(colors.onSurfaceVariant)
                             }
@@ -386,7 +408,7 @@ struct DownloadSaveModePickerView: View {
                 if let folderError {
                     Text(folderError)
                         .font(.system(size: 13))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(ReChordPalette.accentRed)
                         .padding(.horizontal, 24)
                         .padding(.top, 12)
                 }

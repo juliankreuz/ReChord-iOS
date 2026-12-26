@@ -80,6 +80,8 @@ extension SettingsView {
                     NavigationLink {
                         AudioQualityPickerView(
                             title: "On Wi-Fi",
+                            isCellular: false,
+                            hapticsEnabled: player.settings.hapticFeedback,
                             selection: Binding(
                                 get: { player.settings.wifiAudioQuality },
                                 set: { player.settings.wifiAudioQuality = $0 }
@@ -103,6 +105,8 @@ extension SettingsView {
                     NavigationLink {
                         AudioQualityPickerView(
                             title: "On mobile data",
+                            isCellular: true,
+                            hapticsEnabled: player.settings.hapticFeedback,
                             selection: Binding(
                                 get: { player.settings.mobileAudioQuality },
                                 set: { player.settings.mobileAudioQuality = $0 }
@@ -143,7 +147,13 @@ extension SettingsView {
                         subtitle: "May match the wrong version of a song. Enable at your own risk.",
                         isOn: Binding(
                             get: { player.settings.jioSaavnEnabled },
-                            set: { player.settings.jioSaavnEnabled = $0 }
+                            set: { newValue in
+                                if newValue {
+                                    showJioSaavnConfirm = true
+                                } else {
+                                    player.settings.jioSaavnEnabled = false
+                                }
+                            }
                         ),
                         colors: colors
                     )
@@ -220,6 +230,25 @@ extension SettingsView {
             )))
         }
 
+        // 1b. Offline Library (directly below Downloads; visible even in Local Only mode)
+        let offlineLibraryTitle = ReChordL10n.string("offline_library", fallback: "Offline Library")
+        if matches(offlineLibraryTitle, "Offline Library", "Offline", "Downloaded", "Manage Downloads", "Saved", "Downloads") {
+            list.append(CategoryRowEntry(id: "offlineLibrary", view: AnyView(
+                NavigationLink {
+                    DownloadsLibraryView(player: player, downloads: online.downloads, online: online)
+                } label: {
+                    ReChordSettingsRow(
+                        icon: "tray.and.arrow.down",
+                        title: offlineLibraryTitle,
+                        value: "\(online.downloads.records.count)",
+                        showChevron: true,
+                        colors: colors
+                    )
+                }
+                .buttonStyle(.plain)
+            )))
+        }
+
         // 2. Playback
         let playbackTitle = ReChordL10n.string("playback", fallback: "Playback")
         if matches(playbackTitle, "Playback", "Pure Path", "USB", "DAC", "DoP", "ReplayGain", "Preamp", "Clipping", "Crossfade", "Gapless", "Skip Silence", "Shuffle", "Fade", "Sleep Timer", "Equalizer", "EQ", "PEQ", "Parametric", "AutoEQ", "Speed", "Pitch", "Tempo", "432", "432Hz", "528", "528Hz", "Tuning", "Concert tuning", "Automix", "AutoMix", "Beatmatch", "Harmonic", "Smart queue", "Transition style", "Loudness matching") {
@@ -263,7 +292,7 @@ extension SettingsView {
 
         // 4. Appearance
         let appearanceTitle = ReChordL10n.string("appearance", fallback: "Appearance")
-        if matches(appearanceTitle, "Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Full-screen", "Cover Art", "Animated", "Canvas", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Speaker", "Lyrics", "Romanize", "Swap", "Blur", "Volume Bar", "Status Bar", "Visualizer") {
+        if matches(appearanceTitle, "Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Full-screen", "Cover Art", "Animated", "Canvas", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Speaker", "Lyrics", "Romanize", "Swap", "Blur", "Volume Bar", "Visualizer", "Keep Screen On", "App icon", "Font", "Liquid Glass", "Blend", "Signatures", "Home sections") {
             list.append(CategoryRowEntry(id: "appearance", view: AnyView(
                 NavigationLink {
                     AppearanceSettingsSubmenu(player: player)
@@ -338,9 +367,9 @@ extension SettingsView {
             )))
         }
 
-        // 8. Your Data
-        let yourDataTitle = ReChordL10n.string("your_data", fallback: "Your Data")
-        if matches(yourDataTitle, "Your Data", "Replay", "Stats", "History", "Backup", "Restore") {
+        // 8. Backup and Restore
+        let yourDataTitle = ReChordL10n.string("your_data", fallback: "Backup and Restore")
+        if matches(yourDataTitle, "Backup and Restore", "Your Data", "Replay", "Stats", "History", "Backup", "Restore", "iCloud") {
             list.append(CategoryRowEntry(id: "data", view: AnyView(
                 NavigationLink {
                     YourDataSettingsSubmenu(player: player, online: online, stats: statsStore)
@@ -358,7 +387,7 @@ extension SettingsView {
 
         // 9. Miscellaneous
         let miscTitle = ReChordL10n.string("miscellaneous", fallback: "Miscellaneous")
-        if matches(miscTitle, "Miscellaneous", "Misc", "Keep Screen On", "Nerd Stats", "Haptic", "Swipe", "Queue", "Repeat", "Status") {
+        if matches(miscTitle, "Miscellaneous", "Misc", "Status Bar", "Hide status bar", "Nerd Stats", "Haptic", "Swipe", "Queue", "Repeat", "Status", "Version alignment", "Best part") {
             list.append(CategoryRowEntry(id: "misc", view: AnyView(
                 NavigationLink {
                     MiscellaneousSettingsSubmenu(settings: player.settings)
