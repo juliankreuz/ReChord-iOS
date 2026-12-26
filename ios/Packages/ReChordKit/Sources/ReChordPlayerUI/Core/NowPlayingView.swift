@@ -84,6 +84,9 @@ public struct NowPlayingView: View {
     @State var tintSample: ArtworkTintSample = .neutral
     @State var defaultArtLoaded = false
     @State var defaultArtAspect: Double = 1.0
+    @State var defaultCanvasReady = false
+    @State var canvasControlsHidden = false
+    @State var canvasAutoHideNonce: UInt64 = 0
     @State var sheetGestureState = NowPlayingSheetGestureState()
     @GestureState var isHandleDragAlive = false
     @GestureState var isBodyDragAlive = false

@@ -123,11 +123,11 @@ extension NowPlayingView {
                                 .frame(maxWidth: .infinity, alignment: .center)
                         }
 
-                        if !player.settings.hideVolumeBar {
+                        if !player.settings.hideVolumeBar(for: skin) {
                             ThinVolumeRow(hapticEnabled: hapticsEnabled)
                         }
 
-                        if player.settings.automixEnabled, player.settings.automixLiveBadge, player.automixLiveStatus != nil {
+                        if player.isAutomixCurrentlyAllowed, player.settings.automixLiveBadge, player.automixLiveStatus != nil {
                             automixLiveBadge
                                 .frame(maxWidth: .infinity, alignment: .center)
                         }
@@ -223,11 +223,11 @@ extension NowPlayingView {
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
 
-                    if !player.settings.hideVolumeBar {
+                    if !player.settings.hideVolumeBar(for: skin) {
                         ThinVolumeRow(hapticEnabled: hapticsEnabled)
                     }
 
-                    if player.settings.automixEnabled, player.settings.automixLiveBadge, player.automixLiveStatus != nil {
+                    if player.isAutomixCurrentlyAllowed, player.settings.automixLiveBadge, player.automixLiveStatus != nil {
                         automixLiveBadge
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
@@ -255,6 +255,15 @@ extension NowPlayingView {
         posterCurveHeight: Double? = nil
     ) -> some View {
         let activeTint: ArtworkTintSample? = player.settings.dynamicArtworkTint ? tintSample : nil
+        let allowAutomixArt = player.isAutomixCurrentlyAllowed && player.settings.automixArtTransition
+        let activeAutomixLive = player.isAutomixCurrentlyAllowed ? player.automixLiveStatus : nil
+        let activeAutomixUpcoming = player.isAutomixCurrentlyAllowed ? player.upcomingAutomixSummary : nil
+        let activeAutomixVisual = player.isAutomixCurrentlyAllowed ? player.automixVisualState : nil
+        let cancelAutomixOnScrub: (Bool) -> Void = { isScrubbing in
+            if isScrubbing {
+                player.cancelAutomixVisualForScrub()
+            }
+        }
         switch skin {
         case .vinyl:
             VinylSkinView(
@@ -266,16 +275,23 @@ extension NowPlayingView {
                 isPlaying: player.isPlaying,
                 isBuffering: player.isBuffering,
                 finish: player.settings.vinylFinish,
+                colorMode: player.settings.vinylColorMode,
                 reduceAnimation: reduceMotion,
                 wholeDisc: landscape ? player.settings.vinylFullDisc : false,
                 customColorHex: player.settings.vinylCustomColorHex,
+                secondaryColorHex: player.settings.vinylSecondaryColorHex,
                 landscape: landscape,
                 mountTopInset: mountTopInset,
                 maxDiscBottom: maxStageBottom,
                 tintSample: activeTint ?? .neutral,
                 clock: player.clock,
                 hapticEnabled: hapticsEnabled,
+                automixLiveStatus: activeAutomixLive,
+                upcomingAutomixSummary: activeAutomixUpcoming,
+                automixVisualState: activeAutomixVisual,
+                automixArtTransition: allowAutomixArt,
                 onSeek: { player.seek(to: $0) },
+                onScrubChanged: cancelAutomixOnScrub,
                 onSkipNext: { player.skipNext(manual: true) },
                 onSkipPrevious: { player.skipPrevious() }
             )
@@ -298,9 +314,12 @@ extension NowPlayingView {
                 animatedArtworkEnabled: canShowAnimatedCoverArt && player.settings.posterAnimatedArtwork,
                 allowCanvasOverCellular: player.settings.canvasOverCellular,
                 isCanvasPausedForTransition: isCanvasPausedForTransition,
-                automixLiveStatus: player.automixLiveStatus,
-                upcomingAutomixSummary: player.upcomingAutomixSummary,
+                automixLiveStatus: activeAutomixLive,
+                upcomingAutomixSummary: activeAutomixUpcoming,
+                automixVisualState: activeAutomixVisual,
+                automixArtTransition: allowAutomixArt,
                 onSeek: { player.seek(to: $0) },
+                onScrubChanged: cancelAutomixOnScrub,
                 onSkipNext: { player.skipNext(manual: true) },
                 onSkipPrevious: { player.skipPrevious() }
             )
@@ -310,7 +329,10 @@ extension NowPlayingView {
                 isPlaying: player.isPlaying,
                 isBuffering: player.isBuffering,
                 finish: player.settings.tapeDeckFinish,
+                cover: player.settings.tapeDeckCover,
+                colorMode: player.settings.tapeDeckColorMode,
                 customColorHex: player.settings.tapeDeckCustomColorHex,
+                tapeColor: player.settings.tapeColor,
                 reduceAnimation: reduceMotion,
                 wholeReels: player.settings.tapeDeckWholeReels,
                 reelsLevel: player.settings.tapeDeckReelsLevel,
@@ -319,7 +341,12 @@ extension NowPlayingView {
                 tintSample: activeTint,
                 clock: player.clock,
                 hapticEnabled: hapticsEnabled,
+                automixLiveStatus: activeAutomixLive,
+                upcomingAutomixSummary: activeAutomixUpcoming,
+                automixVisualState: activeAutomixVisual,
+                automixArtTransition: allowAutomixArt,
                 onSeek: { player.seek(to: $0) },
+                onScrubChanged: cancelAutomixOnScrub,
                 onSkipNext: { player.skipNext(manual: true) },
                 onSkipPrevious: { player.skipPrevious() }
             )
@@ -344,6 +371,10 @@ extension NowPlayingView {
                     player?.sampleBassEnergy() ?? -1
                 },
                 hapticEnabled: hapticsEnabled,
+                automixLiveStatus: activeAutomixLive,
+                upcomingAutomixSummary: activeAutomixUpcoming,
+                automixVisualState: activeAutomixVisual,
+                automixArtTransition: allowAutomixArt,
                 onSeekProgress: { [weak player] frac in
                     guard let player else { return }
                     let dur = player.clock.duration
@@ -351,6 +382,7 @@ extension NowPlayingView {
                         player.seek(to: dur * frac)
                     }
                 },
+                onScrubChanged: cancelAutomixOnScrub,
                 onSkipNext: { player.skipNext(manual: true) },
                 onSkipPrevious: { player.skipPrevious() }
             )

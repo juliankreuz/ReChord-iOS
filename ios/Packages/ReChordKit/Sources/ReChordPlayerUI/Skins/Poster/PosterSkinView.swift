@@ -34,6 +34,8 @@ public struct PosterSkinView: View {
     public let isCanvasPausedForTransition: Bool
     public let automixLiveStatus: AutomixLiveStatus?
     public let upcomingAutomixSummary: AutomixUpcomingSummary?
+    public let automixVisualState: AutomixVisualState?
+    public let automixArtTransition: Bool
     public let onSeek: ((Double) -> Void)?
     public let onScrubChanged: ((Bool) -> Void)?
     public let onSkipNext: (() -> Void)?
@@ -76,6 +78,8 @@ public struct PosterSkinView: View {
         isCanvasPausedForTransition: Bool = false,
         automixLiveStatus: AutomixLiveStatus? = nil,
         upcomingAutomixSummary: AutomixUpcomingSummary? = nil,
+        automixVisualState: AutomixVisualState? = nil,
+        automixArtTransition: Bool = true,
         onSeek: ((Double) -> Void)? = nil,
         onScrubChanged: ((Bool) -> Void)? = nil,
         onSkipNext: (() -> Void)? = nil,
@@ -101,6 +105,8 @@ public struct PosterSkinView: View {
         self.isCanvasPausedForTransition = isCanvasPausedForTransition
         self.automixLiveStatus = automixLiveStatus
         self.upcomingAutomixSummary = upcomingAutomixSummary
+        self.automixVisualState = automixVisualState
+        self.automixArtTransition = automixArtTransition
         self.onSeek = onSeek
         self.onScrubChanged = onScrubChanged
         self.onSkipNext = onSkipNext
@@ -168,11 +174,13 @@ public struct PosterSkinView: View {
                 // 1. Curved-edge full-bleed poster artwork over tonal gradient placeholder (zero music.note icon)
                 ZStack {
                     posterPlaceholderGradient
-                    SongArtworkView(
+                    AutomixCoverTransitionView(
                         song: song,
+                        visualState: automixVisualState,
+                        enabled: !previewOnly && automixArtTransition,
+                        reduceMotion: effectiveReduceAnimation,
                         size: nil,
                         cornerRadius: 0,
-                        placeholderSymbol: "music.note",
                         showsPlaceholderSymbol: false,
                         placeholderColor: .clear,
                         showBorder: false,

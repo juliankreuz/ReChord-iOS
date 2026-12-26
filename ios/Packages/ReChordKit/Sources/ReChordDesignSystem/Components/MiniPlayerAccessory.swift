@@ -184,10 +184,16 @@ private struct MiniPlayerAccessoryContent: View {
 
         HStack(spacing: isInline ? 6 : (isLandscapeCompact ? 8 : 10)) {
             HStack(spacing: isInline ? 8 : (isLandscapeCompact ? 10 : 12)) {
-                SongArtworkView(
+                AutomixCoverTransitionView(
                     song: player.currentSong,
+                    visualState: player.automixVisualState,
+                    enabled: player.isAutomixCurrentlyAllowed
+                        && player.settings.automixMiniArtTransition
+                        && player.settings.nowPlayingSkin == .default,
+                    reduceMotion: effectiveReduceMotion,
                     size: artSize,
-                    cornerRadius: artCorner
+                    cornerRadius: artCorner,
+                    maxBlurRadius: 3.0
                 )
                 .opacity(hideMiniArt ? 0 : 1)
                 .onGeometryChange(for: CGRect.self) { proxy in
@@ -210,10 +216,24 @@ private struct MiniPlayerAccessoryContent: View {
                         )
                         .lineLimit(1)
                     if !isInline {
-                        Text(player.currentSong?.artist ?? "Choose a track to listen")
-                            .font(isLandscapeCompact ? .system(size: 11) : .caption)
-                            .foregroundStyle(isLandscapeCompact ? Color.primary.opacity(0.72) : Color.secondary)
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            if let status = player.automixLiveStatus,
+                               player.settings.automixEnabled,
+                               player.settings.automixLiveBadge {
+                                Circle()
+                                    .fill(Color.primary.opacity(0.85))
+                                    .frame(width: 5, height: 5)
+                                Text(ReChordL10n.string(status.phase.localizationKey, fallback: status.phase.fallbackLabel))
+                                    .font(isLandscapeCompact ? .system(size: 11, weight: .medium) : .caption.weight(.medium))
+                                    .foregroundStyle(Color.primary.opacity(0.85))
+                                    .lineLimit(1)
+                            } else {
+                                Text(player.currentSong?.artist ?? "Choose a track to listen")
+                                    .font(isLandscapeCompact ? .system(size: 11) : .caption)
+                                    .foregroundStyle(isLandscapeCompact ? Color.primary.opacity(0.72) : Color.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

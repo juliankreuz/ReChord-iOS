@@ -133,16 +133,26 @@ public enum ReChordBackupCodec {
         map["enableDoP"] = .bool(settings.enableDoP)
         map["replayGainEnabled"] = .bool(settings.replayGainEnabled)
         map["replayGainMode"] = .string(settings.replayGainMode.rawValue)
+        map["replayGainPreampDb"] = .float(settings.replayGainPreampDb)
+        map["replayGainPreventClipping"] = .bool(settings.replayGainPreventClipping)
         map["crossfadeSeconds"] = .float(Float(settings.crossfadeSeconds))
         map["automixEnabled"] = .bool(settings.automixEnabled)
         map["automixStylePreset"] = .string(settings.automixStylePreset.rawValue)
+        map["automixPerformanceMode"] = .string(settings.automixPerformanceMode.rawValue)
         map["automixLoudnessMatch"] = .bool(settings.automixLoudnessMatch)
         map["automixHarmonicAware"] = .bool(settings.automixHarmonicAware)
         map["automixLiveBadge"] = .bool(settings.automixLiveBadge)
         map["automixSmartQueueOrder"] = .bool(settings.automixSmartQueueOrder)
+        map["automixArtTransition"] = .bool(settings.automixArtTransition)
+        map["automixMiniArtTransition"] = .bool(settings.automixMiniArtTransition)
         map["gaplessPlayback"] = .bool(settings.gaplessPlayback)
         map["skipSilence"] = .bool(settings.skipSilence)
         map["audioNormalization"] = .bool(settings.audioNormalization)
+        map["loudnessOffOnSpeaker"] = .bool(settings.loudnessOffOnSpeaker)
+        map["playResetsShuffle"] = .bool(settings.playResetsShuffle)
+        map["continueNextAlbum"] = .bool(settings.continueNextAlbum)
+        map["playbackFadeMs"] = .int(settings.playbackFadeMs)
+        map["sleepTimerFadeOut"] = .bool(settings.sleepTimerFadeOut)
         map["eqEnabled"] = .bool(settings.eqEnabled)
         map["eqMode"] = .string(settings.eqMode.androidRawValue)
         map["eqUseTonePad"] = .bool(settings.eqUseTonePad)
@@ -169,11 +179,18 @@ public enum ReChordBackupCodec {
         map["preferAudioOnly"] = .bool(settings.preferAudioOnly)
         map["nowPlayingSkin"] = .string(settings.nowPlayingSkin.rawValue)
         map["vinylFinish"] = .string(settings.vinylFinish.rawValue)
+        map["vinylColorMode"] = .string(settings.vinylColorMode.rawValue)
         map["vinylFullDisc"] = .bool(settings.vinylFullDisc)
         if let hex = settings.vinylCustomColorHex, !hex.isEmpty {
             map["vinylCustomColorHex"] = .string(hex)
         }
+        if let hex = settings.vinylSecondaryColorHex, !hex.isEmpty {
+            map["vinylSecondaryColorHex"] = .string(hex)
+        }
         map["tapeDeckFinish"] = .string(settings.tapeDeckFinish.rawValue)
+        map["tapeDeckCover"] = .string(settings.tapeDeckCover.rawValue)
+        map["tapeDeckColorMode"] = .string(settings.tapeDeckColorMode.rawValue)
+        map["tapeColor"] = .string(settings.tapeColor.rawValue)
         if let hex = settings.tapeDeckCustomColorHex, !hex.isEmpty {
             map["tapeDeckCustomColorHex"] = .string(hex)
         }
@@ -184,15 +201,41 @@ public enum ReChordBackupCodec {
         }
         map["speakerFullView"] = .bool(settings.speakerFullView)
         map["speakerMoveWithMusic"] = .bool(settings.speakerMoveWithMusic)
+        map["playerTheme"] = .string(settings.playerTheme.rawValue)
+        map["spotifyCanvasAutoHide"] = .bool(settings.spotifyCanvasAutoHide)
         map["videoAspectSquare"] = .bool(settings.videoAspectSquare)
         map["secureDnsMode"] = .string(settings.secureDnsMode.rawValue)
         if !settings.secureDnsCustomUrl.isEmpty {
             map["secureDnsCustomUrl"] = .string(settings.secureDnsCustomUrl)
         }
+        map["listenBrainzEnabled"] = .bool(settings.listenBrainzEnabled)
+        map["scrobblePrimaryArtistOnly"] = .bool(settings.scrobblePrimaryArtistOnly)
+        map["discordRpcEnabled"] = .bool(settings.discordRpcEnabled)
+        map["discordStatus"] = .string(settings.discordStatus)
+        map["discordActivityKind"] = .string(settings.discordActivityKind)
+        if !settings.discordActivityName.isEmpty {
+            map["discordActivityName"] = .string(settings.discordActivityName)
+        }
+        map["discordArtworkSource"] = .string(settings.discordArtworkSource)
+        map["discordUseDetails"] = .bool(settings.discordUseDetails)
+        map["discordShowAudioQuality"] = .bool(settings.discordShowAudioQuality)
         map["discordShowOutputDevice"] = .bool(settings.discordShowOutputDevice)
+        map["discordAdvancedMode"] = .bool(settings.discordAdvancedMode)
+        if !settings.discordButton1Text.isEmpty {
+            map["discordButton1Text"] = .string(settings.discordButton1Text)
+        }
+        map["discordButton1Visible"] = .bool(settings.discordButton1Visible)
+        if !settings.discordButton2Text.isEmpty {
+            map["discordButton2Text"] = .string(settings.discordButton2Text)
+        }
+        map["discordButton2Visible"] = .bool(settings.discordButton2Visible)
         map["lyricsStyle"] = .string(settings.lyricsStyle.rawValue)
         map["preferredTheme"] = .string(settings.preferredTheme.rawValue)
         map["hideVolumeBar"] = .bool(settings.hideVolumeBar)
+        map["hideVolumeBarVinyl"] = .bool(settings.hideVolumeBarVinyl)
+        map["hideVolumeBarPoster"] = .bool(settings.hideVolumeBarPoster)
+        map["hideVolumeBarTapeDeck"] = .bool(settings.hideVolumeBarTapeDeck)
+        map["hideVolumeBarSpeaker"] = .bool(settings.hideVolumeBarSpeaker)
         map["showTotalDuration"] = .bool(settings.showTotalDuration)
         map["hideStatusBarInPlayer"] = .bool(settings.hideStatusBarInPlayer)
         map["posterVisualizer"] = .bool(settings.posterVisualizer)
@@ -209,6 +252,7 @@ public enum ReChordBackupCodec {
         map["detailMeshBackground"] = .bool(settings.detailMeshBackground)
         map["qobuzEnabled"] = .bool(settings.qobuzEnabled)
         map["jioSaavnEnabled"] = .bool(settings.jioSaavnEnabled)
+        map["spatialAudio"] = .bool(settings.spatialAudio)
         map["appIconOption"] = .string(settings.appIconOption.rawValue)
         map["animatedCoverArt"] = .bool(settings.animatedCoverArt)
         map["posterAnimatedArtwork"] = .bool(settings.posterAnimatedArtwork)
@@ -288,13 +332,24 @@ public enum ReChordBackupCodec {
         if let v = s["nativeSampleRateMatching"]?.boolValue { settings.nativeSampleRateMatching = v }
         if let v = s["enableDoP"]?.boolValue { settings.enableDoP = v }
         if let v = s["replayGainEnabled"]?.boolValue { settings.replayGainEnabled = v }
-        if let v = s["replayGainMode"]?.stringValue.flatMap(ReplayGainMode.init) { settings.replayGainMode = v }
+        if let v = ReplayGainMode.fromStored((s["replayGainMode"] ?? s["replaygain_mode"])?.stringValue) {
+            settings.replayGainMode = v
+        }
+        if let v = (s["replayGainPreampDb"] ?? s["replaygain_preamp_db"])?.floatValue, v.isFinite {
+            settings.replayGainPreampDb = max(-6.0, min(6.0, v))
+        }
+        if let v = (s["replayGainPreventClipping"] ?? s["replaygain_prevent_clipping"])?.boolValue {
+            settings.replayGainPreventClipping = v
+        }
         if let v = s["crossfadeSeconds"]?.floatValue, v.isFinite {
             settings.crossfadeSeconds = max(0.0, min(12.0, Double(v)))
         }
         if let v = (s["automixEnabled"] ?? s["automix_enabled"])?.boolValue { settings.automixEnabled = v }
         if let v = (s["automixStylePreset"] ?? s["automix_style_preset"])?.stringValue.flatMap(AutomixStylePreset.init) {
             settings.automixStylePreset = v
+        }
+        if let v = AutomixPerformanceMode.fromStored((s["automixPerformanceMode"] ?? s["automix_performance_mode"])?.stringValue) {
+            settings.automixPerformanceMode = v
         }
         if let v = (s["automixLoudnessMatch"] ?? s["automix_loudness_match"])?.boolValue {
             settings.automixLoudnessMatch = v
@@ -308,9 +363,32 @@ public enum ReChordBackupCodec {
         if let v = (s["automixSmartQueueOrder"] ?? s["automix_smart_queue_order"])?.boolValue {
             settings.automixSmartQueueOrder = v
         }
+        if let v = (s["automixArtTransition"] ?? s["automix_art_transition"])?.boolValue {
+            settings.automixArtTransition = v
+        }
+        if let v = (s["automixMiniArtTransition"] ?? s["automix_mini_art_transition"])?.boolValue {
+            settings.automixMiniArtTransition = v
+        }
         if let v = s["gaplessPlayback"]?.boolValue { settings.gaplessPlayback = v }
         if let v = s["skipSilence"]?.boolValue { settings.skipSilence = v }
         if let v = s["audioNormalization"]?.boolValue { settings.audioNormalization = v }
+        if let v = (s["loudnessOffOnSpeaker"] ?? s["loudness_off_on_speaker"])?.boolValue {
+            settings.loudnessOffOnSpeaker = v
+        }
+        if let v = (s["playResetsShuffle"] ?? s["play_resets_shuffle"])?.boolValue {
+            settings.playResetsShuffle = v
+        }
+        if let v = (s["continueNextAlbum"] ?? s["continue_next_album"])?.boolValue {
+            settings.continueNextAlbum = v
+        }
+        if let v = (s["playbackFadeMs"] ?? s["playback_fade_ms"])?.intValue {
+            settings.playbackFadeMs = AppSettings.sanitizePlaybackFadeMs(v)
+        } else if let legacyFade = s["playbackFade"]?.boolValue {
+            settings.playbackFadeMs = legacyFade ? 200 : 0
+        }
+        if let v = (s["sleepTimerFadeOut"] ?? s["sleep_timer_fade_out"])?.boolValue {
+            settings.sleepTimerFadeOut = v
+        }
         if let v = (s["eqEnabled"] ?? s["equalizer_enabled"])?.boolValue { settings.eqEnabled = v }
         if let v = (s["eqMode"] ?? s["equalizer_mode"])?.stringValue.flatMap(EqualizerMode.fromStored) {
             settings.eqMode = v
@@ -384,16 +462,31 @@ public enum ReChordBackupCodec {
         if let v = s["hideExplicitContent"]?.boolValue { settings.hideExplicitContent = v }
         if let v = s["preferAudioOnly"]?.boolValue { settings.preferAudioOnly = v }
         if let v = s["nowPlayingSkin"]?.stringValue.flatMap(NowPlayingSkin.init) { settings.nowPlayingSkin = v }
-        if let v = s["vinylFinish"]?.stringValue.flatMap(VinylFinish.init) { settings.vinylFinish = v }
-        if let v = s["vinylFullDisc"]?.boolValue { settings.vinylFullDisc = v }
-        if let v = s["vinylCustomColorHex"]?.stringValue { settings.vinylCustomColorHex = v }
-        if let v = s["tapeDeckFinish"]?.stringValue.flatMap(TapeDeckFinish.init) { settings.tapeDeckFinish = v }
-        if let v = s["tapeDeckCustomColorHex"]?.stringValue { settings.tapeDeckCustomColorHex = v }
-        if let v = s["speakerConeFinish"]?.stringValue.flatMap(SpeakerConeFinish.init) { settings.speakerConeFinish = v }
-        if let v = s["speakerColorMode"]?.stringValue.flatMap(SpeakerColorMode.init) { settings.speakerColorMode = v }
-        if let v = s["speakerCustomColorHex"]?.stringValue { settings.speakerCustomColorHex = v }
-        if let v = s["speakerFullView"]?.boolValue { settings.speakerFullView = v }
-        if let v = s["speakerMoveWithMusic"]?.boolValue { settings.speakerMoveWithMusic = v }
+        let rawVinylFinish = (s["vinylFinish"] ?? s["vinyl_finish"])?.stringValue
+        let rawVinylMode = (s["vinylColorMode"] ?? s["vinyl_color_mode"])?.stringValue
+        if rawVinylMode == nil, let legacy = VinylFinish.migrateLegacyPreset(rawVinylFinish) {
+            settings.vinylFinish = legacy.finish
+            if let mode = legacy.colorMode { settings.vinylColorMode = mode }
+            if let hex = legacy.customHex { settings.vinylCustomColorHex = hex }
+        } else {
+            if let v = VinylFinish.fromStored(rawVinylFinish) { settings.vinylFinish = v }
+            if let v = VinylColorMode.fromStored(rawVinylMode) { settings.vinylColorMode = v }
+        }
+        if let v = (s["vinylFullDisc"] ?? s["vinyl_landscape_full_disc"])?.boolValue { settings.vinylFullDisc = v }
+        if let v = (s["vinylCustomColorHex"] ?? s["vinyl_custom_color_hex"])?.stringValue { settings.vinylCustomColorHex = v }
+        if let v = (s["vinylSecondaryColorHex"] ?? s["vinyl_secondary_color_hex"])?.stringValue { settings.vinylSecondaryColorHex = v }
+        if let v = TapeDeckFinish.fromStored((s["tapeDeckFinish"] ?? s["tape_deck_finish"])?.stringValue) { settings.tapeDeckFinish = v }
+        if let v = TapeReelCover.fromStored((s["tapeDeckCover"] ?? s["tape_deck_reel_cover"])?.stringValue) { settings.tapeDeckCover = v }
+        if let v = TapeReelColorMode.fromStored((s["tapeDeckColorMode"] ?? s["tape_deck_color_mode"])?.stringValue) { settings.tapeDeckColorMode = v }
+        if let v = TapeColor.fromStored((s["tapeColor"] ?? s["tape_deck_tape_color"])?.stringValue) { settings.tapeColor = v }
+        if let v = (s["tapeDeckCustomColorHex"] ?? s["tape_deck_custom_color_hex"])?.stringValue { settings.tapeDeckCustomColorHex = v }
+        if let v = SpeakerConeFinish.fromStored((s["speakerConeFinish"] ?? s["speaker_cone_finish"])?.stringValue) { settings.speakerConeFinish = v }
+        if let v = SpeakerColorMode.fromStored((s["speakerColorMode"] ?? s["speaker_color_mode"])?.stringValue) { settings.speakerColorMode = v }
+        if let v = (s["speakerCustomColorHex"] ?? s["speaker_custom_color_hex"])?.stringValue { settings.speakerCustomColorHex = v }
+        if let v = (s["speakerFullView"] ?? s["speaker_full_view"])?.boolValue { settings.speakerFullView = v }
+        if let v = (s["speakerMoveWithMusic"] ?? s["speaker_move_with_music"])?.boolValue { settings.speakerMoveWithMusic = v }
+        if let v = PlayerTheme.fromStored((s["playerTheme"] ?? s["player_theme"])?.stringValue) { settings.playerTheme = v }
+        if let v = (s["spotifyCanvasAutoHide"] ?? s["spotify_canvas_auto_hide"])?.boolValue { settings.spotifyCanvasAutoHide = v }
         if let v = s["videoAspectSquare"]?.boolValue { settings.videoAspectSquare = v }
         if let v = s["secureDnsCustomUrl"]?.stringValue {
             let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -411,10 +504,64 @@ public enum ReChordBackupCodec {
                 settings.secureDnsMode = parsedMode
             }
         }
-        if let v = s["discordShowOutputDevice"]?.boolValue { settings.discordShowOutputDevice = v }
+        if let v = (s["listenBrainzEnabled"] ?? s["listenbrainz_enabled"])?.boolValue {
+            settings.listenBrainzEnabled = v
+        }
+        if let v = (s["scrobblePrimaryArtistOnly"] ?? s["scrobble_primary_artist_only"])?.boolValue {
+            settings.scrobblePrimaryArtistOnly = v
+        }
+        if let v = (s["discordRpcEnabled"] ?? s["discord_rpc_enabled"])?.boolValue {
+            settings.discordRpcEnabled = v
+        }
+        if let v = (s["discordStatus"] ?? s["discord_status"])?.stringValue, !v.isEmpty {
+            settings.discordStatus = v
+        }
+        if let v = (s["discordActivityKind"] ?? s["discord_activity_type"])?.stringValue, !v.isEmpty {
+            settings.discordActivityKind = v
+        }
+        if let v = (s["discordActivityName"] ?? s["discord_activity_name"])?.stringValue {
+            settings.discordActivityName = v
+        }
+        if let v = (s["discordArtworkSource"] ?? s["discord_artwork_source"])?.stringValue, !v.isEmpty {
+            settings.discordArtworkSource = v
+        }
+        if let v = (s["discordUseDetails"] ?? s["discord_use_details"])?.boolValue {
+            settings.discordUseDetails = v
+        }
+        if let v = (s["discordShowAudioQuality"] ?? s["discord_show_audio_quality"])?.boolValue {
+            settings.discordShowAudioQuality = v
+        }
+        if let v = (s["discordShowOutputDevice"] ?? s["discord_show_output_device"])?.boolValue {
+            settings.discordShowOutputDevice = v
+        }
+        if let v = (s["discordAdvancedMode"] ?? s["discord_advanced_mode"])?.boolValue {
+            settings.discordAdvancedMode = v
+        }
+        if let v = (s["discordButton1Text"] ?? s["discord_button1_text"])?.stringValue {
+            settings.discordButton1Text = v
+        }
+        if let v = (s["discordButton1Visible"] ?? s["discord_button1_visible"])?.boolValue {
+            settings.discordButton1Visible = v
+        }
+        if let v = (s["discordButton2Text"] ?? s["discord_button2_text"])?.stringValue {
+            settings.discordButton2Text = v
+        }
+        if let v = (s["discordButton2Visible"] ?? s["discord_button2_visible"])?.boolValue {
+            settings.discordButton2Visible = v
+        }
         if let v = s["lyricsStyle"]?.stringValue.flatMap(LyricsStyle.init) { settings.lyricsStyle = v }
         if let v = s["preferredTheme"]?.stringValue.flatMap(AppThemePreference.init) { settings.preferredTheme = v }
-        if let v = s["hideVolumeBar"]?.boolValue { settings.hideVolumeBar = v }
+        if let v = s["hideVolumeBar"]?.boolValue {
+            settings.hideVolumeBar = v
+            if s["hideVolumeBarVinyl"] == nil { settings.hideVolumeBarVinyl = v }
+            if s["hideVolumeBarPoster"] == nil { settings.hideVolumeBarPoster = v }
+            if s["hideVolumeBarTapeDeck"] == nil { settings.hideVolumeBarTapeDeck = v }
+            if s["hideVolumeBarSpeaker"] == nil { settings.hideVolumeBarSpeaker = v }
+        }
+        if let v = (s["hideVolumeBarVinyl"] ?? s["hide_volume_bar_vinyl"])?.boolValue { settings.hideVolumeBarVinyl = v }
+        if let v = (s["hideVolumeBarPoster"] ?? s["hide_volume_bar_poster"])?.boolValue { settings.hideVolumeBarPoster = v }
+        if let v = (s["hideVolumeBarTapeDeck"] ?? s["hide_volume_bar_tape_deck"])?.boolValue { settings.hideVolumeBarTapeDeck = v }
+        if let v = (s["hideVolumeBarSpeaker"] ?? s["hide_volume_bar_speaker"])?.boolValue { settings.hideVolumeBarSpeaker = v }
         if let v = s["showTotalDuration"]?.boolValue { settings.showTotalDuration = v }
         if let v = s["hideStatusBarInPlayer"]?.boolValue { settings.hideStatusBarInPlayer = v }
         if let v = s["posterVisualizer"]?.boolValue { settings.posterVisualizer = v }
@@ -433,6 +580,7 @@ public enum ReChordBackupCodec {
         if let v = (s["detailMeshBackground"] ?? s["detail_mesh_background"])?.boolValue { settings.detailMeshBackground = v }
         if let v = (s["qobuzEnabled"] ?? s["qobuz_enabled"])?.boolValue { settings.qobuzEnabled = v }
         if let v = (s["jioSaavnEnabled"] ?? s["jiosaavn_enabled"])?.boolValue { settings.jioSaavnEnabled = v }
+        if let v = (s["spatialAudio"] ?? s["spatial_audio"])?.boolValue { settings.spatialAudio = v }
         if let v = s["appIconOption"]?.stringValue.flatMap(AppIconOption.init) { settings.appIconOption = v }
         if let v = (s["animatedCoverArt"] ?? s["animated_canvas"])?.boolValue { settings.animatedCoverArt = v }
         if let v = (s["posterAnimatedArtwork"] ?? s["poster_animated_artwork"])?.boolValue { settings.posterAnimatedArtwork = v }

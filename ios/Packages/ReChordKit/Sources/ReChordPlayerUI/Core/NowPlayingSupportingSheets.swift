@@ -430,7 +430,13 @@ public struct AutoMixOverviewSheet: View {
         NavigationStack {
             List {
                 Section {
-                    LabeledContent(ReChordL10n.string("automix", fallback: "AutoMix")) {
+                    MixViewPopupCard(player: player, colors: colors)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                        .listRowBackground(Color.clear)
+                }
+
+                Section {
+                    LabeledContent(ReChordL10n.string("automix", fallback: "Automix [BETA]")) {
                         Text(
                             purePathBypassed
                                 ? ReChordL10n.string("bypassed", fallback: "Bypassed")

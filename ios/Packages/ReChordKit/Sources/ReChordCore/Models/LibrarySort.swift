@@ -258,3 +258,105 @@ public enum LibrarySortEngine {
         return direction == .ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
     }
 }
+
+/// Pure helper for parsing and formatting playlist track counts & dynamic playlist header summaries.
+public enum PlaylistTrackCountParser {
+    private static let latinUnitPattern =
+        #"(?:songs?|tracks?|videos?|items?|episodes?|titles?|canciones|canci[oó]n|t[ií]tulos?|pistas?|titres?|morceaux?|chansons?|m[uú]sicas?|faixas?|bran[oi]|canzon[ei]|lieder|lied|titel|lagu|b[aà]i|şark[ıi]|utw[oó]r(?:y|[oó]w)?|трек(?:а|ов)?|пес(?:ня|ни|ен))"#
+    private static let scriptUnitPattern = #"(?:曲|首|곡|เพลง|שירים|שיר|गाने|गाना)"#
+
+    /// Matches a number (optionally grouped with commas, optional decimal + K/M suffix, optional `+`)
+    /// immediately followed by a localized song/track unit word with word boundaries so words like
+    /// `"Soundtrack"` or `"Untitled"` and standalone release years like `"2024"` never falsely match.
+    private static let countRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:^|[^\p{L}\p{N}])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*([kKmM])?\+?\s*(?:(?:"# + latinUnitPattern + #"(?![\p{L}]))|"# + scriptUnitPattern + #")"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Extracts a numeric track count from a YouTube Music playlist subtitle such as
+    /// `"42 songs"`, `"100+ tracks"`, `"1,234 songs"`, `"3.5K songs"`, or `"Playlist · 18 songs"`,
+    /// ignoring standalone release years (e.g. `"2024"`, `"2024 Soundtrack"`, `"Untitled 2024"`).
+    public static func parseCount(from subtitle: String) -> Int? {
+        let trimmed = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let segments = trimmed.components(separatedBy: CharacterSet(charactersIn: "•·|"))
+        for segment in segments {
+            let clean = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            if let value = parseCountSegment(clean) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func parseCountSegment(_ segment: String) -> Int? {
+        guard let regex = countRegex else { return nil }
+        let nsRange = NSRange(segment.startIndex..<segment.endIndex, in: segment)
+        guard let match = regex.firstMatch(in: segment, options: [], range: nsRange),
+              let numRange = Range(match.range(at: 1), in: segment) else {
+            return nil
+        }
+        let rawNum = String(segment[numRange]).replacingOccurrences(of: ",", with: "")
+        let suffix: String? = if match.range(at: 2).location != NSNotFound,
+                                 let suffixRange = Range(match.range(at: 2), in: segment) {
+            String(segment[suffixRange]).uppercased()
+        } else {
+            nil
+        }
+        if let suffix {
+            guard let base = Double(rawNum), base.isFinite, base >= 0 else { return nil }
+            let multiplier: Double = suffix == "M" ? 1_000_000 : 1_000
+            let scaled = (base * multiplier).rounded()
+            guard scaled.isFinite, scaled >= 0, scaled <= Double(Int.max) else { return nil }
+            return Int(scaled)
+        }
+        guard !rawNum.contains("."), let parsed = Int(rawNum), parsed >= 0 else { return nil }
+        return parsed
+    }
+
+    /// Formats a playlist shelf subtitle track count (e.g. `"1 song"`, `"42 songs"`, `"100+ songs"`).
+    public static func formatShelfTrackCount(count: Int, hasMore: Bool = false) -> String {
+        let safeCount = max(0, count)
+        if hasMore {
+            return "\(safeCount)+ songs"
+        }
+        return safeCount == 1 ? "1 song" : "\(safeCount) songs"
+    }
+
+    /// Formats a dynamic playlist detail header subtitle (e.g. `"Playlist · 42 tracks · 2h 18m"`).
+    public static func formatPlaylistSubtitle(
+        trackCount: Int,
+        hasMore: Bool = false,
+        totalDurationSeconds: Double = 0,
+        prefix: String? = "Playlist"
+    ) -> String {
+        let safeCount = max(0, trackCount)
+        let countText: String
+        if hasMore {
+            countText = "\(safeCount)+ tracks"
+        } else {
+            countText = safeCount == 1 ? "1 track" : "\(safeCount) tracks"
+        }
+
+        var parts: [String] = []
+        if let prefix, !prefix.isEmpty {
+            parts.append(prefix)
+        }
+        parts.append(countText)
+
+        if totalDurationSeconds.isFinite && totalDurationSeconds >= 60 {
+            let totalMinutes = Int((totalDurationSeconds / 60.0).rounded())
+            let hours = totalMinutes / 60
+            let minutes = totalMinutes % 60
+            if hours > 0 {
+                parts.append(minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h")
+            } else if minutes > 0 {
+                parts.append("\(minutes)m")
+            }
+        }
+
+        return parts.joined(separator: " · ")
+    }
+}

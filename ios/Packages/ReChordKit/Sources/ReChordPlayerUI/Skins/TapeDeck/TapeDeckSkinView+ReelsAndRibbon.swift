@@ -11,6 +11,35 @@ import SwiftUI
 import UIKit
 #endif
 
+struct TapeReelFlangeMaskShape: Shape {
+    let hubRadius: CGFloat
+    let reelRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let r = min(rect.width, rect.height) * 0.5
+        guard r > 4 else { return Path() }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let outerRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+        var path = Path()
+        path.addEllipse(in: outerRect)
+        let innerCutR = hubRadius * 1.18
+        let outerCutR = min(r - 1.0, reelRadius * 0.86)
+        guard outerCutR > innerCutR + 2 else { return path }
+        let halfSpan = 0.42
+        for spoke in 0..<3 {
+            let midAngle = Double(spoke) * (2.0 * .pi / 3.0)
+            let a0 = midAngle - halfSpan
+            let a1 = midAngle + halfSpan
+            var window = Path()
+            window.addArc(center: center, radius: outerCutR, startAngle: .radians(a0), endAngle: .radians(a1), clockwise: false)
+            window.addArc(center: center, radius: innerCutR, startAngle: .radians(a1 - 0.06), endAngle: .radians(a0 + 0.06), clockwise: true)
+            window.closeSubpath()
+            path.addPath(window)
+        }
+        return path
+    }
+}
+
 extension TapeDeckSkinView {
     // MARK: - Z-Layer 1: Deck Chassis Details
 
@@ -19,6 +48,7 @@ extension TapeDeckSkinView {
         size: CGSize,
         geometry: TapeReelsGeometry
     ) {
+        guard geometry.radius > 4 else { return }
         // Subtle recessed spindle well halos beneath each reel
         for center in [geometry.supply, geometry.takeUp] {
             let wellR = CGFloat(geometry.radius * 1.03)
@@ -42,7 +72,8 @@ extension TapeDeckSkinView {
         packRadius: CGFloat,
         angleDeg: Double,
         mirrorForTakeUp: Bool,
-        woundTexture: CGImage?
+        woundTexture: CGImage?,
+        palette: TapeDeckFinishPalette
     ) {
         guard radius > 1, packRadius > 0.5 else { return }
         let outerRect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
@@ -145,7 +176,7 @@ extension TapeDeckSkinView {
         let rimR = max(0.5, packRadius - tapeWidth * 0.5)
         let rimRect = CGRect(x: center.x - rimR, y: center.y - rimR, width: rimR * 2, height: rimR * 2)
         ctx.stroke(Path(ellipseIn: rimRect), with: .color(.black.opacity(0.45)), lineWidth: tapeWidth * 1.45)
-        ctx.stroke(Path(ellipseIn: rimRect), with: .color(Color(red: 0.25, green: 0.17, blue: 0.12)), lineWidth: tapeWidth)
+        ctx.stroke(Path(ellipseIn: rimRect), with: .color(palette.tapeMid), lineWidth: tapeWidth)
     }
 
     func drawReelFlange(
@@ -154,40 +185,46 @@ extension TapeDeckSkinView {
         radius: CGFloat,
         hubRadius: CGFloat,
         angleDeg: Double,
-        palette: TapeDeckFinishPalette
+        palette: TapeDeckFinishPalette,
+        cover: TapeReelCover = .center
     ) {
+        guard radius.isFinite, radius > 4, hubRadius.isFinite, hubRadius > 2 else { return }
         let outerRect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
         let outerPath = Path(ellipseIn: outerRect)
 
-        // Front machined aluminum flange with 3 classic NAB trapezoid window cutouts (even-odd fill!)
+        // Front machined aluminum flange with 3 classic NAB trapezoid window cutouts (omitted in .full cover mode)
         let angleRad = angleDeg * .pi / 180.0
         var flangePath = Path()
         flangePath.addEllipse(in: outerRect)
 
-        let innerCutR = hubRadius * 1.18
-        let outerCutR = radius * 0.86
-        let halfSpan = 0.42 // radians per window (~48° wide cutout)
-        for spoke in 0..<3 {
-            let midAngle = angleRad + Double(spoke) * (2.0 * .pi / 3.0)
-            let a0 = midAngle - halfSpan
-            let a1 = midAngle + halfSpan
-            var window = Path()
-            window.addArc(
-                center: center,
-                radius: outerCutR,
-                startAngle: .radians(a0),
-                endAngle: .radians(a1),
-                clockwise: false
-            )
-            window.addArc(
-                center: center,
-                radius: innerCutR,
-                startAngle: .radians(a1 - 0.06),
-                endAngle: .radians(a0 + 0.06),
-                clockwise: true
-            )
-            window.closeSubpath()
-            flangePath.addPath(window)
+        if cover != .full {
+            let innerCutR = hubRadius * 1.18
+            let outerCutR = radius * 0.86
+            let halfSpan = 0.42 // radians per window (~48° wide cutout)
+            if outerCutR > innerCutR + 2 {
+                for spoke in 0..<3 {
+                    let midAngle = angleRad + Double(spoke) * (2.0 * .pi / 3.0)
+                    let a0 = midAngle - halfSpan
+                    let a1 = midAngle + halfSpan
+                    var window = Path()
+                    window.addArc(
+                        center: center,
+                        radius: outerCutR,
+                        startAngle: .radians(a0),
+                        endAngle: .radians(a1),
+                        clockwise: false
+                    )
+                    window.addArc(
+                        center: center,
+                        radius: innerCutR,
+                        startAngle: .radians(a1 - 0.06),
+                        endAngle: .radians(a0 + 0.06),
+                        clockwise: true
+                    )
+                    window.closeSubpath()
+                    flangePath.addPath(window)
+                }
+            }
         }
 
         // Brushed metallic fill with anisotropic sheen
@@ -211,13 +248,10 @@ extension TapeDeckSkinView {
 
         // Machined outer bezel & cutout edge highlights
         ctx.stroke(outerPath, with: .color(.white.opacity(0.26)), lineWidth: 1.2)
-        let innerBezelRect = CGRect(
-            x: center.x - radius,
-            y: center.y - radius,
-            width: radius * 2,
-            height: radius * 2
-        ).insetBy(dx: 2.0, dy: 2.0)
-        ctx.stroke(Path(ellipseIn: innerBezelRect), with: .color(.black.opacity(0.28)), lineWidth: 0.8)
+        let innerBezelRect = outerRect.insetBy(dx: 2.0, dy: 2.0)
+        if !innerBezelRect.isNull, innerBezelRect.width > 0, innerBezelRect.height > 0 {
+            ctx.stroke(Path(ellipseIn: innerBezelRect), with: .color(.black.opacity(0.28)), lineWidth: 0.8)
+        }
 
         // NAB precision hub clamp & 3 locking bolts rotating with the reel
         let hubRect = CGRect(x: center.x - hubRadius, y: center.y - hubRadius, width: hubRadius * 2, height: hubRadius * 2)
@@ -227,7 +261,7 @@ extension TapeDeckSkinView {
                 Gradient(colors: [palette.hubHighlight, palette.hubBase, Color(white: 0.10)]),
                 center: CGPoint(x: center.x - hubRadius * 0.2, y: center.y - hubRadius * 0.2),
                 startRadius: 2,
-                endRadius: hubRadius
+                endRadius: max(3, hubRadius)
             )
         )
         ctx.stroke(Path(ellipseIn: hubRect), with: .color(.white.opacity(0.24)), lineWidth: 1.0)
@@ -250,35 +284,68 @@ extension TapeDeckSkinView {
         ctx.stroke(Path(ellipseIn: spRect), with: .color(.white.opacity(0.32)), lineWidth: 1.0)
     }
 
-    /// Draws the glossy metallic bezel and rotating 3-prong NAB spindle lock over the supply reel album art
-    /// so the cover sits physically recessed inside the reel hub (Android `TapeDeck.kt` parity).
+    /// Draws the glossy metallic bezel and rotating 3-prong NAB spindle lock over reel album art
+    /// so the cover sits physically recessed inside the reel (Android `TapeDeck.kt` parity).
     func drawSupplyArtworkHubOverlay(
         ctx: inout GraphicsContext,
         center: CGPoint,
         hubRadius: CGFloat,
-        angleDeg: Double
+        angleDeg: Double,
+        coverRadius: CGFloat? = nil,
+        reelRadius: CGFloat? = nil,
+        clipToCutouts: Bool = false
     ) {
+        guard hubRadius.isFinite, hubRadius > 2 else { return }
         let angleRad = angleDeg * .pi / 180.0
-        let hubRect = CGRect(x: center.x - hubRadius, y: center.y - hubRadius, width: hubRadius * 2, height: hubRadius * 2)
+        let bezelR = coverRadius ?? hubRadius
+        guard bezelR.isFinite, bezelR > 2 else { return }
+        let hubRect = CGRect(x: center.x - bezelR, y: center.y - bezelR, width: bezelR * 2, height: bezelR * 2)
 
-        // Subtle overhead specular wash over hub artwork
+        // Subtle overhead specular wash over hub/flange artwork (masked around open NAB cutouts in Whole reel mode)
+        let washPath: Path
+        if clipToCutouts, let reelR = reelRadius, reelR > hubRadius + 4 {
+            var p = Path()
+            p.addEllipse(in: hubRect)
+            let innerCutR = hubRadius * 1.18
+            let outerCutR = min(bezelR - 1.0, reelR * 0.86)
+            if outerCutR > innerCutR + 2 {
+                let halfSpan = 0.42
+                for spoke in 0..<3 {
+                    let midAngle = angleRad + Double(spoke) * (2.0 * .pi / 3.0)
+                    let a0 = midAngle - halfSpan
+                    let a1 = midAngle + halfSpan
+                    var window = Path()
+                    window.addArc(center: center, radius: outerCutR, startAngle: .radians(a0), endAngle: .radians(a1), clockwise: false)
+                    window.addArc(center: center, radius: innerCutR, startAngle: .radians(a1 - 0.06), endAngle: .radians(a0 + 0.06), clockwise: true)
+                    window.closeSubpath()
+                    p.addPath(window)
+                }
+            }
+            washPath = p
+        } else {
+            washPath = Path(ellipseIn: hubRect)
+        }
         ctx.fill(
-            Path(ellipseIn: hubRect),
+            washPath,
             with: .radialGradient(
                 Gradient(stops: [
                     .init(color: .white.opacity(0.14), location: 0.0),
                     .init(color: .clear, location: 0.52),
                     .init(color: .black.opacity(0.28), location: 1.0),
                 ]),
-                center: CGPoint(x: center.x - hubRadius * 0.24, y: center.y - hubRadius * 0.24),
+                center: CGPoint(x: center.x - bezelR * 0.24, y: center.y - bezelR * 0.24),
                 startRadius: 1,
-                endRadius: hubRadius
-            )
+                endRadius: max(2, bezelR)
+            ),
+            style: FillStyle(eoFill: clipToCutouts)
         )
 
         // Crisp machined outer bezel ring around artwork label
         ctx.stroke(Path(ellipseIn: hubRect), with: .color(.black.opacity(0.42)), lineWidth: 2.0)
-        ctx.stroke(Path(ellipseIn: hubRect.insetBy(dx: 0.9, dy: 0.9)), with: .color(.white.opacity(0.34)), lineWidth: 0.9)
+        let insetHubRect = hubRect.insetBy(dx: 0.9, dy: 0.9)
+        if !insetHubRect.isNull, insetHubRect.width > 0, insetHubRect.height > 0 {
+            ctx.stroke(Path(ellipseIn: insetHubRect), with: .color(.white.opacity(0.34)), lineWidth: 0.9)
+        }
 
         // Rotating 3-prong NAB metal spindle in the center (matches Android TapeDeck.kt)
         let spindleR = max(5.0, hubRadius * 0.23)
@@ -316,7 +383,8 @@ extension TapeDeckSkinView {
         ctx: inout GraphicsContext,
         geometry: TapeReelsGeometry,
         progress: Double,
-        travelRadii: Double
+        travelRadii: Double,
+        palette: TapeDeckFinishPalette
     ) {
         guard let spec = geometry.continuousTapePath(progress: progress) else { return }
 
@@ -366,15 +434,14 @@ extension TapeDeckSkinView {
             with: .color(.black.opacity(0.45)),
             style: shadowStyle
         )
-        // Warm dark brown-black magnetic oxide ribbon (matches outermost wound turn)
+        // Magnetic oxide ribbon (matches Classic brown vs Jet black tape setting)
         ctx.stroke(
             tapePath,
-            with: .color(Color(red: 0.25, green: 0.17, blue: 0.12)),
+            with: .color(palette.tapeMid),
             style: baseStyle
         )
 
-        // Moving warm specular glints along the rolling tape (Android TapeDeck.kt parity:
-        // #66FFE2C4, glint = 0.22r, gap = 0.33r, 64 quantized dash phase slots driven by travelRadii)
+        // Moving specular glints along the rolling tape (Android TapeDeck.kt parity)
         let glint = CGFloat(geometry.radius * 0.22)
         let gap = CGFloat(geometry.radius * 0.33)
         let period = glint + gap
@@ -393,7 +460,7 @@ extension TapeDeckSkinView {
             )
             ctx.stroke(
                 tapePath,
-                with: .color(Color(red: 1.0, green: 226.0 / 255.0, blue: 196.0 / 255.0, opacity: 0.40)),
+                with: .color(palette.tapeLight.opacity(0.42)),
                 style: glintStyle
             )
         }

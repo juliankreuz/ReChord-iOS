@@ -250,248 +250,175 @@ struct VinylTonearmCanvasView: View, Animatable {
     }
 }
 
-// MARK: - 16 Vinyl Finishes Palette & Swatch View (Shared by VinylSkinView & VinylAppearanceEditorView)
+// MARK: - 16 Vinyl Finishes Palette & Swatch View (Android VinylRecord.kt resolveVinylColors 1:1)
 
 public struct VinylFinishPalette: Sendable {
     public let base: Color
-    public let innerBase: Color
-    public let edgeBase: Color
-    public let groove: Color
-    public let sheen: Color
+    public let tint: Color
+    public let darkTint: Color
     public let accent: Color
+    public let sheen: Color
+
+    public static let defaultCustomHex = "C53C54"
+
+    private static func lerp(_ a: Color.Resolved, _ b: Color.Resolved, _ t: Float) -> Color.Resolved {
+        let k = min(1, max(0, t))
+        return Color.Resolved(
+            red: a.red + (b.red - a.red) * k,
+            green: a.green + (b.green - a.green) * k,
+            blue: a.blue + (b.blue - a.blue) * k,
+            opacity: a.opacity + (b.opacity - a.opacity) * k
+        )
+    }
+
+    private static func luminance(_ c: Color.Resolved) -> Float {
+        0.2126 * c.red + 0.7152 * c.green + 0.0722 * c.blue
+    }
 
     public static func resolve(
         finish: VinylFinish,
+        colorMode: VinylColorMode = .black,
         customColorHex: String? = nil,
+        secondaryColorHex: String? = nil,
         tintSample: ArtworkTintSample = .neutral
     ) -> VinylFinishPalette {
-        if let custom = Color(hexString: customColorHex) {
+        if finish == .goldRecord {
             return VinylFinishPalette(
-                base: custom,
-                innerBase: custom.opacity(0.92),
-                edgeBase: custom.opacity(0.84),
-                groove: .white.opacity(0.45),
-                sheen: .white.opacity(0.30),
-                accent: custom
+                base: Color(red: 0xC8 / 255.0, green: 0xA0 / 255.0, blue: 0x42 / 255.0),
+                tint: Color(red: 0xF7 / 255.0, green: 0xE2 / 255.0, blue: 0x9C / 255.0),
+                darkTint: Color(red: 0x6B / 255.0, green: 0x4E / 255.0, blue: 0x12 / 255.0),
+                accent: Color(red: 0xE6 / 255.0, green: 0xC3 / 255.0, blue: 0x67 / 255.0),
+                sheen: Color(red: 1.0, green: 0.94, blue: 0.72).opacity(0.36)
             )
         }
-        switch finish {
-        case .classicBlack:
-            return VinylFinishPalette(
-                base: Color(white: 0.065),
-                innerBase: Color(white: 0.09),
-                edgeBase: Color(white: 0.045),
-                groove: Color(white: 0.24),
-                sheen: .white.opacity(0.22),
-                accent: Color(white: 0.35)
-            )
-        case .obsidianGold:
-            return VinylFinishPalette(
-                base: Color(white: 0.06),
-                innerBase: Color(red: 0.12, green: 0.10, blue: 0.05),
-                edgeBase: Color(white: 0.04),
-                groove: Color(red: 0.80, green: 0.64, blue: 0.26),
-                sheen: Color(red: 0.96, green: 0.82, blue: 0.42).opacity(0.34),
-                accent: Color(red: 0.88, green: 0.70, blue: 0.28)
-            )
-        case .pearlWhite:
-            return VinylFinishPalette(
-                base: Color(white: 0.90),
-                innerBase: Color(white: 0.95),
-                edgeBase: Color(white: 0.82),
-                groove: Color(white: 0.64),
-                sheen: .white.opacity(0.48),
-                accent: Color(white: 0.85)
-            )
-        case .crimsonRuby:
-            return VinylFinishPalette(
-                base: Color(red: 0.42, green: 0.05, blue: 0.11),
-                innerBase: Color(red: 0.54, green: 0.09, blue: 0.16),
-                edgeBase: Color(red: 0.28, green: 0.03, blue: 0.07),
-                groove: Color(red: 0.78, green: 0.22, blue: 0.28),
-                sheen: .white.opacity(0.26),
-                accent: Color(red: 0.80, green: 0.18, blue: 0.26)
-            )
-        case .cobaltBlue:
-            return VinylFinishPalette(
-                base: Color(red: 0.07, green: 0.18, blue: 0.46),
-                innerBase: Color(red: 0.11, green: 0.26, blue: 0.58),
-                edgeBase: Color(red: 0.04, green: 0.11, blue: 0.30),
-                groove: Color(red: 0.26, green: 0.46, blue: 0.84),
-                sheen: .white.opacity(0.26),
-                accent: Color(red: 0.24, green: 0.46, blue: 0.86)
-            )
-        case .emeraldJade:
-            return VinylFinishPalette(
-                base: Color(red: 0.04, green: 0.26, blue: 0.17),
-                innerBase: Color(red: 0.08, green: 0.36, blue: 0.24),
-                edgeBase: Color(red: 0.02, green: 0.16, blue: 0.10),
-                groove: Color(red: 0.18, green: 0.56, blue: 0.38),
-                sheen: .white.opacity(0.24),
-                accent: Color(red: 0.18, green: 0.58, blue: 0.38)
-            )
-        case .amberHoney:
-            return VinylFinishPalette(
-                base: Color(red: 0.54, green: 0.31, blue: 0.05),
-                innerBase: Color(red: 0.68, green: 0.42, blue: 0.09),
-                edgeBase: Color(red: 0.36, green: 0.19, blue: 0.03),
-                groove: Color(red: 0.88, green: 0.60, blue: 0.18),
-                sheen: .white.opacity(0.30),
-                accent: Color(red: 0.90, green: 0.62, blue: 0.18)
-            )
-        case .smokedClear:
-            return VinylFinishPalette(
-                base: Color(white: 0.20).opacity(0.68),
-                innerBase: Color(white: 0.28).opacity(0.62),
-                edgeBase: Color(white: 0.12).opacity(0.76),
-                groove: Color(white: 0.52),
-                sheen: .white.opacity(0.36),
-                accent: Color(white: 0.58)
-            )
-        case .frostedIce:
-            return VinylFinishPalette(
-                base: Color(red: 0.72, green: 0.84, blue: 0.92).opacity(0.72),
-                innerBase: Color(red: 0.82, green: 0.91, blue: 0.97).opacity(0.66),
-                edgeBase: Color(red: 0.58, green: 0.74, blue: 0.86).opacity(0.78),
-                groove: .white,
-                sheen: .white.opacity(0.46),
-                accent: Color(red: 0.84, green: 0.92, blue: 0.98)
-            )
-        case .roseQuartz:
-            return VinylFinishPalette(
-                base: Color(red: 0.68, green: 0.40, blue: 0.48),
-                innerBase: Color(red: 0.78, green: 0.50, blue: 0.58),
-                edgeBase: Color(red: 0.52, green: 0.28, blue: 0.36),
-                groove: Color(red: 0.92, green: 0.70, blue: 0.76),
-                sheen: .white.opacity(0.32),
-                accent: Color(red: 0.88, green: 0.64, blue: 0.70)
-            )
-        case .violetHaze:
-            return VinylFinishPalette(
-                base: Color(red: 0.24, green: 0.12, blue: 0.38),
-                innerBase: Color(red: 0.34, green: 0.18, blue: 0.50),
-                edgeBase: Color(red: 0.14, green: 0.07, blue: 0.24),
-                groove: Color(red: 0.56, green: 0.38, blue: 0.74),
-                sheen: .white.opacity(0.28),
-                accent: Color(red: 0.54, green: 0.36, blue: 0.72)
-            )
-        case .midnightSplatter:
-            return VinylFinishPalette(
-                base: Color(red: 0.05, green: 0.07, blue: 0.14),
-                innerBase: Color(red: 0.08, green: 0.11, blue: 0.20),
-                edgeBase: Color(red: 0.03, green: 0.04, blue: 0.09),
-                groove: Color(red: 0.34, green: 0.46, blue: 0.68),
-                sheen: .white.opacity(0.28),
-                accent: Color(red: 0.44, green: 0.68, blue: 0.92)
-            )
-        case .goldMetallic:
-            return VinylFinishPalette(
-                base: Color(red: 0.74, green: 0.56, blue: 0.18),
-                innerBase: Color(red: 0.86, green: 0.70, blue: 0.28),
-                edgeBase: Color(red: 0.56, green: 0.40, blue: 0.10),
-                groove: Color(red: 0.96, green: 0.84, blue: 0.46),
-                sheen: .white.opacity(0.42),
-                accent: Color(red: 0.94, green: 0.78, blue: 0.36)
-            )
-        case .silverChrome:
-            return VinylFinishPalette(
-                base: Color(white: 0.68),
-                innerBase: Color(white: 0.80),
-                edgeBase: Color(white: 0.52),
-                groove: Color(white: 0.90),
-                sheen: .white.opacity(0.50),
-                accent: Color(white: 0.82)
-            )
-        case .copperBronze:
-            return VinylFinishPalette(
-                base: Color(red: 0.62, green: 0.35, blue: 0.20),
-                innerBase: Color(red: 0.74, green: 0.46, blue: 0.28),
-                edgeBase: Color(red: 0.44, green: 0.23, blue: 0.12),
-                groove: Color(red: 0.86, green: 0.58, blue: 0.40),
-                sheen: .white.opacity(0.36),
-                accent: Color(red: 0.82, green: 0.54, blue: 0.36)
-            )
-        case .artworkMatched, .pictureDisc:
-            let base = tintSample.primary
-            return VinylFinishPalette(
-                base: base,
-                innerBase: tintSample.secondary,
-                edgeBase: base.opacity(0.86),
-                groove: .white.opacity(0.42),
-                sheen: .white.opacity(0.32),
-                accent: tintSample.secondary
-            )
+
+        let env = EnvironmentValues()
+        let blackBase = Color(red: 0x17 / 255.0, green: 0x18 / 255.0, blue: 0x1A / 255.0).resolve(in: env)
+        let darkNeutral = Color(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x16 / 255.0).resolve(in: env)
+        let white = Color.white.resolve(in: env)
+        let black = Color.black.resolve(in: env)
+        let warmGold = Color(red: 0xE7 / 255.0, green: 0xD3 / 255.0, blue: 0xA3 / 255.0).resolve(in: env)
+
+        let effectiveMode: VinylColorMode = finish == .pictureDisc ? .black : colorMode
+        let rawColor: Color
+        switch effectiveMode {
+        case .black:
+            rawColor = Color(blackBase)
+        case .album:
+            rawColor = tintSample.primary
+        case .custom:
+            rawColor = Color(hexString: customColorHex) ?? Color(hexString: defaultCustomHex) ?? Color(red: 0xC5 / 255.0, green: 0x3C / 255.0, blue: 0x54 / 255.0)
         }
+        let rawR = rawColor.resolve(in: env)
+        let isPureWhite = rawR.red > 0.98 && rawR.green > 0.98 && rawR.blue > 0.98
+        let isNeutral = effectiveMode == .black || isPureWhite
+
+        let baseR: Color.Resolved
+        if isNeutral {
+            baseR = blackBase
+        } else {
+            let opaqueRaw = Color.Resolved(red: rawR.red, green: rawR.green, blue: rawR.blue, opacity: 1.0)
+            let darkenAmount: Float = luminance(opaqueRaw) > 0.55 ? 0.34 : 0.16
+            baseR = lerp(opaqueRaw, darkNeutral, darkenAmount)
+        }
+
+        let customAccentR: Color.Resolved? = (effectiveMode == .custom)
+            ? Color(hexString: secondaryColorHex)?.resolve(in: env)
+            : nil
+
+        let tintR = customAccentR ?? lerp(baseR, white, isNeutral ? 0.44 : 0.60)
+        let darkTintR = lerp(baseR, black, 0.72)
+        let accentR = customAccentR ?? lerp(tintR, warmGold, isNeutral ? 0.25 : 0.15)
+        let sheenOpacity: Double = (finish == .metallic || finish == .shimmer) ? 0.36 : 0.24
+
+        return VinylFinishPalette(
+            base: Color(baseR),
+            tint: Color(tintR),
+            darkTint: Color(darkTintR),
+            accent: Color(accentR),
+            sheen: .white.opacity(sheenOpacity)
+        )
     }
 }
 
 /// Miniature `56 pt` visual vinyl disc swatch used in `VinylAppearanceEditorView`.
 public struct VinylFinishSwatch: View {
     public let finish: VinylFinish
+    public let colorMode: VinylColorMode
+    public let customColorHex: String?
+    public let secondaryColorHex: String?
     public let tintSample: ArtworkTintSample
+    public let song: Song?
     public let size: CGFloat
 
-    public init(finish: VinylFinish, tintSample: ArtworkTintSample = .neutral, size: CGFloat = 56) {
+    @Environment(\.displayScale) private var displayScale
+
+    public init(
+        finish: VinylFinish,
+        colorMode: VinylColorMode = .black,
+        customColorHex: String? = nil,
+        secondaryColorHex: String? = nil,
+        tintSample: ArtworkTintSample = .neutral,
+        song: Song? = nil,
+        size: CGFloat = 56
+    ) {
         self.finish = finish
+        self.colorMode = colorMode
+        self.customColorHex = customColorHex
+        self.secondaryColorHex = secondaryColorHex
         self.tintSample = tintSample
+        self.song = song
         self.size = size
     }
 
     public var body: some View {
-        let pal = VinylFinishPalette.resolve(finish: finish, tintSample: tintSample)
+        let pal = VinylFinishPalette.resolve(
+            finish: finish,
+            colorMode: colorMode,
+            customColorHex: customColorHex,
+            secondaryColorHex: secondaryColorHex,
+            tintSample: tintSample
+        )
+        let isPictureWithArt = finish == .pictureDisc && song != nil
+        let cached = VinylTextureCache.shared.discTexture(
+            finish: finish,
+            radius: size * 0.5,
+            scale: displayScale,
+            palette: pal,
+            pictureGroovesOnly: isPictureWithArt
+        )
         ZStack {
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [pal.innerBase, pal.base, pal.edgeBase],
-                        center: .center,
-                        startRadius: size * 0.14,
-                        endRadius: size * 0.5
-                    )
+            if isPictureWithArt, let song {
+                SongArtworkView(
+                    song: song,
+                    size: size,
+                    cornerRadius: size * 0.5,
+                    showBorder: false
                 )
-            // Micro grooves
-            ForEach([0.30, 0.37, 0.44], id: \.self) { frac in
+                .clipShape(Circle())
+            }
+            if let cached {
+                Image(decorative: cached.image, scale: cached.scale)
+                    .resizable()
+                    .interpolation(.medium)
+                    .frame(width: size, height: size)
+            } else {
                 Circle()
-                    .strokeBorder(pal.groove.opacity(0.28), lineWidth: 0.6)
-                    .frame(width: size * frac * 2, height: size * frac * 2)
+                    .fill(pal.base)
+                    .frame(width: size, height: size)
             }
-            if finish == .midnightSplatter {
-                ForEach(0..<10, id: \.self) { i in
-                    let angle = Double(i) * 2.39996
-                    let r = size * CGFloat(0.24 + Double(i % 4) * 0.055)
-                    Circle()
-                        .fill(i % 2 == 0 ? Color.white.opacity(0.75) : Color(red: 0.38, green: 0.74, blue: 0.96).opacity(0.75))
-                        .frame(width: 3, height: 3)
-                        .offset(x: cos(angle) * r, y: sin(angle) * r)
-                }
+            if !isPictureWithArt {
+                Circle()
+                    .fill(tintSample.primary.opacity(0.65))
+                    .background(Color(red: 0x2B / 255.0, green: 0x2D / 255.0, blue: 0x33 / 255.0), in: Circle())
+                    .frame(width: size * 0.42, height: size * 0.42)
+                    .overlay(Circle().strokeBorder(.black.opacity(0.35), lineWidth: 0.8))
             }
-            // Bowtie sheen
-            Circle()
-                .fill(
-                    AngularGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: pal.sheen, location: 0.12),
-                            .init(color: .clear, location: 0.25),
-                            .init(color: .clear, location: 0.50),
-                            .init(color: pal.sheen.opacity(0.75), location: 0.62),
-                            .init(color: .clear, location: 0.75),
-                            .init(color: .clear, location: 1.0),
-                        ],
-                        center: .center
-                    )
-                )
-            // Center label dot + spindle
-            Circle()
-                .fill(pal.accent.opacity(0.85))
-                .frame(width: size * 0.32, height: size * 0.32)
             Circle()
                 .fill(.black)
                 .frame(width: size * 0.09, height: size * 0.09)
         }
         .frame(width: size, height: size)
-        .overlay(
-            Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.75)
-        )
+        .clipShape(Circle())
     }
 }

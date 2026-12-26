@@ -26,14 +26,19 @@ extension NowPlayingView {
     }
 
     var backdropLayer: some View {
-        let effectiveTint = player.settings.dynamicArtworkTint ? tintSample : .neutral
+        let theme = skin == .default ? player.settings.playerTheme : .default
+        let useTint = player.settings.dynamicArtworkTint && theme != .simple
+        let effectiveTint = useTint ? tintSample : .neutral
         return ZStack {
             Color(red: 0.04, green: 0.04, blue: 0.05)
-            DynamicMeshBackdropView(
-                tint: effectiveTint,
-                reduceBlur: reduceBlur
-            )
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: effectiveTint)
+            if theme != .simple {
+                DynamicMeshBackdropView(
+                    tint: effectiveTint,
+                    reduceBlur: reduceBlur || theme == .legacy
+                )
+                .opacity(theme == .legacy ? 0.68 : 1.0)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: effectiveTint)
+            }
         }
     }
 

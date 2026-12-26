@@ -30,30 +30,25 @@ public final class AppSettings {
     }
 
     // MARK: - Account & Scrobbling (non-secret preferences; tokens live exclusively in KeychainStore)
-    public var listenBrainzEnabled: Bool {
-        didSet { defaults.set(listenBrainzEnabled, forKey: Keys.listenBrainzEnabled) }
-    }
-    public var scrobblePrimaryArtistOnly: Bool {
-        didSet { defaults.set(scrobblePrimaryArtistOnly, forKey: Keys.scrobblePrimaryArtistOnly) }
-    }
-    public var discordRpcEnabled: Bool {
-        didSet { defaults.set(discordRpcEnabled, forKey: Keys.discordRpcEnabled) }
-    }
-    public var discordUsername: String {
-        didSet { defaults.set(discordUsername, forKey: Keys.discordUsername) }
-    }
-    public var discordStatus: String {
-        didSet { defaults.set(discordStatus, forKey: Keys.discordStatus) }
-    }
-    public var discordActivityKind: String {
-        didSet { defaults.set(discordActivityKind, forKey: Keys.discordActivityKind) }
-    }
-    public var discordArtworkSource: String {
-        didSet { defaults.set(discordArtworkSource, forKey: Keys.discordArtworkSource) }
-    }
-    public var discordShowOutputDevice: Bool {
-        didSet { defaults.set(discordShowOutputDevice, forKey: Keys.discordShowOutputDevice) }
-    }
+    public var listenBrainzEnabled: Bool { didSet { defaults.set(listenBrainzEnabled, forKey: Keys.listenBrainzEnabled) } }
+    public var scrobblePrimaryArtistOnly: Bool { didSet { defaults.set(scrobblePrimaryArtistOnly, forKey: Keys.scrobblePrimaryArtistOnly) } }
+    public var discordRpcEnabled: Bool { didSet { defaults.set(discordRpcEnabled, forKey: Keys.discordRpcEnabled) } }
+    public var discordUsername: String { didSet { defaults.set(discordUsername, forKey: Keys.discordUsername) } }
+    public var discordDisplayName: String { didSet { defaults.set(discordDisplayName, forKey: Keys.discordDisplayName) } }
+    public var discordAvatarHash: String { didSet { defaults.set(discordAvatarHash, forKey: Keys.discordAvatarHash) } }
+    public var discordStatus: String { didSet { defaults.set(discordStatus, forKey: Keys.discordStatus) } }
+    public var discordActivityKind: String { didSet { defaults.set(discordActivityKind, forKey: Keys.discordActivityKind) } }
+    public var discordActivityName: String { didSet { defaults.set(discordActivityName, forKey: Keys.discordActivityName) } }
+    public var discordArtworkSource: String { didSet { defaults.set(discordArtworkSource, forKey: Keys.discordArtworkSource) } }
+    public var discordUseDetails: Bool { didSet { defaults.set(discordUseDetails, forKey: Keys.discordUseDetails) } }
+    public var discordShowAudioQuality: Bool { didSet { defaults.set(discordShowAudioQuality, forKey: Keys.discordShowAudioQuality) } }
+    public var discordShowOutputDevice: Bool { didSet { defaults.set(discordShowOutputDevice, forKey: Keys.discordShowOutputDevice) } }
+    public var discordAdvancedMode: Bool { didSet { defaults.set(discordAdvancedMode, forKey: Keys.discordAdvancedMode) } }
+    public var discordButton1Text: String { didSet { defaults.set(discordButton1Text, forKey: Keys.discordButton1Text) } }
+    public var discordButton1Visible: Bool { didSet { defaults.set(discordButton1Visible, forKey: Keys.discordButton1Visible) } }
+    public var discordButton2Text: String { didSet { defaults.set(discordButton2Text, forKey: Keys.discordButton2Text) } }
+    public var discordButton2Visible: Bool { didSet { defaults.set(discordButton2Visible, forKey: Keys.discordButton2Visible) } }
+    public var discordInfoDismissed: Bool { didSet { defaults.set(discordInfoDismissed, forKey: Keys.discordInfoDismissed) } }
 
     // MARK: - Audio Quality & Sources
     public var directSourceStream: Bool {
@@ -80,6 +75,10 @@ public final class AppSettings {
     }
     public var dolbyAtmosSpatial: Bool {
         didSet { defaults.set(dolbyAtmosSpatial, forKey: Keys.dolbyAtmosSpatial) }
+    }
+    /// In-app ReChord stereo-widener spatial effect (bypassed in Pure Path or Dolby Atmos).
+    public var spatialAudio: Bool {
+        didSet { defaults.set(spatialAudio, forKey: Keys.spatialAudio) }
     }
     public var jioSaavnEnabled: Bool {
         didSet { defaults.set(jioSaavnEnabled, forKey: Keys.jioSaavnEnabled) }
@@ -170,48 +169,34 @@ public final class AppSettings {
     public var replayGainPreventClipping: Bool {
         didSet { defaults.set(replayGainPreventClipping, forKey: Keys.replayGainPreventClipping) }
     }
-    public var crossfadeSeconds: Double {
-        didSet { defaults.set(crossfadeSeconds, forKey: Keys.crossfadeSeconds) }
+    public var crossfadeSeconds: Double { didSet { defaults.set(crossfadeSeconds, forKey: Keys.crossfadeSeconds) } }
+    public var automixEnabled: Bool { didSet { defaults.set(automixEnabled, forKey: Keys.automixEnabled) } }
+    public var automixStylePreset: AutomixStylePreset { didSet { defaults.set(automixStylePreset.rawValue, forKey: Keys.automixStylePreset) } }
+    public var automixPerformanceMode: AutomixPerformanceMode { didSet { defaults.set(automixPerformanceMode.rawValue, forKey: Keys.automixPerformanceMode) } }
+    public var automixLoudnessMatch: Bool { didSet { defaults.set(automixLoudnessMatch, forKey: Keys.automixLoudnessMatch) } }
+    public var automixHarmonicAware: Bool { didSet { defaults.set(automixHarmonicAware, forKey: Keys.automixHarmonicAware) } }
+    public var automixLiveBadge: Bool { didSet { defaults.set(automixLiveBadge, forKey: Keys.automixLiveBadge) } }
+    public var automixSmartQueueOrder: Bool { didSet { defaults.set(automixSmartQueueOrder, forKey: Keys.automixSmartQueueOrder) } }
+    public var automixArtTransition: Bool { didSet { defaults.set(automixArtTransition, forKey: Keys.automixArtTransition) } }
+    public var automixMiniArtTransition: Bool { didSet { defaults.set(automixMiniArtTransition, forKey: Keys.automixMiniArtTransition) } }
+    public var gaplessPlayback: Bool { didSet { defaults.set(gaplessPlayback, forKey: Keys.gaplessPlayback) } }
+    public var skipSilence: Bool { didSet { defaults.set(skipSilence, forKey: Keys.skipSilence) } }
+    public var audioNormalization: Bool { didSet { defaults.set(audioNormalization, forKey: Keys.audioNormalization) } }
+    public var loudnessOffOnSpeaker: Bool { didSet { defaults.set(loudnessOffOnSpeaker, forKey: Keys.loudnessOffOnSpeaker) } }
+    public var playResetsShuffle: Bool { didSet { defaults.set(playResetsShuffle, forKey: Keys.playResetsShuffle) } }
+    public var continueNextAlbum: Bool { didSet { defaults.set(continueNextAlbum, forKey: Keys.continueNextAlbum) } }
+    public var playbackFadeMs: Int {
+        didSet {
+            let sanitized = Self.sanitizePlaybackFadeMs(playbackFadeMs)
+            if playbackFadeMs != sanitized {
+                playbackFadeMs = sanitized
+                return
+            }
+            defaults.set(sanitized, forKey: Keys.playbackFadeMs)
+            defaults.set(sanitized > 0, forKey: Keys.playbackFade)
+        }
     }
-    public var automixEnabled: Bool {
-        didSet { defaults.set(automixEnabled, forKey: Keys.automixEnabled) }
-    }
-    public var automixStylePreset: AutomixStylePreset {
-        didSet { defaults.set(automixStylePreset.rawValue, forKey: Keys.automixStylePreset) }
-    }
-    public var automixLoudnessMatch: Bool {
-        didSet { defaults.set(automixLoudnessMatch, forKey: Keys.automixLoudnessMatch) }
-    }
-    public var automixHarmonicAware: Bool {
-        didSet { defaults.set(automixHarmonicAware, forKey: Keys.automixHarmonicAware) }
-    }
-    public var automixLiveBadge: Bool {
-        didSet { defaults.set(automixLiveBadge, forKey: Keys.automixLiveBadge) }
-    }
-    public var automixSmartQueueOrder: Bool {
-        didSet { defaults.set(automixSmartQueueOrder, forKey: Keys.automixSmartQueueOrder) }
-    }
-    public var gaplessPlayback: Bool {
-        didSet { defaults.set(gaplessPlayback, forKey: Keys.gaplessPlayback) }
-    }
-    public var skipSilence: Bool {
-        didSet { defaults.set(skipSilence, forKey: Keys.skipSilence) }
-    }
-    public var audioNormalization: Bool {
-        didSet { defaults.set(audioNormalization, forKey: Keys.audioNormalization) }
-    }
-    public var playResetsShuffle: Bool {
-        didSet { defaults.set(playResetsShuffle, forKey: Keys.playResetsShuffle) }
-    }
-    public var continueNextAlbum: Bool {
-        didSet { defaults.set(continueNextAlbum, forKey: Keys.continueNextAlbum) }
-    }
-    public var playbackFade: Bool {
-        didSet { defaults.set(playbackFade, forKey: Keys.playbackFade) }
-    }
-    public var sleepTimerFadeOut: Bool {
-        didSet { defaults.set(sleepTimerFadeOut, forKey: Keys.sleepTimerFadeOut) }
-    }
+    public var sleepTimerFadeOut: Bool { didSet { defaults.set(sleepTimerFadeOut, forKey: Keys.sleepTimerFadeOut) } }
 
     // MARK: - 12-Band Equalizer, Tone Pad & Parametric EQ (PEQ)
     public var eqEnabled: Bool {
@@ -339,60 +324,45 @@ public final class AppSettings {
     }
 
     // MARK: - Now Playing Appearance
-    public var nowPlayingSkin: NowPlayingSkin {
-        didSet { defaults.set(nowPlayingSkin.rawValue, forKey: Keys.nowPlayingSkin) }
-    }
-    public var vinylFinish: VinylFinish {
-        didSet { defaults.set(vinylFinish.rawValue, forKey: Keys.vinylFinish) }
-    }
-    public var vinylFullDisc: Bool {
-        didSet { defaults.set(vinylFullDisc, forKey: Keys.vinylFullDisc) }
-    }
+    public var nowPlayingSkin: NowPlayingSkin { didSet { defaults.set(nowPlayingSkin.rawValue, forKey: Keys.nowPlayingSkin) } }
+    public var vinylFinish: VinylFinish { didSet { defaults.set(vinylFinish.rawValue, forKey: Keys.vinylFinish) } }
+    public var vinylColorMode: VinylColorMode { didSet { defaults.set(vinylColorMode.rawValue, forKey: Keys.vinylColorMode) } }
+    public var vinylFullDisc: Bool { didSet { defaults.set(vinylFullDisc, forKey: Keys.vinylFullDisc) } }
     public var vinylCustomColorHex: String? {
         didSet {
-            if let hex = vinylCustomColorHex, !hex.isEmpty {
-                defaults.set(hex, forKey: Keys.vinylCustomColorHex)
-            } else {
-                defaults.removeObject(forKey: Keys.vinylCustomColorHex)
-            }
+            if let hex = vinylCustomColorHex, !hex.isEmpty { defaults.set(hex, forKey: Keys.vinylCustomColorHex) }
+            else { defaults.removeObject(forKey: Keys.vinylCustomColorHex) }
         }
     }
-    public var tapeDeckFinish: TapeDeckFinish {
-        didSet { defaults.set(tapeDeckFinish.rawValue, forKey: Keys.tapeDeckFinish) }
+    public var vinylSecondaryColorHex: String? {
+        didSet {
+            if let hex = vinylSecondaryColorHex, !hex.isEmpty { defaults.set(hex, forKey: Keys.vinylSecondaryColorHex) }
+            else { defaults.removeObject(forKey: Keys.vinylSecondaryColorHex) }
+        }
     }
+    public var tapeDeckFinish: TapeDeckFinish { didSet { defaults.set(tapeDeckFinish.rawValue, forKey: Keys.tapeDeckFinish) } }
+    public var tapeDeckCover: TapeReelCover { didSet { defaults.set(tapeDeckCover.rawValue, forKey: Keys.tapeDeckCover) } }
+    public var tapeDeckColorMode: TapeReelColorMode { didSet { defaults.set(tapeDeckColorMode.rawValue, forKey: Keys.tapeDeckColorMode) } }
+    public var tapeColor: TapeColor { didSet { defaults.set(tapeColor.rawValue, forKey: Keys.tapeColor) } }
     public var tapeDeckCustomColorHex: String? {
         didSet {
-            if let hex = tapeDeckCustomColorHex, !hex.isEmpty {
-                defaults.set(hex, forKey: Keys.tapeDeckCustomColorHex)
-            } else {
-                defaults.removeObject(forKey: Keys.tapeDeckCustomColorHex)
-            }
+            if let hex = tapeDeckCustomColorHex, !hex.isEmpty { defaults.set(hex, forKey: Keys.tapeDeckCustomColorHex) }
+            else { defaults.removeObject(forKey: Keys.tapeDeckCustomColorHex) }
         }
     }
-    public var speakerConeFinish: SpeakerConeFinish {
-        didSet { defaults.set(speakerConeFinish.rawValue, forKey: Keys.speakerConeFinish) }
-    }
-    public var speakerColorMode: SpeakerColorMode {
-        didSet { defaults.set(speakerColorMode.rawValue, forKey: Keys.speakerColorMode) }
-    }
+    public var speakerConeFinish: SpeakerConeFinish { didSet { defaults.set(speakerConeFinish.rawValue, forKey: Keys.speakerConeFinish) } }
+    public var speakerColorMode: SpeakerColorMode { didSet { defaults.set(speakerColorMode.rawValue, forKey: Keys.speakerColorMode) } }
     public var speakerCustomColorHex: String? {
         didSet {
-            if let hex = speakerCustomColorHex, !hex.isEmpty {
-                defaults.set(hex, forKey: Keys.speakerCustomColorHex)
-            } else {
-                defaults.removeObject(forKey: Keys.speakerCustomColorHex)
-            }
+            if let hex = speakerCustomColorHex, !hex.isEmpty { defaults.set(hex, forKey: Keys.speakerCustomColorHex) }
+            else { defaults.removeObject(forKey: Keys.speakerCustomColorHex) }
         }
     }
-    public var speakerFullView: Bool {
-        didSet { defaults.set(speakerFullView, forKey: Keys.speakerFullView) }
-    }
-    public var speakerMoveWithMusic: Bool {
-        didSet { defaults.set(speakerMoveWithMusic, forKey: Keys.speakerMoveWithMusic) }
-    }
-    public var videoAspectSquare: Bool {
-        didSet { defaults.set(videoAspectSquare, forKey: Keys.videoAspectSquare) }
-    }
+    public var speakerFullView: Bool { didSet { defaults.set(speakerFullView, forKey: Keys.speakerFullView) } }
+    public var speakerMoveWithMusic: Bool { didSet { defaults.set(speakerMoveWithMusic, forKey: Keys.speakerMoveWithMusic) } }
+    public var playerTheme: PlayerTheme { didSet { defaults.set(playerTheme.rawValue, forKey: Keys.playerTheme) } }
+    public var spotifyCanvasAutoHide: Bool { didSet { defaults.set(spotifyCanvasAutoHide, forKey: Keys.spotifyCanvasAutoHide) } }
+    public var videoAspectSquare: Bool { didSet { defaults.set(videoAspectSquare, forKey: Keys.videoAspectSquare) } }
     public var lyricsStyle: LyricsStyle {
         didSet { defaults.set(lyricsStyle.rawValue, forKey: Keys.lyricsStyle) }
     }
@@ -411,9 +381,6 @@ public final class AppSettings {
     public var autoRomanizeLyrics: Bool {
         didSet { defaults.set(autoRomanizeLyrics, forKey: Keys.autoRomanizeLyrics) }
     }
-    public nonisolated static let minLyricsOffsetMs: Int = -5_000
-    public nonisolated static let maxLyricsOffsetMs: Int = 5_000
-
     public var swapTranslatedLyrics: Bool {
         didSet { defaults.set(swapTranslatedLyrics, forKey: Keys.swapTranslatedLyrics) }
     }
@@ -426,20 +393,6 @@ public final class AppSettings {
             }
             defaults.set(clamped, forKey: Keys.globalLyricsOffsetMs)
         }
-    }
-
-    public nonisolated static func clampLyricsOffsetMs(_ ms: Int) -> Int {
-        max(minLyricsOffsetMs, min(maxLyricsOffsetMs, ms))
-    }
-
-    public nonisolated static func clampLyricsOffsetMs(_ ms: Int64) -> Int64 {
-        max(Int64(minLyricsOffsetMs), min(Int64(maxLyricsOffsetMs), ms))
-    }
-
-    /// Combines the global lyrics timing offset with a per-song offset, clamped to ±5,000 ms.
-    public func effectiveLyricsOffsetMs(perSongMs: Int64) -> Int64 {
-        let clampedSong = Self.clampLyricsOffsetMs(perSongMs)
-        return Self.clampLyricsOffsetMs(Int64(globalLyricsOffsetMs) + clampedSong)
     }
     public var preferredTheme: AppThemePreference {
         didSet { defaults.set(preferredTheme.rawValue, forKey: Keys.preferredTheme) }
@@ -459,9 +412,11 @@ public final class AppSettings {
     public var appIconOption: AppIconOption {
         didSet { defaults.set(appIconOption.rawValue, forKey: Keys.appIconOption) }
     }
-    public var hideVolumeBar: Bool {
-        didSet { defaults.set(hideVolumeBar, forKey: Keys.hideVolumeBar) }
-    }
+    public var hideVolumeBar: Bool { didSet { defaults.set(hideVolumeBar, forKey: Keys.hideVolumeBar) } }
+    public var hideVolumeBarVinyl: Bool { didSet { defaults.set(hideVolumeBarVinyl, forKey: Keys.hideVolumeBarVinyl) } }
+    public var hideVolumeBarPoster: Bool { didSet { defaults.set(hideVolumeBarPoster, forKey: Keys.hideVolumeBarPoster) } }
+    public var hideVolumeBarTapeDeck: Bool { didSet { defaults.set(hideVolumeBarTapeDeck, forKey: Keys.hideVolumeBarTapeDeck) } }
+    public var hideVolumeBarSpeaker: Bool { didSet { defaults.set(hideVolumeBarSpeaker, forKey: Keys.hideVolumeBarSpeaker) } }
     public var showTotalDuration: Bool {
         didSet { defaults.set(showTotalDuration, forKey: Keys.showTotalDuration) }
     }
@@ -572,10 +527,6 @@ public final class AppSettings {
         didSet { defaults.set(showCacheFolder, forKey: Keys.showCacheFolder) }
     }
 
-    public nonisolated static func clampStreamAudioCacheMb(_ value: Int) -> Int {
-        max(128, min(10_240, value))
-    }
-
     // MARK: - Backup & Replay, Miscellaneous, Language & Apple Watch
     public var replayGenresEnabled: Bool {
         didSet { defaults.set(replayGenresEnabled, forKey: Keys.replayGenresEnabled) }
@@ -669,12 +620,23 @@ public final class AppSettings {
         self.userDisplayName = defaults.string(forKey: Keys.userDisplayName) ?? ""
         self.listenBrainzEnabled = defaults.object(forKey: Keys.listenBrainzEnabled) as? Bool ?? false
         self.scrobblePrimaryArtistOnly = defaults.object(forKey: Keys.scrobblePrimaryArtistOnly) as? Bool ?? false
-        self.discordRpcEnabled = defaults.object(forKey: Keys.discordRpcEnabled) as? Bool ?? false
+        self.discordRpcEnabled = defaults.object(forKey: Keys.discordRpcEnabled) as? Bool ?? true
         self.discordUsername = defaults.string(forKey: Keys.discordUsername) ?? ""
+        self.discordDisplayName = defaults.string(forKey: Keys.discordDisplayName) ?? ""
+        self.discordAvatarHash = defaults.string(forKey: Keys.discordAvatarHash) ?? ""
         self.discordStatus = defaults.string(forKey: Keys.discordStatus) ?? "online"
         self.discordActivityKind = defaults.string(forKey: Keys.discordActivityKind) ?? "listening"
+        self.discordActivityName = defaults.string(forKey: Keys.discordActivityName) ?? ""
         self.discordArtworkSource = defaults.string(forKey: Keys.discordArtworkSource) ?? "auto"
+        self.discordUseDetails = defaults.object(forKey: Keys.discordUseDetails) as? Bool ?? false
+        self.discordShowAudioQuality = defaults.object(forKey: Keys.discordShowAudioQuality) as? Bool ?? true
         self.discordShowOutputDevice = defaults.object(forKey: Keys.discordShowOutputDevice) as? Bool ?? true
+        self.discordAdvancedMode = defaults.object(forKey: Keys.discordAdvancedMode) as? Bool ?? false
+        self.discordButton1Text = defaults.string(forKey: Keys.discordButton1Text) ?? ""
+        self.discordButton1Visible = defaults.object(forKey: Keys.discordButton1Visible) as? Bool ?? true
+        self.discordButton2Text = defaults.string(forKey: Keys.discordButton2Text) ?? ""
+        self.discordButton2Visible = defaults.object(forKey: Keys.discordButton2Visible) as? Bool ?? true
+        self.discordInfoDismissed = defaults.object(forKey: Keys.discordInfoDismissed) as? Bool ?? false
 
         let savedDirect = defaults.object(forKey: Keys.directSourceStream) as? Bool
         let savedSeamless = defaults.object(forKey: Keys.seamlessQualityUpgrade) as? Bool
@@ -685,6 +647,7 @@ public final class AppSettings {
         self.wifiAudioQuality = StreamingAudioQuality.fromStored(defaults.string(forKey: Keys.wifiAudioQuality)) ?? .lossless
         self.mobileAudioQuality = StreamingAudioQuality.fromStored(defaults.string(forKey: Keys.mobileAudioQuality)) ?? .medium
         self.dolbyAtmosSpatial = defaults.object(forKey: Keys.dolbyAtmosSpatial) as? Bool ?? false
+        self.spatialAudio = defaults.object(forKey: Keys.spatialAudio) as? Bool ?? false
         self.jioSaavnEnabled = defaults.object(forKey: Keys.jioSaavnEnabled) as? Bool ?? false
         self.sourceUpgradeSlackSeconds = max(0, min(30, defaults.object(forKey: Keys.sourceUpgradeSlackSeconds) as? Int ?? 5))
 
@@ -703,7 +666,7 @@ public final class AppSettings {
         self.nativeSampleRateMatching = defaults.object(forKey: Keys.nativeSampleRateMatching) as? Bool ?? true
         self.enableDoP = defaults.object(forKey: Keys.enableDoP) as? Bool ?? false
         let savedRGEnabled = defaults.object(forKey: Keys.replayGainEnabled) as? Bool
-        let savedRGMode = defaults.string(forKey: Keys.replayGainMode).flatMap(ReplayGainMode.init)
+        let savedRGMode = ReplayGainMode.fromStored(defaults.string(forKey: Keys.replayGainMode))
         let resolvedRGMode: ReplayGainMode
         if let savedRGMode {
             resolvedRGMode = savedRGMode
@@ -719,25 +682,37 @@ public final class AppSettings {
         self.crossfadeSeconds = defaults.object(forKey: Keys.crossfadeSeconds) as? Double ?? 0.0
         self.automixEnabled = defaults.object(forKey: Keys.automixEnabled) as? Bool ?? false
         self.automixStylePreset = defaults.string(forKey: Keys.automixStylePreset).flatMap(AutomixStylePreset.init) ?? .auto
+        self.automixPerformanceMode = AutomixPerformanceMode.fromStored(defaults.string(forKey: Keys.automixPerformanceMode)) ?? .balanced
         self.automixLoudnessMatch = defaults.object(forKey: Keys.automixLoudnessMatch) as? Bool ?? true
         self.automixHarmonicAware = defaults.object(forKey: Keys.automixHarmonicAware) as? Bool ?? true
         self.automixLiveBadge = defaults.object(forKey: Keys.automixLiveBadge) as? Bool ?? true
         self.automixSmartQueueOrder = defaults.object(forKey: Keys.automixSmartQueueOrder) as? Bool ?? false
+        self.automixArtTransition = defaults.object(forKey: Keys.automixArtTransition) as? Bool ?? true
+        self.automixMiniArtTransition = defaults.object(forKey: Keys.automixMiniArtTransition) as? Bool ?? true
         self.gaplessPlayback = defaults.object(forKey: Keys.gaplessPlayback) as? Bool ?? true
         self.skipSilence = defaults.object(forKey: Keys.skipSilence) as? Bool ?? false
         self.audioNormalization = defaults.object(forKey: Keys.audioNormalization) as? Bool ?? false
+        self.loudnessOffOnSpeaker = defaults.object(forKey: Keys.loudnessOffOnSpeaker) as? Bool ?? true
         self.playResetsShuffle = defaults.object(forKey: Keys.playResetsShuffle) as? Bool ?? false
         self.continueNextAlbum = defaults.object(forKey: Keys.continueNextAlbum) as? Bool ?? false
-        self.playbackFade = defaults.object(forKey: Keys.playbackFade) as? Bool ?? true
+        if let storedFadeMs = defaults.object(forKey: Keys.playbackFadeMs) as? Int {
+            self.playbackFadeMs = Self.sanitizePlaybackFadeMs(storedFadeMs)
+        } else if let legacyFade = defaults.object(forKey: Keys.playbackFade) as? Bool {
+            self.playbackFadeMs = legacyFade ? 200 : 0
+        } else {
+            self.playbackFadeMs = 0
+        }
         self.sleepTimerFadeOut = defaults.object(forKey: Keys.sleepTimerFadeOut) as? Bool ?? true
 
         self.eqEnabled = defaults.object(forKey: Keys.eqEnabled) as? Bool ?? false
-        let savedUseTonePad = defaults.object(forKey: Keys.eqUseTonePad) as? Bool ?? false
+        let savedUseTonePad = defaults.object(forKey: Keys.eqUseTonePad) as? Bool
         let resolvedEqMode: EqualizerMode
         if let storedMode = EqualizerMode.fromStored(defaults.string(forKey: Keys.eqMode)) {
             resolvedEqMode = storedMode
-        } else {
+        } else if let savedUseTonePad {
             resolvedEqMode = savedUseTonePad ? .dynamic : .manual
+        } else {
+            resolvedEqMode = .dynamic
         }
         self.eqMode = resolvedEqMode
         self.eqUseTonePad = resolvedEqMode == .dynamic
@@ -782,16 +757,33 @@ public final class AppSettings {
         self.squareVideoThumbnails = defaults.object(forKey: Keys.squareVideoThumbnails) as? Bool ?? false
 
         self.nowPlayingSkin = defaults.string(forKey: Keys.nowPlayingSkin).flatMap(NowPlayingSkin.init) ?? .default
-        self.vinylFinish = defaults.string(forKey: Keys.vinylFinish).flatMap(VinylFinish.init) ?? .classicBlack
+        let rawVinylFinish = defaults.string(forKey: Keys.vinylFinish)
+        let savedVinylMode = VinylColorMode.fromStored(defaults.string(forKey: Keys.vinylColorMode))
+        let savedVinylHex = defaults.string(forKey: Keys.vinylCustomColorHex)
+        if savedVinylMode == nil, let legacy = VinylFinish.migrateLegacyPreset(rawVinylFinish) {
+            self.vinylFinish = legacy.finish
+            self.vinylColorMode = legacy.colorMode ?? (savedVinylHex != nil ? .custom : .black)
+            self.vinylCustomColorHex = savedVinylHex ?? legacy.customHex
+        } else {
+            self.vinylFinish = VinylFinish.fromStored(rawVinylFinish) ?? .plain
+            self.vinylColorMode = savedVinylMode ?? (savedVinylHex != nil ? .custom : .black)
+            self.vinylCustomColorHex = savedVinylHex
+        }
         self.vinylFullDisc = defaults.object(forKey: Keys.vinylFullDisc) as? Bool ?? false
-        self.vinylCustomColorHex = defaults.string(forKey: Keys.vinylCustomColorHex)
-        self.tapeDeckFinish = defaults.string(forKey: Keys.tapeDeckFinish).flatMap(TapeDeckFinish.init) ?? .brushedSilver
-        self.tapeDeckCustomColorHex = defaults.string(forKey: Keys.tapeDeckCustomColorHex)
-        self.speakerConeFinish = defaults.string(forKey: Keys.speakerConeFinish).flatMap(SpeakerConeFinish.init) ?? .paper
-        self.speakerColorMode = defaults.string(forKey: Keys.speakerColorMode).flatMap(SpeakerColorMode.init) ?? .graphite
+        self.vinylSecondaryColorHex = defaults.string(forKey: Keys.vinylSecondaryColorHex)
+        let savedTapeHex = defaults.string(forKey: Keys.tapeDeckCustomColorHex)
+        self.tapeDeckFinish = TapeDeckFinish.fromStored(defaults.string(forKey: Keys.tapeDeckFinish)) ?? .aluminum
+        self.tapeDeckCover = TapeReelCover.fromStored(defaults.string(forKey: Keys.tapeDeckCover)) ?? .center
+        self.tapeDeckColorMode = TapeReelColorMode.fromStored(defaults.string(forKey: Keys.tapeDeckColorMode)) ?? (savedTapeHex != nil ? .custom : .natural)
+        self.tapeColor = TapeColor.fromStored(defaults.string(forKey: Keys.tapeColor)) ?? .brown
+        self.tapeDeckCustomColorHex = savedTapeHex
+        self.speakerConeFinish = SpeakerConeFinish.fromStored(defaults.string(forKey: Keys.speakerConeFinish)) ?? .paper
+        self.speakerColorMode = SpeakerColorMode.fromStored(defaults.string(forKey: Keys.speakerColorMode)) ?? .graphite
         self.speakerCustomColorHex = defaults.string(forKey: Keys.speakerCustomColorHex)
         self.speakerFullView = defaults.object(forKey: Keys.speakerFullView) as? Bool ?? false
         self.speakerMoveWithMusic = defaults.object(forKey: Keys.speakerMoveWithMusic) as? Bool ?? true
+        self.playerTheme = PlayerTheme.fromStored(defaults.string(forKey: Keys.playerTheme)) ?? .default
+        self.spotifyCanvasAutoHide = defaults.object(forKey: Keys.spotifyCanvasAutoHide) as? Bool ?? true
         self.videoAspectSquare = defaults.object(forKey: Keys.videoAspectSquare) as? Bool ?? false
         self.lyricsStyle = defaults.string(forKey: Keys.lyricsStyle).flatMap(LyricsStyle.init) ?? .default
         self.syncedLyricsEnabled = defaults.object(forKey: Keys.syncedLyricsEnabled) as? Bool ?? true
@@ -809,7 +801,12 @@ public final class AppSettings {
         self.liquidGlassEnabled = defaults.object(forKey: Keys.liquidGlassEnabled) as? Bool ?? true
         self.artistSignaturesEnabled = defaults.object(forKey: Keys.artistSignaturesEnabled) as? Bool ?? true
         self.appIconOption = defaults.string(forKey: Keys.appIconOption).flatMap(AppIconOption.init) ?? .default
-        self.hideVolumeBar = defaults.object(forKey: Keys.hideVolumeBar) as? Bool ?? false
+        let legacyHideVolume = defaults.object(forKey: Keys.hideVolumeBar) as? Bool ?? false
+        self.hideVolumeBar = legacyHideVolume
+        self.hideVolumeBarVinyl = defaults.object(forKey: Keys.hideVolumeBarVinyl) as? Bool ?? legacyHideVolume
+        self.hideVolumeBarPoster = defaults.object(forKey: Keys.hideVolumeBarPoster) as? Bool ?? legacyHideVolume
+        self.hideVolumeBarTapeDeck = defaults.object(forKey: Keys.hideVolumeBarTapeDeck) as? Bool ?? legacyHideVolume
+        self.hideVolumeBarSpeaker = defaults.object(forKey: Keys.hideVolumeBarSpeaker) as? Bool ?? legacyHideVolume
         self.showTotalDuration = defaults.object(forKey: Keys.showTotalDuration) as? Bool ?? false
         self.hideStatusBarInPlayer = defaults.object(forKey: Keys.hideStatusBarInPlayer) as? Bool ?? false
         self.posterVisualizer = defaults.object(forKey: Keys.posterVisualizer) as? Bool ?? true

@@ -6,6 +6,37 @@ import Foundation
 import os
 import ReChordCore
 
+/// Resolved iOS system spatial / Dolby rendering mode reported by `AVAudioSession.renderingMode`.
+public enum AudioSpatialRenderingMode: String, Sendable, Equatable {
+    case notApplicable
+    case monoStereo
+    case surround
+    case spatialAudio
+    case dolbyAudio
+    case dolbyAtmos
+
+    /// True when iOS is actively rendering Dolby Atmos, Dolby Audio, surround, or Apple Spatial Audio.
+    public var isSpatialOrAtmos: Bool {
+        switch self {
+        case .dolbyAtmos, .dolbyAudio, .spatialAudio, .surround:
+            return true
+        case .notApplicable, .monoStereo:
+            return false
+        }
+    }
+
+    /// Concise user-facing label for Audio Output & Audio Pipeline sheets.
+    public var displayLabel: String? {
+        switch self {
+        case .dolbyAtmos: return "Dolby Atmos"
+        case .dolbyAudio: return "Dolby Audio"
+        case .spatialAudio: return "Apple Spatial Audio"
+        case .surround: return "Surround"
+        case .monoStereo, .notApplicable: return nil
+        }
+    }
+}
+
 /// Snapshot of the current iOS CoreAudio hardware route and sample rate.
 public struct AudioRouteSnapshot: Sendable, Equatable {
     public let routeKind: AudioRouteKind
@@ -17,6 +48,10 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
     public let systemOutputVolume: Float
     public let outputLatencySeconds: Double
     public let ioBufferDurationSeconds: Double
+    /// True when the active iOS output port (e.g. AirPods, Beats, built-in speakers) has Apple Spatial Audio enabled.
+    public let isSpatialAudioEnabled: Bool
+    /// Active system rendering mode reported by `AVAudioSession.renderingMode` (iOS 17.2+ / iOS 18+).
+    public let renderingMode: AudioSpatialRenderingMode
 
     public var isHardwareRateMatched: Bool {
         guard let req = requestedSampleRateHz, req > 0 else { return false }
@@ -31,7 +66,9 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
         outputChannels: Int = 2,
         systemOutputVolume: Float = 1.0,
         outputLatencySeconds: Double = 0,
-        ioBufferDurationSeconds: Double = 0
+        ioBufferDurationSeconds: Double = 0,
+        isSpatialAudioEnabled: Bool = false,
+        renderingMode: AudioSpatialRenderingMode = .notApplicable
     ) {
         self.routeKind = routeKind
         self.portName = portName
@@ -41,6 +78,8 @@ public struct AudioRouteSnapshot: Sendable, Equatable {
         self.systemOutputVolume = systemOutputVolume
         self.outputLatencySeconds = outputLatencySeconds
         self.ioBufferDurationSeconds = ioBufferDurationSeconds
+        self.isSpatialAudioEnabled = isSpatialAudioEnabled
+        self.renderingMode = renderingMode
     }
 }
 
@@ -75,13 +114,17 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
 
     func configurePlaybackCategory(useDirectHardwarePolicy: Bool) throws {
         #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
         let policy: AVAudioSession.RouteSharingPolicy = useDirectHardwarePolicy ? .default : .longFormAudio
-        try AVAudioSession.sharedInstance().setCategory(
+        try session.setCategory(
             .playback,
             mode: .default,
             policy: policy,
             options: []
         )
+        // Enable multichannel & Dolby Atmos / Apple Spatial Audio output on AirPods,
+        // built-in spatial speakers, AirPlay, CarPlay, and HDMI per Apple AVFAudio guidelines.
+        try? session.setSupportsMultichannelContent(true)
         #endif
     }
 
@@ -125,7 +168,9 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
             outputChannels: channels,
             systemOutputVolume: session.outputVolume,
             outputLatencySeconds: max(0, session.outputLatency),
-            ioBufferDurationSeconds: max(0, session.ioBufferDuration)
+            ioBufferDurationSeconds: max(0, session.ioBufferDuration),
+            isSpatialAudioEnabled: output?.isSpatialAudioEnabled ?? false,
+            renderingMode: Self.mapRenderingMode(session.renderingMode)
         )
         #else
         return AudioRouteSnapshot(
@@ -184,11 +229,31 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
             return .unknown
         }
     }
+
+    private static func mapRenderingMode(_ mode: AVAudioSession.RenderingMode) -> AudioSpatialRenderingMode {
+        switch mode {
+        case .notApplicable:
+            return .notApplicable
+        case .monoStereo:
+            return .monoStereo
+        case .surround:
+            return .surround
+        case .spatialAudio:
+            return .spatialAudio
+        case .dolbyAudio:
+            return .dolbyAudio
+        case .dolbyAtmos:
+            return .dolbyAtmos
+        @unknown default:
+            return .notApplicable
+        }
+    }
     #endif
 }
 
 public enum AudioSessionEvent: Sendable {
     case routeChanged(snapshot: AudioRouteSnapshot, shouldPauseForDisconnect: Bool)
+    case spatialCapabilitiesChanged(snapshot: AudioRouteSnapshot)
     case interruptionBegan
     case interruptionEnded(shouldResume: Bool)
     case mediaServicesReset
@@ -313,6 +378,34 @@ public final class AudioSessionSupervisor {
                     self.reattachVolumeObservation()
                     _ = await self.refreshRouteSnapshotAsync()
                     self.onEvent?(.mediaServicesReset)
+                }
+            }
+        )
+
+        notificationTokens.append(
+            center.addObserver(
+                forName: AVAudioSession.spatialPlaybackCapabilitiesChangedNotification,
+                object: session,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let snapshot = await self.refreshRouteSnapshotAsync()
+                    self.onEvent?(.spatialCapabilitiesChanged(snapshot: snapshot))
+                }
+            }
+        )
+
+        notificationTokens.append(
+            center.addObserver(
+                forName: AVAudioSession.renderingModeChangeNotification,
+                object: session,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let snapshot = await self.refreshRouteSnapshotAsync()
+                    self.onEvent?(.spatialCapabilitiesChanged(snapshot: snapshot))
                 }
             }
         )

@@ -275,6 +275,7 @@ private struct NowPlayingDockFlightOverlay: View, Animatable {
     let targetCornerRadius: CGFloat
     let landsAt: Double
     let usesCustomShapeMask: Bool
+    let targetSpindleDiameter: CGFloat
     let startAngleDegrees: Double
     let song: Song?
 
@@ -344,17 +345,61 @@ private struct NowPlayingDockFlightOverlay: View, Animatable {
         let coverOpacity = usesCustomShapeMask
             ? NowPlayingSheetMotionMath.dockCustomMaskCoverOpacity(openFraction: openFraction)
             : 1.0
+        let spindleScale = targetSpindleDiameter > 0.5
+            ? NowPlayingSheetMotionMath.dockVinylSpindleScale(openFraction: openFraction)
+            : 0.0
+        let spindleOpacity = targetSpindleDiameter > 0.5
+            ? NowPlayingSheetMotionMath.dockVinylSpindleOpacity(openFraction: openFraction)
+            : 0.0
+        let coverScaleRatio = safeW / max(1, targetRestLocalFrame.width)
+        let liveSpindleDiameter = max(1, targetSpindleDiameter * coverScaleRatio)
+        let seatedPinT = min(1.0, max(0.0, (openFraction - 0.72) / 0.28))
+        let seatedPinOpacity = seatedPinT * seatedPinT * (3.0 - 2.0 * seatedPinT)
 
         ZStack {
             if hasValidRects && coverOpacity > 0.005 {
-                DockFlyingCoverImage(song: song)
-                    .frame(width: safeW, height: safeH)
-                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                    .rotationEffect(.degrees(rotationDeg))
-                    .shadow(color: .black.opacity(shadowAlpha * coverOpacity), radius: 14, y: 6)
-                    .opacity(coverOpacity)
-                    .position(x: localCenterX, y: localCenterY)
-                    .transition(.identity)
+                ZStack {
+                    DockFlyingCoverImage(song: song)
+                        .frame(width: safeW, height: safeH)
+                        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                        .rotationEffect(.degrees(rotationDeg))
+
+                    if targetSpindleDiameter > 0.5 {
+                        Circle()
+                            .fill(Color(white: 0.08))
+                            .frame(width: liveSpindleDiameter, height: liveSpindleDiameter)
+                            .overlay(
+                                Circle()
+                                    .fill(
+                                        RadialGradient(
+                                            colors: [Color(white: 0.84), Color(white: 0.44), Color(white: 0.14)],
+                                            center: .topLeading,
+                                            startRadius: 0,
+                                            endRadius: liveSpindleDiameter * 0.45
+                                        )
+                                    )
+                                    .frame(width: liveSpindleDiameter * 0.42, height: liveSpindleDiameter * 0.42)
+                                    .opacity(seatedPinOpacity)
+                            )
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(
+                                        LinearGradient(
+                                            colors: [.white.opacity(0.55), .black.opacity(0.6)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        ),
+                                        lineWidth: 1.2
+                                    )
+                            )
+                            .scaleEffect(max(0.01, CGFloat(spindleScale)))
+                            .opacity(spindleOpacity)
+                    }
+                }
+                .shadow(color: .black.opacity(shadowAlpha * coverOpacity), radius: 14, y: 6)
+                .opacity(coverOpacity)
+                .position(x: localCenterX, y: localCenterY)
+                .transition(.identity)
             }
         }
         .environment(\.layoutDirection, .leftToRight)
@@ -382,6 +427,7 @@ private struct NowPlayingDockFlightHost: View {
             targetCornerRadius: controller.targetArtCornerRadius,
             landsAt: controller.targetArtLandsAt,
             usesCustomShapeMask: controller.targetArtUsesCustomShapeMask,
+            targetSpindleDiameter: controller.targetArtSpindleDiameter,
             startAngleDegrees: controller.dockStartAngleDegrees,
             song: song
         )

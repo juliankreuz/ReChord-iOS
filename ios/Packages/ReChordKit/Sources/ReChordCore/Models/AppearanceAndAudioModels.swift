@@ -46,7 +46,7 @@ public enum NowPlayingSkin: String, Codable, Sendable, CaseIterable, Identifiabl
     }
 }
 
-/// Speaker driver cone surface textures matching upstream ReChord v1.31.0 `SpeakerConeFinish`.
+/// Speaker driver cone surface textures matching upstream ReChord `SpeakerConeFinish`.
 public enum SpeakerConeFinish: String, Codable, Sendable, CaseIterable, Identifiable {
     case paper
     case woven
@@ -58,12 +58,25 @@ public enum SpeakerConeFinish: String, Codable, Sendable, CaseIterable, Identifi
         switch self {
         case .paper: return "Paper"
         case .woven: return "Woven"
-        case .aluminum: return "Aluminum"
+        case .aluminum: return "Brushed aluminum"
+        }
+    }
+
+    public static func fromStored(_ raw: String?) -> SpeakerConeFinish? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return nil
+        }
+        if let direct = SpeakerConeFinish(rawValue: key) { return direct }
+        switch key {
+        case "paper": return .paper
+        case "woven": return .woven
+        case "aluminum", "aluminium", "brushed_aluminum": return .aluminum
+        default: return nil
         }
     }
 }
 
-/// Speaker chassis & cone color modes matching upstream ReChord v1.31.0 `SpeakerColorMode`.
+/// Speaker chassis & cone color modes matching upstream ReChord `SpeakerColorMode`.
 public enum SpeakerColorMode: String, Codable, Sendable, CaseIterable, Identifiable {
     case graphite
     case album
@@ -74,75 +87,461 @@ public enum SpeakerColorMode: String, Codable, Sendable, CaseIterable, Identifia
     public var displayName: String {
         switch self {
         case .graphite: return "Graphite"
-        case .album: return "Album"
+        case .album: return "Match album art"
         case .custom: return "Custom"
         }
     }
-}
 
-/// Vinyl Studio finishes (16 finishes matching ReChord Android).
-public enum VinylFinish: String, Codable, Sendable, CaseIterable, Identifiable {
-    case classicBlack
-    case obsidianGold
-    case pearlWhite
-    case crimsonRuby
-    case cobaltBlue
-    case emeraldJade
-    case amberHoney
-    case smokedClear
-    case frostedIce
-    case roseQuartz
-    case violetHaze
-    case midnightSplatter
-    case goldMetallic
-    case silverChrome
-    case copperBronze
-    case artworkMatched
-    case pictureDisc
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .classicBlack: return "Classic Black"
-        case .obsidianGold: return "Obsidian Gold"
-        case .pearlWhite: return "Pearl White"
-        case .crimsonRuby: return "Crimson Ruby"
-        case .cobaltBlue: return "Cobalt Blue"
-        case .emeraldJade: return "Emerald Jade"
-        case .amberHoney: return "Amber Honey"
-        case .smokedClear: return "Smoked Clear"
-        case .frostedIce: return "Frosted Ice"
-        case .roseQuartz: return "Rose Quartz"
-        case .violetHaze: return "Violet Haze"
-        case .midnightSplatter: return "Midnight Splatter"
-        case .goldMetallic: return "Gold Metallic"
-        case .silverChrome: return "Silver Chrome"
-        case .copperBronze: return "Copper Bronze"
-        case .artworkMatched: return "Artwork Matched"
-        case .pictureDisc: return "Picture Disc"
+    public static func fromStored(_ raw: String?) -> SpeakerColorMode? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return nil
         }
+        return SpeakerColorMode(rawValue: key)
     }
 }
 
-/// Tape Deck Studio metallic finishes (5 finishes matching ReChord Android).
-public enum TapeDeckFinish: String, Codable, Sendable, CaseIterable, Identifiable {
-    case brushedSilver
-    case matteGraphite
-    case champagneGold
-    case midnightAnodized
-    case rawTitanium
+/// Vinyl record color source matching Android `VinylColorMode`.
+public enum VinylColorMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case black
+    case album
+    case custom
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .brushedSilver: return "Brushed Silver"
-        case .matteGraphite: return "Matte Graphite"
-        case .champagneGold: return "Champagne Gold"
-        case .midnightAnodized: return "Midnight Anodized"
-        case .rawTitanium: return "Raw Titanium"
+        case .black: return "Black"
+        case .album: return "Match album art"
+        case .custom: return "Custom"
         }
+    }
+
+    public var androidRawValue: String {
+        rawValue.uppercased()
+    }
+
+    public static func fromStored(_ raw: String?) -> VinylColorMode? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return nil
+        }
+        return VinylColorMode(rawValue: key)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = VinylColorMode.fromStored(raw) ?? .black
+    }
+}
+
+/// Vinyl record surface & pressing finishes (16 procedural finishes matching ReChord Android `VinylFinish`).
+public enum VinylFinish: String, Codable, Sendable, CaseIterable, Identifiable {
+    case plain
+    case translucent
+    case smoked
+    case marbled
+    case swirl
+    case galaxy
+    case splatter
+    case split
+    case colorInColor
+    case shimmer
+    case metallic
+    case glitter
+    case pictureDisc
+    case pinwheel
+    case triColor
+    case goldRecord
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .plain: return "Plain"
+        case .translucent: return "Translucent"
+        case .smoked: return "Smoked"
+        case .marbled: return "Marbled"
+        case .swirl: return "Swirl"
+        case .galaxy: return "Galaxy"
+        case .splatter: return "Splatter"
+        case .split: return "Split"
+        case .colorInColor: return "Color-in-color"
+        case .shimmer: return "Shimmer"
+        case .metallic: return "Metallic"
+        case .glitter: return "Glitter"
+        case .pictureDisc: return "Picture disc"
+        case .pinwheel: return "Pinwheel"
+        case .triColor: return "Tri-Color"
+        case .goldRecord: return "Gold Record"
+        }
+    }
+
+    public var l10nKey: String {
+        switch self {
+        case .plain: return "vinyl_finish_plain"
+        case .translucent: return "vinyl_finish_translucent"
+        case .smoked: return "vinyl_finish_smoked"
+        case .marbled: return "vinyl_finish_marbled"
+        case .swirl: return "vinyl_finish_swirl"
+        case .galaxy: return "vinyl_finish_galaxy"
+        case .splatter: return "vinyl_finish_splatter"
+        case .split: return "vinyl_finish_split"
+        case .colorInColor: return "vinyl_finish_color_in_color"
+        case .shimmer: return "vinyl_finish_shimmer"
+        case .metallic: return "vinyl_finish_metallic"
+        case .glitter: return "vinyl_finish_glitter"
+        case .pictureDisc: return "vinyl_finish_picture_disc"
+        case .pinwheel: return "vinyl_finish_pinwheel"
+        case .triColor: return "vinyl_finish_tri_color"
+        case .goldRecord: return "vinyl_finish_gold"
+        }
+    }
+
+    public var androidRawValue: String {
+        switch self {
+        case .plain: return "PLAIN"
+        case .translucent: return "TRANSLUCENT"
+        case .smoked: return "SMOKED"
+        case .marbled: return "MARBLED"
+        case .swirl: return "SWIRL"
+        case .galaxy: return "GALAXY"
+        case .splatter: return "SPLATTER"
+        case .split: return "SPLIT"
+        case .colorInColor: return "COLOR_IN_COLOR"
+        case .shimmer: return "SHIMMER"
+        case .metallic: return "METALLIC"
+        case .glitter: return "GLITTER"
+        case .pictureDisc: return "PICTURE_DISC"
+        case .pinwheel: return "PINWHEEL"
+        case .triColor: return "TRI_COLOR"
+        case .goldRecord: return "GOLD_RECORD"
+        }
+    }
+
+    /// True when the Record color mode applies to this finish (false for Picture disc and Gold Record).
+    public var isColorEditable: Bool {
+        self != .pictureDisc && self != .goldRecord
+    }
+
+    /// True when this finish accepts a secondary / accent color override in Custom mode.
+    public var usesAccentColor: Bool {
+        isColorEditable && self != .plain && self != .translucent
+    }
+
+    /// Lossless decoder supporting Android enum names, current iOS rawValues, and legacy color-named iOS presets.
+    public static func fromStored(_ raw: String?) -> VinylFinish? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if let direct = VinylFinish(rawValue: trimmed) { return direct }
+        switch trimmed.lowercased() {
+        case "plain", "classicblack", "classic_black", "pearlwhite", "crimsonruby", "cobaltblue",
+             "emeraldjade", "amberhoney", "rosequartz", "violethaze", "artworkmatched":
+            return .plain
+        case "translucent", "frostedice":
+            return .translucent
+        case "smoked", "smokedclear", "smoked_clear":
+            return .smoked
+        case "marbled":
+            return .marbled
+        case "swirl":
+            return .swirl
+        case "galaxy":
+            return .galaxy
+        case "splatter", "midnightsplatter", "midnight_splatter":
+            return .splatter
+        case "split":
+            return .split
+        case "colorincolor", "color_in_color":
+            return .colorInColor
+        case "shimmer":
+            return .shimmer
+        case "metallic", "silverchrome", "copperbronze":
+            return .metallic
+        case "glitter":
+            return .glitter
+        case "picturedisc", "picture_disc":
+            return .pictureDisc
+        case "pinwheel":
+            return .pinwheel
+        case "tricolor", "tri_color":
+            return .triColor
+        case "goldrecord", "gold_record", "goldmetallic", "obsidiangold":
+            return .goldRecord
+        default:
+            return nil
+        }
+    }
+
+    /// Migrates legacy color-named iOS finishes into an equivalent `(finish, colorMode, customHex)` triple.
+    public static func migrateLegacyPreset(_ raw: String?) -> (finish: VinylFinish, colorMode: VinylColorMode?, customHex: String?)? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return nil
+        }
+        switch key {
+        case "classicblack": return (.plain, .black, nil)
+        case "obsidiangold": return (.goldRecord, nil, nil)
+        case "pearlwhite": return (.plain, .custom, "E3D8BE")
+        case "crimsonruby": return (.plain, .custom, "C53C54")
+        case "cobaltblue": return (.plain, .custom, "33668D")
+        case "emeraldjade": return (.plain, .custom, "278170")
+        case "amberhoney": return (.plain, .custom, "D39433")
+        case "smokedclear": return (.smoked, .black, nil)
+        case "frostedice": return (.translucent, .custom, "E3D8BE")
+        case "rosequartz": return (.plain, .custom, "E05A72")
+        case "violethaze": return (.plain, .custom, "704D99")
+        case "midnightsplatter": return (.splatter, .black, nil)
+        case "goldmetallic": return (.goldRecord, nil, nil)
+        case "silverchrome": return (.metallic, .custom, "E3D8BE")
+        case "copperbronze": return (.metallic, .custom, "D39433")
+        case "artworkmatched": return (.plain, .album, nil)
+        default: return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = VinylFinish.fromStored(raw) ?? .plain
+    }
+}
+
+/// Tape Deck Studio reel finishes (5 finishes matching ReChord Android `ReelFinish`).
+public enum TapeDeckFinish: String, Codable, Sendable, CaseIterable, Identifiable {
+    case aluminum
+    case black
+    case gold
+    case chrome
+    case smoked
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .aluminum: return "Brushed aluminum"
+        case .black: return "Black anodized"
+        case .gold: return "Champagne gold"
+        case .chrome: return "Polished chrome"
+        case .smoked: return "Smoked clear"
+        }
+    }
+
+    public var l10nKey: String {
+        switch self {
+        case .aluminum: return "tape_deck_finish_aluminum"
+        case .black: return "tape_deck_finish_black"
+        case .gold: return "tape_deck_finish_gold"
+        case .chrome: return "tape_deck_finish_chrome"
+        case .smoked: return "tape_deck_finish_smoked"
+        }
+    }
+
+    public var androidRawValue: String {
+        rawValue.uppercased()
+    }
+
+    /// Lossless decoder supporting Android enum names, current iOS rawValues, and legacy iOS names.
+    public static func fromStored(_ raw: String?) -> TapeDeckFinish? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return nil
+        }
+        if let direct = TapeDeckFinish(rawValue: key) { return direct }
+        switch key {
+        case "brushedsilver", "brushed_silver", "aluminium": return .aluminum
+        case "mattegraphite", "matte_graphite", "midnightanodized", "midnight_anodized": return .black
+        case "champagnegold", "champagne_gold": return .gold
+        case "rawtitanium", "raw_titanium", "polishedchrome", "polished_chrome": return .chrome
+        case "smokedclear", "smoked_clear": return .smoked
+        default: return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = TapeDeckFinish.fromStored(raw) ?? .aluminum
+    }
+}
+
+/// Tape Deck album cover placement on the supply reel matching Android `ReelCover`.
+public enum TapeReelCover: String, Codable, Sendable, CaseIterable, Identifiable {
+    case center
+    case wholeReel
+    case full
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .center: return "Center"
+        case .wholeReel: return "Whole reel"
+        case .full: return "Full cover"
+        }
+    }
+
+    public var l10nKey: String {
+        switch self {
+        case .center: return "tape_deck_cover_center"
+        case .wholeReel: return "tape_deck_cover_whole_reel"
+        case .full: return "tape_deck_cover_full"
+        }
+    }
+
+    public var androidRawValue: String {
+        switch self {
+        case .center: return "CENTER"
+        case .wholeReel: return "WHOLE_REEL"
+        case .full: return "FULL"
+        }
+    }
+
+    public static func fromStored(_ raw: String?) -> TapeReelCover? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return nil
+        }
+        switch key {
+        case "center": return .center
+        case "wholereel", "whole_reel": return .wholeReel
+        case "full": return .full
+        default: return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = TapeReelCover.fromStored(raw) ?? .center
+    }
+}
+
+/// Tape Deck reel color mode matching Android `ReelColorMode`.
+public enum TapeReelColorMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case natural
+    case album
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .natural: return "Natural"
+        case .album: return "Match album art"
+        case .custom: return "Custom"
+        }
+    }
+
+    public var androidRawValue: String {
+        rawValue.uppercased()
+    }
+
+    public static func fromStored(_ raw: String?) -> TapeReelColorMode? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return nil
+        }
+        return TapeReelColorMode(rawValue: key)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = TapeReelColorMode.fromStored(raw) ?? .natural
+    }
+}
+
+/// Magnetic oxide tape color matching Android `TapeColor`.
+public enum TapeColor: String, Codable, Sendable, CaseIterable, Identifiable {
+    case brown
+    case black
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .brown: return "Classic brown"
+        case .black: return "Jet black"
+        }
+    }
+
+    public var l10nKey: String {
+        switch self {
+        case .brown: return "tape_deck_tape_brown"
+        case .black: return "tape_deck_tape_black"
+        }
+    }
+
+    public var androidRawValue: String {
+        rawValue.uppercased()
+    }
+
+    public static func fromStored(_ raw: String?) -> TapeColor? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return nil
+        }
+        return TapeColor(rawValue: key)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = TapeColor.fromStored(raw) ?? .brown
+    }
+}
+
+/// Default Now Playing backdrop theme matching Android `PlayerTheme`.
+public enum PlayerTheme: String, Codable, Sendable, CaseIterable, Identifiable {
+    case `default`
+    case legacy
+    case simple
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .default: return "Default"
+        case .legacy: return "Legacy"
+        case .simple: return "Simple"
+        }
+    }
+
+    public var l10nKey: String {
+        switch self {
+        case .default: return "player_theme_default"
+        case .legacy: return "player_theme_legacy"
+        case .simple: return "player_theme_simple"
+        }
+    }
+
+    public var subtitleL10nKey: String {
+        switch self {
+        case .default: return "player_theme_default_subtitle"
+        case .legacy: return "player_theme_legacy_subtitle"
+        case .simple: return "player_theme_simple_subtitle"
+        }
+    }
+
+    public var subtitleFallback: String {
+        switch self {
+        case .default: return "Deep, vibrant colors pulled directly from the album art"
+        case .legacy: return "Softer mesh gradient from the original player"
+        case .simple: return "Plain dark background with no artwork tint"
+        }
+    }
+
+    public var androidRawValue: String {
+        rawValue.uppercased()
+    }
+
+    public static func fromStored(_ raw: String?) -> PlayerTheme? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return nil
+        }
+        return PlayerTheme(rawValue: key)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = PlayerTheme.fromStored(raw) ?? .default
     }
 }
 

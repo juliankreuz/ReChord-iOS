@@ -121,10 +121,10 @@ public struct SettingsView: View {
                         }
                     }
 
-                    // Group 5: Apple Watch (between Credits and Support the developer)
-                    let watchTitle = ReChordL10n.string("apple_watch", fallback: "Apple Watch")
+                    // Group 5: ReChord for Apple Watch (between Credits and Support the developer)
+                    let watchTitle = ReChordL10n.string("apple_watch", fallback: "ReChord for Apple Watch")
                     let watchSubtitle = ReChordL10n.string("apple_watch_hub_subtitle", fallback: "Companion status and Now Playing sync")
-                    if matches(watchTitle, watchSubtitle, "Apple Watch", "Watch", "Wearable", "Companion", "Wrist", "WatchConnectivity") {
+                    if matches(watchTitle, watchSubtitle, "ReChord for Apple Watch", "Apple Watch", "Watch", "Wearable", "Companion", "Wrist", "WatchConnectivity") {
                         ReChordSettingsGroup(colors: colors) {
                             NavigationLink {
                                 AppleWatchSettingsView(settings: player.settings)
@@ -142,10 +142,10 @@ public struct SettingsView: View {
                         }
                     }
 
-                    // Group 6: Support the developers (Core & Android + iOS)
+                    // Group 6: Support the developers (Core/Android + iOS)
                     let supportTitle = ReChordL10n.string(
                         "support_developer",
-                        fallback: "Support the core and Android developer"
+                        fallback: "Support the Core/Android developer"
                     )
                     let supportIOSTitle = ReChordL10n.string(
                         "support_ios_developer",
@@ -157,7 +157,7 @@ public struct SettingsView: View {
                     )
                     let showCoreSupport = matches(
                         supportTitle, supportSubtitle,
-                        "Support the core and Android developer", "Support the developer",
+                        "Support the Core/Android developer", "Support the core and Android developer", "Support the developer",
                         "Core", "Android", "Support", "Developer", "Coffee", "Buy me a coffee", "Donate", "Tip"
                     )
                     let showIOSSupport = matches(
@@ -321,6 +321,7 @@ public struct SettingsView: View {
                         AccountAndIntegrationsSettingsView(
                             online: online,
                             settings: player.settings,
+                            player: player,
                             showSignIn: $showSignIn
                         )
                     } label: {

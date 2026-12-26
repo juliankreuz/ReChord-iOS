@@ -619,6 +619,7 @@ private struct AudioPipelineCardContent: View {
         let dspRateText = AudioFidelity.formatRate(format.outputSampleRateHz ?? route.hardwareSampleRateHz)
         let eqText = AudioPipelineFormatter.eqPresetText(player: player)
         let speedPitchText = AudioPipelineFormatter.speedPitchText(player: player)
+        let stereoExpandText = AudioPipelineFormatter.stereoExpandText(player: player)
         let outputApiText: String = {
             if player.isUsingRemoteTransport {
                 return "AVPlayer (CoreMedia)"
@@ -644,11 +645,13 @@ private struct AudioPipelineCardContent: View {
                     player.isAutoUsbPurePathActive ? "Auto-Bypassed (USB DAC)" : "Bypassed"
                 )
                 if player.isUsingRemoteTransport && !player.isEffectivePurePathActive {
+                    pipelineRow("Stereo Expand", stereoExpandText)
                     pipelineRow(ReChordL10n.string("speed_pitch_title", fallback: "Speed & Pitch"), speedPitchText)
                 }
             } else {
                 pipelineRow(ReChordL10n.string("pipeline_loudness_gain", fallback: "Gain"), loudnessGainText)
                 pipelineRow(ReChordL10n.string("pipeline_eq_preset", fallback: "EQ Preset"), eqText)
+                pipelineRow("Stereo Expand", stereoExpandText)
                 pipelineRow(ReChordL10n.string("speed_pitch_title", fallback: "Speed & Pitch"), speedPitchText)
                 pipelineRow(ReChordL10n.string("pipeline_buffers", fallback: "Buffers"), buffersText)
             }
@@ -684,6 +687,9 @@ private struct AudioPipelineCardContent: View {
             pipelineRow(ReChordL10n.string("pipeline_device_name", fallback: "Device Name"), deviceDisplayName)
             pipelineRow("Route", routeTypeLabel)
             pipelineRow("CoreAudio", "Float32 / \(outRate) / \(channelsText)")
+            if let systemSpatial = player.activeSystemSpatialLabel {
+                pipelineRow(ReChordL10n.string("spatial_audio", fallback: "Spatial audio"), systemSpatial)
+            }
             pipelineRow("Volume", volumeText)
             if format.routeKind == .usbDAC {
                 pipelineRow(

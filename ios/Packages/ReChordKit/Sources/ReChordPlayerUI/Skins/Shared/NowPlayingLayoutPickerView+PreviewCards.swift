@@ -208,31 +208,35 @@ extension NowPlayingLayoutPickerView {
                     song: song,
                     isPlaying: false,
                     finish: player.settings.vinylFinish,
+                    colorMode: player.settings.vinylColorMode,
                     reduceAnimation: true,
                     wholeDisc: player.settings.vinylFullDisc,
                     customColorHex: player.settings.vinylCustomColorHex,
+                    secondaryColorHex: player.settings.vinylSecondaryColorHex,
                     landscape: true,
                     tintSample: activeTint,
                     previewOnly: true
                 )
                 .frame(width: 440)
-                miniAlternateInfoColumn(song: song, showRotatePill: showRotate)
+                miniAlternateInfoColumn(song: song, skin: .vinyl, showRotatePill: showRotate)
             }
         } else {
             // Full-stage ZStack matching real portrait `NowPlayingView` & Android `AlternateNowPlaying`:
             // gives VinylTonearmGeometry the full 408×776 stage and `maxDiscBottom` so the disc
             // renders at actual portrait scale instead of shrinking inside a cramped VStack.
             let maxDiscBottom = CGFloat(
-                NowPlayingLayoutPreviewMetrics.portraitDeckMaxBottom(hideVolumeBar: player.settings.hideVolumeBar)
+                NowPlayingLayoutPreviewMetrics.portraitDeckMaxBottom(hideVolumeBar: player.settings.hideVolumeBar(for: .vinyl))
             )
             ZStack(alignment: .top) {
                 VinylSkinView(
                     song: song,
                     isPlaying: false,
                     finish: player.settings.vinylFinish,
+                    colorMode: player.settings.vinylColorMode,
                     reduceAnimation: true,
                     wholeDisc: false,
                     customColorHex: player.settings.vinylCustomColorHex,
+                    secondaryColorHex: player.settings.vinylSecondaryColorHex,
                     landscape: false,
                     mountTopInset: 0,
                     maxDiscBottom: maxDiscBottom,
@@ -241,7 +245,7 @@ extension NowPlayingLayoutPickerView {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                miniAlternatePortraitBody(song: song, showRotatePill: showRotate)
+                miniAlternatePortraitBody(song: song, skin: .vinyl, showRotatePill: showRotate)
             }
         }
     }
@@ -263,14 +267,14 @@ extension NowPlayingLayoutPickerView {
                     previewOnly: true
                 )
                 .frame(width: 420)
-                miniAlternateInfoColumn(song: song, showRotatePill: showRotate)
+                miniAlternateInfoColumn(song: song, skin: .poster, showRotatePill: showRotate)
             }
         } else {
             // Full-stage ZStack matching real portrait `NowPlayingView` & Android `AlternateNowPlaying`:
             // sizes full-width Poster artwork via `PosterRimGeometry.portraitStageMetrics` so the sloped
             // curved rim extends down near the orientation button while leaving clean room for lyrics & credits.
             let posterMetrics = NowPlayingLayoutPreviewMetrics.portraitPosterMetrics(
-                hideVolumeBar: player.settings.hideVolumeBar
+                hideVolumeBar: player.settings.hideVolumeBar(for: .poster)
             )
             let posterStageHeight = CGFloat(posterMetrics.stageHeight)
             ZStack(alignment: .top) {
@@ -338,7 +342,7 @@ extension NowPlayingLayoutPickerView {
                             .padding(.bottom, 4)
                     }
 
-                    miniPortraitFooter(song: song)
+                    miniPortraitFooter(song: song, skin: .poster)
                 }
             }
         }
@@ -354,7 +358,10 @@ extension NowPlayingLayoutPickerView {
                     song: song,
                     isPlaying: false,
                     finish: player.settings.tapeDeckFinish,
+                    cover: player.settings.tapeDeckCover,
+                    colorMode: player.settings.tapeDeckColorMode,
                     customColorHex: player.settings.tapeDeckCustomColorHex,
+                    tapeColor: player.settings.tapeColor,
                     reduceAnimation: true,
                     wholeReels: player.settings.tapeDeckWholeReels,
                     reelsLevel: player.settings.tapeDeckReelsLevel,
@@ -363,21 +370,24 @@ extension NowPlayingLayoutPickerView {
                     previewOnly: true
                 )
                 .frame(width: 419)
-                miniAlternateInfoColumn(song: song, showRotatePill: showRotate)
+                miniAlternateInfoColumn(song: song, skin: .tapeDeck, showRotatePill: showRotate)
             }
         } else {
             // Full-stage ZStack matching actual portrait `NowPlayingView`:
             // anchors take-up reel directly above the credits block (`maxBottom >= 543` keeps full `0.40 * w` reel radius
             // and exact ~43° diagonal geometry without clipping reel shadows or leaving a dead void).
             let maxReelBottom = CGFloat(
-                NowPlayingLayoutPreviewMetrics.portraitDeckMaxBottom(hideVolumeBar: player.settings.hideVolumeBar)
+                NowPlayingLayoutPreviewMetrics.portraitDeckMaxBottom(hideVolumeBar: player.settings.hideVolumeBar(for: .tapeDeck))
             )
             ZStack(alignment: .top) {
                 TapeDeckSkinView(
                     song: song,
                     isPlaying: false,
                     finish: player.settings.tapeDeckFinish,
+                    cover: player.settings.tapeDeckCover,
+                    colorMode: player.settings.tapeDeckColorMode,
                     customColorHex: player.settings.tapeDeckCustomColorHex,
+                    tapeColor: player.settings.tapeColor,
                     reduceAnimation: true,
                     wholeReels: false,
                     reelsLevel: false,
@@ -388,13 +398,14 @@ extension NowPlayingLayoutPickerView {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                miniAlternatePortraitBody(song: song, showRotatePill: showRotate)
+                miniAlternatePortraitBody(song: song, skin: .tapeDeck, showRotatePill: showRotate)
             }
         }
     }
 
     func miniAlternatePortraitBody(
         song: Song,
+        skin: NowPlayingSkin,
         showRotatePill: Bool = false,
         showQualityBadge: Bool = true
     ) -> some View {
@@ -427,13 +438,13 @@ extension NowPlayingLayoutPickerView {
             .padding(.trailing, 14)
             .padding(.bottom, 8)
 
-            miniPortraitFooter(song: song, showQualityBadge: showQualityBadge)
+            miniPortraitFooter(song: song, skin: skin, showQualityBadge: showQualityBadge)
         }
     }
 
     @ViewBuilder
-    func miniPortraitFooter(song: Song, showQualityBadge: Bool = true) -> some View {
-        if !player.settings.hideVolumeBar {
+    func miniPortraitFooter(song: Song, skin: NowPlayingSkin, showQualityBadge: Bool = true) -> some View {
+        if !player.settings.hideVolumeBar(for: skin) {
             HStack(spacing: 10) {
                 Image(systemName: "speaker.fill")
                     .font(.system(size: 10))
@@ -489,11 +500,11 @@ extension NowPlayingLayoutPickerView {
                     mountTopInset: 0
                 )
                 .frame(width: 388)
-                miniAlternateInfoColumn(song: song, showRotatePill: showRotate, includeSpeakerFooter: true)
+                miniAlternateInfoColumn(song: song, skin: .speaker, showRotatePill: showRotate, includeSpeakerFooter: true)
             }
         } else {
             let maxDiscBottom = NowPlayingLayoutPreviewMetrics.portraitDeckMaxBottom(
-                hideVolumeBar: player.settings.hideVolumeBar
+                hideVolumeBar: player.settings.hideVolumeBar(for: .speaker)
             )
             ZStack(alignment: .top) {
                 SpeakerSkinView(
@@ -514,7 +525,7 @@ extension NowPlayingLayoutPickerView {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                miniAlternatePortraitBody(song: song, showRotatePill: showRotate, showQualityBadge: false)
+                miniAlternatePortraitBody(song: song, skin: .speaker, showRotatePill: showRotate, showQualityBadge: false)
             }
         }
     }
@@ -569,6 +580,7 @@ extension NowPlayingLayoutPickerView {
 
     func miniAlternateInfoColumn(
         song: Song,
+        skin: NowPlayingSkin,
         showRotatePill: Bool = false,
         includeSpeakerFooter: Bool = false
     ) -> some View {
@@ -597,7 +609,7 @@ extension NowPlayingLayoutPickerView {
                         .overlay(Image(systemName: icon).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white))
                 }
             }
-            if includeSpeakerFooter && !player.settings.hideVolumeBar {
+            if includeSpeakerFooter && !player.settings.hideVolumeBar(for: skin) {
                 HStack(spacing: 10) {
                     Image(systemName: "speaker.fill")
                         .font(.system(size: 10))

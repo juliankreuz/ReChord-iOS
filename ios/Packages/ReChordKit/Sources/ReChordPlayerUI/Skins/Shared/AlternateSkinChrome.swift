@@ -214,7 +214,9 @@ public struct AlternateTrackSwipeModifier: ViewModifier {
                         active = true
                     }
                     .onChanged { value in
-                        guard enabled, !(sheetGestureState?.isSheetDragging ?? false) else {
+                        let otherChildGestureActive = !swipeState.isSwiping
+                            && (sheetGestureState?.hasActiveChildGesture ?? false)
+                        guard enabled, !(sheetGestureState?.isSheetDragging ?? false), !otherChildGestureActive else {
                             if swipeState.isSwiping {
                                 resetSwipeState()
                             }

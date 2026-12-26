@@ -99,7 +99,7 @@ extension ReChordPlayerEngine {
         }
         clock.duration = measuredDuration
         updateNowPlayingMetadata()
-        guard settings.automixEnabled, !isEffectivePurePathActive else {
+        guard isAutomixCurrentlyAllowed else {
             return
         }
         if measuredDuration <= 8.0 {
@@ -189,8 +189,7 @@ extension ReChordPlayerEngine {
 
     /// Returns the active AutoMix attenuation gain (`0.02...1.0`) when `currentTime` is inside the active fade window, or `nil` otherwise.
     internal func currentAutomixTargetGain(currentTime: Double, duration: Double) -> Float? {
-        guard settings.automixEnabled,
-              !isEffectivePurePathActive,
+        guard isAutomixCurrentlyAllowed,
               duration > 8.0,
               let song = currentSong,
               !sleepTimerEndOfTrack,
@@ -208,7 +207,7 @@ extension ReChordPlayerEngine {
             return nil
         }
         let progress = min(max((currentTime - window.startSeconds) / (window.endSeconds - window.startSeconds), 0.0), 1.0)
-        let (outGain, _) = AutoMixPlan.equalPowerGains(progress: progress)
+        let (outGain, _) = AutomixArtworkRevealMath.audioCrossfadeGains(preset: plan.stylePreset, progress: progress)
         let loudnessScale = Float(pow(10.0, min(0.0, plan.outgoingGainDb) / 20.0))
         return max(0.02, min(1.0, outGain * loudnessScale))
     }
@@ -217,23 +216,25 @@ extension ReChordPlayerEngine {
     public func refreshAutomixPlanIfNeeded() {
         automixTask?.cancel()
         automixTask = nil
+        disarmAutomixSecondaryDeck()
         if automixLiveStatus != nil {
             automixLiveStatus = nil
             if !isSleepTimerFadingOut {
                 restoreUnityOutputVolume()
             }
         }
+        automixVisualState = nil
         automixActivePlan = nil
         automixActiveWindow = nil
         automixTransitionTriggeredForSongId = nil
 
-        guard settings.automixEnabled,
-              !isEffectivePurePathActive,
+        guard isAutomixCurrentlyAllowed,
               let outgoing = currentSong,
               let nextIdx = queue.nextIndex(manual: false),
               nextIdx != queue.currentIndex,
               queue.items.indices.contains(nextIdx) else {
             upcomingAutomixSummary = nil
+            automixMixViewModel = nil
             isAnalyzingAutomix = false
             return
         }
@@ -241,6 +242,7 @@ extension ReChordPlayerEngine {
         // Respect Stop After Track / End of Track boundaries: never plan a blend past a stop point.
         if sleepTimerEndOfTrack || sleepTimerStopAfterEntryId == outgoing.id {
             upcomingAutomixSummary = nil
+            automixMixViewModel = nil
             isAnalyzingAutomix = false
             return
         }
@@ -250,6 +252,7 @@ extension ReChordPlayerEngine {
         // otherwise outgoingMixOutSeconds would collapse to 0s and fade out immediately.
         guard outDuration > 8.0 else {
             upcomingAutomixSummary = nil
+            automixMixViewModel = nil
             isAnalyzingAutomix = false
             return
         }
@@ -269,20 +272,37 @@ extension ReChordPlayerEngine {
             defaultCrossfadeSeconds: defaultCrossfade,
             options: options
         )
+        let immediateSummary = immediatePlan.upcomingSummary(outgoingSongId: outgoing.videoId, incomingSong: incoming)
         automixActivePlan = immediatePlan
-        upcomingAutomixSummary = immediatePlan.upcomingSummary(outgoingSongId: outgoing.videoId, incomingSong: incoming)
+        upcomingAutomixSummary = immediateSummary
 
         // If either local/cached file is unanalyzed, analyze off-main-thread under bounded retry limits.
         let outFileURL = (cachedOut == nil) ? outgoing.localURL : nil
         let sameTrackAnalysis = outgoing.videoId == incoming.videoId
         let inFileURL = (cachedIn == nil && !sameTrackAnalysis) ? incoming.localURL : nil
-        guard outFileURL != nil || inFileURL != nil else {
+        let needsAnalysis = (outFileURL != nil || inFileURL != nil)
+        rebuildAutomixMixViewModel(
+            outgoing: outgoing,
+            incoming: incoming,
+            summary: immediateSummary,
+            analysing: needsAnalysis
+        )
+        if isPlaying && usingRemoteTransport && !isAppForeground && automixActivePlan != nil && clockTask == nil {
+            startClockLoop()
+        }
+        guard needsAnalysis else {
             isAnalyzingAutomix = false
             return
         }
         let pairKey = "\(outgoing.videoId)->\(incoming.videoId)"
         guard canAttemptAutomixArm(pairKey: pairKey) else {
             isAnalyzingAutomix = false
+            rebuildAutomixMixViewModel(
+                outgoing: outgoing,
+                incoming: incoming,
+                summary: immediateSummary,
+                analysing: false
+            )
             return
         }
 
@@ -290,18 +310,25 @@ extension ReChordPlayerEngine {
         let outCueEnd = outgoing.cueEndSeconds
         let inCueStart = incoming.cueStartSeconds
         let inCueEnd = incoming.cueEndSeconds
+        let analysisPriority: TaskPriority = switch settings.automixPerformanceMode {
+        case .efficient: .background
+        case .balanced: .utility
+        case .performance: .userInitiated
+        }
 
         isAnalyzingAutomix = true
         automixTask = Task { @MainActor [weak self] in
             async let outAnalyzed = Self.analyzeOptionalLocalFileOffMain(
                 outFileURL,
                 cueStartSeconds: outCueStart,
-                cueEndSeconds: outCueEnd
+                cueEndSeconds: outCueEnd,
+                priority: analysisPriority
             )
             async let inAnalyzed = Self.analyzeOptionalLocalFileOffMain(
                 inFileURL,
                 cueStartSeconds: inCueStart,
-                cueEndSeconds: inCueEnd
+                cueEndSeconds: inCueEnd,
+                priority: analysisPriority
             )
             let (outRes, inRes) = await (outAnalyzed, inAnalyzed)
             guard let self, !Task.isCancelled else { return }
@@ -326,8 +353,7 @@ extension ReChordPlayerEngine {
             }
 
             guard self.trackLoadGeneration == loadGen,
-                  self.settings.automixEnabled,
-                  !self.isEffectivePurePathActive,
+                  self.isAutomixCurrentlyAllowed,
                   self.currentSong?.id == outgoing.id,
                   self.queue.nextSong?.id == incoming.id,
                   !self.sleepTimerEndOfTrack,
@@ -348,26 +374,39 @@ extension ReChordPlayerEngine {
             self.automixActivePlan = refined
             if self.automixLiveStatus == nil {
                 self.automixActiveWindow = nil
+                if self.automixSecondaryArmedSongId == incoming.videoId,
+                   abs(refined.incomingMixInSeconds - self.automixSecondaryStartSeconds) > 0.25 {
+                    self.disarmAutomixSecondaryDeck()
+                }
             }
-            self.upcomingAutomixSummary = refined.upcomingSummary(
+            let refinedSummary = refined.upcomingSummary(
                 outgoingSongId: outgoing.videoId,
                 incomingSong: incoming
+            )
+            self.upcomingAutomixSummary = refinedSummary
+            self.rebuildAutomixMixViewModel(
+                outgoing: outgoing,
+                incoming: incoming,
+                summary: refinedSummary,
+                analysing: false
             )
         }
     }
 
-    /// Updates live AutoMix phase, attenuation-only loudness ramp, and smooth transition handoff on clock ticks.
+    /// Updates live AutoMix phase, dual-deck CoreAudio overlap (or single-deck remote fade),
+    /// synchronized visual transition state across all 5 skins + MiniPlayer, and seamless handoff.
     internal func updateAutomixClockTick(currentTime: Double, duration: Double) {
         guard !isSleepTimerFadingOut else { return }
-        guard settings.automixEnabled,
-              !isEffectivePurePathActive,
+        guard isAutomixCurrentlyAllowed,
               duration > 8.0,
               let song = currentSong,
               !sleepTimerEndOfTrack,
               sleepTimerStopAfterEntryId != song.id,
               let plan = automixActivePlan else {
-            if automixLiveStatus != nil {
+            if automixLiveStatus != nil || automixVisualState != nil || renderState.dualDeck.isActive {
+                disarmAutomixSecondaryDeck()
                 automixLiveStatus = nil
+                automixVisualState = nil
                 if playbackFadeTask == nil {
                     restoreUnityOutputVolume()
                 }
@@ -376,15 +415,37 @@ extension ReChordPlayerEngine {
             return
         }
 
+        let nextSong = queue.nextSong
+
         guard let window = resolveEffectiveAutomixWindow(
             plan: plan,
             currentTime: currentTime,
             duration: duration,
             latchIfEntered: true
-        ),
-        currentTime >= window.startSeconds else {
-            if automixLiveStatus != nil {
+        ) else {
+            if automixLiveStatus != nil || automixVisualState != nil {
+                disarmAutomixSecondaryDeck()
                 automixLiveStatus = nil
+                automixVisualState = nil
+                if playbackFadeTask == nil {
+                    restoreUnityOutputVolume()
+                }
+            }
+            return
+        }
+
+        // Pre-arm secondary local CoreAudio deck 4 seconds before mix-out so overlap has zero latency.
+        if !usingRemoteTransport,
+           let incoming = nextSong,
+           currentTime >= max(0, window.startSeconds - 4.0) {
+            armAutomixSecondaryDeckIfReady(incoming: incoming, plan: plan)
+        }
+
+        guard currentTime >= window.startSeconds else {
+            if automixLiveStatus != nil || automixVisualState != nil {
+                automixLiveStatus = nil
+                automixVisualState = nil
+                renderState.dualDeck.updateGains(outgoing: 1.0, incoming: 0.0, bassSwap: 0.0, filterSweep: 0.0, active: false)
                 if playbackFadeTask == nil {
                     restoreUnityOutputVolume()
                 }
@@ -400,24 +461,98 @@ extension ReChordPlayerEngine {
             let phaseOrFlagsChanged = existing.phase != nextStatus.phase
                 || existing.bassSwapActive != nextStatus.bassSwapActive
                 || existing.filterActive != nextStatus.filterActive
-            if phaseOrFlagsChanged || abs(existing.progress - nextStatus.progress) >= 0.04 {
+            if phaseOrFlagsChanged || abs(existing.progress - nextStatus.progress) >= 0.03 {
                 automixLiveStatus = nextStatus
             }
         } else {
             automixLiveStatus = nextStatus
+            automixVisualGeneration &+= 1
         }
 
-        // Smooth equal-power fade-out with attenuation-only loudness leveling (never boosting > 1.0).
-        // Defer volume writes while the 160 ms resume fade-in is running so the two ramps never fight.
+        // Publish smooth visual state for Default, Poster, Vinyl, Tape Deck, Speaker & MiniPlayer.
+        if let incoming = nextSong {
+            let outKey = automixAnalysisCache[song.videoId]?.key ?? ""
+            let inKey = automixAnalysisCache[incoming.videoId]?.key ?? ""
+            let nextVisual = AutomixVisualState(
+                generation: automixVisualGeneration,
+                outgoingSong: song,
+                incomingSong: incoming,
+                phase: .mixing,
+                progress: progress,
+                swapFraction: plan.bassSwapFraction,
+                stylePreset: plan.stylePreset,
+                outgoingBpm: plan.outgoingBpm,
+                incomingBpm: plan.incomingBpm,
+                outgoingKey: outKey,
+                incomingKey: inKey,
+                crossfadeDurationSeconds: window.fadeSeconds
+            )
+            if let prev = automixVisualState {
+                if prev.generation != nextVisual.generation || abs(prev.progress - nextVisual.progress) >= 0.015 {
+                    automixVisualState = nextVisual
+                }
+            } else {
+                automixVisualState = nextVisual
+            }
+        }
+
+        // Preset-accurate crossfade + attenuation-only loudness leveling + bass swap + filter sweep.
         if playbackFadeTask == nil {
-            let (outGain, _) = AutoMixPlan.equalPowerGains(progress: progress)
-            let loudnessScale = Float(pow(10.0, min(0.0, plan.outgoingGainDb) / 20.0))
-            applyPlaybackOutputVolume(max(0.02, min(1.0, outGain * loudnessScale)))
+            let (rawOut, rawIn) = AutomixArtworkRevealMath.audioCrossfadeGains(preset: plan.stylePreset, progress: progress)
+            let outLoudness = Float(pow(10.0, min(0.0, plan.outgoingGainDb) / 20.0))
+            let inLoudness = Float(pow(10.0, min(0.0, plan.incomingGainDb) / 20.0))
+            let scaledOut = max(0.02, min(1.0, rawOut * outLoudness))
+            let scaledIn = max(0.0, min(1.0, rawIn * inLoudness))
+
+            let bassAmount: Float = {
+                guard plan.bassSwap else { return 0 }
+                let dist = abs(progress - plan.bassSwapFraction)
+                if dist > 0.22 { return progress > plan.bassSwapFraction ? 1.0 : 0.0 }
+                let normalized = (progress - (plan.bassSwapFraction - 0.22)) / 0.44
+                return Float(min(1.0, max(0.0, normalized)))
+            }()
+            let filterAmount: Float = {
+                guard plan.filterSweep > 0.05 else { return 0 }
+                return Float(min(1.0, max(0.0, progress * plan.filterSweep)))
+            }()
+
+            if !usingRemoteTransport && automixSecondaryArmedSongId == nextSong?.videoId {
+                // Real dual-deck overlap inside CoreAudio render callback — keep unity master mixer volume!
+                if let mixer = engine?.mainMixerNode, abs(mixer.outputVolume - 1.0) > 0.005 {
+                    restoreUnityOutputVolume()
+                }
+                renderState.dualDeck.updateGains(
+                    outgoing: scaledOut,
+                    incoming: scaledIn,
+                    bassSwap: bassAmount,
+                    filterSweep: filterAmount,
+                    active: true
+                )
+            } else {
+                // Single-deck fallback (remote AVPlayer / WebM Opus stream) — smooth preset-shaped fade-out.
+                applyPlaybackOutputVolume(scaledOut)
+            }
         }
 
         if progress >= 0.96 && automixTransitionTriggeredForSongId != song.id {
             automixTransitionTriggeredForSongId = song.id
+            if let incoming = nextSong {
+                let overlappedSeconds: Double
+                if !usingRemoteTransport && automixSecondaryArmedSongId == incoming.videoId {
+                    let sr = engineSampleRate > 0 ? engineSampleRate : 48_000
+                    let mixedSec = Double(renderState.dualDeck.renderedMixedFrames) / sr
+                    overlappedSeconds = automixSecondaryStartSeconds + max(0, mixedSec)
+                } else {
+                    overlappedSeconds = max(0, plan.incomingMixInSeconds)
+                }
+                if overlappedSeconds > 0.05 {
+                    automixPendingStartOffsetSongId = incoming.videoId
+                    automixPendingStartOffsetSeconds = overlappedSeconds
+                }
+            }
+            disarmAutomixSecondaryDeck()
             automixLiveStatus = nil
+            automixVisualState = nil
             // Keep attenuated volume until `skipNext` silences the outgoing transport (avoids a full-volume burst).
             skipNext(manual: false)
             if currentSong?.id == song.id && isPlaying && automixLiveStatus == nil {
@@ -448,10 +583,16 @@ extension ReChordPlayerEngine {
     private nonisolated static func analyzeOptionalLocalFileOffMain(
         _ url: URL?,
         cueStartSeconds: Double?,
-        cueEndSeconds: Double?
+        cueEndSeconds: Double?,
+        priority: TaskPriority = .utility
     ) async -> TrackAnalysisResult? {
         guard let url else { return nil }
-        return await analyzeLocalFileOffMain(url, cueStartSeconds: cueStartSeconds, cueEndSeconds: cueEndSeconds)
+        return await analyzeLocalFileOffMain(
+            url,
+            cueStartSeconds: cueStartSeconds,
+            cueEndSeconds: cueEndSeconds,
+            priority: priority
+        )
     }
 
     /// Reads and downsamples mono PCM to `TrackAnalyzer.analysisSampleRate` (11,025 Hz) off the main actor
@@ -459,9 +600,10 @@ extension ReChordPlayerEngine {
     private nonisolated static func analyzeLocalFileOffMain(
         _ url: URL,
         cueStartSeconds: Double? = nil,
-        cueEndSeconds: Double? = nil
+        cueEndSeconds: Double? = nil,
+        priority: TaskPriority = .utility
     ) async -> TrackAnalysisResult? {
-        let worker = Task.detached(priority: .utility) { () async -> TrackAnalysisResult? in
+        let worker = Task.detached(priority: priority) { () async -> TrackAnalysisResult? in
             guard !Task.isCancelled, url.isFileURL else { return nil }
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }

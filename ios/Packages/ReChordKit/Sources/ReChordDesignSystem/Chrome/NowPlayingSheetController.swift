@@ -51,6 +51,7 @@ public final class NowPlayingSheetController {
     @ObservationIgnored public private(set) var targetArtCornerRadius: CGFloat = 8
     @ObservationIgnored public private(set) var targetArtLandsAt: Double = 1.0
     @ObservationIgnored public private(set) var targetArtUsesCustomShapeMask: Bool = false
+    @ObservationIgnored public private(set) var targetArtSpindleDiameter: CGFloat = 0
     @ObservationIgnored private var targetArtAngleProvider: (@MainActor () -> Double)?
     @ObservationIgnored public private(set) var dockStartAngleDegrees: Double = 0
     @ObservationIgnored private var targetArtOwnerToken: UUID?
@@ -117,6 +118,7 @@ public final class NowPlayingSheetController {
         cornerRadius: CGFloat,
         landsAt: Double = 1.0,
         usesCustomShapeMask: Bool = false,
+        spindleDiameter: CGFloat = 0,
         angleProvider: (@MainActor () -> Double)? = nil,
         token: UUID
     ) {
@@ -130,6 +132,7 @@ public final class NowPlayingSheetController {
         targetArtCornerRadius = cornerRadius
         targetArtLandsAt = landsAt
         targetArtUsesCustomShapeMask = usesCustomShapeMask
+        targetArtSpindleDiameter = spindleDiameter.isFinite ? max(0, spindleDiameter) : 0
         targetArtAngleProvider = angleProvider
         syncDockFlightState()
     }
@@ -139,6 +142,7 @@ public final class NowPlayingSheetController {
         targetArtOwnerToken = nil
         targetArtRestLocalFrame = .zero
         targetArtUsesCustomShapeMask = false
+        targetArtSpindleDiameter = 0
         targetArtAngleProvider = nil
         syncDockFlightState()
     }

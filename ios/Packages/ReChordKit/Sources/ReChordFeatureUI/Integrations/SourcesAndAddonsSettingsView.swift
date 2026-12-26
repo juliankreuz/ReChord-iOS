@@ -41,7 +41,6 @@ public struct SourcesSettingsView: View {
     @State private var showSMBSheet = false
     @State private var showJellyfinConnectSheet = false
     @State private var showQobuzSheet = false
-    @State private var showJioSaavnConfirm = false
     @State private var confirmDisconnectWebDAV = false
     @State private var confirmDisconnectSMB = false
     @State private var confirmDisconnectJellyfin = false
@@ -112,49 +111,10 @@ public struct SourcesSettingsView: View {
                             ReChordRowDivider(startInset: 54, colors: colors)
                         }
 
-                        // JioSaavn (disabled by default; turning on requires confirmation alert)
+                        // Fixed YouTube Music fallback at bottom (no switch; JioSaavn is hidden by default
+                        // and opt-in only via Settings search, matching Android SourcesScreen.kt)
                         HStack(spacing: 12) {
-                            priorityBadge(
-                                number: online.addons.count + 2,
-                                active: player.settings.jioSaavnEnabled
-                            )
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("JioSaavn")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(colors.onBackground)
-                                Text(ReChordL10n.string(
-                                    "jiosaavn_mismatch_warning",
-                                    fallback: "May match the wrong version of a song. Enable at your own risk."
-                                ))
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(colors.onSurfaceVariant)
-                                .lineLimit(2)
-                            }
-                            Spacer(minLength: 8)
-                            Toggle(
-                                ReChordL10n.string("enable_jiosaavn", fallback: "Enable JioSaavn"),
-                                isOn: Binding(
-                                    get: { player.settings.jioSaavnEnabled },
-                                    set: { newValue in
-                                        if newValue && !player.settings.jioSaavnEnabled {
-                                            showJioSaavnConfirm = true
-                                        } else {
-                                            player.settings.jioSaavnEnabled = newValue
-                                        }
-                                    }
-                                )
-                            )
-                            .labelsHidden()
-                            .tint(colors.isDark ? Color(white: 0.45) : .black)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-
-                        ReChordRowDivider(startInset: 54, colors: colors)
-
-                        // Fixed YouTube Music fallback at bottom (no switch)
-                        HStack(spacing: 12) {
-                            priorityBadge(number: online.addons.count + 3, active: true)
+                            priorityBadge(number: online.addons.count + 2, active: true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("YouTube Music")
                                     .font(.system(size: 16, weight: .medium))
@@ -572,20 +532,6 @@ public struct SourcesSettingsView: View {
                 online.qobuzEnabled = true
             }
             .environment(\.rechordThemePreference, themePreference)
-        }
-        .alert(
-            ReChordL10n.string("enable_jiosaavn", fallback: "Enable JioSaavn?"),
-            isPresented: $showJioSaavnConfirm
-        ) {
-            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
-            Button(ReChordL10n.string("enable", fallback: "Enable")) {
-                player.settings.jioSaavnEnabled = true
-            }
-        } message: {
-            Text(ReChordL10n.string(
-                "jiosaavn_mismatch_warning",
-                fallback: "May match the wrong version of a song. Enable at your own risk."
-            ))
         }
         .alert(
             ReChordL10n.string("webdav_disconnect", fallback: "Disconnect"),

@@ -45,11 +45,14 @@ void rechord_eq_destroy(ReChordEqEngine* eq);
 void rechord_eq_set_sample_rate(ReChordEqEngine* eq, double sample_rate);
 void rechord_eq_reset_state(ReChordEqEngine* eq);
 /// Thread-safe parameter update from main/control thread; audio thread swaps atomically on next block.
+/// `balance` in `[-1.0, 1.0]` pans stereo output matching Android `EqualizerProcessor` (`min(1, 1 - bal)` / `min(1, 1 + bal)`).
 void rechord_eq_update(
     ReChordEqEngine* eq,
     bool enabled,
     float preamp_db,
     float replay_gain_db,
+    bool limiter_enabled,
+    float balance,
     const ReChordEqSlotC* slots,
     size_t slot_count
 );
@@ -161,6 +164,27 @@ void rechord_transport_snapshot(
     double* out_seconds,
     bool* out_reached_end,
     bool* out_is_playing
+);
+
+// MARK: - 7. Lock-Free In-App Spatial Audio (Stereo Widener + 15ms Delayed Crossfeed + Soft Limiter)
+typedef struct ReChordSpatialEngine ReChordSpatialEngine;
+
+ReChordSpatialEngine* rechord_spatial_create(double sample_rate);
+void rechord_spatial_destroy(ReChordSpatialEngine* engine);
+void rechord_spatial_set_sample_rate(ReChordSpatialEngine* engine, double sample_rate);
+void rechord_spatial_set_enabled(ReChordSpatialEngine* engine, bool enabled);
+bool rechord_spatial_is_enabled(const ReChordSpatialEngine* engine);
+void rechord_spatial_reset_state(ReChordSpatialEngine* engine);
+void rechord_spatial_process_planar(
+    ReChordSpatialEngine* engine,
+    float* left,
+    float* right,
+    size_t frame_count
+);
+void rechord_spatial_process_interleaved(
+    ReChordSpatialEngine* engine,
+    float* interleaved_stereo,
+    size_t frame_count
 );
 
 #ifdef __cplusplus

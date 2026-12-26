@@ -42,7 +42,12 @@ extension ReChordPlayerEngine {
         nowPlayingArtworkTask = nil
         automixTask?.cancel()
         automixTask = nil
+        disarmAutomixSecondaryDeck()
         automixLiveStatus = nil
+        automixVisualState = nil
+        automixMixViewModel = nil
+        automixPendingStartOffsetSongId = nil
+        automixPendingStartOffsetSeconds = 0
         upcomingAutomixSummary = nil
         isAnalyzingAutomix = false
         automixActivePlan = nil
@@ -85,8 +90,17 @@ extension ReChordPlayerEngine {
     }
 
     public func skipNext(manual: Bool = true) {
+        if manual {
+            automixPendingStartOffsetSongId = nil
+            automixPendingStartOffsetSeconds = 0
+            cancelAutomixVisualForScrub()
+        }
+        if !manual, let finished = currentSong {
+            onNaturalTrackEnded?(finished, clock.currentTime, clock.duration)
+        }
         let shouldStopForEntry = sleepTimerStopAfterEntryId != nil && sleepTimerStopAfterEntryId == currentSong?.id
         if !manual && (sleepTimerEndOfTrack || shouldStopForEntry) {
+            clearPendingAutomixStartOffset()
             sleepTimerEndOfTrack = false
             sleepTimerStopAfterEntryId = nil
             sleepTimerStopAfterTitle = nil
@@ -192,6 +206,9 @@ extension ReChordPlayerEngine {
     }
 
     public func skipPrevious() {
+        automixPendingStartOffsetSongId = nil
+        automixPendingStartOffsetSeconds = 0
+        cancelAutomixVisualForScrub()
         if clock.currentTime > 3.0 {
             seek(to: 0)
             return
@@ -213,17 +230,22 @@ extension ReChordPlayerEngine {
         let upper = safeDuration > 0 ? safeDuration : min(max(0, seconds), 86_400.0 * 7)
         let clamped = ReChordSafeMath.clampedFinite(seconds, min: 0, max: upper, default: 0)
         clock.currentTime = clamped
+        onSeekCompleted?(clamped)
         // Seeking cancels any in-flight AutoMix blend and re-arms the track pair (Android #140 parity).
         automixTransitionTriggeredForSongId = nil
         automixActiveWindow = nil
+        automixPendingStartOffsetSongId = nil
+        automixPendingStartOffsetSeconds = 0
         resetAutomixArmRetries()
-        if automixLiveStatus != nil {
+        let hadLiveAutomix = automixLiveStatus != nil || automixVisualState != nil
+        cancelAutomixVisualForScrub()
+        if hadLiveAutomix {
             automixLiveStatus = nil
             if !isSleepTimerFadingOut && playbackFadeTask == nil {
                 restoreUnityOutputVolume()
             }
         }
-        if settings.automixEnabled && !isEffectivePurePathActive && automixActivePlan == nil {
+        if isAutomixCurrentlyAllowed && automixActivePlan == nil {
             refreshAutomixPlanIfNeeded()
         }
         if usingRemoteTransport {
@@ -269,25 +291,51 @@ extension ReChordPlayerEngine {
     public func syncDspSettings() {
         let bypass = isEffectivePurePathActive
         if bypass {
-            let hadVolumeEffect = playbackFadeTask != nil || automixLiveStatus != nil
+            let hadVolumeEffect = playbackFadeTask != nil || automixLiveStatus != nil || automixVisualState != nil
             playbackFadeTask?.cancel()
             playbackFadeTask = nil
             automixTask?.cancel()
             automixTask = nil
+            disarmAutomixSecondaryDeck()
             isAnalyzingAutomix = false
             automixActivePlan = nil
             automixActiveWindow = nil
             automixLiveStatus = nil
+            automixVisualState = nil
+            automixMixViewModel = nil
             upcomingAutomixSummary = nil
             if hadVolumeEffect {
                 restoreUnityOutputVolume()
             }
-        } else if settings.automixEnabled && automixActivePlan == nil && currentSong != nil {
+        } else if isAutomixCurrentlyAllowed && automixActivePlan == nil && currentSong != nil {
             refreshAutomixPlanIfNeeded()
         }
         renderState.setSkipSilenceEnabled(settings.skipSilence && !bypass)
         let rgEnabled = settings.replayGainEnabled && settings.replayGainMode != .off
-        let curve = settings.eqEnabled && !bypass ? settings.activeEqCurve : .flat
+        let curve = settings.eqEnabled && !bypass ? settings.activeEqCurve(for: activeFormat.routeKind) : .flat
+        let isAlbumContext: Bool = {
+            guard !queue.isShuffled,
+                  let song = currentSong,
+                  let album = song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !album.isEmpty,
+                  let currentIdx = queue.currentIndex,
+                  queue.items.indices.contains(currentIdx) else {
+                return false
+            }
+            let prevMatches: Bool = {
+                let idx = currentIdx - 1
+                guard queue.items.indices.contains(idx),
+                      let other = queue.items[idx].albumName?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+                return other.caseInsensitiveCompare(album) == .orderedSame
+            }()
+            let nextMatches: Bool = {
+                let idx = currentIdx + 1
+                guard queue.items.indices.contains(idx),
+                      let other = queue.items[idx].albumName?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+                return other.caseInsensitiveCompare(album) == .orderedSame
+            }()
+            return prevMatches || nextMatches
+        }()
         let rgInfo: (db: Float, source: String?) = {
             guard !bypass else { return (0, nil) }
             if rgEnabled {
@@ -311,6 +359,24 @@ extension ReChordPlayerEngine {
                     } else {
                         baseGain = nil
                     }
+                case .smart:
+                    if isAlbumContext {
+                        if let albumDb = currentSong?.replayGainAlbumDb {
+                            baseGain = (albumDb, "ReplayGain Album")
+                        } else if let trackDb = currentSong?.replayGainTrackDb {
+                            baseGain = (trackDb, "ReplayGain Track")
+                        } else {
+                            baseGain = nil
+                        }
+                    } else {
+                        if let trackDb = currentSong?.replayGainTrackDb {
+                            baseGain = (trackDb, "ReplayGain Track")
+                        } else if let albumDb = currentSong?.replayGainAlbumDb {
+                            baseGain = (albumDb, "ReplayGain Album")
+                        } else {
+                            baseGain = nil
+                        }
+                    }
                 }
                 if let baseGain {
                     var adjusted = baseGain.db + Float(settings.replayGainPreampDb)
@@ -322,21 +388,44 @@ extension ReChordPlayerEngine {
                 }
                 return (0, nil)
             }
+            let skipNormForSpeaker = settings.loudnessOffOnSpeaker && activeFormat.routeKind == .speaker
             if settings.audioNormalization,
+               !skipNormForSpeaker,
                let normDb = currentSong?.replayGainTrackDb ?? currentSong?.replayGainAlbumDb {
                 let clamped = max(-15.0, min(3.0, normDb))
                 return (clamped, "Loudness Normalization")
             }
             return (0, nil)
         }()
-        let eqOn = !bypass && ((settings.eqEnabled && !curve.isEffectivelyFlat) || rgInfo.source != nil)
+        let effectiveBalance = (settings.eqEnabled && !bypass) ? settings.eqBalance : 0
+        let hasBalanceTrim = abs(effectiveBalance) >= 0.005
+        let eqOn = !bypass && ((settings.eqEnabled && (!curve.isEffectivelyFlat || hasBalanceTrim)) || rgInfo.source != nil)
         let rgDb = rgInfo.db
         activeLoudnessGainDb = rgInfo.source != nil ? Double(rgDb) : nil
         activeLoudnessSource = rgInfo.source
-        renderState.eq.apply(enabled: eqOn, curve: curve, replayGainDb: rgDb)
+        renderState.eq.apply(
+            enabled: eqOn,
+            curve: curve,
+            replayGainDb: rgDb,
+            limiterEnabled: settings.eqLimiterEnabled,
+            balance: effectiveBalance
+        )
+        let spatialOn = !bypass && settings.spatialAudio && !activeFormat.isSpatialDolbyAtmos
+        renderState.spatial.setEnabled(spatialOn)
+        remotePlayer.setPurePathActive(bypass)
+        remotePlayer.setSpatialAudioEnabled(spatialOn)
         applyPlaybackTuningToNodes()
         syncOutputLatency()
         syncSpectrumCaptureState()
+        if !isAutomixCurrentlyAllowed {
+            clearPendingAutomixStartOffset()
+            if automixSecondaryArmedSongId != nil || renderState.dualDeck.isActive {
+                disarmAutomixSecondaryDeck()
+            }
+            if automixVisualState != nil {
+                automixVisualState = nil
+            }
+        }
         recomputeFidelity()
     }
 

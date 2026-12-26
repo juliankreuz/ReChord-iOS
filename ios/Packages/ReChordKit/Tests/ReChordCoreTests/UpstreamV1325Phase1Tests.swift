@@ -362,10 +362,12 @@ struct UpstreamV1325Phase1Tests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let settings = AppSettings(defaults: defaults)
-        #expect(settings.eqMode == .manual)
-        #expect(!settings.eqUseTonePad)
+        #expect(settings.eqMode == .dynamic)
+        #expect(settings.eqUseTonePad)
 
         // Sync eqMode <-> eqUseTonePad without clobbering .parametric
+        settings.eqUseTonePad = false
+        #expect(settings.eqMode == .manual)
         settings.eqUseTonePad = true
         #expect(settings.eqMode == .dynamic)
         settings.eqMode = .parametric

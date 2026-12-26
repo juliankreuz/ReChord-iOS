@@ -42,6 +42,10 @@ public struct LibraryView: View {
     @State var transientNotice: String?
     @State var noticeDismissTask: Task<Void, Never>?
     @State var pendingDeleteImportedPlaylist: (id: String, title: String)?
+    @State var playlistRenameTarget: PlaylistCardEditTarget?
+    @State var playlistRenameDraft = ""
+    @State var playlistCoverTarget: PlaylistCardEditTarget?
+    @State var playlistDeleteTarget: PlaylistCardEditTarget?
     @State var scrollToTopToken = 0
 
     public init(
@@ -349,6 +353,16 @@ public struct LibraryView: View {
             .sheet(item: $infoSong) { song in
                 SongInfoSheet(song: song)
             }
+            .modifier(
+                PlaylistCardEditSheetsModifier(
+                    online: online,
+                    renameTarget: $playlistRenameTarget,
+                    renameDraft: $playlistRenameDraft,
+                    coverTarget: $playlistCoverTarget,
+                    deleteTarget: $playlistDeleteTarget,
+                    onNotice: { showNotice($0) }
+                )
+            )
             .sheet(isPresented: $showSignIn) {
                 YouTubeSignInSheet(online: online)
             }

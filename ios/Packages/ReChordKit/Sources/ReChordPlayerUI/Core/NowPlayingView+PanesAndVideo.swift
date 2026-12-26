@@ -203,7 +203,7 @@ extension NowPlayingView {
                             onToggleDurationMode: { player.settings.showTotalDuration.toggle() }
                         )
 
-                        if player.settings.hideVolumeBar {
+                        if player.settings.hideVolumeBar(for: skin) {
                             Spacer(minLength: 10)
                             defaultTransportRow(compact: false)
                             Spacer(minLength: 10)

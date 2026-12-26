@@ -328,6 +328,42 @@ struct ThinScrubberRow: View {
                     Capsule(style: .continuous)
                         .fill(.white.opacity(isDragging ? 1.0 : 0.88))
                         .frame(width: max(trackHeight, geo.size.width * progress), height: trackHeight)
+
+                    if showQualityLabel,
+                       player.isAutomixCurrentlyAllowed,
+                       duration > 8.0,
+                       let upcoming = player.upcomingAutomixSummary,
+                       upcoming.outgoingMixOutSeconds > 0 {
+                        let mixStart = min(0.98, max(0.05, upcoming.outgoingMixOutSeconds / duration))
+                        let mixEnd = min(
+                            1.0,
+                            max(mixStart, (upcoming.outgoingMixOutSeconds + upcoming.crossfadeDurationSeconds) / duration)
+                        )
+                        let isLive = player.automixLiveStatus != nil
+                        let tailX = geo.size.width * mixStart
+                        let tailW = max(trackHeight, geo.size.width * (mixEnd - mixStart))
+
+                        Capsule(style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        .white.opacity(isLive ? 0.92 : 0.42),
+                                        .white.opacity(isLive ? 0.35 : 0.14)
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: tailW, height: trackHeight)
+                            .offset(x: tailX)
+                            .allowsHitTesting(false)
+
+                        Capsule(style: .continuous)
+                            .fill(.white.opacity(isLive ? 1.0 : 0.72))
+                            .frame(width: 2, height: trackHeight + 4)
+                            .offset(x: max(0, tailX - 1))
+                            .allowsHitTesting(false)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .contentShape(Rectangle())
@@ -344,6 +380,9 @@ struct ThinScrubberRow: View {
                             guard duration > 0, sheetGestureState?.isSheetDragging != true else {
                                 sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
                                 return
+                            }
+                            if player.automixVisualState != nil {
+                                player.cancelAutomixVisualForScrub()
                             }
                             sheetGestureState?.setChildGestureActive(true, token: scrubGestureToken)
                             dragFraction = min(1, max(0, Double(value.location.x / max(1, geo.size.width))))
@@ -448,7 +487,7 @@ struct ThinScrubberRow: View {
             .padding(.top, 2)
 
             if showQualityLabel,
-               player.settings.automixEnabled,
+               player.isAutomixCurrentlyAllowed,
                player.settings.automixLiveBadge,
                let liveStatus = player.automixLiveStatus {
                 Button {

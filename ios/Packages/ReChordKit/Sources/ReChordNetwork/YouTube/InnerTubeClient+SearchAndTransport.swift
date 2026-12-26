@@ -52,72 +52,136 @@ extension InnerTubeClient {
     }
 
     /// Uploads a square JPEG/PNG cover image via YouTube Music's Scotty resumable endpoint and binds it to `playlistId`.
+    /// Returns the fresh cover thumbnail URL when YouTube Music includes `newHeader` in the `edit_playlist` response.
+    @discardableResult
     public func uploadPlaylistCover(
         playlistId: String,
         imageData: Data,
         mimeType: String = "image/jpeg"
-    ) async throws {
-        guard isSignedIn, let cookie else { throw InnerTubeError.sessionExpired }
+    ) async throws -> URL? {
+        ensureKeychainSessionLoaded()
+        guard isSignedIn, cookie != nil else { throw InnerTubeError.sessionExpired }
         guard !imageData.isEmpty else { throw InnerTubeError.unplayable("Cover image data is empty.") }
+
+        // Ensure fresh Brand-channel / X-Goog-PageId / X-Goog-AuthUser / visitorData scope before Step 1.
+        await ensureSessionScope()
+        let visitor = await ensureVisitorData()
 
         let startURLString = "\(PlayerClientProfile.musicOrigin)/playlist_image_upload/playlist_custom_thumbnail"
         guard let startURL = URL(string: startURLString) else { throw InnerTubeError.invalidURL }
 
-        func makeUploadRequest(url: URL) -> URLRequest {
+        func makeUploadRequest(url: URL, includeDelegatedScope: Bool) throws -> URLRequest {
+            guard let activeCookie = cookie, !activeCookie.isEmpty else {
+                throw InnerTubeError.sessionExpired
+            }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.timeoutInterval = 30
+            req.setValue(PlayerClientProfile.webUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(effectiveAcceptLanguageHeader(), forHTTPHeaderField: "Accept-Language")
             req.setValue(PlayerClientProfile.musicOrigin, forHTTPHeaderField: "Origin")
             req.setValue(PlayerClientProfile.musicOrigin, forHTTPHeaderField: "X-Origin")
             req.setValue("\(PlayerClientProfile.musicOrigin)/", forHTTPHeaderField: "Referer")
             req.setValue(PlayerClientProfile.webRemix.clientId, forHTTPHeaderField: "X-YouTube-Client-Name")
             req.setValue(webRemixVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
-            if let visitorData { req.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id") }
+            if let visitor { req.setValue(visitor, forHTTPHeaderField: "X-Goog-Visitor-Id") }
             applyAuthHeaders(
                 to: &req,
-                cookie: cookie,
+                cookie: activeCookie,
                 origin: PlayerClientProfile.musicOrigin,
-                includeDelegatedScope: true
+                includeDelegatedScope: includeDelegatedScope
             )
             return req
         }
 
-        // Step 1: Initiate Scotty resumable upload session
-        var startReq = makeUploadRequest(url: startURL)
-        startReq.setValue("start", forHTTPHeaderField: "X-Goog-Upload-Command")
-        startReq.setValue("resumable", forHTTPHeaderField: "X-Goog-Upload-Protocol")
-        startReq.setValue(String(imageData.count), forHTTPHeaderField: "X-Goog-Upload-Header-Content-Length")
-        startReq.setValue(mimeType, forHTTPHeaderField: "X-Goog-Upload-Header-Content-Type")
+        func performScottyUpload(includeDelegatedScope: Bool) async throws -> (blobId: String?, statusCode: Int) {
+            // Step 1: Initiate Scotty resumable upload session
+            var startReq = try makeUploadRequest(url: startURL, includeDelegatedScope: includeDelegatedScope)
+            startReq.setValue("start", forHTTPHeaderField: "X-Goog-Upload-Command")
+            startReq.setValue("resumable", forHTTPHeaderField: "X-Goog-Upload-Protocol")
+            startReq.setValue(String(imageData.count), forHTTPHeaderField: "X-Goog-Upload-Header-Content-Length")
+            startReq.setValue(mimeType, forHTTPHeaderField: "X-Goog-Upload-Header-Content-Type")
 
-        let (_, startResp) = try await session.data(for: startReq)
-        guard let startHTTP = startResp as? HTTPURLResponse,
-              (200...299).contains(startHTTP.statusCode),
-              let uploadURLRaw = startHTTP.value(forHTTPHeaderField: "X-Goog-Upload-URL"),
-              Self.isAllowedUploadUrl(uploadURLRaw),
-              let uploadURL = URL(string: uploadURLRaw) else {
-            throw InnerTubeError.unplayable("YouTube Music couldn't update this cover. Your account may need verification.")
+            let (_, startResp) = try await session.data(for: startReq)
+            guard let startHTTP = startResp as? HTTPURLResponse else {
+                throw InnerTubeError.invalidJSON
+            }
+            guard (200...299).contains(startHTTP.statusCode) else {
+                return (nil, startHTTP.statusCode)
+            }
+            guard let uploadURLRaw = startHTTP.value(forHTTPHeaderField: "X-Goog-Upload-URL"),
+                  Self.isAllowedUploadUrl(uploadURLRaw),
+                  let uploadURL = URL(string: uploadURLRaw) else {
+                throw InnerTubeError.playlistCoverRefused
+            }
+
+            // Step 2: Upload bytes and finalize
+            var finalizeReq = try makeUploadRequest(url: uploadURL, includeDelegatedScope: includeDelegatedScope)
+            finalizeReq.setValue("upload, finalize", forHTTPHeaderField: "X-Goog-Upload-Command")
+            finalizeReq.setValue("0", forHTTPHeaderField: "X-Goog-Upload-Offset")
+            finalizeReq.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+            finalizeReq.httpBody = imageData
+
+            let (finalizeData, finalizeResp) = try await session.data(for: finalizeReq)
+            guard let finalizeHTTP = finalizeResp as? HTTPURLResponse else {
+                throw InnerTubeError.invalidJSON
+            }
+            guard (200...299).contains(finalizeHTTP.statusCode) else {
+                return (nil, finalizeHTTP.statusCode)
+            }
+            guard let bodyText = String(data: finalizeData, encoding: .utf8),
+                  let blobId = Self.parseScottyBlobId(bodyText) else {
+                throw InnerTubeError.invalidJSON
+            }
+            return (blobId, finalizeHTTP.statusCode)
         }
 
-        // Step 2: Upload bytes and finalize
-        var finalizeReq = makeUploadRequest(url: uploadURL)
-        finalizeReq.setValue("upload, finalize", forHTTPHeaderField: "X-Goog-Upload-Command")
-        finalizeReq.setValue("0", forHTTPHeaderField: "X-Goog-Upload-Offset")
-        finalizeReq.setValue(mimeType, forHTTPHeaderField: "Content-Type")
-        finalizeReq.httpBody = imageData
-
-        let (finalizeData, finalizeResp) = try await session.data(for: finalizeReq)
-        guard let finalizeHTTP = finalizeResp as? HTTPURLResponse,
-              (200...299).contains(finalizeHTTP.statusCode),
-              let bodyText = String(data: finalizeData, encoding: .utf8),
-              let blobId = Self.parseScottyBlobId(bodyText) else {
-            throw InnerTubeError.invalidJSON
+        var uploadAttempt = try await performScottyUpload(includeDelegatedScope: true)
+        if uploadAttempt.blobId == nil, (uploadAttempt.statusCode == 401 || uploadAttempt.statusCode == 403) {
+            await ensureSessionScope(force: true, preserveSelectedBrandChannel: true)
+            uploadAttempt = try await performScottyUpload(includeDelegatedScope: true)
+            if uploadAttempt.blobId == nil,
+               uploadAttempt.statusCode == 403,
+               (dataSyncId != nil || pageId != nil) {
+                uploadAttempt = try await performScottyUpload(includeDelegatedScope: false)
+            }
         }
 
-        // Step 3: Commit custom thumbnail to playlist
-        _ = try await editPlaylist(
-            playlistId: playlistId,
-            actions: [Self.buildSetCustomThumbnailAction(blobId: blobId)]
-        )
+        guard let blobId = uploadAttempt.blobId else {
+            if uploadAttempt.statusCode == 401 {
+                throw InnerTubeError.sessionExpired
+            }
+            if uploadAttempt.statusCode == 403 {
+                throw InnerTubeError.playlistCoverRefused
+            }
+            throw InnerTubeError.httpStatus(uploadAttempt.statusCode)
+        }
+
+        // Step 3: Commit custom thumbnail to playlist and validate response / Brand-channel retry
+        let action = Self.buildSetCustomThumbnailAction(blobId: blobId)
+        do {
+            let firstResponse = try await editPlaylist(playlistId: playlistId, actions: [action])
+            try validateEditPlaylistResponse(firstResponse, isCoverUpdate: true)
+            return InnerTubeParser.extractEditPlaylistCoverURL(firstResponse)
+        } catch let error as InnerTubeError {
+            let shouldRetryScope: Bool
+            switch error {
+            case .playlistCoverRefused, .httpStatus(403), .unplayable:
+                shouldRetryScope = true
+            default:
+                shouldRetryScope = false
+            }
+            guard shouldRetryScope else { throw error }
+
+            await ensureSessionScope(force: true, preserveSelectedBrandChannel: true)
+            do {
+                let retryResponse = try await editPlaylist(playlistId: playlistId, actions: [action])
+                try validateEditPlaylistResponse(retryResponse, isCoverUpdate: true)
+                return InnerTubeParser.extractEditPlaylistCoverURL(retryResponse)
+            } catch InnerTubeError.httpStatus(403) {
+                throw InnerTubeError.playlistCoverRefused
+            }
+        }
     }
 
     public func browse(browseId: String, params: String? = nil) async throws -> BrowsePage {
@@ -132,7 +196,8 @@ extension InnerTubeClient {
             return BrowsePage(
                 title: playlist.title ?? "Liked Music",
                 shelves: shelves,
-                continuationToken: playlist.continuationToken
+                continuationToken: playlist.continuationToken,
+                isOwnedPlaylist: false
             )
         }
         return InnerTubeParser.parseBrowsePage(json)

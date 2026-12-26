@@ -178,7 +178,7 @@ struct AppleWatchSettingsView: View {
             .padding(.bottom, 24)
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle(ReChordL10n.string("apple_watch", fallback: "Apple Watch"))
+        .navigationTitle(ReChordL10n.string("apple_watch", fallback: "ReChord for Apple Watch"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif

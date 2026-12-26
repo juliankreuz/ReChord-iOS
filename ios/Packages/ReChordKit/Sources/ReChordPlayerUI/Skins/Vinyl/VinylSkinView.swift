@@ -20,9 +20,11 @@ public struct VinylSkinView: View {
     public let isPlaying: Bool
     public let isBuffering: Bool
     public let finish: VinylFinish
+    public let colorMode: VinylColorMode
     public let reduceAnimation: Bool
     public let wholeDisc: Bool
     public let customColorHex: String?
+    public let secondaryColorHex: String?
     public let landscape: Bool
     public let mountTopInset: CGFloat
     public let maxDiscBottom: CGFloat?
@@ -30,6 +32,10 @@ public struct VinylSkinView: View {
     public let clock: PlaybackClock?
     public let hapticEnabled: Bool
     public let previewOnly: Bool
+    public let automixLiveStatus: AutomixLiveStatus?
+    public let upcomingAutomixSummary: AutomixUpcomingSummary?
+    public let automixVisualState: AutomixVisualState?
+    public let automixArtTransition: Bool
     public let onSeek: ((Double) -> Void)?
     public let onScrubChanged: ((Bool) -> Void)?
     public let onSkipNext: (() -> Void)?
@@ -48,6 +54,8 @@ public struct VinylSkinView: View {
     @State var isCoasting = false
     @State var isScrubbing = false
     @State var scrubProgress: Double = 0
+    @State var scrubStartProgress: Double = 0
+    @State var scrubAnchorPoint: SkinPoint? = nil
     @State var activeScrubClaimed: Bool? = nil
     @State var seekArcPeekAlpha: Double = 0
     @State var seekArcPeekTask: Task<Void, Never>? = nil
@@ -68,9 +76,11 @@ public struct VinylSkinView: View {
         isPlaying: Bool,
         isBuffering: Bool = false,
         finish: VinylFinish,
+        colorMode: VinylColorMode = .black,
         reduceAnimation: Bool,
         wholeDisc: Bool = false,
         customColorHex: String? = nil,
+        secondaryColorHex: String? = nil,
         landscape: Bool = false,
         mountTopInset: CGFloat = 0,
         maxDiscBottom: CGFloat? = nil,
@@ -78,6 +88,10 @@ public struct VinylSkinView: View {
         clock: PlaybackClock? = nil,
         hapticEnabled: Bool = true,
         previewOnly: Bool = false,
+        automixLiveStatus: AutomixLiveStatus? = nil,
+        upcomingAutomixSummary: AutomixUpcomingSummary? = nil,
+        automixVisualState: AutomixVisualState? = nil,
+        automixArtTransition: Bool = true,
         onSeek: ((Double) -> Void)? = nil,
         onScrubChanged: ((Bool) -> Void)? = nil,
         onSkipNext: (() -> Void)? = nil,
@@ -91,9 +105,11 @@ public struct VinylSkinView: View {
         self.isPlaying = isPlaying
         self.isBuffering = isBuffering
         self.finish = finish
+        self.colorMode = colorMode
         self.reduceAnimation = reduceAnimation
         self.wholeDisc = wholeDisc
         self.customColorHex = customColorHex
+        self.secondaryColorHex = secondaryColorHex
         self.landscape = landscape
         self.mountTopInset = max(0, mountTopInset)
         self.maxDiscBottom = maxDiscBottom
@@ -101,6 +117,10 @@ public struct VinylSkinView: View {
         self.clock = clock
         self.hapticEnabled = hapticEnabled
         self.previewOnly = previewOnly
+        self.automixLiveStatus = automixLiveStatus
+        self.upcomingAutomixSummary = upcomingAutomixSummary
+        self.automixVisualState = automixVisualState
+        self.automixArtTransition = automixArtTransition
         self.onSeek = onSeek
         self.onScrubChanged = onScrubChanged
         self.onSkipNext = onSkipNext
@@ -110,7 +130,9 @@ public struct VinylSkinView: View {
     var palette: VinylFinishPalette {
         VinylFinishPalette.resolve(
             finish: finish,
+            colorMode: colorMode,
             customColorHex: customColorHex,
+            secondaryColorHex: secondaryColorHex,
             tintSample: tintSample
         )
     }
@@ -135,7 +157,7 @@ public struct VinylSkinView: View {
     }
 
     func interactiveSwipeNorm(stageWidth: CGFloat) -> Double {
-        guard swipeState.isSwiping else { return 0 }
+        guard swipeState.isSwiping, activeScrubClaimed != true, !isScrubbing else { return 0 }
         let travel = max(180.0, Double(stageWidth) * (landscape ? 0.85 : 0.78))
         return max(-1.0, min(1.0, Double(swipeState.physicalOffsetX) / travel))
     }
@@ -171,23 +193,24 @@ public struct VinylSkinView: View {
 
         return GeometryReader { geo in
             let size = geo.size
-            let geometry = VinylTonearmGeometry(
-                stageSize: SkinSize(width: Double(size.width), height: Double(size.height)),
-                landscape: landscape,
-                fullDisc: wholeDisc,
-                mountTopInset: Double(mountTopInset),
-                maxDiscBottom: maxDiscBottom.map { Double($0) }
-            )
-            let platterCenter = CGPoint(x: geometry.platterCenter.x, y: geometry.platterCenter.y)
-            let platterRadius = CGFloat(geometry.platterRadius)
-            let labelDiameter = CGFloat(geometry.labelRadius * 2.0)
-            let cachedDisc = VinylTextureCache.shared.discTexture(
-                finish: finish,
-                radius: platterRadius,
-                scale: displayScale,
-                palette: resolvedPalette,
-                pictureGroovesOnly: finish == .pictureDisc
-            )
+            if size.width > 16, size.height > 16 {
+                let geometry = VinylTonearmGeometry(
+                    stageSize: SkinSize(width: Double(size.width), height: Double(size.height)),
+                    landscape: landscape,
+                    fullDisc: wholeDisc,
+                    mountTopInset: Double(mountTopInset),
+                    maxDiscBottom: maxDiscBottom.map { Double($0) }
+                )
+                let platterCenter = CGPoint(x: geometry.platterCenter.x, y: geometry.platterCenter.y)
+                let platterRadius = CGFloat(geometry.platterRadius)
+                let labelDiameter = CGFloat(geometry.labelRadius * 2.0)
+                let cachedDisc = VinylTextureCache.shared.discTexture(
+                    finish: finish,
+                    radius: platterRadius,
+                    scale: displayScale,
+                    palette: resolvedPalette,
+                    pictureGroovesOnly: finish == .pictureDisc && song != nil
+                )
             let isDockFlightVisible = sheetController?.isDockFlightVisible ?? false
             let dockEnabled = !landscape && !previewOnly
             let pauseForDock = dockEnabled && isDockFlightVisible
@@ -223,12 +246,14 @@ public struct VinylSkinView: View {
                 // Stationary, unscaled dock anchor outside TimelineView & disc-swap transforms so
                 // geometry is measured only on layout/finish changes and flying cover takes off
                 // immediately at landsAt = 1.0 matching the platter's exact live spin angle.
+                let spindleDiameter = max(8, platterRadius * 0.068)
                 Color.clear
                     .frame(width: dockDiameter, height: dockDiameter)
                     .nowPlayingDockTarget(
                         cornerRadius: dockDiameter * 0.5,
                         landsAt: 1.0,
                         usesCustomShapeMask: false,
+                        spindleDiameter: spindleDiameter,
                         enabled: dockEnabled,
                         angleProvider: { spinDriver.physics.angleDegrees }
                     )
@@ -282,10 +307,11 @@ public struct VinylSkinView: View {
                     }
                     .onChanged { value in
                         guard !previewOnly, onSeek != nil else { return }
-                        if sheetGestureState?.isSheetDragging == true {
+                        if sheetGestureState?.isSheetDragging == true || swipeState.isSwiping {
                             let wasScrubbing = isScrubbing
                             if isScrubbing || activeScrubClaimed != nil {
                                 activeScrubClaimed = nil
+                                scrubAnchorPoint = nil
                                 isScrubbing = false
                                 sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
                                 if wasScrubbing { onScrubChanged?(false) }
@@ -297,10 +323,13 @@ public struct VinylSkinView: View {
                             let hitTonearm = geometry.isInTonearmScrubZone(
                                 point: startPt,
                                 currentProgress: effectiveProgress,
-                                tolerance: 46.0
+                                tolerance: 40.0
                             )
                             activeScrubClaimed = hitTonearm
                             if hitTonearm {
+                                scrubAnchorPoint = startPt
+                                scrubStartProgress = effectiveProgress
+                                scrubProgress = effectiveProgress
                                 sheetGestureState?.setChildGestureActive(true, token: scrubGestureToken)
                             }
                         }
@@ -313,12 +342,20 @@ public struct VinylSkinView: View {
                             ReChordHaptics.tap(enabled: hapticEnabled)
                         }
                         let pt = SkinPoint(x: Double(value.location.x), y: Double(value.location.y))
-                        let nextProgress = geometry.progress(forTouchPoint: pt)
-                        scrubProgress = nextProgress
+                        if let anchor = scrubAnchorPoint {
+                            scrubProgress = geometry.relativeProgress(
+                                startingProgress: scrubStartProgress,
+                                anchorPoint: anchor,
+                                currentPoint: pt
+                            )
+                        } else {
+                            scrubProgress = geometry.progress(forTouchPoint: pt)
+                        }
                     }
                     .onEnded { _ in
                         let wasScrubbing = isScrubbing
                         activeScrubClaimed = nil
+                        scrubAnchorPoint = nil
                         isScrubbing = false
                         sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
                         guard wasScrubbing else { return }
@@ -333,6 +370,7 @@ public struct VinylSkinView: View {
                 if !active {
                     let wasScrubbing = isScrubbing
                     activeScrubClaimed = nil
+                    scrubAnchorPoint = nil
                     isScrubbing = false
                     sheetGestureState?.setChildGestureActive(false, token: scrubGestureToken)
                     if wasScrubbing {
@@ -345,7 +383,7 @@ public struct VinylSkinView: View {
             }
             // Horizontal AlternateTrackSwipe works cleanly everywhere outside the tonearm scrub grab!
             .alternateTrackSwipe(
-                enabled: !previewOnly && !isScrubbing && (onSkipNext != nil || onSkipPrevious != nil),
+                enabled: !previewOnly && activeScrubClaimed != true && !isScrubbing && (onSkipNext != nil || onSkipPrevious != nil),
                 reduceMotion: effectiveReduceAnimation,
                 hapticEnabled: hapticEnabled,
                 state: $swipeState,
@@ -364,6 +402,7 @@ public struct VinylSkinView: View {
                     onSkipPrevious?()
                 }
             )
+            }
         }
         .onAppear {
             swapDriver.updateNeighbors(previousId: previousSong?.id, nextId: nextSong?.id)

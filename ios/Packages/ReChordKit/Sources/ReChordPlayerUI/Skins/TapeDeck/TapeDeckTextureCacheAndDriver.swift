@@ -27,6 +27,7 @@ public final class TapeDeckTextureCache: NSObject {
 
     private struct CacheKey: Hashable {
         let pixelSide: Int
+        let tapeColor: TapeColor
     }
 
     private let maxEntries: Int
@@ -65,9 +66,9 @@ public final class TapeDeckTextureCache: NSObject {
 
     /// Returns a pre-rasterized full pack of 28-turn Archimedean spiral magnetic oxide tape
     /// matching Android `TapeDeck.kt` `woundTape()`, painted once and rotated per frame at zero cost.
-    func woundTapeImage(pixelSide: Int = 512) -> CGImage? {
+    func woundTapeImage(pixelSide: Int = 512, tapeColor: TapeColor = .brown) -> CGImage? {
         let side = max(128, min(1024, pixelSide))
-        let key = CacheKey(pixelSide: side)
+        let key = CacheKey(pixelSide: side, tapeColor: tapeColor)
         if let cached = entries[key] {
             if let idx = order.firstIndex(of: key) {
                 order.remove(at: idx)
@@ -75,7 +76,7 @@ public final class TapeDeckTextureCache: NSObject {
             order.append(key)
             return cached
         }
-        guard let rendered = Self.renderWoundTape(pixelSide: side) else { return nil }
+        guard let rendered = Self.renderWoundTape(pixelSide: side, tapeColor: tapeColor) else { return nil }
         entries[key] = rendered
         order.append(key)
         while order.count > maxEntries {
@@ -85,7 +86,7 @@ public final class TapeDeckTextureCache: NSObject {
         return rendered
     }
 
-    private static func renderWoundTape(pixelSide: Int) -> CGImage? {
+    private static func renderWoundTape(pixelSide: Int, tapeColor: TapeColor) -> CGImage? {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
         guard let cg = CGContext(
@@ -109,10 +110,20 @@ public final class TapeDeckTextureCache: NSObject {
         cg.translateBy(x: 0, y: side)
         cg.scaleBy(x: 1, y: -1)
 
-        // Warm dark brown-black oxide palette matching Android ReelColors (tapeEdge, tapeMid, tapeLight)
-        let edgeR: CGFloat = 0.08, edgeG: CGFloat = 0.05, edgeB: CGFloat = 0.04
-        let midR: CGFloat = 0.14, midG: CGFloat = 0.09, midB: CGFloat = 0.07
-        let lightR: CGFloat = 0.25, lightG: CGFloat = 0.17, lightB: CGFloat = 0.12
+        // Oxide palette matching Android ReelColors (Classic brown vs Jet black)
+        let edgeR: CGFloat, edgeG: CGFloat, edgeB: CGFloat
+        let midR: CGFloat, midG: CGFloat, midB: CGFloat
+        let lightR: CGFloat, lightG: CGFloat, lightB: CGFloat
+        switch tapeColor {
+        case .brown:
+            edgeR = 0x14 / 255.0; edgeG = 0x0D / 255.0; edgeB = 0x08 / 255.0
+            midR = 0x3A / 255.0; midG = 0x26 / 255.0; midB = 0x19 / 255.0
+            lightR = 0x8F / 255.0; lightG = 0x66 / 255.0; lightB = 0x46 / 255.0
+        case .black:
+            edgeR = 0x09 / 255.0; edgeG = 0x09 / 255.0; edgeB = 0x0B / 255.0
+            midR = 0x26 / 255.0; midG = 0x26 / 255.0; midB = 0x2A / 255.0
+            lightR = 0x6C / 255.0; lightG = 0x6D / 255.0; lightB = 0x76 / 255.0
+        }
 
         func lerpRGB(_ r0: CGFloat, _ g0: CGFloat, _ b0: CGFloat, _ r1: CGFloat, _ g1: CGFloat, _ b1: CGFloat, t: CGFloat, a: CGFloat = 1.0) -> CGColor {
             CGColor(

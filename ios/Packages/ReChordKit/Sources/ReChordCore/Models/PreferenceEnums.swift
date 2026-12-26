@@ -196,6 +196,7 @@ public enum ReplayGainMode: String, Codable, Sendable, CaseIterable, Identifiabl
     case off
     case track
     case album
+    case smart
 
     public var id: String { rawValue }
 
@@ -204,6 +205,39 @@ public enum ReplayGainMode: String, Codable, Sendable, CaseIterable, Identifiabl
         case .off: return "Off"
         case .track: return "Track Gain"
         case .album: return "Album Gain"
+        case .smart: return "Smart"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .track: return "Track"
+        case .album: return "Album"
+        case .smart: return "Smart"
+        }
+    }
+
+    public var localizationKey: String {
+        switch self {
+        case .off: return "replaygain_off"
+        case .track: return "replaygain_track"
+        case .album: return "replaygain_album"
+        case .smart: return "replaygain_smart"
+        }
+    }
+
+    public static func fromStored(_ raw: String?) -> ReplayGainMode? {
+        guard let token = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !token.isEmpty else {
+            return nil
+        }
+        switch token {
+        case "off": return .off
+        case "track": return .track
+        case "album": return .album
+        case "smart": return .smart
+        default: return nil
         }
     }
 }

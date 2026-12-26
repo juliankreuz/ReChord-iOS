@@ -31,6 +31,7 @@ public struct CanvasArtworkOverlay: View {
     public let allowCellular: Bool
     public let preferPortrait: Bool
     public let reduceAnimation: Bool
+    public let onReadyChanged: ((Bool) -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
@@ -53,7 +54,8 @@ public struct CanvasArtworkOverlay: View {
         enabled: Bool,
         allowCellular: Bool,
         preferPortrait: Bool = false,
-        reduceAnimation: Bool = false
+        reduceAnimation: Bool = false,
+        onReadyChanged: ((Bool) -> Void)? = nil
     ) {
         self.song = song
         self.isPlaying = isPlaying
@@ -63,6 +65,7 @@ public struct CanvasArtworkOverlay: View {
         self.allowCellular = allowCellular
         self.preferPortrait = preferPortrait
         self.reduceAnimation = reduceAnimation
+        self.onReadyChanged = onReadyChanged
     }
 
     private var effectiveReduceMotion: Bool {
@@ -128,6 +131,7 @@ public struct CanvasArtworkOverlay: View {
                     onReadyChanged: { ready in
                         if isVideoReady != ready {
                             isVideoReady = ready
+                            onReadyChanged?(ready)
                         }
                     }
                 )
@@ -144,7 +148,10 @@ public struct CanvasArtworkOverlay: View {
             guard effectiveEnabled, !isBlockedByNetwork, let song else {
                 artwork = nil
                 loadedVideoId = ""
-                isVideoReady = false
+                if isVideoReady {
+                    isVideoReady = false
+                    onReadyChanged?(false)
+                }
                 return
             }
 

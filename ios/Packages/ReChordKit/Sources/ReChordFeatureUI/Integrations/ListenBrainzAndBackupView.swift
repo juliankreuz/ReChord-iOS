@@ -3,9 +3,9 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import ReChordAudio
 import ReChordCore
+import ReChordDesignSystem
 import ReChordLibrary
 import ReChordNetwork
-import ReChordDesignSystem
 import SwiftUI
 import UniformTypeIdentifiers
 #if canImport(UIKit)
@@ -23,8 +23,13 @@ public struct ListenBrainzSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var tokenInput = ""
+    @State private var hasSavedToken = false
+    @State private var verifiedUsername: String?
+    @State private var isValidating = false
     @State private var pendingCount = 0
     @State private var statusMessage: String?
+    @State private var isErrorStatus = false
+    @State private var showDisconnectConfirm = false
 
     public init(settings: AppSettings? = nil, onTokenChanged: ((Bool) -> Void)? = nil) {
         self.settings = settings
@@ -39,54 +44,113 @@ public struct ListenBrainzSettingsView: View {
         ScrollView {
             VStack(spacing: 0) {
                 ReChordSettingsGroup(
-                    header: "Credentials",
-                    footer: "Find your user token at listenbrainz.org/settings/. Offline listens queue automatically in a durable retry outbox.",
+                    header: ReChordL10n.string("listenbrainz_token", fallback: "ListenBrainz token"),
+                    footer: ReChordL10n.string(
+                        "listenbrainz_token_description",
+                        fallback: "Paste your ListenBrainz user token to enable scrobbling."
+                    ),
                     topSpacing: 16,
                     colors: colors
                 ) {
                     VStack(alignment: .leading, spacing: 12) {
-                        SecureField("ListenBrainz User Token", text: $tokenInput)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
-                            .autocorrectionDisabled()
-                            .font(.system(size: 15))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(colors.background.opacity(0.6))
-                            )
+                        if let verifiedUsername, !verifiedUsername.isEmpty, hasSavedToken {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(colors.primary)
+                                Text(ReChordL10n.string("connected", fallback: "Connected") + " · @\(verifiedUsername)")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(colors.onBackground)
+                                Spacer()
+                            }
+                        }
+
+                        SecureField(
+                            ReChordL10n.string("listenbrainz_token", fallback: "ListenBrainz token"),
+                            text: $tokenInput
+                        )
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                        .font(.system(size: 15))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(colors.background.opacity(0.6))
+                        )
 
                         Button {
-                            let trimmed = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Task {
-                                await ListenBrainzClient.shared.setToken(trimmed)
-                                let hasToken = !trimmed.isEmpty
-                                if hasToken {
-                                    settings?.listenBrainzEnabled = true
-                                } else {
-                                    settings?.listenBrainzEnabled = false
-                                }
-                                statusMessage = hasToken
-                                    ? "Token saved securely to iOS Keychain."
-                                    : "Token removed."
-                                onTokenChanged?(hasToken)
-                            }
+                            saveAndValidateToken()
                         } label: {
-                            Text("Save Token to Keychain")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(colors.onPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(colors.primary)
-                                )
+                            HStack(spacing: 8) {
+                                if isValidating {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(colors.onPrimary)
+                                }
+                                Text(ReChordL10n.string("save", fallback: "Save"))
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            .foregroundStyle(colors.onPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(colors.primary)
+                            )
                         }
                         .buttonStyle(.plain)
+                        .disabled(isValidating)
                     }
                     .padding(16)
+                }
+
+                if let settings, hasSavedToken {
+                    ReChordSettingsGroup(
+                        header: ReChordL10n.string("scrobbling", fallback: "Scrobbling"),
+                        colors: colors
+                    ) {
+                        ReChordSettingsToggleRow(
+                            icon: "cloud",
+                            title: "ListenBrainz",
+                            subtitle: settings.listenBrainzEnabled
+                                ? ReChordL10n.string("connected", fallback: "Connected")
+                                : ReChordL10n.string("off", fallback: "Off"),
+                            isOn: Binding(
+                                get: { settings.listenBrainzEnabled },
+                                set: { enabled in
+                                    settings.listenBrainzEnabled = enabled
+                                    if enabled {
+                                        NotificationCenter.default.post(name: .rechordListenBrainzTokenDidChange, object: nil)
+                                    }
+                                }
+                            ),
+                            colors: colors
+                        )
+
+                        if settings.listenBrainzEnabled {
+                            ReChordRowDivider(colors: colors)
+
+                            ReChordSettingsToggleRow(
+                                icon: "waveform",
+                                title: ReChordL10n.string(
+                                    "scrobble_primary_artist_only",
+                                    fallback: "Only scrobble primary artist"
+                                ),
+                                subtitle: ReChordL10n.string(
+                                    "scrobble_primary_artist_only_subtitle",
+                                    fallback: "Use the first artist when a track credits multiple artists"
+                                ),
+                                isOn: Binding(
+                                    get: { settings.scrobblePrimaryArtistOnly },
+                                    set: { settings.scrobblePrimaryArtistOnly = $0 }
+                                ),
+                                colors: colors
+                            )
+                        }
+                    }
                 }
 
                 ReChordSettingsGroup(header: "Outbox", colors: colors) {
@@ -99,9 +163,12 @@ public struct ListenBrainzSettingsView: View {
                     ReChordRowDivider(colors: colors)
                     Button {
                         Task {
-                            let sent = await ListenBrainzClient.shared.flushOutbox()
+                            let sent = await ListenBrainzClient.shared.flushOutbox(ignoreBackoff: true)
                             pendingCount = await ListenBrainzClient.shared.pendingCount()
-                            statusMessage = "Delivered \(sent) queued scrobble(s)."
+                            isErrorStatus = false
+                            statusMessage = sent > 0
+                                ? "Delivered \(sent) queued scrobble(s)."
+                                : "All queued listens checked."
                         }
                     } label: {
                         ReChordSettingsRow(
@@ -116,10 +183,34 @@ public struct ListenBrainzSettingsView: View {
                     .opacity(pendingCount == 0 ? 0.5 : 1.0)
                 }
 
+                if hasSavedToken {
+                    ReChordSettingsGroup(colors: colors) {
+                        Button {
+                            showDisconnectConfirm = true
+                        } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "rectangle.portrait.and.arrow.right")
+                                    .font(.system(size: 18, weight: .regular))
+                                    .foregroundStyle(ReChordPalette.accentRed)
+                                    .frame(width: 22, height: 22)
+                                Text(ReChordL10n.string("disconnect", fallback: "Disconnect"))
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(ReChordPalette.accentRed)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .frame(minHeight: 52)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
                 if let statusMessage {
                     Text(statusMessage)
                         .font(.system(size: 13))
-                        .foregroundStyle(colors.onSurfaceVariant)
+                        .foregroundStyle(isErrorStatus ? ReChordPalette.accentRed : colors.onSurfaceVariant)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 20)
                         .padding(.top, 12)
@@ -134,9 +225,83 @@ public struct ListenBrainzSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .task {
-            tokenInput = await ListenBrainzClient.shared.savedToken()
+            let saved = await ListenBrainzClient.shared.savedToken()
+            tokenInput = saved
+            hasSavedToken = !saved.isEmpty
             pendingCount = await ListenBrainzClient.shared.pendingCount()
-            onTokenChanged?(!tokenInput.isEmpty)
+            onTokenChanged?(hasSavedToken)
+            if hasSavedToken {
+                if case .valid(let user) = await ListenBrainzClient.shared.validateToken(saved), !user.isEmpty {
+                    verifiedUsername = user
+                }
+            }
+        }
+        .confirmationDialog(
+            ReChordL10n.string("disconnect", fallback: "Disconnect"),
+            isPresented: $showDisconnectConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(ReChordL10n.string("disconnect", fallback: "Disconnect"), role: .destructive) {
+                Task {
+                    await ListenBrainzClient.shared.setToken(nil)
+                    settings?.listenBrainzEnabled = false
+                    tokenInput = ""
+                    hasSavedToken = false
+                    verifiedUsername = nil
+                    isErrorStatus = false
+                    statusMessage = "Disconnected from ListenBrainz."
+                    onTokenChanged?(false)
+                }
+            }
+            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
+        }
+    }
+
+    private func saveAndValidateToken() {
+        let trimmed = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            Task {
+                await ListenBrainzClient.shared.setToken(nil)
+                settings?.listenBrainzEnabled = false
+                hasSavedToken = false
+                verifiedUsername = nil
+                isErrorStatus = false
+                statusMessage = "Token removed."
+                onTokenChanged?(false)
+            }
+            return
+        }
+        isValidating = true
+        statusMessage = nil
+        isErrorStatus = false
+        Task {
+            defer { isValidating = false }
+            let validation = await ListenBrainzClient.shared.validateToken(trimmed)
+            switch validation {
+            case .valid(let username):
+                await ListenBrainzClient.shared.setToken(trimmed)
+                settings?.listenBrainzEnabled = true
+                hasSavedToken = true
+                verifiedUsername = username.isEmpty ? nil : username
+                isErrorStatus = false
+                statusMessage = username.isEmpty
+                    ? "Token verified and saved to iOS Keychain."
+                    : "Connected as @\(username)."
+                onTokenChanged?(true)
+                NotificationCenter.default.post(name: .rechordListenBrainzTokenDidChange, object: nil)
+            case .invalid:
+                isErrorStatus = true
+                statusMessage = "ListenBrainz rejected that token. Check your user token at listenbrainz.org/settings/."
+            case .networkError:
+                // Allow offline save so the user can configure before reconnecting; outbox retries automatically.
+                await ListenBrainzClient.shared.setToken(trimmed)
+                settings?.listenBrainzEnabled = true
+                hasSavedToken = true
+                isErrorStatus = false
+                statusMessage = "Token saved to iOS Keychain. Could not reach ListenBrainz to verify right now."
+                onTokenChanged?(true)
+                NotificationCenter.default.post(name: .rechordListenBrainzTokenDidChange, object: nil)
+            }
         }
     }
 }

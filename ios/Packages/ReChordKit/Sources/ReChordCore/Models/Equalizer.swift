@@ -380,6 +380,29 @@ public enum EqualizerPreset: String, Codable, Sendable, CaseIterable, Identifiab
         }
     }
 
+    /// Localization catalog key matching `App/Localizable.xcstrings` & Android `R.string.eq_preset_*`.
+    public var localizationKey: String {
+        switch self {
+        case .flat: return "eq_preset_flat"
+        case .acoustic: return "eq_preset_acoustic"
+        case .bassBoost: return "eq_preset_bass_boost"
+        case .bassCut: return "eq_preset_bass_cut"
+        case .vocal: return "eq_preset_vocal"
+        case .trebleBoost: return "eq_preset_treble_boost"
+        case .trebleCut: return "eq_preset_treble_cut"
+        case .loudness: return "eq_preset_loudness"
+        case .spokenWord: return "eq_preset_spoken_word"
+        case .electronic: return "eq_preset_electronic"
+        case .rock: return "eq_preset_rock"
+        case .hipHop: return "eq_preset_hip_hop"
+        case .jazz: return "eq_preset_jazz"
+        case .classical: return "eq_preset_classical"
+        case .smallSpeakers: return "eq_preset_small_speakers"
+        case .lateNight: return "eq_preset_late_night"
+        case .custom: return "eq_preset_custom"
+        }
+    }
+
     public var bandsDb: [Float] {
         switch self {
         case .flat:          return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

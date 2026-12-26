@@ -25,10 +25,23 @@ public struct AutomixStatusBadgeView: View {
     }
 
     private var phaseLabel: String {
-        ReChordL10n.string(status.phase.localizationKey, fallback: status.phase.fallbackLabel)
+        if status.phase == .rampingTempo, status.hasTempoRamp {
+            return String(
+                format: ReChordL10n.string(
+                    "automix_phase_ramping_tempo_bpm",
+                    fallback: "Ramping %1$d → %2$d BPM"
+                ),
+                status.outgoingBpm,
+                status.incomingBpm
+            )
+        }
+        return ReChordL10n.string(status.phase.localizationKey, fallback: status.phase.fallbackLabel)
     }
 
     private var tempoSummary: String? {
+        if status.phase == .rampingTempo && status.hasTempoRamp {
+            return nil
+        }
         guard status.outgoingBpm > 0, status.incomingBpm > 0 else {
             return nil
         }
@@ -38,6 +51,9 @@ public struct AutomixStatusBadgeView: View {
 
     private var activeTechniqueTags: [String] {
         var tags: [String] = []
+        if status.beatmatched && status.phase != .beatmatching {
+            tags.append(ReChordL10n.string("automix_chip_beatmatch", fallback: "Beatmatch"))
+        }
         if status.bassSwapActive && status.phase != .swappingBass {
             tags.append(ReChordL10n.string("automix_chip_bass_swap", fallback: "Bass Swap"))
         }
@@ -45,7 +61,7 @@ public struct AutomixStatusBadgeView: View {
             tags.append(ReChordL10n.string("automix_chip_filter", fallback: "Filter"))
         }
         if status.loudnessActive && status.phase != .levelingVolume {
-            tags.append(ReChordL10n.string("automix_chip_loudness", fallback: "Levelled"))
+            tags.append(ReChordL10n.string("automix_chip_loudness", fallback: "Loudness"))
         }
         if status.harmonicMatch {
             tags.append(ReChordL10n.string("automix_chip_key_match", fallback: "Key Match"))

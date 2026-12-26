@@ -69,12 +69,217 @@ struct PlaybackRenderSnapshot: Sendable, Equatable {
     let isPlaying: Bool
 }
 
+/// Lock-free, allocation-free secondary deck mixer for real-time CoreAudio AutoMix overlap.
+/// All buffers are preallocated once in `init` and freed in `deinit`. Render-thread state
+/// (1-pole crossover/HPF scalars) is mutated exclusively inside CoreAudio's render callback.
+final class DualDeckMixState: @unchecked Sendable {
+    static let maxScratchFrames = 4_096
+
+    let secondaryRing: AudioRingBuffer
+    private let scratchLeft: UnsafeMutablePointer<Float>
+    private let scratchRight: UnsafeMutablePointer<Float>
+
+    private let activeFlag = Atomic<Bool>(false)
+    private let resetFiltersFlag = Atomic<Bool>(false)
+    private let mixGeneration = Atomic<UInt64>(0)
+    private let readyGeneration = Atomic<UInt64>(0)
+    private let outgoingGainBits = Atomic<UInt32>(Float(1.0).bitPattern)
+    private let incomingGainBits = Atomic<UInt32>(Float(0.0).bitPattern)
+    private let bassSwapBits = Atomic<UInt32>(Float(0.0).bitPattern)
+    private let filterSweepBits = Atomic<UInt32>(Float(0.0).bitPattern)
+    private let mixedFrameCount = Atomic<Int64>(0)
+
+    // Render-thread-only 1-pole filter states (zero synchronization needed).
+    private var outLpL: Float = 0
+    private var outLpR: Float = 0
+    private var inLpL: Float = 0
+    private var inLpR: Float = 0
+    private var outHpfLpL: Float = 0
+    private var outHpfLpR: Float = 0
+
+    init(minFrameCapacity: Int = 65_536) {
+        self.secondaryRing = AudioRingBuffer(minFrameCapacity: minFrameCapacity)
+        self.scratchLeft = .allocate(capacity: Self.maxScratchFrames)
+        self.scratchRight = .allocate(capacity: Self.maxScratchFrames)
+        self.scratchLeft.initialize(repeating: 0, count: Self.maxScratchFrames)
+        self.scratchRight.initialize(repeating: 0, count: Self.maxScratchFrames)
+    }
+
+    deinit {
+        scratchLeft.deallocate()
+        scratchRight.deallocate()
+    }
+
+    var isActive: Bool {
+        activeFlag.load(ordering: .acquiring)
+    }
+
+    var renderedMixedFrames: Int64 {
+        mixedFrameCount.load(ordering: .acquiring)
+    }
+
+    @discardableResult
+    func prepareForNewMix(resetRingImmediately: Bool = true) -> UInt64 {
+        activeFlag.store(false, ordering: .releasing)
+        let (_, newGen) = mixGeneration.wrappingAdd(1, ordering: .acquiringAndReleasing)
+        outgoingGainBits.store(Float(1.0).bitPattern, ordering: .releasing)
+        incomingGainBits.store(Float(0.0).bitPattern, ordering: .releasing)
+        bassSwapBits.store(Float(0.0).bitPattern, ordering: .releasing)
+        filterSweepBits.store(Float(0.0).bitPattern, ordering: .releasing)
+        mixedFrameCount.store(0, ordering: .releasing)
+        resetFiltersFlag.store(true, ordering: .releasing)
+        if resetRingImmediately {
+            secondaryRing.reset()
+            readyGeneration.store(newGen, ordering: .releasing)
+        }
+        return newGen
+    }
+
+    /// Called strictly on the serial producer queue (`secondaryDecodeQueue`) before writing PCM,
+    /// guaranteeing any prior cancelled producer has exited before `secondaryRing.reset()` runs.
+    func beginProducer(generation: UInt64) -> Bool {
+        guard mixGeneration.load(ordering: .acquiring) == generation else { return false }
+        secondaryRing.reset()
+        mixedFrameCount.store(0, ordering: .releasing)
+        resetFiltersFlag.store(true, ordering: .releasing)
+        readyGeneration.store(generation, ordering: .releasing)
+        return true
+    }
+
+    func updateGains(outgoing: Float, incoming: Float, bassSwap: Float, filterSweep: Float, active: Bool) {
+        let clampedOut = outgoing.isFinite ? min(1.0, max(0.0, outgoing)) : 1.0
+        let clampedIn = incoming.isFinite ? min(1.0, max(0.0, incoming)) : 0.0
+        let clampedBass = bassSwap.isFinite ? min(1.0, max(0.0, bassSwap)) : 0.0
+        let clampedFilter = filterSweep.isFinite ? min(1.0, max(0.0, filterSweep)) : 0.0
+        outgoingGainBits.store(clampedOut.bitPattern, ordering: .relaxed)
+        incomingGainBits.store(clampedIn.bitPattern, ordering: .relaxed)
+        bassSwapBits.store(clampedBass.bitPattern, ordering: .relaxed)
+        filterSweepBits.store(clampedFilter.bitPattern, ordering: .relaxed)
+        activeFlag.store(active, ordering: .releasing)
+    }
+
+    func disarm() {
+        activeFlag.store(false, ordering: .releasing)
+        _ = mixGeneration.wrappingAdd(1, ordering: .acquiringAndReleasing)
+        secondaryRing.reset()
+        outgoingGainBits.store(Float(1.0).bitPattern, ordering: .releasing)
+        incomingGainBits.store(Float(0.0).bitPattern, ordering: .releasing)
+        bassSwapBits.store(Float(0.0).bitPattern, ordering: .releasing)
+        filterSweepBits.store(Float(0.0).bitPattern, ordering: .releasing)
+        mixedFrameCount.store(0, ordering: .releasing)
+        resetFiltersFlag.store(true, ordering: .releasing)
+    }
+
+    @inline(__always)
+    private static func sanitizeSample(_ x: Float) -> Float {
+        guard x.isFinite else { return 0 }
+        return abs(x) < 1e-20 ? 0 : x
+    }
+
+    /// Called strictly on CoreAudio's real-time render thread.
+    /// Zero locks, zero heap allocations, zero Objective-C/Swift ARC operations.
+    @inline(__always)
+    func mixInPlace(
+        leftOut: UnsafeMutablePointer<Float>,
+        rightOut: UnsafeMutablePointer<Float>,
+        frameCount: Int,
+        sampleRate: Double
+    ) {
+        guard activeFlag.load(ordering: .acquiring) else {
+            secondaryRing.applyPendingFlush()
+            return
+        }
+        let gen = mixGeneration.load(ordering: .acquiring)
+        let producerReady = readyGeneration.load(ordering: .acquiring) == gen
+        if resetFiltersFlag.exchange(false, ordering: .acquiring) {
+            outLpL = 0; outLpR = 0
+            inLpL = 0; inLpR = 0
+            outHpfLpL = 0; outHpfLpR = 0
+        }
+
+        let outGain = Float(bitPattern: outgoingGainBits.load(ordering: .relaxed))
+        let inGain = Float(bitPattern: incomingGainBits.load(ordering: .relaxed))
+        let bassSwap = Float(bitPattern: bassSwapBits.load(ordering: .relaxed))
+        let filterSweep = Float(bitPattern: filterSweepBits.load(ordering: .relaxed))
+
+        let sr = max(8_000.0, sampleRate)
+        // 1-pole low-band crossover (~180 Hz) for bass swap
+        let bassAlpha = Float(1.0 - exp(-2.0 * Double.pi * 180.0 / sr))
+        // Sweeping high-pass cutoff (60 Hz -> 1,400 Hz) for Rise / DJ Filter blends
+        let hpfCutoff = 60.0 + Double(filterSweep) * 1_340.0
+        let hpfAlpha = Float(1.0 - exp(-2.0 * Double.pi * hpfCutoff / sr))
+        let useBass = bassSwap > 0.01
+        let useFilter = filterSweep > 0.02
+
+        var offset = 0
+        var totalMixed = 0
+        while offset < frameCount {
+            let chunk = min(frameCount - offset, Self.maxScratchFrames)
+            let secRead = producerReady
+                ? secondaryRing.readPlanar(left: scratchLeft, right: scratchRight, frameCount: chunk)
+                : 0
+            totalMixed += secRead
+
+            for i in 0..<chunk {
+                let idx = offset + i
+                var oL = Self.sanitizeSample(leftOut[idx])
+                var oR = Self.sanitizeSample(rightOut[idx])
+                var iL: Float = i < secRead ? Self.sanitizeSample(scratchLeft[i]) : 0
+                var iR: Float = i < secRead ? Self.sanitizeSample(scratchRight[i]) : 0
+
+                if useFilter {
+                    outHpfLpL = Self.sanitizeSample(outHpfLpL + hpfAlpha * (oL - outHpfLpL))
+                    outHpfLpR = Self.sanitizeSample(outHpfLpR + hpfAlpha * (oR - outHpfLpR))
+                    let hpL = oL - outHpfLpL
+                    let hpR = oR - outHpfLpR
+                    oL = oL * (1.0 - filterSweep) + hpL * filterSweep
+                    oR = oR * (1.0 - filterSweep) + hpR * filterSweep
+                }
+
+                if useBass {
+                    outLpL = Self.sanitizeSample(outLpL + bassAlpha * (oL - outLpL))
+                    outLpR = Self.sanitizeSample(outLpR + bassAlpha * (oR - outLpR))
+                    inLpL = Self.sanitizeSample(inLpL + bassAlpha * (iL - inLpL))
+                    inLpR = Self.sanitizeSample(inLpR + bassAlpha * (iR - inLpR))
+                    let outHiL = oL - outLpL
+                    let outHiR = oR - outLpR
+                    let inHiL = iL - inLpL
+                    let inHiR = iR - inLpR
+                    // Duck outgoing bass and bring in incoming bass cleanly across swap window
+                    let outBassScale = 1.0 - 0.85 * bassSwap
+                    let inBassScale = 0.25 + 0.75 * bassSwap
+                    oL = outHiL + outLpL * outBassScale
+                    oR = outHiR + outLpR * outBassScale
+                    iL = inHiL + inLpL * inBassScale
+                    iR = inHiR + inLpR * inBassScale
+                }
+
+                var sumL = oL * outGain + iL * inGain
+                var sumR = oR * outGain + iR * inGain
+                if !sumL.isFinite { sumL = 0 }
+                if !sumR.isFinite { sumR = 0 }
+                // Soft clamp to prevent digital clipping during dense dual-deck overlaps
+                if sumL > 1.0 { sumL = 1.0 } else if sumL < -1.0 { sumL = -1.0 }
+                if sumR > 1.0 { sumR = 1.0 } else if sumR < -1.0 { sumR = -1.0 }
+                leftOut[idx] = sumL
+                rightOut[idx] = sumR
+            }
+            offset += chunk
+        }
+        if totalMixed > 0 && mixGeneration.load(ordering: .acquiring) == gen {
+            mixedFrameCount.wrappingAdd(Int64(totalMixed), ordering: .relaxed)
+        }
+    }
+}
+
 /// Completely lock-free playback transport state shared between the UI/decoder and CoreAudio render callback.
 /// Uses C++17 `std::atomic` via `AtomicTransportCounters` so the real-time audio thread never acquires
 /// any mutex or lock on iOS 17.0+.
 final class PlaybackRenderState: Sendable {
     let ring: AudioRingBuffer
+    let dualDeck: DualDeckMixState
     let eq: RealtimeEqualizer
+    let spatial: RealtimeSpatialAudio
     let spectrum: SpectrumAnalyzer
     let heardBass: HeardBassAnalyzer
     let skipTimeline: SkipSilenceTimelineSync
@@ -84,7 +289,9 @@ final class PlaybackRenderState: Sendable {
     init(sampleRate: Double) {
         MachHostClock.warmUp()
         self.ring = AudioRingBuffer(minFrameCapacity: 131_072)
+        self.dualDeck = DualDeckMixState(minFrameCapacity: 65_536)
         self.eq = RealtimeEqualizer(sampleRate: sampleRate)
+        self.spatial = RealtimeSpatialAudio(sampleRate: sampleRate)
         self.spectrum = SpectrumAnalyzer(fftSize: 1024, bandCount: 32)
         self.heardBass = HeardBassAnalyzer()
         self.skipTimeline = SkipSilenceTimelineSync()
@@ -118,9 +325,12 @@ final class PlaybackRenderState: Sendable {
         // Flush ring BEFORE publishing the new generation so old-generation frames cannot credit
         // the new generation's SkipSilenceTimelineSync consumed cursor.
         ring.reset()
+        dualDeck.disarm()
         let nextGen = counters.configure(sampleRate: sampleRate, startFrame: startFrame, totalFrames: totalFrames)
         skipTimeline.reset(generation: nextGen)
         eq.setSampleRate(sampleRate)
+        spatial.setSampleRate(sampleRate)
+        spatial.resetState()
         heardBass.clear()
         return nextGen
     }
@@ -161,6 +371,7 @@ final class PlaybackRenderState: Sendable {
         guard counters.isPlaying else {
             // Apply any control-thread flush while paused so producer write capacity is reclaimed immediately.
             ring.applyPendingFlush()
+            dualDeck.secondaryRing.applyPendingFlush()
             memset(leftOut, 0, frameCount * MemoryLayout<Float>.size)
             memset(rightOut, 0, frameCount * MemoryLayout<Float>.size)
             return
@@ -177,7 +388,9 @@ final class PlaybackRenderState: Sendable {
         let dueSkipped = skipTimeline.consumeAndDrainSkipped(renderedFrames: read, generation: renderGen)
 
         if read > 0 {
+            dualDeck.mixInPlace(leftOut: leftOut, rightOut: rightOut, frameCount: read, sampleRate: sampleRate)
             eq.processPlanar(left: leftOut, right: rightOut, frameCount: read)
+            spatial.processPlanar(left: leftOut, right: rightOut, frameCount: read)
             if counters.isSpectrumEnabled {
                 spectrum.pushPlanar(left: leftOut, right: rightOut, frameCount: read)
                 let baseTimeUs = hostTime > 0

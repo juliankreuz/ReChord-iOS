@@ -40,6 +40,7 @@ public enum AudioFidelity {
         public let dspBypassed: Bool
         public let equalizerActive: Bool
         public let equalizerMode: EqualizerMode
+        public let spatialActive: Bool
         public let replayGainActive: Bool
         public let crossfadeOrAutomixActive: Bool
         public let playbackRateModified: Bool
@@ -72,6 +73,7 @@ public enum AudioFidelity {
             dspBypassed: Bool = false,
             equalizerActive: Bool = false,
             equalizerMode: EqualizerMode = .manual,
+            spatialActive: Bool = false,
             replayGainActive: Bool = false,
             crossfadeOrAutomixActive: Bool = false,
             playbackRateModified: Bool = false,
@@ -94,6 +96,7 @@ public enum AudioFidelity {
             self.dspBypassed = dspBypassed
             self.equalizerActive = equalizerActive
             self.equalizerMode = equalizerMode
+            self.spatialActive = spatialActive
             self.replayGainActive = replayGainActive
             self.crossfadeOrAutomixActive = crossfadeOrAutomixActive
             self.playbackRateModified = playbackRateModified
@@ -133,6 +136,7 @@ public enum AudioFidelity {
     private static let dsdConversionPoints = 6
     private static let loudnessPoints = 4
     private static let equalizerPoints = 8
+    private static let spatialPoints = 8
     private static let automixPoints = 6
     private static let speedPitchPoints = 8
     private static let speedPoints = 10
@@ -185,6 +189,10 @@ public enum AudioFidelity {
                 }
                 activeEffects.append(eqLabel)
                 deductions.append(Deduction(label: eqLabel, points: equalizerPoints))
+            }
+            if inputs.spatialActive {
+                activeEffects.append("Spatial audio")
+                deductions.append(Deduction(label: "Spatial audio", points: spatialPoints))
             }
             if inputs.crossfadeOrAutomixActive {
                 activeEffects.append("Crossfade / AutoMix")

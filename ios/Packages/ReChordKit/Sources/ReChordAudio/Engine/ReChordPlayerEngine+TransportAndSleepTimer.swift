@@ -140,7 +140,8 @@ extension ReChordPlayerEngine {
             // Stop hardware video decode immediately when screen locks or app leaves foreground.
             remotePlayer.setVideoVisible(false)
             syncSpectrumCaptureState()
-            if usingRemoteTransport && automixLiveStatus != nil {
+            let keepBackgroundAutomix = isPlaying && isAutomixCurrentlyAllowed && (automixActivePlan != nil || automixLiveStatus != nil)
+            if usingRemoteTransport && automixLiveStatus != nil && !keepBackgroundAutomix {
                 automixLiveStatus = nil
                 restoreUnityOutputVolume()
             }
@@ -181,7 +182,11 @@ extension ReChordPlayerEngine {
     /// Controls lazy attachment of the muted Music Video `AVPlayer` so zero video bandwidth or
     /// hardware decode power is used unless the user is actively watching video in the foreground.
     public func setVideoDisplayActive(_ active: Bool) {
+        let changed = videoDisplayRequested != active
         videoDisplayRequested = active
+        if changed {
+            refreshAutomixPlanIfNeeded()
+        }
         let shouldShow = active && isAppForeground
         remotePlayer.setVideoVisible(shouldShow)
         if shouldShow && !usingRemoteTransport {
@@ -290,6 +295,8 @@ extension ReChordPlayerEngine {
         isUpgradingQuality = false
         isBuffering = false
         isPlaying = false
+        disarmAutomixSecondaryDeck()
+        automixVisualState = nil
         if automixLiveStatus != nil {
             automixLiveStatus = nil
             restoreUnityOutputVolume()
@@ -297,12 +304,12 @@ extension ReChordPlayerEngine {
         clockTask?.cancel()
         clockTask = nil
 
-        if !fromInterruption && !skipFade && wasAudiblyPlaying && settings.playbackFade && !isEffectivePurePathActive {
+        if !fromInterruption && !skipFade && wasAudiblyPlaying && settings.playbackFadeMs > 0 && !isEffectivePurePathActive {
             let fadeDuration = playbackFadeDuration
             let fadeLoadGen = trackLoadGeneration
+            let steps = max(6, min(24, settings.playbackFadeMs / 25))
             playbackFadeTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                let steps = 8
                 let stepDuration = fadeDuration / steps
                 for step in 1...steps {
                     if Task.isCancelled || self.wantsPlayback || self.trackLoadGeneration != fadeLoadGen {
@@ -348,22 +355,24 @@ extension ReChordPlayerEngine {
     func beginPlaybackFadeInIfEnabled() {
         playbackFadeTask?.cancel()
         playbackFadeTask = nil
-        guard settings.playbackFade && !isEffectivePurePathActive else {
+        guard settings.playbackFadeMs > 0 && !isEffectivePurePathActive else {
             restoreUnityOutputVolume()
             return
         }
         let fadeDuration = playbackFadeDuration
         let fadeLoadGen = trackLoadGeneration
+        let steps = max(6, min(24, settings.playbackFadeMs / 25))
         applyPlaybackOutputVolume(0.0)
         playbackFadeTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let steps = 8
             let stepDuration = fadeDuration / steps
             for step in 1...steps {
                 if Task.isCancelled || !self.isPlaying || self.trackLoadGeneration != fadeLoadGen || self.isSleepTimerFadingOut {
                     return
                 }
-                let targetGain = self.currentAutomixTargetGain(currentTime: self.clock.currentTime, duration: self.clock.duration) ?? 1.0
+                let targetGain: Float = (!self.usingRemoteTransport && self.renderState.dualDeck.isActive)
+                    ? 1.0
+                    : (self.currentAutomixTargetGain(currentTime: self.clock.currentTime, duration: self.clock.duration) ?? 1.0)
                 let gain = targetGain * (Float(step) / Float(steps))
                 self.applyPlaybackOutputVolume(gain)
                 do {
@@ -374,7 +383,9 @@ extension ReChordPlayerEngine {
             }
             guard !Task.isCancelled, self.isPlaying, self.trackLoadGeneration == fadeLoadGen, !self.isSleepTimerFadingOut else { return }
             self.playbackFadeTask = nil
-            if let automixGain = self.currentAutomixTargetGain(currentTime: self.clock.currentTime, duration: self.clock.duration) {
+            if !self.usingRemoteTransport && self.renderState.dualDeck.isActive {
+                self.restoreUnityOutputVolume()
+            } else if let automixGain = self.currentAutomixTargetGain(currentTime: self.clock.currentTime, duration: self.clock.duration) {
                 self.applyPlaybackOutputVolume(automixGain)
             } else {
                 self.restoreUnityOutputVolume()

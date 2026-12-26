@@ -63,6 +63,8 @@ public final class OnlineMusicStore {
     public internal(set) var isLoadingLibrary: Bool = false
     public internal(set) var libraryError: String?
     public internal(set) var playlistMembership = PlaylistMembershipIndex()
+    /// Cached per-playlist ownership (`canonicalPlaylistId -> isOwned`) populated on playlist browse/creation.
+    public internal(set) var playlistOwnershipCache: [String: Bool] = [:]
     /// Mirrored from `AppSettings.appMode == .localOnly` as defense-in-depth against online streaming.
     public var isLocalOnlyMode: Bool = false
     /// Mirrored from `AppSettings.hideExplicitContent` to filter explicit tracks across feeds, search, browse, and radio.

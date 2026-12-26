@@ -218,8 +218,10 @@ struct NowPlayingLayoutSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var showLayoutPicker = false
+    /// Stable preview song captured on appear so live playback ticks never recreate pushed skin editors.
+    @State private var snapshottedPreviewSong: Song? = nil
 
-    private var previewSong: Song? {
+    private func resolvePreviewSong() -> Song? {
         if let current = player.currentSong { return current }
         if let queued = player.queue.items.first(where: { $0.localURL != nil || $0.effectiveThumbnailURL != nil }) {
             return queued
@@ -273,15 +275,22 @@ struct NowPlayingLayoutSettingsView: View {
                     ReChordRowDivider(colors: colors)
 
                     NavigationLink {
-                        VinylAppearanceEditorView(
-                            settings: player.settings,
-                            song: previewSong
+                        VinylSkinSettingsView(
+                            player: player,
+                            previewSong: snapshottedPreviewSong
                         )
                     } label: {
                         ReChordSettingsRow(
                             icon: "opticaldisc",
-                            title: ReChordL10n.string("vinyl_appearance", fallback: "Vinyl appearance"),
-                            value: player.settings.vinylCustomColorHex != nil ? "Custom" : player.settings.vinylFinish.displayName,
+                            title: ReChordL10n.string("layout_vinyl", fallback: "Vinyl"),
+                            subtitle: ReChordL10n.string(
+                                "vinyl_layout_settings_subtitle",
+                                fallback: "Record finish, colors, volume bar, and landscape disc"
+                            ),
+                            value: ReChordL10n.string(
+                                player.settings.vinylFinish.l10nKey,
+                                fallback: player.settings.vinylFinish.displayName
+                            ),
                             showChevron: true,
                             colors: colors
                         )
@@ -309,15 +318,22 @@ struct NowPlayingLayoutSettingsView: View {
                     ReChordRowDivider(colors: colors)
 
                     NavigationLink {
-                        TapeDeckAppearanceEditorView(
-                            settings: player.settings,
-                            song: previewSong
+                        TapeDeckSkinSettingsView(
+                            player: player,
+                            previewSong: snapshottedPreviewSong
                         )
                     } label: {
                         ReChordSettingsRow(
                             icon: "recordingtape",
-                            title: ReChordL10n.string("tape_deck_appearance", fallback: "Tape deck appearance"),
-                            value: player.settings.tapeDeckCustomColorHex != nil ? "Custom" : player.settings.tapeDeckFinish.displayName,
+                            title: ReChordL10n.string("layout_tape_deck", fallback: "Tape deck"),
+                            subtitle: ReChordL10n.string(
+                                "tape_deck_layout_settings_subtitle",
+                                fallback: "Reel finish, cover placement, tape color, and landscape reels"
+                            ),
+                            value: ReChordL10n.string(
+                                player.settings.tapeDeckFinish.l10nKey,
+                                fallback: player.settings.tapeDeckFinish.displayName
+                            ),
                             showChevron: true,
                             colors: colors
                         )
@@ -327,14 +343,18 @@ struct NowPlayingLayoutSettingsView: View {
                     ReChordRowDivider(colors: colors)
 
                     NavigationLink {
-                        SpeakerAppearanceEditorView(
-                            settings: player.settings,
-                            song: previewSong
+                        SpeakerSkinSettingsView(
+                            player: player,
+                            previewSong: snapshottedPreviewSong
                         )
                     } label: {
                         ReChordSettingsRow(
                             icon: "hifispeaker",
-                            title: ReChordL10n.string("speaker_appearance", fallback: "Speaker appearance"),
+                            title: ReChordL10n.string("layout_speaker", fallback: "Speaker"),
+                            subtitle: ReChordL10n.string(
+                                "speaker_layout_settings_subtitle",
+                                fallback: "Cone finish, color, excursion, and volume bar"
+                            ),
                             value: player.settings.speakerConeFinish.displayName,
                             showChevron: true,
                             colors: colors
@@ -347,6 +367,11 @@ struct NowPlayingLayoutSettingsView: View {
         }
         .background(colors.background.ignoresSafeArea())
         .navigationTitle(ReChordL10n.string("now_playing_layout", fallback: "Now Playing layout"))
+        .onAppear {
+            if snapshottedPreviewSong == nil {
+                snapshottedPreviewSong = resolvePreviewSong()
+            }
+        }
         .sheet(isPresented: $showLayoutPicker) {
             NowPlayingLayoutPickerView(
                 player: player,
@@ -377,174 +402,5 @@ struct NowPlayingLayoutSettingsView: View {
         case .tapeDeck: return "Open reel-to-reel deck with magnetic tape transport"
         case .speaker: return "Acoustic driver with live bass excursion & curved arc"
         }
-    }
-}
-
-// MARK: - Default & Poster Skin Settings Subpages
-
-struct DefaultSkinSettingsView: View {
-    let player: ReChordPlayerEngine
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.rechordThemePreference) private var themePreference
-
-    var body: some View {
-        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
-        ScrollView {
-            ReChordSettingsGroup(
-                header: ReChordL10n.string("skin_default_settings", fallback: "Default layout"),
-                colors: colors
-            ) {
-                ReChordSettingsToggleRow(
-                    icon: "photo.fill",
-                    title: ReChordL10n.string("full_screen_cover_art", fallback: "Full-screen cover art"),
-                    subtitle: ReChordL10n.string(
-                        "full_screen_cover_art_subtitle",
-                        fallback: "Stretch album artwork edge-to-edge in Now Playing"
-                    ),
-                    isOn: Binding(
-                        get: { player.settings.fullBleedArtwork },
-                        set: { player.settings.fullBleedArtwork = $0 }
-                    ),
-                    colors: colors
-                )
-                if !player.settings.fullBleedArtwork {
-                    ReChordSettingsSubRow(
-                        icon: "aspectratio",
-                        title: ReChordL10n.string("native_aspect_cover_art", fallback: "Original cover aspect ratio"),
-                        subtitle: ReChordL10n.string(
-                            "native_aspect_cover_art_subtitle",
-                            fallback: "Show non-square artwork in its original shape on the Default layout"
-                        ),
-                        isOn: Binding(
-                            get: { player.settings.nativeAspectArtwork },
-                            set: { player.settings.nativeAspectArtwork = $0 }
-                        ),
-                        colors: colors
-                    )
-                }
-                if player.settings.appMode != .localOnly {
-                    ReChordRowDivider(colors: colors)
-                    ReChordSettingsToggleRow(
-                        icon: "play.square.stack",
-                        title: ReChordL10n.string("animated_cover_art", fallback: "Animated cover art"),
-                        subtitle: ReChordL10n.string(
-                            "animated_cover_art_subtitle",
-                            fallback: "Loop motion artwork when available on Default and Poster skins"
-                        ),
-                        isOn: Binding(
-                            get: { player.settings.animatedCoverArt },
-                            set: { player.settings.animatedCoverArt = $0 }
-                        ),
-                        colors: colors
-                    )
-                    if player.settings.animatedCoverArt {
-                        ReChordSettingsSubRow(
-                            icon: "cellularbars",
-                            title: ReChordL10n.string("animated_cover_cellular", fallback: "Load on mobile data"),
-                            isOn: Binding(
-                                get: { player.settings.canvasOverCellular },
-                                set: { player.settings.canvasOverCellular = $0 }
-                            ),
-                            colors: colors
-                        )
-                    }
-                }
-                ReChordRowDivider(colors: colors)
-                ReChordSettingsToggleRow(
-                    icon: "paintpalette",
-                    title: ReChordL10n.string("dynamic_artwork_backdrop", fallback: "Dynamic artwork backdrop"),
-                    subtitle: ReChordL10n.string(
-                        "dynamic_artwork_backdrop_subtitle",
-                        fallback: "Derive dark player backdrop tones from active album cover"
-                    ),
-                    isOn: Binding(
-                        get: { player.settings.dynamicArtworkTint },
-                        set: { player.settings.dynamicArtworkTint = $0 }
-                    ),
-                    colors: colors
-                )
-                ReChordRowDivider(colors: colors)
-                ReChordSettingsToggleRow(
-                    icon: "speaker.slash",
-                    title: ReChordL10n.string("hide_volume_bar", fallback: "Hide volume bar"),
-                    subtitle: ReChordL10n.string(
-                        "hide_volume_bar_subtitle",
-                        fallback: "Hide the volume slider row and center transport controls"
-                    ),
-                    isOn: Binding(
-                        get: { player.settings.hideVolumeBar },
-                        set: { player.settings.hideVolumeBar = $0 }
-                    ),
-                    colors: colors
-                )
-            }
-            .padding(.bottom, 24)
-        }
-        .background(colors.background.ignoresSafeArea())
-        .navigationTitle(ReChordL10n.string("skin_default_settings", fallback: "Default layout"))
-    }
-}
-
-struct PosterSkinSettingsView: View {
-    let player: ReChordPlayerEngine
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.rechordThemePreference) private var themePreference
-
-    var body: some View {
-        let colors = ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
-        ScrollView {
-            ReChordSettingsGroup(
-                header: ReChordL10n.string("poster_appearance", fallback: "Poster options"),
-                colors: colors
-            ) {
-                ReChordSettingsToggleRow(
-                    icon: "waveform.path",
-                    title: ReChordL10n.string("poster_visualizer", fallback: "Poster rim visualizer"),
-                    subtitle: ReChordL10n.string(
-                        "poster_visualizer_subtitle",
-                        fallback: "Show live spectrum bars along the curved Poster edge"
-                    ),
-                    isOn: Binding(
-                        get: { player.settings.posterVisualizer },
-                        set: { player.settings.posterVisualizer = $0 }
-                    ),
-                    colors: colors
-                )
-                ReChordRowDivider(colors: colors)
-                ReChordSettingsToggleRow(
-                    icon: "text.bubble",
-                    title: ReChordL10n.string("poster_interactive_lyrics", fallback: "Poster interactive lyrics"),
-                    subtitle: ReChordL10n.string(
-                        "poster_interactive_lyrics_subtitle",
-                        fallback: "Show live synced lyrics directly beneath the curved Poster artwork"
-                    ),
-                    isOn: Binding(
-                        get: { player.settings.posterInteractiveLyrics },
-                        set: { player.settings.posterInteractiveLyrics = $0 }
-                    ),
-                    colors: colors
-                )
-                if player.settings.appMode != .localOnly {
-                    ReChordRowDivider(colors: colors)
-                    ReChordSettingsToggleRow(
-                        icon: "sparkles.tv",
-                        title: ReChordL10n.string("poster_animated_artwork", fallback: "Animated artwork on Poster"),
-                        subtitle: ReChordL10n.string(
-                            "poster_animated_artwork_subtitle",
-                            fallback: "Show looping motion artwork inside the curved Poster frame"
-                        ),
-                        isOn: Binding(
-                            get: { player.settings.animatedCoverArt && player.settings.posterAnimatedArtwork },
-                            set: { player.settings.posterAnimatedArtwork = $0 }
-                        ),
-                        disabled: !player.settings.animatedCoverArt,
-                        colors: colors
-                    )
-                }
-            }
-            .padding(.bottom, 24)
-        }
-        .background(colors.background.ignoresSafeArea())
-        .navigationTitle(ReChordL10n.string("poster_appearance", fallback: "Poster options"))
     }
 }

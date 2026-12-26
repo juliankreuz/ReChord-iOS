@@ -533,22 +533,209 @@ extension OnlineMusicStore {
         playlistMembership.recordMutation(playlistId: canonical, videoIds: [song.videoId], kind: .remove)
     }
 
+    /// Records confirmed ownership (`true` = owned/editable, `false` = saved/read-only) for a playlist ID.
+    public func recordPlaylistOwnership(playlistId: String, isOwned: Bool?) {
+        guard let isOwned else { return }
+        let canonical = InnerTubeClient.canonicalPlaylistId(playlistId)
+        guard !canonical.isEmpty else { return }
+        playlistOwnershipCache[canonical] = isOwned
+    }
+
+    /// Returns cached ownership status for `playlistId`, or `false` immediately for known auto/editorial IDs.
+    public func cachedPlaylistOwnership(playlistId: String) -> Bool? {
+        let canonical = InnerTubeClient.canonicalPlaylistId(playlistId)
+        if canonical.isEmpty
+            || playlistId == "VLLM" || playlistId == "VL_LM" || playlistId == "VLSE"
+            || canonical == "LM" || canonical == "SE"
+            || canonical.hasPrefix("RDCLAK") || canonical.hasPrefix("OLAK") {
+            return false
+        }
+        return playlistOwnershipCache[canonical]
+    }
+
+    /// Verifies whether the signed-in account owns `playlistId`, checking the in-memory cache first
+    /// and falling back to a single `browseCollection` probe if unknown. Fails closed on error.
+    public func verifyPlaylistOwned(playlistId: String) async -> Bool {
+        if let cached = cachedPlaylistOwnership(playlistId: playlistId) {
+            return cached
+        }
+        do {
+            let page = try await browseCollection(browseId: playlistId)
+            let owned = page.isOwnedPlaylist == true
+            recordPlaylistOwnership(playlistId: playlistId, isOwned: owned)
+            return owned
+        } catch {
+            return false
+        }
+    }
+
     /// Renames a user-owned YouTube Music playlist and refreshes the Library shelves.
     public func renameOnlinePlaylist(playlistId: String, title: String, description: String? = nil) async throws {
         try await innerTube.renamePlaylist(playlistId: playlistId, title: title, description: description)
-        await loadLibrary(force: true)
+        patchPlaylistInLibrary(playlistId: playlistId, title: title)
+        Task { [weak self] in
+            await self?.loadLibrary(force: true)
+        }
     }
 
     /// Deletes a user-owned YouTube Music playlist and refreshes the Library shelves.
     public func deleteOnlinePlaylist(playlistId: String) async throws {
         try await innerTube.deletePlaylist(playlistId: playlistId)
-        await loadLibrary(force: true)
+        removePlaylistFromLibrary(playlistId: playlistId)
+        Task { [weak self] in
+            await self?.loadLibrary(force: true)
+        }
     }
 
-    /// Uploads a custom square cover image to a user-owned YouTube Music playlist and refreshes Library.
-    public func uploadOnlinePlaylistCover(playlistId: String, jpegData: Data) async throws {
-        try await innerTube.uploadPlaylistCover(playlistId: playlistId, imageData: jpegData, mimeType: "image/jpeg")
-        await loadLibrary(force: true)
+    /// Reorders a track inside a user-owned YouTube Music playlist (`ACTION_MOVE_VIDEO_BEFORE`).
+    public func reorderOnlinePlaylistSong(
+        playlistId: String,
+        setVideoId: String,
+        movedBeforeSetVideoId: String?
+    ) async throws {
+        let canonical = InnerTubeClient.canonicalPlaylistId(playlistId)
+        guard !canonical.isEmpty, !setVideoId.isEmpty else { return }
+        try await innerTube.reorderPlaylistSong(
+            playlistId: canonical,
+            setVideoId: setVideoId,
+            movedBeforeSetVideoId: movedBeforeSetVideoId
+        )
+    }
+
+    /// Loads one continuation page for a playlist detail screen (>100 tracks).
+    public func loadPlaylistContinuation(token: String) async throws -> PlaylistShelfPage {
+        try await innerTube.browsePlaylistContinuation(token: token)
+    }
+
+    /// Fetches playable tracks for a YouTube Music collection (playlist/album) with bounded pagination,
+    /// used by Library card context menus (Play, Shuffle, Play next, Add to queue).
+    public func fetchCollectionSongs(browseId: String, maxPages: Int = 2) async throws -> [Song] {
+        let page = try await browseCollection(browseId: browseId)
+        var songs = page.shelves.flatMap { shelf in
+            shelf.items.compactMap { item -> Song? in
+                if case .song(let song) = item { return song }
+                return nil
+            }
+        }
+        var seen = Set(songs.map { $0.setVideoId ?? $0.videoId })
+        var nextToken = page.continuationToken
+        var seenTokens = Set<String>()
+        var fetchedPages = 1
+        while fetchedPages < maxPages,
+              let token = nextToken,
+              !token.isEmpty,
+              seenTokens.insert(token).inserted {
+            let nextPage = try await innerTube.browsePlaylistContinuation(token: token)
+            var addedAny = false
+            for song in nextPage.songs where seen.insert(song.setVideoId ?? song.videoId).inserted {
+                songs.append(song)
+                addedAny = true
+            }
+            fetchedPages += 1
+            nextToken = addedAny ? nextPage.continuationToken : nil
+        }
+        if !songs.isEmpty && (browseId.hasPrefix("VL") || browseId.hasPrefix("PL") || browseId == "VLLM") {
+            syncPlaylistTrackCount(playlistId: browseId, count: songs.count, hasMore: nextToken != nil)
+        }
+        return songs
+    }
+
+    /// Uploads a custom square cover image to a user-owned YouTube Music playlist, immediately applies any
+    /// returned cover URL to the Library shelf, and schedules a background refresh.
+    @discardableResult
+    public func uploadOnlinePlaylistCover(playlistId: String, jpegData: Data) async throws -> URL? {
+        let freshURL = try await innerTube.uploadPlaylistCover(
+            playlistId: playlistId,
+            imageData: jpegData,
+            mimeType: "image/jpeg"
+        )
+        if let freshURL {
+            patchPlaylistInLibrary(playlistId: playlistId, thumbnailURL: freshURL)
+        }
+        Task { [weak self] in
+            await self?.loadLibrary(force: true)
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            await self?.loadLibrary(force: true)
+        }
+        return freshURL
+    }
+
+    /// Synchronizes a playlist's live track count back onto the Library `Playlists` shelf so subtitles
+    /// stay accurate immediately after opening, paginating, or editing a playlist (including `VLLM`).
+    public func syncPlaylistTrackCount(playlistId: String, count: Int, hasMore: Bool = false) {
+        let label = PlaylistTrackCountParser.formatShelfTrackCount(count: count, hasMore: hasMore)
+        patchPlaylistInLibrary(playlistId: playlistId, subtitle: label)
+    }
+
+    /// Optimistically patches a playlist card's title, subtitle, or cover URL in the Library `Playlists` shelf.
+    public func patchPlaylistInLibrary(
+        playlistId: String,
+        title: String? = nil,
+        subtitle: String? = nil,
+        thumbnailURL: URL? = nil
+    ) {
+        let canonical = InnerTubeClient.canonicalPlaylistId(playlistId)
+        guard !canonical.isEmpty,
+              let shelfIdx = libraryShelves.firstIndex(where: { $0.id == "FEmusic_liked_playlists" }) else {
+            return
+        }
+        let shelf = libraryShelves[shelfIdx]
+        var items = shelf.items
+        var didChange = false
+        for idx in items.indices {
+            guard case .collection(let col) = items[idx] else { continue }
+            let colCanonical = InnerTubeClient.canonicalPlaylistId(col.browseId)
+            let isMatch = colCanonical == canonical
+                || (canonical == "LM" && (col.browseId == "VLLM" || col.browseId == "VL_LM"))
+            guard isMatch else { continue }
+            let updated = BrowseCollection(
+                browseId: col.browseId,
+                title: title ?? col.title,
+                subtitle: subtitle ?? col.subtitle,
+                thumbnailURL: thumbnailURL ?? col.thumbnailURL,
+                kind: col.kind
+            )
+            if updated != col {
+                items[idx] = .collection(updated)
+                didChange = true
+            }
+        }
+        if didChange {
+            libraryShelves[shelfIdx] = BrowseShelf(
+                id: shelf.id,
+                title: shelf.title,
+                items: items,
+                layout: shelf.layout,
+                moreBrowseId: shelf.moreBrowseId,
+                moreParams: shelf.moreParams
+            )
+        }
+    }
+
+    private func removePlaylistFromLibrary(playlistId: String) {
+        let canonical = InnerTubeClient.canonicalPlaylistId(playlistId)
+        guard !canonical.isEmpty,
+              let shelfIdx = libraryShelves.firstIndex(where: { $0.id == "FEmusic_liked_playlists" }) else {
+            return
+        }
+        let shelf = libraryShelves[shelfIdx]
+        let filtered = shelf.items.filter { item in
+            if case .collection(let col) = item {
+                return InnerTubeClient.canonicalPlaylistId(col.browseId) != canonical
+            }
+            return true
+        }
+        if filtered.count != shelf.items.count {
+            libraryShelves[shelfIdx] = BrowseShelf(
+                id: shelf.id,
+                title: shelf.title,
+                items: filtered,
+                layout: shelf.layout,
+                moreBrowseId: shelf.moreBrowseId,
+                moreParams: shelf.moreParams
+            )
+        }
     }
 
     /// Evicts transient stream, add-on, lyrics, mood-browse, Qobuz, and JS runtime caches under memory pressure.

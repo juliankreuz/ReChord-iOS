@@ -151,6 +151,7 @@ public struct ReChordSettingsRow: View {
                     }
                 }
             }
+            .layoutPriority(1)
 
             if value != nil || showChevron {
                 Spacer(minLength: 8)
@@ -161,6 +162,7 @@ public struct ReChordSettingsRow: View {
                             .font(.system(size: 15))
                             .foregroundStyle(colors.onSurfaceVariant)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
 
                     if showChevron {
@@ -309,7 +311,7 @@ public struct ReChordSettingsToggleRow: View {
                     Text(subtitle)
                         .font(.system(size: 13))
                         .foregroundStyle(colors.onSurfaceVariant)
-                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

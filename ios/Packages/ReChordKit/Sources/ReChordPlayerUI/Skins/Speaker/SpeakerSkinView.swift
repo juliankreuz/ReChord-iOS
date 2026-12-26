@@ -33,6 +33,10 @@ public struct SpeakerSkinView: View {
     public let maxDiscBottom: Double?
     public let sampleBassEnergy: (() -> Float)?
     public let hapticEnabled: Bool
+    public let automixLiveStatus: AutomixLiveStatus?
+    public let upcomingAutomixSummary: AutomixUpcomingSummary?
+    public let automixVisualState: AutomixVisualState?
+    public let automixArtTransition: Bool
     public let onSeekProgress: ((Double) -> Void)?
     public let onScrubChanged: ((Bool) -> Void)?
     public let onSkipNext: (() -> Void)?
@@ -82,6 +86,10 @@ public struct SpeakerSkinView: View {
         maxDiscBottom: Double? = nil,
         sampleBassEnergy: (() -> Float)? = nil,
         hapticEnabled: Bool = true,
+        automixLiveStatus: AutomixLiveStatus? = nil,
+        upcomingAutomixSummary: AutomixUpcomingSummary? = nil,
+        automixVisualState: AutomixVisualState? = nil,
+        automixArtTransition: Bool = true,
         onSeekProgress: ((Double) -> Void)? = nil,
         onScrubChanged: ((Bool) -> Void)? = nil,
         onSkipNext: (() -> Void)? = nil,
@@ -105,6 +113,10 @@ public struct SpeakerSkinView: View {
         self.maxDiscBottom = maxDiscBottom
         self.sampleBassEnergy = sampleBassEnergy
         self.hapticEnabled = hapticEnabled
+        self.automixLiveStatus = automixLiveStatus
+        self.upcomingAutomixSummary = upcomingAutomixSummary
+        self.automixVisualState = automixVisualState
+        self.automixArtTransition = automixArtTransition
         self.onSeekProgress = onSeekProgress
         self.onScrubChanged = onScrubChanged
         self.onSkipNext = onSkipNext
@@ -131,6 +143,7 @@ public struct SpeakerSkinView: View {
         let arcTintRGB = SpeakerLighting.arcTintRGB(from: tintSample)
 
         GeometryReader { geo in
+            if geo.size.width > 16, geo.size.height > 16 {
             let geometry = SpeakerDriverGeometry(
                 stageSize: SkinSize(width: geo.size.width, height: geo.size.height),
                 mountTopInset: mountTopInset,
@@ -188,6 +201,8 @@ public struct SpeakerSkinView: View {
                     hasActiveImpulse: hasActiveImpulse,
                     motionDriver: motionDriver,
                     swapVisual: swapVisual,
+                    automixVisualState: automixVisualState,
+                    automixArtTransition: automixArtTransition,
                     sampleBassEnergy: sampleBassEnergy,
                     onSettled: {
                         if hasActiveImpulse {
@@ -212,6 +227,8 @@ public struct SpeakerSkinView: View {
                         swapVisual: swapVisual,
                         durationSeconds: clock?.duration ?? song?.durationSeconds ?? 0,
                         previewOnly: previewOnly,
+                        automixLiveStatus: automixLiveStatus,
+                        upcomingAutomixSummary: upcomingAutomixSummary,
                         onSeekProgress: onSeekProgress
                     )
                 }
@@ -341,6 +358,7 @@ public struct SpeakerSkinView: View {
                 onSkipNext: { onSkipNext?() },
                 onSkipPrevious: { onSkipPrevious?() }
             )
+            }
         }
         .onChange(of: song?.id) { _, _ in
             activeArcClaimed = nil

@@ -335,9 +335,15 @@ struct Priority1AAudioTests {
         engine.syncDspSettings()
         #expect(engine.activeLoudnessGainDb == 3.0)
 
-        // 3) ReplayGain OFF + Audio Normalization ON -> fallback loudness normalization
+        // 3) ReplayGain OFF + Audio Normalization ON -> bypassed on speaker while loudnessOffOnSpeaker is true, active when false
         settings.replayGainEnabled = false
         settings.audioNormalization = true
+        settings.loudnessOffOnSpeaker = true
+        engine.syncDspSettings()
+        #expect(engine.activeLoudnessSource == nil)
+        #expect(engine.activeLoudnessGainDb == nil)
+
+        settings.loudnessOffOnSpeaker = false
         engine.syncDspSettings()
         #expect(engine.activeLoudnessSource == "Loudness Normalization")
         #expect(engine.activeLoudnessGainDb == -2.0)

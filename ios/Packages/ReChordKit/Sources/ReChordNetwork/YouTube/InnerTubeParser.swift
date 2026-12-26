@@ -7,20 +7,147 @@ import ReChordCore
 public enum InnerTubeParser {
 
     /// Parses a `browse` or `search` JSON payload into normalized shelves and items.
+    /// For playlist pages (`musicPlaylistShelfRenderer`), strictly isolates the playlist track shelf
+    /// from sibling `"Suggestions"` `musicShelfRenderer` items so suggested tracks never pollute
+    /// playlist playback, track count, or reordering.
     public static func parseBrowsePage(_ root: [String: Any]) -> BrowsePage {
+        let title = extractHeaderTitle(root)
+        let headerThumbnailURL = extractHeaderThumbnailURL(root)
+        let isOwnedPlaylist = parsePlaylistOwned(root)
+
+        if findFirstDictionary(forKey: "musicPlaylistShelfRenderer", in: root) != nil {
+            let playlist = parsePlaylistShelf(root)
+            var shelves: [BrowseShelf] = []
+            if !playlist.songs.isEmpty {
+                shelves.append(BrowseShelf(title: "Tracks", items: playlist.songs.map { .song($0) }, layout: .list))
+            }
+            // Preserve any related carousel shelves (e.g. "Related playlists") without pulling song suggestions.
+            let pageArtist = extractPageHeaderArtistCredit(root)
+            var carouselShelves: [BrowseShelf] = []
+            collectCarouselShelves(in: root, fallbackArtist: pageArtist, into: &carouselShelves)
+            for shelf in carouselShelves {
+                let collectionsOnly = shelf.items.filter {
+                    if case .collection = $0 { return true }
+                    return false
+                }
+                if !collectionsOnly.isEmpty {
+                    shelves.append(BrowseShelf(
+                        id: shelf.id,
+                        title: shelf.title,
+                        subtitle: shelf.subtitle,
+                        items: collectionsOnly,
+                        layout: shelf.layout,
+                        subjectBrowseId: shelf.subjectBrowseId,
+                        moreBrowseId: shelf.moreBrowseId,
+                        moreParams: shelf.moreParams
+                    ))
+                }
+            }
+            return BrowsePage(
+                title: title ?? playlist.title,
+                shelves: shelves,
+                continuationToken: playlist.continuationToken,
+                headerThumbnailURL: headerThumbnailURL,
+                isOwnedPlaylist: isOwnedPlaylist
+            )
+        }
+
         let pageArtist = extractPageHeaderArtistCredit(root)
         var shelves: [BrowseShelf] = []
         collectShelves(in: root, fallbackArtist: pageArtist, into: &shelves)
 
-        let title = extractHeaderTitle(root)
-        let headerThumbnailURL = extractHeaderThumbnailURL(root)
         let continuation = findFirstContinuationToken(in: root)
         return BrowsePage(
             title: title,
             shelves: shelves,
             continuationToken: continuation,
-            headerThumbnailURL: headerThumbnailURL
+            headerThumbnailURL: headerThumbnailURL,
+            isOwnedPlaylist: isOwnedPlaylist
         )
+    }
+
+    /// Detects whether a YouTube Music playlist browse payload belongs to the signed-in account
+    /// (mirrors Android `InnertubeParser.parsePlaylistOwned`).
+    /// Returns `true` when explicit playlist ownership/edit controls are present, `false` when it is a
+    /// read-only playlist page, and `nil` for non-playlist pages.
+    public static func parsePlaylistOwned(_ root: [String: Any]) -> Bool? {
+        if findFirstDictionary(forKey: "musicEditablePlaylistDetailHeaderRenderer", in: root) != nil {
+            return true
+        }
+        let hasPlaylistShelf = findFirstDictionary(forKey: "musicPlaylistShelfRenderer", in: root) != nil
+        if containsStrictPlaylistOwnershipSignal(in: root, allowTrackRemoveSignal: hasPlaylistShelf) {
+            return true
+        }
+        if hasPlaylistShelf {
+            return false
+        }
+        return nil
+    }
+
+    /// Extracts a newly committed playlist cover URL from a `browse/edit_playlist` JSON response
+    /// (`newHeader`, `playlistHeader`, or header replacement `actions`).
+    public static func extractEditPlaylistCoverURL(_ root: [String: Any]) -> URL? {
+        for key in ["newHeader", "playlistHeader", "header"] {
+            if let section = root[key], let url = extractBestThumbnailURL(section) {
+                return url
+            }
+        }
+        if let actions = root["actions"] as? [[String: Any]] {
+            for action in actions {
+                if let url = extractBestThumbnailURL(action) {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func containsStrictPlaylistOwnershipSignal(in node: Any, allowTrackRemoveSignal: Bool) -> Bool {
+        if let dict = node as? [String: Any] {
+            if dict["musicEditablePlaylistDetailHeaderRenderer"] != nil
+                || dict["editableDetails"] != nil
+                || dict["deletePlaylistEndpoint"] != nil
+                || dict["playlistEditorEndpoint"] != nil {
+                return true
+            }
+            if let action = dict["action"] as? String {
+                if action == "ACTION_SET_PLAYLIST_NAME"
+                    || action == "ACTION_SET_CUSTOM_THUMBNAIL"
+                    || action == "ACTION_MOVE_VIDEO_BEFORE" {
+                    return true
+                }
+                if allowTrackRemoveSignal && action == "ACTION_REMOVE_VIDEO" {
+                    return true
+                }
+            }
+            if let editEndpoint = dict["playlistEditEndpoint"] as? [String: Any],
+               let actions = editEndpoint["actions"] as? [[String: Any]] {
+                for act in actions {
+                    if let action = act["action"] as? String {
+                        if action == "ACTION_SET_PLAYLIST_NAME"
+                            || action == "ACTION_SET_CUSTOM_THUMBNAIL"
+                            || action == "ACTION_MOVE_VIDEO_BEFORE" {
+                            return true
+                        }
+                        if allowTrackRemoveSignal && action == "ACTION_REMOVE_VIDEO" {
+                            return true
+                        }
+                    }
+                }
+            }
+            for child in dict.values {
+                if containsStrictPlaylistOwnershipSignal(in: child, allowTrackRemoveSignal: allowTrackRemoveSignal) {
+                    return true
+                }
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                if containsStrictPlaylistOwnershipSignal(in: element, allowTrackRemoveSignal: allowTrackRemoveSignal) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Parses carousel shelves attached to a browse page (for example an album's "Other versions" shelf
@@ -107,9 +234,11 @@ public enum InnerTubeParser {
         func appendSongs(from elements: [Any]) {
             for element in elements {
                 if let item = parseBrowseItemWithCredit(element, fallbackArtist: pageArtist),
-                   case .song(let song) = item,
-                   seenVideoIds.insert(song.videoId).inserted {
-                    songs.append(song)
+                   case .song(let song) = item {
+                    let dedupeKey = song.setVideoId ?? song.videoId
+                    if seenVideoIds.insert(dedupeKey).inserted {
+                        songs.append(song)
+                    }
                 } else if continuation == nil,
                           let token = extractContinuationTokenFromItem(element) {
                     continuation = token

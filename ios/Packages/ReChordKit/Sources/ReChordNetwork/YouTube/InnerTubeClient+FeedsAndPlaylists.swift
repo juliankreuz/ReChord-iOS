@@ -303,11 +303,13 @@ extension InnerTubeClient {
             }
         }
 
-        // Ensure a Liked Music collection tile leads Playlists when signed in (matching Android).
+        // Ensure a Liked Music collection tile leads Playlists when signed in (matching Android)
+        // and replace generic "Auto playlist" subtitles with the live Liked Music track count.
         if !likedSongs.isEmpty {
-            let countLabel = likedContinuation != nil
-                ? "\(likedSongs.count)+ songs"
-                : "\(likedSongs.count) songs"
+            let countLabel = PlaylistTrackCountParser.formatShelfTrackCount(
+                count: likedSongs.count,
+                hasMore: likedContinuation != nil
+            )
             let likedCollection = BrowseCollection(
                 browseId: "VLLM",
                 title: "Liked Music",
@@ -317,7 +319,7 @@ extension InnerTubeClient {
             )
             if let playlistIdx = orderedShelves.firstIndex(where: { $0.id == "FEmusic_liked_playlists" }) {
                 var items = orderedShelves[playlistIdx].items
-                let hasLiked = items.contains { item in
+                let existingLikedIdx = items.firstIndex { item in
                     if case .collection(let col) = item {
                         return col.browseId == "VLLM"
                             || col.browseId == "VL_LM"
@@ -325,18 +327,27 @@ extension InnerTubeClient {
                     }
                     return false
                 }
-                if !hasLiked {
-                    items.insert(.collection(likedCollection), at: 0)
-                    let old = orderedShelves[playlistIdx]
-                    orderedShelves[playlistIdx] = BrowseShelf(
-                        id: old.id,
-                        title: old.title,
-                        items: items,
-                        layout: old.layout,
-                        moreBrowseId: old.moreBrowseId,
-                        moreParams: old.moreParams
+                if let existingLikedIdx, case .collection(let existingCol) = items[existingLikedIdx] {
+                    let updatedCol = BrowseCollection(
+                        browseId: existingCol.browseId,
+                        title: existingCol.title,
+                        subtitle: countLabel,
+                        thumbnailURL: existingCol.thumbnailURL ?? likedSongs.first?.thumbnailURL,
+                        kind: .playlist
                     )
+                    items[existingLikedIdx] = .collection(updatedCol)
+                } else {
+                    items.insert(.collection(likedCollection), at: 0)
                 }
+                let old = orderedShelves[playlistIdx]
+                orderedShelves[playlistIdx] = BrowseShelf(
+                    id: old.id,
+                    title: old.title,
+                    items: items,
+                    layout: old.layout,
+                    moreBrowseId: old.moreBrowseId,
+                    moreParams: old.moreParams
+                )
             } else {
                 orderedShelves.insert(
                     BrowseShelf(
@@ -519,6 +530,35 @@ extension InnerTubeClient {
         )
     }
 
+    /// Validates a `browse/edit_playlist` JSON response, throwing a typed error when YouTube Music
+    /// returns `STATUS_FAILED` or `error.status == "PERMISSION_DENIED"` / `code == 403`.
+    func validateEditPlaylistResponse(_ json: [String: Any], isCoverUpdate: Bool = false) throws {
+        if let errorObj = json["error"] as? [String: Any] {
+            let status = (errorObj["status"] as? String)?.uppercased() ?? ""
+            let code = errorObj["code"] as? Int
+            let message = (errorObj["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if status == "PERMISSION_DENIED" || code == 403 {
+                throw isCoverUpdate ? InnerTubeError.playlistCoverRefused : InnerTubeError.httpStatus(403)
+            }
+            if status == "UNAUTHENTICATED" || code == 401 {
+                throw InnerTubeError.sessionExpired
+            }
+            if let message, !message.isEmpty {
+                throw InnerTubeError.unplayable(message)
+            }
+            throw InnerTubeError.unplayable(status.isEmpty ? "Playlist update failed." : status)
+        }
+        if let status = (json["status"] as? String)?.uppercased(), status == "STATUS_FAILED" {
+            if isCoverUpdate {
+                throw InnerTubeError.playlistCoverRefused
+            }
+            let detail = Self.findNestedString(in: json, key: "message")
+                ?? Self.findNestedString(in: json, key: "text")
+                ?? "YouTube Music couldn't update this playlist."
+            throw InnerTubeError.unplayable(detail)
+        }
+    }
+
     /// Adds one or more YouTube video IDs to a user playlist (`ACTION_ADD_VIDEO`).
     public func addSongsToPlaylist(playlistId: String, videoIds: [String]) async throws {
         let cleanIds = videoIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -530,7 +570,8 @@ extension InnerTubeClient {
                 "dedupeOption": "DEDUPE_OPTION_SKIP",
             ]
         }
-        _ = try await editPlaylist(playlistId: playlistId, actions: actions)
+        let response = try await editPlaylist(playlistId: playlistId, actions: actions)
+        try validateEditPlaylistResponse(response)
     }
 
     /// Removes a track from a user playlist (`ACTION_REMOVE_VIDEO`).
@@ -542,7 +583,29 @@ extension InnerTubeClient {
         if let setVideoId, !setVideoId.isEmpty {
             action["setVideoId"] = setVideoId
         }
-        _ = try await editPlaylist(playlistId: playlistId, actions: [action])
+        let response = try await editPlaylist(playlistId: playlistId, actions: [action])
+        try validateEditPlaylistResponse(response)
+    }
+
+    /// Reorders a track inside a user-owned playlist (`ACTION_MOVE_VIDEO_BEFORE`).
+    /// Pass `movedBeforeSetVideoId == nil` to move the track to the end of the playlist.
+    public func reorderPlaylistSong(
+        playlistId: String,
+        setVideoId: String,
+        movedBeforeSetVideoId: String?
+    ) async throws {
+        let cleanSetId = setVideoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSetId.isEmpty else { return }
+        var action: [String: Any] = [
+            "action": "ACTION_MOVE_VIDEO_BEFORE",
+            "setVideoId": cleanSetId,
+        ]
+        if let beforeId = movedBeforeSetVideoId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !beforeId.isEmpty {
+            action["movedBeforeSetVideoId"] = beforeId
+        }
+        let response = try await editPlaylist(playlistId: playlistId, actions: [action])
+        try validateEditPlaylistResponse(response)
     }
 
     /// Renames a user playlist and optionally updates its description.
@@ -555,7 +618,8 @@ extension InnerTubeClient {
         if let description {
             actions.append(["action": "ACTION_SET_PLAYLIST_DESCRIPTION", "playlistDescription": description])
         }
-        _ = try await editPlaylist(playlistId: playlistId, actions: actions)
+        let response = try await editPlaylist(playlistId: playlistId, actions: actions)
+        try validateEditPlaylistResponse(response)
     }
 
     /// Deletes a user-owned YouTube Music playlist.

@@ -1,30 +1,52 @@
 // Discord Rich Presence & Spotify Connect integration views.
+// DiscordSettingsView aligned 1:1 with Android DiscordScreen.kt + Apple iOS HIG.
+// Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
+
 import AuthenticationServices
+import ReChordAudio
 import ReChordCore
-import ReChordNetwork
 import ReChordDesignSystem
+import ReChordNetwork
 import SwiftUI
 
 // MARK: - Discord Rich Presence Settings (Android DiscordScreen.kt Parity)
 
 public struct DiscordSettingsView: View {
     public let settings: AppSettings
+    public let player: ReChordPlayerEngine?
     public var onStatusChanged: ((Bool) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @Environment(\.webAuthenticationSession) private var webAuthenticationSession
 
-    @State private var tokenInput = ""
-    @State private var showManualTokenEntry = false
+    private enum ActiveSheet: String, Identifiable {
+        case token
+        case status
+        case activityType
+        case activityName
+        case button1
+        case button2
+        case artworkSource
+
+        var id: String { rawValue }
+    }
+
     @State private var authMode: DiscordAuthMode = .disconnected
     @State private var isAuthenticating = false
-    @State private var statusMessage: String?
+    @State private var authErrorMessage: String?
+    @State private var tokenSheetError: String?
+    @State private var activeSheet: ActiveSheet?
     @State private var showDisconnectDiscordConfirm = false
     @State private var authTask: Task<Void, Never>?
 
-    public init(settings: AppSettings, onStatusChanged: ((Bool) -> Void)? = nil) {
+    public init(
+        settings: AppSettings,
+        player: ReChordPlayerEngine? = nil,
+        onStatusChanged: ((Bool) -> Void)? = nil
+    ) {
         self.settings = settings
+        self.player = player
         self.onStatusChanged = onStatusChanged
     }
 
@@ -36,44 +58,80 @@ public struct DiscordSettingsView: View {
         authMode == .oauth || authMode == .legacyToken
     }
 
-    private let statusOptions: [(id: String, label: String)] = [
-        ("online", "Online"),
-        ("idle", "Idle"),
-        ("dnd", "Do Not Disturb"),
-    ]
+    private var isSessionExpired: Bool {
+        authMode == .sessionExpired
+    }
 
-    private let activityOptions: [(id: String, label: String)] = [
-        ("listening", "Listening"),
-        ("playing", "Playing"),
-        ("watching", "Watching"),
-        ("competing", "Competing"),
-    ]
+    private var resolvedStatus: DiscordPresenceStatus {
+        DiscordPresenceStatus.fromStored(settings.discordStatus)
+    }
 
-    private let artworkOptions: [(id: String, label: String)] = [
-        ("auto", "Auto"),
-        ("apple", "Apple Music"),
-        ("deezer", "Deezer"),
-        ("youtube", "YouTube Music"),
-        ("off", "Off"),
-    ]
+    private var resolvedActivityKind: DiscordActivityKind {
+        DiscordActivityKind.fromStored(settings.discordActivityKind)
+    }
+
+    private var resolvedArtworkSource: DiscordArtworkSource {
+        DiscordArtworkSource.fromStored(settings.discordArtworkSource)
+    }
+
+    private var effectiveHeading: String {
+        let trimmed = settings.discordActivityName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? DiscordRPCFormatter.defaultAppName : trimmed
+    }
+
+    private var avatarURL: URL? {
+        let raw = settings.discordAvatarHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        return URL(string: raw)
+    }
+
+    private var previewAudioBottomLine: String? {
+        DiscordRPCFormatter.presenceBottomLine(
+            format: player?.activeFormat,
+            showAudioQuality: settings.discordShowAudioQuality,
+            showOutputDevice: settings.discordShowOutputDevice
+        )
+    }
+
+    private var presenceControlsEnabled: Bool {
+        isConnected && settings.discordRpcEnabled
+    }
 
     public var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                if authMode == .sessionExpired {
-                    ReChordSettingsGroup(
-                        header: ReChordL10n.string("discord_session_expired_title", fallback: "Session Expired"),
-                        footer: "Reconnect with Discord OAuth2 to resume sharing your live listening activity.",
-                        topSpacing: 16,
-                        colors: colors
-                    ) {
+                DiscordAccountHeaderCard(
+                    connected: isConnected,
+                    sessionExpired: isSessionExpired,
+                    authorizing: isAuthenticating,
+                    displayName: settings.discordDisplayName,
+                    username: settings.discordUsername,
+                    avatarURL: avatarURL,
+                    status: resolvedStatus,
+                    colors: colors,
+                    onConnect: signInWithOAuth
+                )
+
+                if let authErrorMessage, !authErrorMessage.isEmpty {
+                    DiscordNoticeCard(text: authErrorMessage, colors: colors) {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            self.authErrorMessage = nil
+                        }
+                    }
+                }
+
+                if authMode == .legacyToken {
+                    ReChordSettingsGroup(topSpacing: 20, colors: colors) {
                         Button {
                             signInWithOAuth()
                         } label: {
                             ReChordSettingsRow(
-                                icon: "arrow.triangle.2.circlepath",
-                                title: ReChordL10n.string("discord_reconnect", fallback: "Reconnect with Discord"),
-                                subtitle: isAuthenticating ? "Opening Discord…" : "Sign in securely via OAuth2 PKCE",
+                                icon: "gamecontroller",
+                                title: ReChordL10n.string("discord_upgrade_oauth_title", fallback: "Reconnect with Discord"),
+                                subtitle: ReChordL10n.string(
+                                    "discord_upgrade_oauth_subtitle",
+                                    fallback: "Switch to official Discord sign-in so album art displays reliably"
+                                ),
                                 showChevron: true,
                                 colors: colors
                             )
@@ -83,44 +141,60 @@ public struct DiscordSettingsView: View {
                     }
                 }
 
-                if isConnected {
-                    if authMode == .legacyToken {
-                        ReChordSettingsGroup(
-                            header: "Upgrade Connection",
-                            footer: "You are connected with a legacy manual token. Reconnect with Discord OAuth2 for safer automatic refresh.",
-                            topSpacing: 16,
-                            colors: colors
-                        ) {
-                            Button {
-                                signInWithOAuth()
-                            } label: {
-                                ReChordSettingsRow(
-                                    icon: "lock.shield",
-                                    title: ReChordL10n.string("discord_reconnect", fallback: "Reconnect with Discord"),
-                                    subtitle: isAuthenticating ? "Opening Discord…" : "Switch to official OAuth2 PKCE",
-                                    showChevron: true,
-                                    colors: colors
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isAuthenticating)
-                        }
-                    }
-
+                if !isConnected || isSessionExpired {
                     ReChordSettingsGroup(
-                        header: "Account",
-                        footer: "Your Discord credentials are encrypted in iOS Keychain and never stored in backups.",
-                        topSpacing: authMode == .legacyToken ? 20 : 16,
+                        footer: ReChordL10n.string(
+                            "discord_sign_in_footer",
+                            fallback: "Signing in opens Discord's login page. Nothing is typed into ReChord."
+                        ),
+                        topSpacing: 20,
                         colors: colors
                     ) {
-                        ReChordSettingsRow(
-                            icon: "checkmark.seal",
-                            title: settings.discordUsername.isEmpty ? "Discord Connected" : settings.discordUsername,
-                            subtitle: settings.discordRpcEnabled ? "Rich Presence active" : "Rich Presence paused",
-                            badge: authMode == .oauth ? "OAuth2" : "Keychain",
-                            colors: colors
-                        )
-                        ReChordRowDivider(startInset: 0, colors: colors)
+                        Button {
+                            tokenSheetError = nil
+                            activeSheet = .token
+                        } label: {
+                            ReChordSettingsRow(
+                                icon: "key",
+                                title: ReChordL10n.string("enter_token_instead", fallback: "Enter token instead"),
+                                subtitle: ReChordL10n.string(
+                                    "enter_token_instead_subtitle",
+                                    fallback: "Paste your Discord account token manually"
+                                ),
+                                showChevron: true,
+                                colors: colors
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isAuthenticating)
+                    }
+                }
+
+                if !settings.discordInfoDismissed && authMode != .oauth {
+                    DiscordNoticeCard(
+                        text: ReChordL10n.string(
+                            "discord_token_warning",
+                            fallback: "Discord does not offer an API that lets apps set your presence, so this feature signs in as your account and uses Discord's protocol. Your token stays encrypted on this device and is sent only to Discord. It grants access to your full account, and account automation violates Discord's terms. Use it only if you accept that risk."
+                        ),
+                        colors: colors
+                    ) {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            settings.discordInfoDismissed = true
+                        }
+                    }
+                }
+
+                richPresenceGroup
+
+                if presenceControlsEnabled && settings.discordAdvancedMode {
+                    advancedPresenceGroups
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                previewGroup
+
+                if isConnected || isSessionExpired {
+                    ReChordSettingsGroup(colors: colors) {
                         Button {
                             showDisconnectDiscordConfirm = true
                         } label: {
@@ -129,7 +203,7 @@ public struct DiscordSettingsView: View {
                                     .font(.system(size: 18, weight: .regular))
                                     .foregroundStyle(ReChordPalette.accentRed)
                                     .frame(width: 22, height: 22)
-                                Text("Disconnect Discord")
+                                Text(ReChordL10n.string("disconnect", fallback: "Disconnect"))
                                     .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(ReChordPalette.accentRed)
                                 Spacer()
@@ -141,200 +215,463 @@ public struct DiscordSettingsView: View {
                         }
                         .buttonStyle(.plain)
                     }
-
-                    ReChordSettingsGroup(header: "Rich Presence", colors: colors) {
-                        ReChordSettingsToggleRow(
-                            icon: "waveform",
-                            title: "Share Listening Activity",
-                            subtitle: "Display current track, artist, and artwork on Discord",
-                            isOn: Binding(
-                                get: { settings.discordRpcEnabled },
-                                set: { settings.discordRpcEnabled = $0 }
-                            ),
-                            colors: colors
-                        )
-                        ReChordRowDivider(colors: colors)
-                        ReChordSettingsToggleRow(
-                            icon: "hifispeaker",
-                            title: ReChordL10n.string("discord_show_output_device", fallback: "Show output device"),
-                            subtitle: ReChordL10n.string(
-                                "discord_show_output_device_desc",
-                                fallback: "Include active headphones, DAC, or speaker route in presence"
-                            ),
-                            isOn: Binding(
-                                get: { settings.discordShowOutputDevice },
-                                set: { settings.discordShowOutputDevice = $0 }
-                            ),
-                            colors: colors
-                        )
-                        ReChordRowDivider(colors: colors)
-                        pickerRow(
-                            icon: "circle.fill",
-                            title: "Status",
-                            selection: Binding(
-                                get: { settings.discordStatus },
-                                set: { settings.discordStatus = $0 }
-                            ),
-                            options: statusOptions
-                        )
-                        ReChordRowDivider(colors: colors)
-                        pickerRow(
-                            icon: "headphones",
-                            title: "Activity Type",
-                            selection: Binding(
-                                get: { settings.discordActivityKind },
-                                set: { settings.discordActivityKind = $0 }
-                            ),
-                            options: activityOptions
-                        )
-                        ReChordRowDivider(colors: colors)
-                        pickerRow(
-                            icon: "photo",
-                            title: "Artwork Source",
-                            selection: Binding(
-                                get: { settings.discordArtworkSource },
-                                set: { settings.discordArtworkSource = $0 }
-                            ),
-                            options: artworkOptions
-                        )
-                    }
-                } else {
-                    ReChordSettingsGroup(
-                        header: "Connect Discord",
-                        footer: "Sign in via Discord OAuth2 PKCE. Tokens are stored exclusively in iOS Keychain and never included in backups.",
-                        topSpacing: authMode == .sessionExpired ? 20 : 16,
-                        colors: colors
-                    ) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Button {
-                                signInWithOAuth()
-                            } label: {
-                                HStack(spacing: 8) {
-                                    if isAuthenticating {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                            .tint(colors.onPrimary)
-                                    } else {
-                                        Image(systemName: "person.badge.key")
-                                            .font(.system(size: 15, weight: .semibold))
-                                    }
-                                    Text(
-                                        isAuthenticating
-                                            ? "Connecting…"
-                                            : ReChordL10n.string("discord_sign_in", fallback: "Sign in with Discord")
-                                    )
-                                    .font(.system(size: 15, weight: .semibold))
-                                }
-                                .foregroundStyle(colors.onPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(colors.primary)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isAuthenticating)
-
-                            Button {
-                                withAnimation(.snappy(duration: 0.2)) {
-                                    showManualTokenEntry.toggle()
-                                }
-                            } label: {
-                                HStack {
-                                    Text(showManualTokenEntry ? "Hide Advanced Token Login" : "Advanced: Legacy User Token")
-                                        .font(.system(size: 13.5, weight: .medium))
-                                        .foregroundStyle(colors.onSurfaceVariant)
-                                    Spacer()
-                                    Image(systemName: showManualTokenEntry ? "chevron.up" : "chevron.down")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(colors.onSurfaceVariant)
-                                }
-                                .padding(.top, 4)
-                            }
-                            .buttonStyle(.plain)
-
-                            if showManualTokenEntry {
-                                SecureField("Discord User Token", text: $tokenInput)
-                                    #if os(iOS)
-                                    .textInputAutocapitalization(.never)
-                                    #endif
-                                    .autocorrectionDisabled()
-                                    .font(.system(size: 15))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 10)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(colors.background.opacity(0.6))
-                                    )
-
-                                Button {
-                                    connectLegacyToken()
-                                } label: {
-                                    Text(isAuthenticating ? "Verifying…" : "Verify & Connect Token")
-                                        .font(.system(size: 14.5, weight: .semibold))
-                                        .foregroundStyle(colors.onBackground)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .fill(colors.surfaceContainerHigh)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAuthenticating)
-                                .opacity(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1.0)
-                            }
-                        }
-                        .padding(16)
-                    }
-                }
-
-                if let statusMessage {
-                    Text(statusMessage)
-                        .font(.system(size: 13))
-                        .foregroundStyle(colors.onSurfaceVariant)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 12)
                 }
             }
             .padding(.bottom, 32)
+            .animation(.snappy(duration: 0.22), value: settings.discordAdvancedMode)
+            .animation(.snappy(duration: 0.22), value: presenceControlsEnabled)
         }
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle("Discord")
+        .navigationTitle(ReChordL10n.string("discord", fallback: "Discord"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .task {
             await loadConnectionState()
+            for await _ in NotificationCenter.default.notifications(named: .rechordDiscordSessionDidExpire) {
+                authMode = .sessionExpired
+                onStatusChanged?(false)
+            }
         }
         .onDisappear {
             authTask?.cancel()
             authTask = nil
         }
+        .sheet(item: $activeSheet) { sheet in
+            sheetContent(for: sheet)
+        }
         .confirmationDialog(
-            "Disconnect Discord?",
+            ReChordL10n.string("disconnect", fallback: "Disconnect"),
             isPresented: $showDisconnectDiscordConfirm,
             titleVisibility: .visible
         ) {
-            Button("Disconnect Discord", role: .destructive) {
-                authTask?.cancel()
-                authTask = Task {
-                    await DiscordOAuthClient.shared.clearTokens()
-                    await DiscordAccountStore.shared.setToken(nil)
-                    guard !Task.isCancelled else { return }
-                    settings.discordRpcEnabled = false
-                    settings.discordUsername = ""
-                    tokenInput = ""
-                    authMode = .disconnected
-                    statusMessage = "Disconnected from Discord."
-                    onStatusChanged?(false)
-                }
+            Button(ReChordL10n.string("disconnect", fallback: "Disconnect"), role: .destructive) {
+                disconnectAccount()
             }
             Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
         }
     }
+
+    // MARK: - Rich Presence Group
+
+    private var richPresenceGroup: some View {
+        ReChordSettingsGroup(
+            header: ReChordL10n.string("rich_presence", fallback: "Rich presence"),
+            footer: ReChordL10n.string(
+                "discord_presence_footer",
+                fallback: "The card updates when the track, position or playback state changes. It clears when playback stops."
+            ),
+            colors: colors
+        ) {
+            ReChordSettingsToggleRow(
+                icon: "gamecontroller",
+                title: ReChordL10n.string("show_what_playing", fallback: "Show what you're playing"),
+                subtitle: isConnected ? nil : ReChordL10n.string("connect_account_first", fallback: "Connect an account first"),
+                isOn: Binding(
+                    get: { settings.discordRpcEnabled && isConnected },
+                    set: { settings.discordRpcEnabled = $0 }
+                ),
+                colors: colors
+            )
+            .disabled(!isConnected)
+            .opacity(isConnected ? 1.0 : 0.45)
+
+            ReChordRowDivider(colors: colors)
+
+            ReChordSettingsToggleRow(
+                icon: "tag",
+                title: ReChordL10n.string("lead_with_song", fallback: "Lead with the song"),
+                subtitle: ReChordL10n.string(
+                    "lead_with_song_subtitle",
+                    fallback: "Highlight the song title instead of the artist in member lists"
+                ),
+                isOn: Binding(
+                    get: { settings.discordUseDetails },
+                    set: { settings.discordUseDetails = $0 }
+                ),
+                colors: colors
+            )
+            .disabled(!presenceControlsEnabled)
+            .opacity(presenceControlsEnabled ? 1.0 : 0.45)
+
+            ReChordRowDivider(colors: colors)
+
+            ReChordSettingsToggleRow(
+                icon: "waveform",
+                title: ReChordL10n.string("discord_show_audio_quality", fallback: "Show audio quality"),
+                subtitle: ReChordL10n.string(
+                    "discord_show_audio_quality_subtitle",
+                    fallback: "Hi-Res, lossless and Dolby specs on the presence card"
+                ),
+                isOn: Binding(
+                    get: { settings.discordShowAudioQuality },
+                    set: { settings.discordShowAudioQuality = $0 }
+                ),
+                colors: colors
+            )
+            .disabled(!presenceControlsEnabled)
+            .opacity(presenceControlsEnabled ? 1.0 : 0.45)
+
+            ReChordRowDivider(colors: colors)
+
+            ReChordSettingsToggleRow(
+                icon: "hifispeaker",
+                title: ReChordL10n.string("discord_show_output_device", fallback: "Show output device"),
+                subtitle: ReChordL10n.string(
+                    "discord_show_output_device_subtitle",
+                    fallback: "Connected USB DAC or Bluetooth device on the card"
+                ),
+                isOn: Binding(
+                    get: { settings.discordShowOutputDevice },
+                    set: { settings.discordShowOutputDevice = $0 }
+                ),
+                colors: colors
+            )
+            .disabled(!presenceControlsEnabled)
+            .opacity(presenceControlsEnabled ? 1.0 : 0.45)
+
+            ReChordRowDivider(colors: colors)
+
+            Button {
+                activeSheet = .artworkSource
+            } label: {
+                ReChordSettingsRow(
+                    icon: "photo",
+                    title: ReChordL10n.string("discord_artwork_source", fallback: "Album artwork source"),
+                    subtitle: ReChordL10n.string(
+                        "discord_artwork_source_subtitle",
+                        fallback: "Online catalog used for local track covers"
+                    ),
+                    value: ReChordL10n.string(
+                        resolvedArtworkSource.labelLocalizationKey,
+                        fallback: resolvedArtworkSource.fallbackLabel
+                    ),
+                    showChevron: true,
+                    colors: colors
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(!presenceControlsEnabled)
+            .opacity(presenceControlsEnabled ? 1.0 : 0.45)
+
+            ReChordRowDivider(colors: colors)
+
+            ReChordSettingsToggleRow(
+                icon: "slider.horizontal.3",
+                title: ReChordL10n.string("customize_card", fallback: "Customize card"),
+                subtitle: ReChordL10n.string(
+                    "customize_card_subtitle",
+                    fallback: "Status, activity verb, app name and buttons"
+                ),
+                isOn: Binding(
+                    get: { settings.discordAdvancedMode },
+                    set: { settings.discordAdvancedMode = $0 }
+                ),
+                colors: colors
+            )
+            .disabled(!presenceControlsEnabled)
+            .opacity(presenceControlsEnabled ? 1.0 : 0.45)
+        }
+    }
+
+    // MARK: - Advanced Mode Groups (Presence + Buttons)
+
+    private var advancedPresenceGroups: some View {
+        VStack(spacing: 0) {
+            ReChordSettingsGroup(
+                header: ReChordL10n.string("presence", fallback: "Presence"),
+                colors: colors
+            ) {
+                Button {
+                    activeSheet = .status
+                } label: {
+                    ReChordSettingsRow(
+                        icon: "record.circle",
+                        title: ReChordL10n.string("status", fallback: "Status"),
+                        value: ReChordL10n.string(
+                            resolvedStatus.labelLocalizationKey,
+                            fallback: resolvedStatus.fallbackLabel
+                        ),
+                        showChevron: true,
+                        colors: colors
+                    )
+                }
+                .buttonStyle(.plain)
+
+                ReChordRowDivider(colors: colors)
+
+                Button {
+                    activeSheet = .activityType
+                } label: {
+                    ReChordSettingsRow(
+                        icon: "slider.horizontal.3",
+                        title: ReChordL10n.string("activity", fallback: "Activity"),
+                        value: ReChordL10n.string(
+                            resolvedActivityKind.labelLocalizationKey,
+                            fallback: resolvedActivityKind.fallbackLabel
+                        ),
+                        showChevron: true,
+                        colors: colors
+                    )
+                }
+                .buttonStyle(.plain)
+
+                ReChordRowDivider(colors: colors)
+
+                Button {
+                    activeSheet = .activityName
+                } label: {
+                    ReChordSettingsRow(
+                        icon: "tag",
+                        title: ReChordL10n.string("name", fallback: "Name"),
+                        subtitle: effectiveHeading,
+                        showChevron: true,
+                        colors: colors
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            ReChordSettingsGroup(
+                header: ReChordL10n.string("buttons", fallback: "Buttons"),
+                footer: ReChordL10n.string(
+                    "discord_buttons_footer",
+                    fallback: "{song_name}, {artist_name} and {album_name} are replaced with the track. The first button opens the song on YouTube Music and the second opens this project."
+                ),
+                colors: colors
+            ) {
+                buttonToggleEditorRow(
+                    title: ReChordL10n.string("first_button", fallback: "First button"),
+                    subtitle: settings.discordButton1Text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? DiscordRPCFormatter.defaultButton1
+                        : settings.discordButton1Text,
+                    isOn: Binding(
+                        get: { settings.discordButton1Visible },
+                        set: { settings.discordButton1Visible = $0 }
+                    ),
+                    onTap: { activeSheet = .button1 }
+                )
+
+                ReChordRowDivider(colors: colors)
+
+                buttonToggleEditorRow(
+                    title: ReChordL10n.string("second_button", fallback: "Second button"),
+                    subtitle: settings.discordButton2Text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? DiscordRPCFormatter.defaultButton2
+                        : settings.discordButton2Text,
+                    isOn: Binding(
+                        get: { settings.discordButton2Visible },
+                        set: { settings.discordButton2Visible = $0 }
+                    ),
+                    onTap: { activeSheet = .button2 }
+                )
+            }
+        }
+    }
+
+    private func buttonToggleEditorRow(
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>,
+        onTap: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            Button(action: onTap) {
+                HStack(spacing: 14) {
+                    Image(systemName: "rectangle.and.hand.point.up.left")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(colors.onBackground)
+                        .frame(width: 22, height: 22, alignment: .center)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.system(size: 16, weight: .regular))
+                            .foregroundStyle(colors.onBackground)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .tint(colors.isDark ? Color(white: 0.45) : .black)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 52)
+    }
+
+    // MARK: - Live Preview Group
+
+    private var previewGroup: some View {
+        ReChordSettingsGroup(
+            header: ReChordL10n.string("preview", fallback: "Preview"),
+            footer: player?.currentSong == nil
+                ? ReChordL10n.string("play_to_preview", fallback: "Play a track to preview it live.")
+                : nil,
+            colors: colors
+        ) {
+            DiscordRichPresencePreviewCard(
+                song: player?.currentSong,
+                positionSeconds: player?.clock.currentTime ?? 0,
+                durationSeconds: player?.clock.duration ?? 0,
+                heading: effectiveHeading,
+                verb: ReChordL10n.string(
+                    resolvedActivityKind.verbLocalizationKey,
+                    fallback: resolvedActivityKind.fallbackVerb
+                ),
+                useDetails: settings.discordUseDetails,
+                audioQuality: previewAudioBottomLine,
+                button1Text: settings.discordButton1Text,
+                button1Visible: settings.discordButton1Visible,
+                button2Text: settings.discordButton2Text,
+                button2Visible: settings.discordButton2Visible,
+                colors: colors
+            )
+        }
+    }
+
+    // MARK: - Modal Sheets
+
+    @ViewBuilder
+    private func sheetContent(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .token:
+            DiscordTextValueEditorSheet(
+                title: ReChordL10n.string("discord_token", fallback: "Discord token"),
+                message: ReChordL10n.string(
+                    "discord_token_description",
+                    fallback: "Paste your Discord account token. It stays encrypted on this device and is sent only to Discord."
+                ),
+                placeholder: ReChordL10n.string("discord_token", fallback: "Discord token"),
+                initialValue: "",
+                isSecure: true,
+                errorMessage: tokenSheetError,
+                colors: colors
+            ) { raw in
+                let trimmed = DiscordRPCFormatter.normalizeLegacyToken(raw)
+                guard DiscordRPCFormatter.isLegacyTokenShape(trimmed) else {
+                    tokenSheetError = ReChordL10n.string("discord_token_rejected", fallback: "Discord rejected that token.")
+                    return
+                }
+                tokenSheetError = nil
+                activeSheet = nil
+                connectLegacyToken(trimmed)
+            }
+
+        case .status:
+            DiscordChoicePickerSheet(
+                title: ReChordL10n.string("status", fallback: "Status"),
+                message: ReChordL10n.string("status_dialog_message", fallback: "Status shown on your Discord avatar."),
+                options: DiscordPresenceStatus.allCases.map { item in
+                    DiscordChoiceOption(
+                        id: item.rawValue,
+                        label: ReChordL10n.string(item.labelLocalizationKey, fallback: item.fallbackLabel),
+                        detail: ReChordL10n.string(item.detailLocalizationKey, fallback: item.fallbackDetail)
+                    )
+                },
+                selectedId: resolvedStatus.rawValue,
+                colors: colors
+            ) { chosen in
+                settings.discordStatus = chosen
+            }
+
+        case .activityType:
+            DiscordChoicePickerSheet(
+                title: ReChordL10n.string("activity", fallback: "Activity"),
+                message: ReChordL10n.string("activity_dialog_message", fallback: "Choose how the activity reads on your profile."),
+                options: DiscordActivityKind.allCases.map { kind in
+                    let verb = ReChordL10n.string(kind.verbLocalizationKey, fallback: kind.fallbackVerb)
+                    return DiscordChoiceOption(
+                        id: kind.rawValue,
+                        label: ReChordL10n.string(kind.labelLocalizationKey, fallback: kind.fallbackLabel),
+                        detail: "\"\(verb) \(effectiveHeading)\""
+                    )
+                },
+                selectedId: resolvedActivityKind.rawValue,
+                colors: colors
+            ) { chosen in
+                settings.discordActivityKind = chosen
+            }
+
+        case .artworkSource:
+            DiscordChoicePickerSheet(
+                title: ReChordL10n.string("discord_artwork_source", fallback: "Album artwork source"),
+                message: ReChordL10n.string(
+                    "discord_artwork_source_dialog_message",
+                    fallback: "Choose which online catalog looks up album covers when playing local or network files."
+                ),
+                options: DiscordArtworkSource.allCases.map { source in
+                    DiscordChoiceOption(
+                        id: source.rawValue,
+                        label: ReChordL10n.string(source.labelLocalizationKey, fallback: source.fallbackLabel),
+                        detail: ReChordL10n.string(source.detailLocalizationKey, fallback: source.fallbackDetail)
+                    )
+                },
+                selectedId: resolvedArtworkSource.rawValue,
+                colors: colors
+            ) { chosen in
+                settings.discordArtworkSource = chosen
+            }
+
+        case .activityName:
+            DiscordTextValueEditorSheet(
+                title: ReChordL10n.string("name", fallback: "Name"),
+                message: ReChordL10n.format(
+                    "activity_name_message",
+                    fallback: "What follows the verb on the profile. Leave it empty to use %@.",
+                    DiscordRPCFormatter.defaultAppName
+                ),
+                placeholder: DiscordRPCFormatter.defaultAppName,
+                initialValue: settings.discordActivityName,
+                colors: colors
+            ) { newValue in
+                settings.discordActivityName = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                activeSheet = nil
+            }
+
+        case .button1:
+            DiscordTextValueEditorSheet(
+                title: ReChordL10n.string("first_button", fallback: "First button"),
+                message: ReChordL10n.string(
+                    "discord_button_variables",
+                    fallback: "{song_name}, {artist_name} and {album_name} are replaced with the current track."
+                ),
+                placeholder: DiscordRPCFormatter.defaultButton1,
+                initialValue: settings.discordButton1Text,
+                showTemplateChips: true,
+                colors: colors
+            ) { newValue in
+                settings.discordButton1Text = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                activeSheet = nil
+            }
+
+        case .button2:
+            DiscordTextValueEditorSheet(
+                title: ReChordL10n.string("second_button", fallback: "Second button"),
+                message: ReChordL10n.string(
+                    "discord_button_variables",
+                    fallback: "{song_name}, {artist_name} and {album_name} are replaced with the current track."
+                ),
+                placeholder: DiscordRPCFormatter.defaultButton2,
+                initialValue: settings.discordButton2Text,
+                showTemplateChips: true,
+                colors: colors
+            ) { newValue in
+                settings.discordButton2Text = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                activeSheet = nil
+            }
+        }
+    }
+
+    // MARK: - Auth Flows
 
     private func loadConnectionState() async {
         if let tokens = await DiscordOAuthClient.shared.loadTokens() {
@@ -368,16 +705,24 @@ public struct DiscordSettingsView: View {
         }
         let hasLegacy = await DiscordAccountStore.shared.hasToken()
         authMode = hasLegacy ? .legacyToken : .disconnected
+        if !hasLegacy {
+            settings.discordUsername = ""
+            settings.discordDisplayName = ""
+            settings.discordAvatarHash = ""
+        }
         onStatusChanged?(hasLegacy)
     }
 
     private func signInWithOAuth() {
         guard let session = DiscordOAuthClient.startAuthorizationSession() else {
-            statusMessage = "Could not build Discord authorization URL."
+            authErrorMessage = ReChordL10n.string(
+                "discord_oauth_error_failed",
+                fallback: "Discord sign-in could not be completed. Please try again."
+            )
             return
         }
         isAuthenticating = true
-        statusMessage = nil
+        authErrorMessage = nil
         authTask?.cancel()
         authTask = Task {
             defer { isAuthenticating = false }
@@ -397,286 +742,66 @@ public struct DiscordSettingsView: View {
                     let profile = try await DiscordOAuthClient.shared.fetchUserProfile(accessToken: tokens.accessToken)
                     await DiscordAccountStore.shared.setToken(nil)
                     guard !Task.isCancelled else { return }
-                    settings.discordUsername = profile.displayName
+                    settings.discordUsername = profile.username
+                    settings.discordDisplayName = profile.displayName
+                    if let url = DiscordRPCFormatter.avatarURL(userId: profile.id, avatarHash: profile.avatarHash) {
+                        settings.discordAvatarHash = url.absoluteString
+                    } else {
+                        settings.discordAvatarHash = ""
+                    }
                     settings.discordRpcEnabled = true
                     authMode = .oauth
-                    statusMessage = "Connected as \(profile.displayName)."
                     onStatusChanged?(true)
-                case .invalidState:
-                    statusMessage = "Discord sign-in state mismatch. Please try again."
-                case .error(let msg):
-                    statusMessage = "Discord sign-in failed: \(msg)"
+                    NotificationCenter.default.post(name: .rechordDiscordCredentialsDidChange, object: nil)
+                case .invalidState, .error:
+                    authErrorMessage = ReChordL10n.string(
+                        "discord_oauth_error_failed",
+                        fallback: "Discord sign-in could not be completed. Please try again."
+                    )
                 }
             } catch ASWebAuthenticationSessionError.canceledLogin {
-                statusMessage = nil
+                authErrorMessage = nil
             } catch {
                 if !Task.isCancelled {
-                    statusMessage = "Discord sign-in failed: \(error.localizedDescription)"
+                    authErrorMessage = ReChordL10n.string(
+                        "discord_oauth_error_failed",
+                        fallback: "Discord sign-in could not be completed. Please try again."
+                    )
                 }
             }
         }
     }
 
-    private func connectLegacyToken() {
-        let trimmed = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        isAuthenticating = true
-        statusMessage = nil
+    private func connectLegacyToken(_ trimmedToken: String) {
         authTask?.cancel()
         authTask = Task {
-            defer { isAuthenticating = false }
-            do {
-                let username = try await DiscordAccountStore.shared.verifyToken(trimmed)
-                guard !Task.isCancelled else { return }
-                await DiscordAccountStore.shared.setToken(trimmed)
-                settings.discordUsername = username
-                settings.discordRpcEnabled = true
-                authMode = .legacyToken
-                statusMessage = "Connected as \(username)."
-                onStatusChanged?(true)
-            } catch {
-                if !Task.isCancelled {
-                    // Save only if verified — fail closed on invalid token
-                    statusMessage = "Could not verify Discord token. Check the token and try again."
-                }
-            }
+            await DiscordOAuthClient.shared.clearTokens()
+            await DiscordAccountStore.shared.setToken(trimmedToken)
+            guard !Task.isCancelled else { return }
+            // Match Android DiscordScreen.kt: save shape-validated token without probing REST /users/@me;
+            // Gateway READY populates displayName, username, and avatar (and close code 4004 flags invalid tokens).
+            settings.discordRpcEnabled = true
+            authMode = .legacyToken
+            onStatusChanged?(true)
+            NotificationCenter.default.post(name: .rechordDiscordCredentialsDidChange, object: nil)
         }
     }
 
-    private func pickerRow(
-        icon: String,
-        title: String,
-        selection: Binding<String>,
-        options: [(id: String, label: String)]
-    ) -> some View {
-        let currentLabel = options.first(where: { $0.id == selection.wrappedValue })?.label ?? options.first?.label ?? ""
-        return Menu {
-            ForEach(options, id: \.id) { option in
-                Button {
-                    selection.wrappedValue = option.id
-                } label: {
-                    if selection.wrappedValue == option.id {
-                        Label(option.label, systemImage: "checkmark")
-                    } else {
-                        Text(option.label)
-                    }
-                }
-            }
-        } label: {
-            ReChordSettingsRow(
-                icon: icon,
-                title: title,
-                value: currentLabel,
-                showChevron: true,
-                colors: colors
-            )
+    private func disconnectAccount() {
+        authTask?.cancel()
+        authTask = Task {
+            await DiscordOAuthClient.shared.clearTokens()
+            await DiscordAccountStore.shared.setToken(nil)
+            guard !Task.isCancelled else { return }
+            settings.discordRpcEnabled = false
+            settings.discordUsername = ""
+            settings.discordDisplayName = ""
+            settings.discordAvatarHash = ""
+            authMode = .disconnected
+            authErrorMessage = nil
+            onStatusChanged?(false)
+            NotificationCenter.default.post(name: .rechordDiscordCredentialsDidChange, object: nil)
         }
-        .buttonStyle(.plain)
     }
 }
 
-// MARK: - Spotify Connect View
-
-public struct SpotifyConnectView: View {
-    public var onStatusChanged: ((Bool) -> Void)?
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.rechordThemePreference) private var themePreference
-
-    @State private var cookieInput = ""
-    @State private var isConnected = false
-    @State private var statusMessage: String?
-    @State private var showSignInSheet = false
-    @State private var showManualTokenEntry = false
-    @State private var showDisconnectConfirm = false
-
-    public init(onStatusChanged: ((Bool) -> Void)? = nil) {
-        self.onStatusChanged = onStatusChanged
-    }
-
-    private var colors: ReChordColors {
-        ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
-    }
-
-    public var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                ReChordSettingsGroup(
-                    header: ReChordL10n.string("spotify", fallback: "Spotify"),
-                    footer: ReChordL10n.string(
-                        "spotify_connect_subtitle",
-                        fallback: "Sign in to load your playlists. Playback uses YouTube Music."
-                    ),
-                    topSpacing: 16,
-                    colors: colors
-                ) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Button {
-                            showSignInSheet = true
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "safari")
-                                    .font(.system(size: 15, weight: .semibold))
-                                Text(ReChordL10n.string("spotify_sign_in", fallback: "Sign in with Spotify"))
-                                    .font(.system(size: 15, weight: .semibold))
-                            }
-                            .foregroundStyle(colors.onPrimary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(colors.primary)
-                            )
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                showManualTokenEntry.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text(ReChordL10n.string("spotify_use_spdc_token", fallback: "Use sp_dc token"))
-                                    .font(.system(size: 14, weight: .medium))
-                                Image(systemName: showManualTokenEntry ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .foregroundStyle(colors.onSurfaceVariant)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(colors.outline, lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-
-                        if showManualTokenEntry {
-                            SecureField(
-                                ReChordL10n.string("spdc_token", fallback: "sp_dc token"),
-                                text: $cookieInput
-                            )
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
-                            .autocorrectionDisabled()
-                            .font(.system(size: 15))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(colors.background.opacity(0.6))
-                            )
-
-                            Button {
-                                guard let normalized = SpotifyWebAuthPolicy.normalizeManualSpDcInput(cookieInput) else {
-                                    statusMessage = "Enter a valid sp_dc cookie value."
-                                    return
-                                }
-                                Task {
-                                    await SpotifyAccountStore.shared.setCookie(normalized)
-                                    cookieInput = ""
-                                    showManualTokenEntry = false
-                                    isConnected = true
-                                    statusMessage = "Spotify session saved securely to iOS Keychain."
-                                    onStatusChanged?(true)
-                                }
-                            } label: {
-                                Text(ReChordL10n.string("save", fallback: "Save"))
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(colors.onPrimary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 11)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(colors.primary)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            .opacity(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1.0)
-                        }
-                    }
-                    .padding(16)
-
-                    if isConnected {
-                        ReChordRowDivider(startInset: 0, colors: colors)
-                        Button {
-                            showDisconnectConfirm = true
-                        } label: {
-                            HStack(spacing: 14) {
-                                Image(systemName: "rectangle.portrait.and.arrow.right")
-                                    .font(.system(size: 18, weight: .regular))
-                                    .foregroundStyle(ReChordPalette.accentRed)
-                                    .frame(width: 22, height: 22)
-                                Text(ReChordL10n.string("spotify_disconnect", fallback: "Disconnect"))
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(ReChordPalette.accentRed)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .frame(minHeight: 52)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if let statusMessage {
-                    Text(statusMessage)
-                        .font(.system(size: 13))
-                        .foregroundStyle(colors.onSurfaceVariant)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 12)
-                }
-            }
-            .padding(.bottom, 32)
-        }
-        .background(colors.background.ignoresSafeArea())
-        .navigationTitle(ReChordL10n.string("spotify", fallback: "Spotify"))
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .sheet(isPresented: $showSignInSheet) {
-            SpotifySignInSheet {
-                Task {
-                    let connected = await SpotifyAccountStore.shared.isConnected()
-                    cookieInput = ""
-                    showManualTokenEntry = false
-                    isConnected = connected
-                    if isConnected {
-                        statusMessage = "Spotify session saved securely to iOS Keychain."
-                    }
-                    onStatusChanged?(isConnected)
-                }
-            }
-        }
-        .task {
-            let connected = await SpotifyAccountStore.shared.isConnected()
-            isConnected = connected
-            onStatusChanged?(isConnected)
-        }
-        .onDisappear {
-            cookieInput = ""
-        }
-        .confirmationDialog(
-            ReChordL10n.string("spotify_disconnect", fallback: "Disconnect"),
-            isPresented: $showDisconnectConfirm,
-            titleVisibility: .visible
-        ) {
-            Button(ReChordL10n.string("spotify_disconnect", fallback: "Disconnect"), role: .destructive) {
-                Task {
-                    await SpotifyAccountStore.shared.setCookie(nil)
-                    await SpotifyWebSessionCleaner.clear()
-                    cookieInput = ""
-                    isConnected = false
-                    statusMessage = "Disconnected Spotify."
-                    onStatusChanged?(false)
-                }
-            }
-            Button(ReChordL10n.string("cancel", fallback: "Cancel"), role: .cancel) {}
-        }
-    }
-}

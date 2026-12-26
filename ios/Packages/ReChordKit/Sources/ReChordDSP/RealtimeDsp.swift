@@ -36,7 +36,13 @@ public final class RealtimeEqualizer: @unchecked Sendable {
         }
     }
 
-    public func apply(enabled: Bool, curve: EqCurve, replayGainDb: Float = 0) {
+    public func apply(
+        enabled: Bool,
+        curve: EqCurve,
+        replayGainDb: Float = 0,
+        limiterEnabled: Bool = true,
+        balance: Float = 0
+    ) {
         let count = curve.activeSlotCount
         var cSlots: [ReChordEqSlotC] = []
         cSlots.reserveCapacity(count)
@@ -50,10 +56,10 @@ public final class RealtimeEqualizer: @unchecked Sendable {
         }
         withExtendedLifetime(self) {
             if cSlots.isEmpty {
-                rechord_eq_update(rawHandle, enabled, curve.preampDb, replayGainDb, nil, 0)
+                rechord_eq_update(rawHandle, enabled, curve.preampDb, replayGainDb, limiterEnabled, balance, nil, 0)
             } else {
                 cSlots.withUnsafeBufferPointer { ptr in
-                    rechord_eq_update(rawHandle, enabled, curve.preampDb, replayGainDb, ptr.baseAddress, ptr.count)
+                    rechord_eq_update(rawHandle, enabled, curve.preampDb, replayGainDb, limiterEnabled, balance, ptr.baseAddress, ptr.count)
                 }
             }
         }
@@ -65,6 +71,67 @@ public final class RealtimeEqualizer: @unchecked Sendable {
         guard frameCount > 0 else { return }
         withExtendedLifetime(self) {
             rechord_eq_process_planar(rawHandle, left, right, frameCount)
+        }
+    }
+}
+
+/// Real-time safe lock-free In-App Spatial Audio (Stereo Widener + 15ms Delayed Crossfeed + Limiter).
+/// Exact DSP parity with Android `SpatialAudioProcessor.kt`.
+public final class RealtimeSpatialAudio: @unchecked Sendable {
+    public let rawHandle: OpaquePointer
+
+    public init(sampleRate: Double = 48_000) {
+        let safeRate = (sampleRate.isFinite && sampleRate >= 8_000) ? sampleRate : 48_000
+        guard let handle = rechord_spatial_create(safeRate) else {
+            preconditionFailure("Failed to allocate ReChordSpatialEngine")
+        }
+        self.rawHandle = handle
+    }
+
+    deinit {
+        rechord_spatial_destroy(rawHandle)
+    }
+
+    public func setSampleRate(_ sampleRate: Double) {
+        guard sampleRate.isFinite, sampleRate >= 8_000 else { return }
+        withExtendedLifetime(self) {
+            rechord_spatial_set_sample_rate(rawHandle, sampleRate)
+        }
+    }
+
+    public func setEnabled(_ enabled: Bool) {
+        withExtendedLifetime(self) {
+            rechord_spatial_set_enabled(rawHandle, enabled)
+        }
+    }
+
+    public var isEnabled: Bool {
+        withExtendedLifetime(self) {
+            rechord_spatial_is_enabled(rawHandle)
+        }
+    }
+
+    public func resetState() {
+        withExtendedLifetime(self) {
+            rechord_spatial_reset_state(rawHandle)
+        }
+    }
+
+    /// Real-time audio thread entry point (planar Float32 stereo) — strictly lock-free and allocation-free.
+    @inline(__always)
+    public func processPlanar(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frameCount: Int) {
+        guard frameCount > 0 else { return }
+        withExtendedLifetime(self) {
+            rechord_spatial_process_planar(rawHandle, left, right, frameCount)
+        }
+    }
+
+    /// Real-time audio thread entry point (interleaved Float32 stereo) — strictly lock-free and allocation-free.
+    @inline(__always)
+    public func processInterleaved(_ stereo: UnsafeMutablePointer<Float>, frameCount: Int) {
+        guard frameCount > 0 else { return }
+        withExtendedLifetime(self) {
+            rechord_spatial_process_interleaved(rawHandle, stereo, frameCount)
         }
     }
 }

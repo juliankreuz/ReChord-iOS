@@ -144,6 +144,9 @@ extension ReChordPlayerEngine {
             return
         }
 
+        disarmAutomixSecondaryDeck()
+        automixLiveStatus = nil
+        automixVisualState = nil
         decodeTask?.cancel()
         decodeTask = nil
         renderState.setPlaying(false)
@@ -341,6 +344,13 @@ extension ReChordPlayerEngine {
                     }
                 }
             }
+        case .spatialCapabilitiesChanged(let snapshot):
+            let sameRoute = snapshot.routeKind == activeFormat.routeKind && snapshot.portName == activeFormat.outputPortName
+            updateActiveRouteSnapshot(
+                with: snapshot,
+                verifiedGraphSampleRateHz: sameRoute ? currentVerifiedGraphSampleRateHz : nil
+            )
+            syncDspSettings()
         case .interruptionBegan:
             if isPlaying || wantsPlayback {
                 wasPlayingBeforeInterruption = true
@@ -408,6 +418,7 @@ extension ReChordPlayerEngine {
         with route: AudioRouteSnapshot,
         verifiedGraphSampleRateHz: Int? = nil
     ) {
+        currentRouteSnapshot = route
         let reportedOutputRate = verifiedGraphSampleRateHz ?? route.hardwareSampleRateHz
         activeFormat = PlaybackAudioFormat(
             codecName: activeFormat.codecName,
@@ -435,10 +446,14 @@ extension ReChordPlayerEngine {
         let speedModified = !effectivePurePath && abs(PlaybackTuning.clampSpeed(settings.playbackSpeed) - 1.0) >= 0.005
         let remoteSpeedActive = usingRemoteTransport && speedModified
         let speedPitchActive = !effectivePurePath && (usingRemoteTransport ? remoteSpeedActive : settings.isPlaybackTuningActive)
-        let dspBypassed = effectivePurePath || (usingRemoteTransport && !remoteSpeedActive)
+        let spatialActive = isSpatialAudioEffectActive
+        let dspBypassed = effectivePurePath || (usingRemoteTransport && !remoteSpeedActive && !spatialActive)
         let rgActive = !coreAudioDspBypass
             && activeLoudnessSource != nil
             && abs(activeLoudnessGainDb ?? 0) > 0.001
+        let eqActiveForFidelity = !coreAudioDspBypass
+            && settings.eqEnabled
+            && (!settings.activeEqCurve(for: activeFormat.routeKind).isEffectivelyFlat || abs(settings.eqBalance) >= 0.005)
         let inputs = AudioFidelity.Inputs(
             routeKind: activeFormat.routeKind,
             outputPortName: activeFormat.outputPortName,
@@ -447,8 +462,9 @@ extension ReChordPlayerEngine {
             sourceBitDepth: activeFormat.sourceBitDepth,
             outputBitDepth: activeFormat.outputBitDepth,
             dspBypassed: dspBypassed,
-            equalizerActive: !coreAudioDspBypass && settings.eqEnabled && !settings.activeEqCurve.isEffectivelyFlat,
+            equalizerActive: eqActiveForFidelity,
             equalizerMode: settings.eqMode,
+            spatialActive: spatialActive,
             replayGainActive: rgActive,
             crossfadeOrAutomixActive: !coreAudioDspBypass && (settings.crossfadeSeconds > 0 || settings.automixEnabled),
             playbackRateModified: speedModified,
@@ -503,8 +519,9 @@ extension ReChordPlayerEngine {
         guard isPlaying else { return }
 
         // Power optimization: remote AVPlayer fires .AVPlayerItemDidPlayToEndTime natively and
-        // MPNowPlayingInfoCenter extrapolates Lock Screen time automatically — 0 Hz polling in background!
-        if usingRemoteTransport && !isAppForeground {
+        // MPNowPlayingInfoCenter extrapolates Lock Screen time automatically — 0 Hz polling in background
+        // unless AutoMix is actively armed for an upcoming transition!
+        if usingRemoteTransport && !isAppForeground && !(isAutomixCurrentlyAllowed && (automixActivePlan != nil || automixLiveStatus != nil)) {
             return
         }
 
@@ -514,19 +531,38 @@ extension ReChordPlayerEngine {
                 guard let self, self.isPlaying else { return }
                 tickCount &+= 1
                 if self.usingRemoteTransport {
-                    if !self.isAppForeground { return }
+                    let allowBackgroundAutomix = self.isAutomixCurrentlyAllowed
+                        && (self.automixActivePlan != nil || self.automixLiveStatus != nil)
+                    if !self.isAppForeground && !allowBackgroundAutomix { return }
                     let dur = self.remotePlayer.durationSeconds()
                     self.handleMeasuredDurationUpdate(dur)
                     let nextTime = self.remotePlayer.currentSeconds()
                     if abs(nextTime - self.clock.currentTime) >= 0.02 {
                         self.clock.currentTime = nextTime
                     }
-                    if self.videoDisplayRequested && (tickCount % 5 == 0) {
+                    if self.isAppForeground && self.videoDisplayRequested && (tickCount % 5 == 0) {
                         self.remotePlayer.syncVideoDriftIfNeeded()
                     }
                     self.updateAutomixClockTick(currentTime: self.clock.currentTime, duration: self.clock.duration)
                     guard !Task.isCancelled, self.isPlaying else { return }
-                    try? await Task.sleep(for: .milliseconds(100))
+                    if self.isAppForeground {
+                        try? await Task.sleep(for: .milliseconds(100))
+                    } else {
+                        let sleepMs: Int
+                        if self.automixLiveStatus != nil {
+                            sleepMs = 150
+                        } else if let mixOut = self.automixActivePlan?.outgoingMixOutSeconds, mixOut > 0 {
+                            let untilMixOut = max(0, mixOut - self.clock.currentTime)
+                            if untilMixOut > 12.0 {
+                                sleepMs = Int(min(5_000.0, max(1_000.0, (untilMixOut - 8.0) * 1_000.0)))
+                            } else {
+                                sleepMs = 200
+                            }
+                        } else {
+                            sleepMs = 2_000
+                        }
+                        try? await Task.sleep(for: .milliseconds(sleepMs))
+                    }
                 } else {
                     let snap = self.renderState.playbackSnapshot()
                     if snap.isPlaying {

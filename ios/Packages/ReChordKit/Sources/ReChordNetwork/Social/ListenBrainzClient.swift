@@ -1,4 +1,5 @@
-// ReChordNetwork — ListenBrainz Scrobbling Outbox & Listen Together WebSocket + ServerClock sync.
+// ReChordNetwork — ListenBrainz Scrobbling Outbox, Primary-Artist Extraction & Token Validation.
+// Aligned 1:1 with Android ListenBrainzManager.kt & PrimaryArtist.kt.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import CryptoKit
@@ -16,6 +17,8 @@ public struct PendingScrobble: Codable, Sendable, Equatable, Identifiable {
     public let album: String?
     public let durationSeconds: Int?
     public let listenedAtSeconds: Int64
+    public let startMs: Int64?
+    public let endMs: Int64?
     public var retryCount: Int
     public var nextRetryAtEpochSeconds: Int64?
 
@@ -26,6 +29,8 @@ public struct PendingScrobble: Codable, Sendable, Equatable, Identifiable {
         album: String? = nil,
         durationSeconds: Int? = nil,
         listenedAtSeconds: Int64,
+        startMs: Int64? = nil,
+        endMs: Int64? = nil,
         retryCount: Int = 0,
         nextRetryAtEpochSeconds: Int64? = nil
     ) {
@@ -35,6 +40,8 @@ public struct PendingScrobble: Codable, Sendable, Equatable, Identifiable {
         self.album = album
         self.durationSeconds = durationSeconds
         self.listenedAtSeconds = listenedAtSeconds
+        self.startMs = startMs
+        self.endMs = endMs
         self.retryCount = retryCount
         self.nextRetryAtEpochSeconds = nextRetryAtEpochSeconds
     }
@@ -56,9 +63,16 @@ public enum ScrobbleSubmissionOutcome: Sendable, Equatable {
     }
 }
 
+public enum ListenBrainzTokenValidation: Sendable, Equatable {
+    case valid(username: String)
+    case invalid
+    case networkError(String)
+}
+
 public actor ListenBrainzClient {
     public static let shared = ListenBrainzClient()
     public static let submitEndpoint = URL(string: "https://api.listenbrainz.org/1/submit-listens")
+    public static let validateEndpoint = URL(string: "https://api.listenbrainz.org/1/validate-token")
     private static let tokenKeychainAccount = "rechord.listenbrainz.token"
     private static let minListenTimestamp: Int64 = 1_033_430_400
 
@@ -138,14 +152,103 @@ public actor ListenBrainzClient {
 
     public func pendingCount() -> Int { outbox.count }
 
+    // MARK: - Eligibility & Primary Artist Helpers (Android ListenBrainzManager.kt + PrimaryArtist.kt Parity)
+
+    /// Returns the first credited artist when joint credits are separated by `,`, ` & `, or ` ＆ `.
+    /// Preserves single artist names such as `"AC/DC"` intact.
+    public nonisolated static func primaryArtist(from raw: String) -> String {
+        let pattern = #"\s*,\s*|\s+&\s+|\s+＆\s+"#
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+           let range = Range(match.range, in: raw) {
+            let prefix = raw[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty {
+                return prefix
+            }
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? raw : trimmed
+    }
+
+    /// Official ListenBrainz submission rule matching Android `ListenBrainzManager.qualifiesAsListen`:
+    /// counts if the track played to natural end, reached at least 4 minutes (240s),
+    /// or played at least half of its duration.
+    public nonisolated static func qualifiesAsListen(
+        ended: Bool,
+        playedMs: Int64,
+        durationMs: Int64?
+    ) -> Bool {
+        if ended { return true }
+        if playedMs <= 0 { return false }
+        if playedMs >= 240_000 { return true }
+        guard let durationMs, durationMs > 0 else { return false }
+        let halfThreshold = (durationMs + 1) / 2
+        return playedMs >= halfThreshold
+    }
+
+    /// Parses `"M:SS"` duration text into milliseconds, returning `0` if invalid.
+    public nonisolated static func parseDurationMs(_ text: String?) -> Int64 {
+        guard let text else { return 0 }
+        let parts = text.split(separator: ":")
+        guard parts.count == 2,
+              let minutes = Int64(parts[0]),
+              let seconds = Int64(parts[1]),
+              minutes >= 0, seconds >= 0 else {
+            return 0
+        }
+        return (minutes * 60 + seconds) * 1_000
+    }
+
+    // MARK: - Token Validation (`/1/validate-token`)
+
+    /// Validates a ListenBrainz user token against `/1/validate-token` and returns the associated username.
+    public func validateToken(_ rawToken: String) async -> ListenBrainzTokenValidation {
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return .invalid }
+        guard let url = Self.validateEndpoint else { return .networkError("Invalid endpoint") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Token \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, response) = try await session.data(for: req)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            if status == 401 || status == 403 {
+                return .invalid
+            }
+            guard (200...299).contains(status) else {
+                return .networkError("HTTP \(status)")
+            }
+            return Self.parseValidationResponse(data)
+        } catch {
+            return .networkError(error.localizedDescription)
+        }
+    }
+
+    public nonisolated static func parseValidationResponse(_ data: Data) -> ListenBrainzTokenValidation {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let valid = json["valid"] as? Bool else {
+            return .networkError("Unexpected response from ListenBrainz")
+        }
+        guard valid else { return .invalid }
+        let username = (json["user_name"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return .valid(username: username)
+    }
+
+    // MARK: - Payload Building & Submission
+
     /// Builds a standards-compliant ListenBrainz JSON submission body (`playing_now` or `single`).
-    public static func buildPayloadData(
+    public nonisolated static func buildPayloadData(
         listenType: String,
         artist: String,
         track: String,
         album: String?,
         durationSeconds: Int?,
-        listenedAtSeconds: Int64?
+        listenedAtSeconds: Int64?,
+        positionMs: Int64? = nil,
+        startMs: Int64? = nil,
+        endMs: Int64? = nil
     ) throws -> Data {
         var additional: [String: Any] = [
             "submission_client": "ReChord",
@@ -154,12 +257,21 @@ public actor ListenBrainzClient {
         if let dur = durationSeconds, dur > 0 {
             additional["duration_ms"] = dur * 1000
         }
+        if let positionMs, positionMs >= 0 {
+            additional["position_ms"] = positionMs
+        }
+        if let startMs, startMs > 0 {
+            additional["start_ms"] = startMs
+        }
+        if let endMs, endMs > 0 {
+            additional["end_ms"] = endMs
+        }
         var meta: [String: Any] = [
             "artist_name": artist,
             "track_name": track,
             "additional_info": additional,
         ]
-        if let album, !album.isEmpty {
+        if let album, !album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             meta["release_name"] = album
         }
         var item: [String: Any] = ["track_metadata": meta]
@@ -174,19 +286,31 @@ public actor ListenBrainzClient {
         return try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
     }
 
-    public func submitPlayingNow(song: Song) async -> Bool {
+    public func submitPlayingNow(
+        song: Song,
+        positionMs: Int64 = 0,
+        durationMsOverride: Int64? = nil,
+        primaryArtistOnly: Bool = false
+    ) async -> Bool {
         let token = savedToken()
         guard !token.isEmpty else { return false }
-        let dur = song.durationSeconds.flatMap {
-            ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeRoundedInt($0, min: 1, max: 86_400) : nil
-        }
+        let durSeconds: Int? = {
+            if let override = durationMsOverride, override > 0 {
+                return ReChordSafeMath.safeRoundedInt(Double(override) / 1000.0, min: 1, max: 86_400)
+            }
+            return song.durationSeconds.flatMap {
+                ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeRoundedInt($0, min: 1, max: 86_400) : nil
+            }
+        }()
+        let artist = primaryArtistOnly ? Self.primaryArtist(from: song.artist) : song.artist
         guard let body = try? Self.buildPayloadData(
             listenType: "playing_now",
-            artist: song.artist,
+            artist: artist,
             track: song.title,
             album: song.albumName,
-            durationSeconds: dur,
-            listenedAtSeconds: nil
+            durationSeconds: durSeconds,
+            listenedAtSeconds: nil,
+            positionMs: max(0, positionMs)
         ) else {
             return false
         }
@@ -194,21 +318,40 @@ public actor ListenBrainzClient {
         return (200...299).contains(status)
     }
 
-    public func enqueueAndSubmit(song: Song, startedAt: Date) async -> ScrobbleSubmissionOutcome {
-        let safeDur = song.durationSeconds.flatMap {
-            ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeRoundedInt($0, min: 1, max: 86_400) : nil
-        }
+    public func enqueueAndSubmit(
+        song: Song,
+        startedAt: Date,
+        endedAt: Date = Date(),
+        durationMsOverride: Int64? = nil,
+        primaryArtistOnly: Bool = false
+    ) async -> ScrobbleSubmissionOutcome {
+        let safeDur: Int? = {
+            if let override = durationMsOverride, override > 0 {
+                return ReChordSafeMath.safeRoundedInt(Double(override) / 1000.0, min: 1, max: 86_400)
+            }
+            return song.durationSeconds.flatMap {
+                ($0.isFinite && $0 > 0) ? ReChordSafeMath.safeRoundedInt($0, min: 1, max: 86_400) : nil
+            }
+        }()
         let startedEpoch = ReChordSafeMath.safeInt64(startedAt.timeIntervalSince1970, min: 0, max: Int64.max, default: 0)
+        let startMs = ReChordSafeMath.safeInt64(startedAt.timeIntervalSince1970 * 1000.0, min: 0, max: Int64.max, default: 0)
+        let endMs = ReChordSafeMath.safeInt64(endedAt.timeIntervalSince1970 * 1000.0, min: 0, max: Int64.max, default: 0)
+        let artist = primaryArtistOnly ? Self.primaryArtist(from: song.artist) : song.artist
         let entry = PendingScrobble(
-            artist: song.artist,
+            artist: artist,
             track: song.title,
             album: song.albumName,
             durationSeconds: safeDur,
-            listenedAtSeconds: startedEpoch
+            listenedAtSeconds: startedEpoch,
+            startMs: startMs,
+            endMs: endMs
         )
         let outcome = await submitSingle(entry)
         if case .retryableFailure = outcome {
             outbox.append(entry)
+            if outbox.count > 500 {
+                outbox.removeFirst(outbox.count - 500)
+            }
             saveOutbox()
         }
         return outcome
@@ -236,7 +379,7 @@ public actor ListenBrainzClient {
                 delivered += 1
             case .unauthorized:
                 break flushLoop
-            case .retryableFailure:
+            case .retryableFailure(let code):
                 let nextRetryCount = outbox[idx].retryCount + 1
                 if nextRetryCount >= 8 {
                     outbox.remove(at: idx)
@@ -245,6 +388,9 @@ public actor ListenBrainzClient {
                     let retryNow = ReChordSafeMath.safeInt64(Date().timeIntervalSince1970, min: 0, max: Int64.max, default: 0)
                     outbox[idx].retryCount = nextRetryCount
                     outbox[idx].nextRetryAtEpochSeconds = ReChordSafeMath.saturatingAdd(retryNow, backoffSeconds)
+                }
+                if code == 429 || code < 0 {
+                    break flushLoop
                 }
             case .permanentFailure:
                 outbox.remove(at: idx)
@@ -263,7 +409,9 @@ public actor ListenBrainzClient {
             track: item.track,
             album: item.album,
             durationSeconds: item.durationSeconds,
-            listenedAtSeconds: item.listenedAtSeconds
+            listenedAtSeconds: item.listenedAtSeconds,
+            startMs: item.startMs,
+            endMs: item.endMs
         ) else {
             return .permanentFailure(400)
         }

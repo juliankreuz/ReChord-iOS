@@ -22,7 +22,7 @@ import UIKit
 
 @MainActor
 public final class VinylTextureCache: NSObject {
-    public static let shared = VinylTextureCache(maxEntries: 6)
+    public static let shared = VinylTextureCache(maxEntries: 24)
 
     struct CachedDisc {
         let image: CGImage
@@ -33,9 +33,8 @@ public final class VinylTextureCache: NSObject {
         let finish: VinylFinish
         let isLargeBucket: Bool
         let baseRGBA: UInt32
-        let innerRGBA: UInt32
-        let edgeRGBA: UInt32
-        let grooveRGBA: UInt32
+        let tintRGBA: UInt32
+        let darkTintRGBA: UInt32
         let accentRGBA: UInt32
         let pictureGroovesOnly: Bool
     }
@@ -44,7 +43,7 @@ public final class VinylTextureCache: NSObject {
     private var entries: [DiscKey: CachedDisc] = [:]
     private var order: [DiscKey] = []
 
-    init(maxEntries: Int = 6) {
+    init(maxEntries: Int = 24) {
         self.maxEntries = max(1, maxEntries)
         super.init()
         #if canImport(UIKit)
@@ -81,25 +80,23 @@ public final class VinylTextureCache: NSObject {
         palette: VinylFinishPalette,
         pictureGroovesOnly: Bool = false
     ) -> CachedDisc? {
-        guard radius > 4 else { return nil }
+        guard radius.isFinite, radius > 4 else { return nil }
         let clampedScale = max(1.0, min(3.0, scale))
         let isLargeBucket = radius >= 120.0
-        let canonicalRadius: CGFloat = isLargeBucket ? 260.0 : 88.0
-        let maxPixelSide = isLargeBucket ? 1200 : 384
+        let canonicalRadius: CGFloat = isLargeBucket ? 260.0 : 56.0
+        let maxPixelSide = isLargeBucket ? 1200 : 256
         let env = EnvironmentValues()
         let baseR = palette.base.resolve(in: env)
-        let innerR = palette.innerBase.resolve(in: env)
-        let edgeR = palette.edgeBase.resolve(in: env)
-        let grooveR = palette.groove.resolve(in: env)
+        let tintR = palette.tint.resolve(in: env)
+        let darkTintR = palette.darkTint.resolve(in: env)
         let accentR = palette.accent.resolve(in: env)
 
         let key = DiscKey(
             finish: finish,
             isLargeBucket: isLargeBucket,
             baseRGBA: Self.pack(baseR),
-            innerRGBA: Self.pack(innerR),
-            edgeRGBA: Self.pack(edgeR),
-            grooveRGBA: Self.pack(grooveR),
+            tintRGBA: Self.pack(tintR),
+            darkTintRGBA: Self.pack(darkTintR),
             accentRGBA: Self.pack(accentR),
             pictureGroovesOnly: pictureGroovesOnly
         )
@@ -110,16 +107,15 @@ public final class VinylTextureCache: NSObject {
             order.append(key)
             return cached
         }
-        guard let image = Self.renderDisc(
+        guard let image = VinylWaxRenderer.renderDisc(
             finish: finish,
             radius: canonicalRadius,
             scale: clampedScale,
             maxPixelSide: maxPixelSide,
-            base: baseR,
-            inner: innerR,
-            edge: edgeR,
-            groove: grooveR,
-            accent: accentR,
+            base: VinylWaxRenderer.RGBA(baseR),
+            tint: VinylWaxRenderer.RGBA(tintR),
+            darkTint: VinylWaxRenderer.RGBA(darkTintR),
+            accent: VinylWaxRenderer.RGBA(accentR),
             pictureGroovesOnly: pictureGroovesOnly
         ) else {
             return nil
@@ -141,149 +137,6 @@ public final class VinylTextureCache: NSObject {
         let b = UInt32(ReChordSafeMath.safeRoundedInt(Double(c.blue) * 255.0, min: 0, max: 255))
         let a = UInt32(ReChordSafeMath.safeRoundedInt(Double(c.opacity) * 255.0, min: 0, max: 255))
         return (r << 24) | (g << 16) | (b << 8) | a
-    }
-
-    private static func cgColor(_ c: Color.Resolved, alphaMultiplier: CGFloat = 1.0) -> CGColor {
-        CGColor(
-            srgbRed: CGFloat(c.red),
-            green: CGFloat(c.green),
-            blue: CGFloat(c.blue),
-            alpha: CGFloat(c.opacity) * alphaMultiplier
-        )
-    }
-
-    private static func renderDisc(
-        finish: VinylFinish,
-        radius: CGFloat,
-        scale: CGFloat,
-        maxPixelSide: Int,
-        base: Color.Resolved,
-        inner: Color.Resolved,
-        edge: Color.Resolved,
-        groove: Color.Resolved,
-        accent: Color.Resolved,
-        pictureGroovesOnly: Bool
-    ) -> CGImage? {
-        let sidePt = radius * 2.0
-        guard sidePt.isFinite, sidePt > 0, scale.isFinite, scale > 0 else { return nil }
-        let pixelSide = ReChordSafeMath.safeInt(Double((sidePt * scale).rounded(.up)), min: 32, max: max(32, maxPixelSide), default: 32)
-        let actualScale = CGFloat(pixelSide) / sidePt
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let cg = CGContext(
-            data: nil,
-            width: pixelSide,
-            height: pixelSide,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-
-        cg.scaleBy(x: actualScale, y: actualScale)
-        let center = CGPoint(x: radius, y: radius)
-        let rect = CGRect(x: 0, y: 0, width: sidePt, height: sidePt)
-
-        if pictureGroovesOnly {
-            let grooveCount = 34
-            let innerR = radius * 0.55
-            let outerR = radius * 0.955
-            for i in 0..<grooveCount {
-                let t = CGFloat(i) / CGFloat(grooveCount - 1)
-                let r = innerR + (outerR - innerR) * t
-                cg.setStrokeColor(red: 1, green: 1, blue: 1, alpha: i % 2 == 0 ? 0.10 : 0.05)
-                cg.setLineWidth(0.55)
-                cg.strokeEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-            }
-            return cg.makeImage()
-        }
-
-        // Clip to circular disc
-        cg.addEllipse(in: rect)
-        cg.clip()
-
-        // Base radial material gradient
-        let colors = [
-            cgColor(inner),
-            cgColor(base),
-            cgColor(edge),
-        ] as CFArray
-        let locations: [CGFloat] = [0.0, 0.5, 1.0]
-        if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) {
-            cg.drawRadialGradient(
-                gradient,
-                startCenter: center,
-                startRadius: radius * 0.28,
-                endCenter: center,
-                endRadius: radius,
-                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-            )
-        }
-
-        // Translucent frosted / smoked glass rings
-        if finish == .smokedClear || finish == .frostedIce {
-            let alpha: CGFloat = finish == .frostedIce ? 0.14 : 0.06
-            cg.setStrokeColor(red: 1, green: 1, blue: 1, alpha: alpha)
-            cg.setLineWidth(1.8)
-            for i in 0..<14 {
-                let frac = 0.55 + CGFloat(i) * 0.029
-                let r = radius * frac
-                cg.strokeEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-            }
-        }
-
-        // Authentic Midnight Splatter paint flecks
-        if finish == .midnightSplatter {
-            let splatterColors: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-                (0.92, 0.94, 0.98, 0.62),
-                (0.34, 0.72, 0.94, 0.55),
-                (0.96, 0.76, 0.30, 0.48),
-                (0.94, 0.34, 0.44, 0.45),
-            ]
-            for i in 0..<46 {
-                let seed = Double(i)
-                let angle = seed * 2.399963229728653
-                let radialFrac = 0.55 + fmod(seed * 0.6180339887, 1.0) * 0.40
-                let r = radius * CGFloat(radialFrac)
-                let px = center.x + cos(angle) * r
-                let py = center.y + sin(angle) * r
-                let streakLen = CGFloat(4.0 + fmod(seed * 7.3, 14.0))
-                let streakW = CGFloat(1.4 + fmod(seed * 3.1, 3.6))
-                let col = splatterColors[i % splatterColors.count]
-                cg.saveGState()
-                cg.translateBy(x: px, y: py)
-                cg.rotate(by: angle)
-                cg.setFillColor(red: col.0, green: col.1, blue: col.2, alpha: col.3)
-                cg.fillEllipse(in: CGRect(x: -streakLen * 0.5, y: -streakW * 0.5, width: streakLen, height: streakW))
-                cg.restoreGState()
-            }
-        }
-
-        // Concentric micro-grooves + track band breaks (55%..95.5% band)
-        let grooveCount = 38
-        let innerR = radius * 0.55
-        let outerR = radius * 0.955
-        for i in 0..<grooveCount {
-            let t = CGFloat(i) / CGFloat(grooveCount - 1)
-            let r = innerR + (outerR - innerR) * t
-            let isBandGap = (i == 9 || i == 19 || i == 29)
-            let alpha: CGFloat = isBandGap ? 0.34 : (i % 2 == 0 ? 0.20 : 0.10)
-            let lineW: CGFloat = isBandGap ? 1.15 : 0.55
-            cg.setStrokeColor(cgColor(groove, alphaMultiplier: alpha))
-            cg.setLineWidth(lineW)
-            cg.strokeEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-        }
-
-        // Subtle phase reference mark near run-out groove so rotation reads cleanly on black vinyl
-        let markR = radius * 0.538
-        let markAngle = 0.45
-        let mx = center.x + cos(markAngle) * markR
-        let my = center.y + sin(markAngle) * markR
-        cg.setFillColor(cgColor(accent, alphaMultiplier: 0.32))
-        cg.fillEllipse(in: CGRect(x: mx - 1.4, y: my - 1.4, width: 2.8, height: 2.8))
-
-        return cg.makeImage()
     }
 }
 

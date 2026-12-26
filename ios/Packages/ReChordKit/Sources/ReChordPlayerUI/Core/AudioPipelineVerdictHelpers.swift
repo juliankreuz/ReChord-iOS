@@ -126,6 +126,17 @@ enum AudioPipelineFormatter {
         )
     }
 
+    /// Formatted Stereo Expand / Spatial Audio value for the Audio Pipeline DSP stage (Android parity: 250% vs 100%).
+    static func stereoExpandText(player: ReChordPlayerEngine) -> String {
+        if player.isEffectivePurePathActive {
+            return ReChordL10n.string("bypassed", fallback: "Bypassed")
+        }
+        if player.activeFormat.isSpatialDolbyAtmos {
+            return "100% (Dolby Atmos)"
+        }
+        return player.isSpatialAudioEffectActive ? "250%" : "100%"
+    }
+
     static func bitExactVerdict(assessment: AudioFidelity.Assessment, format: PlaybackAudioFormat) -> String {
         if assessment.isBitPerfectCandidate {
             if assessment.isMqaPassthrough {

@@ -148,7 +148,9 @@ inline float compute_limiter_release_coef(double sample_rate) {
 
 struct EqSnapshot {
     bool enabled = false;
-    float linear_gain = 1.0f;
+    bool limiter_enabled = true;
+    float linear_gain_left = 1.0f;
+    float linear_gain_right = 1.0f;
     float limiter_release_coef = 1.0f;
     size_t slot_count = 0;
     uint64_t topology_gen = 0;
@@ -183,8 +185,10 @@ struct ReChordEqEngine {
     std::atomic_flag control_lock = ATOMIC_FLAG_INIT;
     double cached_sample_rate = 48000.0;
     bool cached_enabled = false;
+    bool cached_limiter_enabled = true;
     float cached_preamp_db = 0.0f;
     float cached_replay_gain_db = 0.0f;
+    float cached_balance = 0.0f;
     size_t cached_slot_count = 0;
     uint64_t cached_topology_gen = 0;
     std::array<ReChordEqSlotC, kMaxEqSlots> cached_slots{};
@@ -212,11 +216,16 @@ struct ReChordEqEngine {
     void rebuild_and_publish_locked() {
         EqSnapshot& target = slots[writer_idx];
         target.enabled = cached_enabled;
+        target.limiter_enabled = cached_limiter_enabled;
         const float safe_preamp = std::isfinite(cached_preamp_db) ? cached_preamp_db : 0.0f;
         const float safe_rg = std::isfinite(cached_replay_gain_db) ? cached_replay_gain_db : 0.0f;
         const float total_db = std::clamp(safe_preamp + safe_rg, -96.0f, 48.0f);
         const float lin = static_cast<float>(std::pow(10.0, static_cast<double>(total_db) / 20.0));
-        target.linear_gain = (std::isfinite(lin) && lin >= 0.0f) ? lin : 1.0f;
+        const float base_gain = (std::isfinite(lin) && lin >= 0.0f) ? lin : 1.0f;
+        // Exact stereo balance trim matching Android EqualizerProcessor.kt (L = min(1, 1 - b), R = min(1, 1 + b)).
+        const float safe_balance = std::isfinite(cached_balance) ? std::clamp(cached_balance, -1.0f, 1.0f) : 0.0f;
+        target.linear_gain_left = base_gain * std::min(1.0f, 1.0f - safe_balance);
+        target.linear_gain_right = base_gain * std::min(1.0f, 1.0f + safe_balance);
         target.limiter_release_coef = compute_limiter_release_coef(cached_sample_rate);
         target.slot_count = std::min(cached_slot_count, kMaxEqSlots);
         target.topology_gen = cached_topology_gen;
@@ -548,6 +557,8 @@ void rechord_eq_update(
     bool enabled,
     float preamp_db,
     float replay_gain_db,
+    bool limiter_enabled,
+    float balance,
     const ReChordEqSlotC* slots,
     size_t slot_count
 ) {
@@ -573,8 +584,10 @@ void rechord_eq_update(
         eq->cached_topology_gen += 1;
     }
     eq->cached_enabled = enabled;
+    eq->cached_limiter_enabled = limiter_enabled;
     eq->cached_preamp_db = preamp_db;
     eq->cached_replay_gain_db = replay_gain_db;
+    eq->cached_balance = std::isfinite(balance) ? std::clamp(balance, -1.0f, 1.0f) : 0.0f;
     eq->cached_slot_count = next_slot_count;
     for (size_t i = 0; i < next_slot_count; ++i) {
         eq->cached_slots[i] = slots[i];
@@ -617,7 +630,9 @@ void rechord_eq_process_planar(
         return;
     }
 
-    const float gain = snap.linear_gain;
+    const float gain_l = snap.linear_gain_left;
+    const float gain_r = snap.linear_gain_right;
+    const bool use_limiter = snap.limiter_enabled;
     const size_t slot_count = snap.slot_count;
     // Clear delay lines of any inactive slots (e.g. 12-band <-> Tone Pad swap or 0 dB crossing)
     // while preserving active biquad states during smooth gain slider drags.
@@ -627,16 +642,14 @@ void rechord_eq_process_planar(
         }
     }
     const float rel = snap.limiter_release_coef;
-    float red = eq->limiter_reduction;
+    float red = use_limiter ? eq->limiter_reduction : 1.0f;
     if (!std::isfinite(red) || red <= 0.0f || red > 1.0f) {
         red = 1.0f;
     }
 
     for (size_t i = 0; i < frame_count; ++i) {
-        float l = sanitize_sample(left[i]) * gain;
-        float r = sanitize_sample(right[i]) * gain;
-        if (!std::isfinite(l)) l = 0.0f;
-        if (!std::isfinite(r)) r = 0.0f;
+        float l = sanitize_sample(left[i]);
+        float r = sanitize_sample(right[i]);
         for (size_t s = 0; s < slot_count; ++s) {
             const BiquadCoeffs& c = snap.coeffs[s];
             if (c.active) {
@@ -644,17 +657,26 @@ void rechord_eq_process_planar(
                 r = eq->states[s].tick(1, r, c);
             }
         }
-        // Stereo-linked PeakLimiter matching ReChord PeakLimiter.kt
-        const float peak = std::max(std::abs(l), std::abs(r));
-        const float wanted = (std::isfinite(peak) && peak > kLimiterCeiling) ? (kLimiterCeiling / peak) : 1.0f;
-        red = wanted < red ? wanted : (red + (wanted - red) * rel);
-        if (!std::isfinite(red) || red <= 0.0f || red > 1.0f) {
-            red = 1.0f;
+        l *= gain_l;
+        r *= gain_r;
+        if (!std::isfinite(l)) l = 0.0f;
+        if (!std::isfinite(r)) r = 0.0f;
+        if (use_limiter) {
+            // Stereo-linked PeakLimiter matching ReChord PeakLimiter.kt
+            const float peak = std::max(std::abs(l), std::abs(r));
+            const float wanted = (std::isfinite(peak) && peak > kLimiterCeiling) ? (kLimiterCeiling / peak) : 1.0f;
+            red = wanted < red ? wanted : (red + (wanted - red) * rel);
+            if (!std::isfinite(red) || red <= 0.0f || red > 1.0f) {
+                red = 1.0f;
+            }
+            left[i] = sanitize_sample(l * red);
+            right[i] = sanitize_sample(r * red);
+        } else {
+            left[i] = sanitize_sample(l);
+            right[i] = sanitize_sample(r);
         }
-        left[i] = sanitize_sample(l * red);
-        right[i] = sanitize_sample(r * red);
     }
-    eq->limiter_reduction = red;
+    eq->limiter_reduction = use_limiter ? red : 1.0f;
 }
 
 // Spectrum Tap C API

@@ -155,7 +155,7 @@ extension OnlineMusicStore {
             switch tube {
             case .httpStatus(let code): return code >= 500 || code == 429
             case .invalidJSON: return true
-            case .invalidURL, .sessionExpired, .unplayable: return false
+            case .invalidURL, .sessionExpired, .playlistCoverRefused, .unplayable: return false
             }
         }
         return false

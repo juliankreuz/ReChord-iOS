@@ -353,14 +353,22 @@ extension LibraryView {
         .buttonStyle(.plain)
         .contextMenu {
             if isPlaylistShelf, case .collection(let col) = item {
-                Button {
-                    player.settings.togglePinnedPlaylist(col.browseId)
-                } label: {
-                    Label(
-                        player.settings.isPlaylistPinned(col.browseId) ? "Unpin Playlist" : "Pin Playlist",
-                        systemImage: player.settings.isPlaylistPinned(col.browseId) ? "pin.slash" : "pin"
-                    )
-                }
+                PlaylistCardContextMenuItems(
+                    collection: col,
+                    player: player,
+                    online: online,
+                    onRename: { target in
+                        playlistRenameDraft = target.title
+                        playlistRenameTarget = PlaylistCardEditTarget(collection: target)
+                    },
+                    onChangeCover: { target in
+                        playlistCoverTarget = PlaylistCardEditTarget(collection: target)
+                    },
+                    onDelete: { target in
+                        playlistDeleteTarget = PlaylistCardEditTarget(collection: target)
+                    },
+                    onNotice: { showNotice($0) }
+                )
             }
             if case .song(let song) = item {
                 SongActionsMenuItems(

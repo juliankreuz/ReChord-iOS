@@ -9,6 +9,7 @@ public enum InnerTubeError: Error, LocalizedError, Sendable, Equatable {
     case invalidURL
     case httpStatus(Int)
     case sessionExpired
+    case playlistCoverRefused
     case invalidJSON
     case unplayable(String)
 
@@ -17,6 +18,8 @@ public enum InnerTubeError: Error, LocalizedError, Sendable, Equatable {
         case .invalidURL: return "Invalid InnerTube endpoint URL."
         case .httpStatus(let code): return "YouTube Music responded with HTTP \(code)."
         case .sessionExpired: return "Your YouTube Music session expired. Please sign in again."
+        case .playlistCoverRefused:
+            return "YouTube Music refused to change this cover. You can only change covers on playlists you own, and Brand channels may need a fresh sign-in."
         case .invalidJSON: return "Unable to decode YouTube Music response."
         case .unplayable(let reason): return reason
         }

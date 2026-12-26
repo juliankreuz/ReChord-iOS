@@ -23,6 +23,24 @@ struct LibraryShelfGridView: View {
     @State private var sortOption = LibrarySortOption(field: .dateAdded, direction: .descending)
     @State private var selectedCollection: BrowseCollection?
     @State private var infoSong: Song?
+    @State private var playlistRenameTarget: PlaylistCardEditTarget?
+    @State private var playlistRenameDraft = ""
+    @State private var playlistCoverTarget: PlaylistCardEditTarget?
+    @State private var playlistDeleteTarget: PlaylistCardEditTarget?
+    @State private var transientNotice: String?
+    @State private var noticeDismissTask: Task<Void, Never>?
+
+    private func showNotice(_ message: String) {
+        noticeDismissTask?.cancel()
+        transientNotice = message
+        noticeDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled else { return }
+            if transientNotice == message {
+                transientNotice = nil
+            }
+        }
+    }
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
@@ -52,6 +70,12 @@ struct LibraryShelfGridView: View {
 
     private var availableSortFields: [LibrarySortField] {
         var fields: [LibrarySortField] = [.dateAdded, .title]
+        if isPlaylistShelf {
+            let distinctCounts = Set(activeShelf.items.compactMap { PlaylistTrackCountParser.parseCount(from: $0.subtitle) })
+            if distinctCounts.count >= 2 || sortOption.field == .trackCount {
+                fields.append(.trackCount)
+            }
+        }
         let subtitles = Set(activeShelf.items.map { $0.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
         if !isCircular && subtitles.count >= 2 {
             fields.append(.artist)
@@ -73,6 +97,17 @@ struct LibraryShelfGridView: View {
         case .dateAdded:
             if sortOption.direction == .ascending {
                 list = Array(list.reversed())
+            }
+        case .trackCount:
+            list.sort { lhs, rhs in
+                let lc = PlaylistTrackCountParser.parseCount(from: lhs.subtitle) ?? -1
+                let rc = PlaylistTrackCountParser.parseCount(from: rhs.subtitle) ?? -1
+                if lc != rc {
+                    return sortOption.direction == .ascending ? lc < rc : lc > rc
+                }
+                let lKey = LibrarySortEngine.sortKey(lhs.title, ignoreArticles: ignoreArticles)
+                let rKey = LibrarySortEngine.sortKey(rhs.title, ignoreArticles: ignoreArticles)
+                return lKey.localizedCaseInsensitiveCompare(rKey) == .orderedAscending
             }
         case .artist:
             list.sort { lhs, rhs in
@@ -186,7 +221,7 @@ struct LibraryShelfGridView: View {
                     } label: {
                         VStack(alignment: isCircular ? .center : .leading, spacing: 6) {
                             GeometryReader { geo in
-                                let side = geo.size.width
+                                let side = max(1, geo.size.width)
                                 ZStack(alignment: .topTrailing) {
                                     SongArtworkView(
                                         remoteURL: item.thumbnailURL,
@@ -238,14 +273,22 @@ struct LibraryShelfGridView: View {
                     .buttonStyle(.plain)
                     .contextMenu {
                         if isPlaylistShelf, case .collection(let col) = item {
-                            Button {
-                                player.settings.togglePinnedPlaylist(col.browseId)
-                            } label: {
-                                Label(
-                                    player.settings.isPlaylistPinned(col.browseId) ? "Unpin Playlist" : "Pin Playlist",
-                                    systemImage: player.settings.isPlaylistPinned(col.browseId) ? "pin.slash" : "pin"
-                                )
-                            }
+                            PlaylistCardContextMenuItems(
+                                collection: col,
+                                player: player,
+                                online: online,
+                                onRename: { target in
+                                    playlistRenameDraft = target.title
+                                    playlistRenameTarget = PlaylistCardEditTarget(collection: target)
+                                },
+                                onChangeCover: { target in
+                                    playlistCoverTarget = PlaylistCardEditTarget(collection: target)
+                                },
+                                onDelete: { target in
+                                    playlistDeleteTarget = PlaylistCardEditTarget(collection: target)
+                                },
+                                onNotice: { showNotice($0) }
+                            )
                         }
                         if case .song(let song) = item {
                             SongActionsMenuItems(
@@ -293,6 +336,33 @@ struct LibraryShelfGridView: View {
         }
         .sheet(item: $infoSong) { song in
             SongInfoSheet(song: song)
+        }
+        .modifier(
+            PlaylistCardEditSheetsModifier(
+                online: online,
+                renameTarget: $playlistRenameTarget,
+                renameDraft: $playlistRenameDraft,
+                coverTarget: $playlistCoverTarget,
+                deleteTarget: $playlistDeleteTarget,
+                onNotice: { showNotice($0) }
+            )
+        )
+        .onDisappear {
+            noticeDismissTask?.cancel()
+        }
+        .overlay(alignment: .bottom) {
+            if let notice = transientNotice {
+                Text(notice)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(colors.onPrimary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(colors.primary, in: Capsule())
+                    .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 18)
+            }
         }
     }
 

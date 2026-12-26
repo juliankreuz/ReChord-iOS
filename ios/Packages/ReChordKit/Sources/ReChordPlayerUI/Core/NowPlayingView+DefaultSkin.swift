@@ -17,13 +17,46 @@ extension NowPlayingView {
     // MARK: - 1. Default Skin (Portrait + Landscape Parity — Full-Bleed Hero & Framed Square)
 
     var defaultSkinLayout: some View {
-        GeometryReader { geo in
+        let shouldAutoHide = player.settings.fullBleedArtwork
+            && player.settings.spotifyCanvasAutoHide
+            && canShowAnimatedCoverArt
+            && defaultCanvasReady
+            && player.isPlaying
+            && !hasBlockingOverlay
+        return GeometryReader { geo in
             let safeAreaInsets = sheetSafeAreaInsets ?? geo.safeAreaInsets
             let isLandscape = geo.size.width > geo.size.height * 1.15
             if isLandscape {
                 defaultLandscapeLayout(size: geo.size, safeAreaInsets: safeAreaInsets)
             } else {
                 defaultPortraitLayout(size: geo.size, topSafeArea: safeAreaInsets.top)
+            }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                if canvasControlsHidden {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                        canvasControlsHidden = false
+                    }
+                }
+                canvasAutoHideNonce &+= 1
+            }
+        )
+        .task(id: "\(shouldAutoHide)|\(canvasAutoHideNonce)|\(player.currentSong?.videoId ?? "")") {
+            guard shouldAutoHide else {
+                if canvasControlsHidden {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                        canvasControlsHidden = false
+                    }
+                }
+                return
+            }
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            if !Task.isCancelled {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.45)) {
+                    canvasControlsHidden = true
+                }
             }
         }
     }
@@ -77,8 +110,11 @@ extension NowPlayingView {
                     }
 
                     ZStack {
-                        SongArtworkView(
+                        AutomixCoverTransitionView(
                             song: player.currentSong,
+                            visualState: player.automixVisualState,
+                            enabled: player.settings.automixEnabled && player.settings.automixArtTransition,
+                            reduceMotion: reduceMotion,
                             size: nil,
                             cornerRadius: 0,
                             showsPlaceholderSymbol: false,
@@ -95,7 +131,11 @@ extension NowPlayingView {
                             enabled: player.settings.animatedCoverArt && player.settings.appMode != .localOnly,
                             allowCellular: player.settings.canvasOverCellular,
                             preferPortrait: true,
-                            reduceAnimation: reduceMotion
+                            reduceAnimation: reduceMotion,
+                            onReadyChanged: { ready in
+                                defaultCanvasReady = ready
+                                if !ready { canvasControlsHidden = false }
+                            }
                         )
                     }
                     .frame(width: size.width)
@@ -155,8 +195,11 @@ extension NowPlayingView {
                     if !defaultArtLoaded {
                         defaultUnloadedArtTile(side: min(artBox.width, artBox.height))
                     }
-                    SongArtworkView(
+                    AutomixCoverTransitionView(
                         song: player.currentSong,
+                        visualState: player.automixVisualState,
+                        enabled: player.settings.automixEnabled && player.settings.automixArtTransition,
+                        reduceMotion: reduceMotion,
                         size: useNativeAspect ? nil : framedSide,
                         cornerRadius: 8,
                         showsPlaceholderSymbol: false,
@@ -242,7 +285,7 @@ extension NowPlayingView {
                     }
                 )
 
-                if player.settings.hideVolumeBar {
+                if player.settings.hideVolumeBar(for: .default) {
                     Spacer(minLength: 8)
                     defaultTransportRow(compact: false)
                     Spacer(minLength: 8)
@@ -257,6 +300,7 @@ extension NowPlayingView {
 
                 playerActionRow
             }
+            .opacity(isFullBleed && canvasControlsHidden ? 0.14 : 1.0)
             .padding(.horizontal, 30)
             .padding(.bottom, 12)
         }
@@ -282,8 +326,11 @@ extension NowPlayingView {
                                 defaultUnloadedArtTile(side: min(artSide, 220))
                             }
                             ZStack {
-                                SongArtworkView(
+                                AutomixCoverTransitionView(
                                     song: player.currentSong,
+                                    visualState: player.automixVisualState,
+                                    enabled: player.settings.automixEnabled && player.settings.automixArtTransition,
+                                    reduceMotion: reduceMotion,
                                     size: nil,
                                     cornerRadius: 0,
                                     showsPlaceholderSymbol: false,
@@ -337,8 +384,11 @@ extension NowPlayingView {
                         if !defaultArtLoaded {
                             defaultUnloadedArtTile(side: min(artBox.width, artBox.height))
                         }
-                        SongArtworkView(
+                        AutomixCoverTransitionView(
                             song: player.currentSong,
+                            visualState: player.automixVisualState,
+                            enabled: player.settings.automixEnabled && player.settings.automixArtTransition,
+                            reduceMotion: reduceMotion,
                             size: useNativeAspect ? nil : artSide,
                             cornerRadius: 10,
                             showsPlaceholderSymbol: false,
@@ -419,7 +469,7 @@ extension NowPlayingView {
                 )
                 defaultTransportRow(compact: true)
                     .padding(.vertical, 6)
-                if !player.settings.hideVolumeBar {
+                if !player.settings.hideVolumeBar(for: .default) {
                     ThinVolumeRow(hapticEnabled: hapticsEnabled)
                         .padding(.bottom, 4)
                 }

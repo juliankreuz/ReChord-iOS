@@ -407,4 +407,23 @@ public enum NowPlayingSheetMotionMath: Sendable {
         let result = shortestAngleDegrees(startAngleDegrees) * f
         return result == 0 ? 0 : result
     }
+
+    /// Smooth scale factor `[0, 1]` for the Vinyl center spindle hole during MiniPlayer <-> Now Playing
+    /// dock flight. Stays collapsed (`0`) while docked in the square MiniPlayer thumbnail, opens smoothly
+    /// as the artwork lifts away from the dock (`[0.06, 0.42]`), and remains full-proportion (`1`) across
+    /// the circular vinyl flight while `liveSpindleDiameter` scales continuously with the flying disc.
+    public static func dockVinylSpindleScale(openFraction: Double) -> Double {
+        guard openFraction.isFinite else { return 0 }
+        let t = min(1.0, max(0.0, (openFraction - 0.06) / 0.36))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Smooth opacity `[0, 1]` for the Vinyl center spindle hole during dock flight, staying fully
+    /// visible across the circular portion of the flight (`openFraction >= 0.32`) and fading cleanly
+    /// to `0` as the cover settles into the square MiniPlayer thumbnail.
+    public static func dockVinylSpindleOpacity(openFraction: Double) -> Double {
+        guard openFraction.isFinite else { return 0 }
+        let t = min(1.0, max(0.0, (openFraction - 0.04) / 0.28))
+        return t * t * (3.0 - 2.0 * t)
+    }
 }

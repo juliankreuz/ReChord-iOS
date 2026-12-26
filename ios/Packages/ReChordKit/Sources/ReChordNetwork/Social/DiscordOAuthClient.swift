@@ -71,12 +71,19 @@ public enum DiscordTokenRefreshOutcome: Sendable, Equatable {
     case transientFailure(String)
 }
 
-/// Profile returned by `/api/v10/users/@me`.
+/// Profile returned by `/api/v10/users/@me` or Gateway `READY`.
 public struct DiscordUserProfile: Sendable, Equatable {
     public let id: String
     public let username: String
     public let displayName: String
     public let avatarHash: String?
+
+    public init(id: String, username: String, displayName: String, avatarHash: String?) {
+        self.id = id
+        self.username = username
+        self.displayName = displayName
+        self.avatarHash = avatarHash
+    }
 }
 
 /// Callback URL validation outcome.
@@ -349,7 +356,7 @@ public actor DiscordOAuthClient {
     }
 
     /// Resolves external artwork URL via Discord's `/applications/{id}/external-assets` endpoint when available.
-    public func resolveExternalAsset(accessToken: String, imageURL: URL) async -> String? {
+    public func resolveExternalAsset(accessToken: String, imageURL: URL, isBearer: Bool = true) async -> String? {
         guard let endpoint = URL(
             string: "https://discord.com/api/v10/applications/\(DiscordApplication.clientId)/external-assets"
         ) else {
@@ -357,7 +364,7 @@ public actor DiscordOAuthClient {
         }
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue(isBearer ? "Bearer \(accessToken)" : accessToken, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(ReChordVersion.userAgent, forHTTPHeaderField: "User-Agent")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["urls": [imageURL.absoluteString]])

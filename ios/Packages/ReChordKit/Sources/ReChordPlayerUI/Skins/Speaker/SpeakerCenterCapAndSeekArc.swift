@@ -24,6 +24,9 @@ struct SpeakerCenterCapView: View, Equatable {
     let screenNewAlpha: Double
     let screenOldAlpha: Double
     let hideArtworkForDock: Bool
+    let automixVisualState: AutomixVisualState?
+    let automixArtTransition: Bool
+    let reduceAnimation: Bool
     let pixelGridTile: (image: CGImage, scale: CGFloat)?
 
     nonisolated static func == (lhs: SpeakerCenterCapView, rhs: SpeakerCenterCapView) -> Bool {
@@ -37,6 +40,9 @@ struct SpeakerCenterCapView: View, Equatable {
             lhs.tapFlashOpacity == rhs.tapFlashOpacity &&
             lhs.glowColor == rhs.glowColor &&
             lhs.hideArtworkForDock == rhs.hideArtworkForDock &&
+            lhs.automixVisualState == rhs.automixVisualState &&
+            lhs.automixArtTransition == rhs.automixArtTransition &&
+            lhs.reduceAnimation == rhs.reduceAnimation &&
             abs(lhs.screenNewAlpha - rhs.screenNewAlpha) < 0.005 &&
             abs(lhs.screenOldAlpha - rhs.screenOldAlpha) < 0.005
     }
@@ -67,13 +73,17 @@ struct SpeakerCenterCapView: View, Equatable {
             ZStack(alignment: .center) {
                 Group {
                     if let song {
-                        SongArtworkView(
+                        AutomixCoverTransitionView(
                             song: song,
+                            visualState: automixVisualState,
+                            enabled: automixArtTransition,
+                            reduceMotion: reduceAnimation,
                             size: capDiameter,
                             cornerRadius: capRadius,
                             showBorder: false,
                             preservePreviousDuringLoad: true,
-                            preferredPixelSize: 1024
+                            preferredPixelSize: 1024,
+                            maxBlurRadius: 4.0
                         )
                         .environment(\.rechordSquareVideoThumbnails, true)
                     } else {
@@ -293,6 +303,8 @@ struct SpeakerSeekArcLayer: View {
     let swapVisual: SpeakerSwapVisualState
     let durationSeconds: Double
     let previewOnly: Bool
+    let automixLiveStatus: AutomixLiveStatus?
+    let upcomingAutomixSummary: AutomixUpcomingSummary?
     let onSeekProgress: ((Double) -> Void)?
 
     var body: some View {
@@ -335,6 +347,47 @@ struct SpeakerSeekArcLayer: View {
                         activeArc,
                         with: .color(arcColor.opacity(max(0.50, glow))),
                         style: StrokeStyle(lineWidth: trackWidth, lineCap: .round)
+                    )
+                }
+
+                if !previewOnly,
+                   durationSeconds > 8.0,
+                   let upcoming = upcomingAutomixSummary,
+                   upcoming.outgoingMixOutSeconds > 0 {
+                    let mixStart = min(0.98, max(0.05, upcoming.outgoingMixOutSeconds / durationSeconds))
+                    let mixEnd = min(
+                        1.0,
+                        max(mixStart, (upcoming.outgoingMixOutSeconds + upcoming.crossfadeDurationSeconds) / durationSeconds)
+                    )
+                    let isLive = automixLiveStatus != nil
+                    let mixStartSwift = Angle(degrees: geometry.arc.angle(forProgress: mixStart) - 90.0)
+                    let mixEndSwift = Angle(degrees: geometry.arc.angle(forProgress: mixEnd) - 90.0)
+
+                    var blendArc = Path()
+                    blendArc.addArc(center: c, radius: arcR, startAngle: mixStartSwift, endAngle: mixEndSwift, clockwise: false)
+                    if isLive {
+                        ctx.stroke(
+                            blendArc,
+                            with: .color(.white.opacity(0.32)),
+                            style: StrokeStyle(lineWidth: 9.0, lineCap: .round)
+                        )
+                    }
+                    ctx.stroke(
+                        blendArc,
+                        with: .color(.white.opacity(isLive ? 0.96 : 0.45)),
+                        style: StrokeStyle(lineWidth: isLive ? 4.2 : 3.0, lineCap: .round)
+                    )
+
+                    let tickAngleRad = (geometry.arc.angle(forProgress: mixStart) - 90.0) * .pi / 180.0
+                    let pIn = CGPoint(x: c.x + cos(tickAngleRad) * (arcR - 5), y: c.y + sin(tickAngleRad) * (arcR - 5))
+                    let pOut = CGPoint(x: c.x + cos(tickAngleRad) * (arcR + 5), y: c.y + sin(tickAngleRad) * (arcR + 5))
+                    var tick = Path()
+                    tick.move(to: pIn)
+                    tick.addLine(to: pOut)
+                    ctx.stroke(
+                        tick,
+                        with: .color(.white.opacity(isLive ? 1.0 : 0.78)),
+                        style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
                     )
                 }
             }

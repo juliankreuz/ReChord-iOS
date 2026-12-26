@@ -379,8 +379,8 @@ public struct NowPlayingLayoutPickerView: View {
             .buttonStyle(.plain)
 
             let hideVolumePill = Toggle(isOn: Binding(
-                get: { player.settings.hideVolumeBar },
-                set: { player.settings.hideVolumeBar = $0 }
+                get: { player.settings.hideVolumeBar(for: .speaker) },
+                set: { player.settings.setHideVolumeBar($0, for: .speaker) }
             )) {
                 Text(ReChordL10n.string("hide_volume_bar", fallback: "Hide volume bar"))
                     .font(.system(size: 13, weight: .medium))

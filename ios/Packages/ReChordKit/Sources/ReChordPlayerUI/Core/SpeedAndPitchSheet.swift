@@ -1,5 +1,5 @@
 // ReChordPlayerUI — Native iOS HIG Speed, Pitch & Concert Tuning sheet (440 / A4 432 / C5 528 Hz).
-// Mirrors upstream SpeedPitchDialog.kt functionality with Apple iOS HIG chrome & monochrome palette.
+// Mirrors Android SpeedPitchDialog.kt behavior & monochrome visual grammar with immediate Lock Screen rate sync.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import ReChordAudio
@@ -30,8 +30,8 @@ public struct SpeedAndPitchSheet: View {
         player.isEffectivePurePathActive
     }
 
-    private var speedPresets: [Float] {
-        [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    private var isPitchControlsDisabled: Bool {
+        isBypassedByPurePath || player.isUsingRemoteTransport
     }
 
     public var body: some View {
@@ -42,7 +42,7 @@ public struct SpeedAndPitchSheet: View {
                         infoBanner(
                             text: ReChordL10n.string(
                                 "speed_pitch_bit_perfect_bypassed",
-                                fallback: "Bypassed while Direct USB Bit-Perfect output is active."
+                                fallback: "Bypassed while Pure Path (Bit-Perfect) is active."
                             ),
                             accent: ReChordPalette.warningAmber
                         )
@@ -73,7 +73,7 @@ public struct SpeedAndPitchSheet: View {
                     if !isDefault {
                         Button(ReChordL10n.string("speed_pitch_reset", fallback: "Reset")) {
                             player.settings.resetPlaybackTuning()
-                            player.syncDspSettings()
+                            player.applyPlaybackTuning()
                             ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
                         }
                     }
@@ -86,7 +86,7 @@ public struct SpeedAndPitchSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.height(590), .large])
         .presentationDragIndicator(.visible)
         .tint(colors.primary)
     }
@@ -111,7 +111,7 @@ public struct SpeedAndPitchSheet: View {
                     set: { raw in
                         let snapped = Float((raw * 20.0).rounded() / 20.0)
                         player.settings.playbackSpeed = PlaybackTuning.clampSpeed(snapped)
-                        player.syncDspSettings()
+                        player.applyPlaybackTuning()
                     }
                 ),
                 in: Double(PlaybackTuning.speedMin)...Double(PlaybackTuning.speedMax),
@@ -120,25 +120,33 @@ public struct SpeedAndPitchSheet: View {
             .tint(colors.primary)
             .disabled(isBypassedByPurePath)
 
-            HStack(spacing: 6) {
-                ForEach(speedPresets, id: \.self) { preset in
+            HStack(spacing: 8) {
+                ForEach(PlaybackTuning.speedPresets, id: \.self) { preset in
                     let selected = abs(PlaybackTuning.clampSpeed(player.settings.playbackSpeed) - preset) < 0.01
                     Button {
                         player.settings.playbackSpeed = preset
-                        player.syncDspSettings()
+                        player.applyPlaybackTuning()
                         ReChordHaptics.tick(enabled: player.settings.hapticFeedback)
                     } label: {
                         Text(PlaybackTuning.formatSpeed(preset))
-                            .font(.caption.weight(selected ? .semibold : .medium).monospacedDigit())
+                            .font(.caption.weight(selected ? .semibold : .regular).monospacedDigit())
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: 44)
                             .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(selected ? colors.primary : colors.surfaceContainerHigh)
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(selected ? colors.primary.opacity(0.16) : colors.surfaceContainerHigh.opacity(0.65))
                             )
-                            .foregroundStyle(selected ? colors.onPrimary : colors.onBackground)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(
+                                        selected ? colors.primary : colors.outline.opacity(0.55),
+                                        lineWidth: 1
+                                    )
+                            }
+                            .foregroundStyle(selected ? colors.primary : colors.onBackground)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(isBypassedByPurePath)
@@ -147,7 +155,7 @@ public struct SpeedAndPitchSheet: View {
         }
         .padding(14)
         .background(cardBackground)
-        .opacity(isBypassedByPurePath ? 0.50 : 1.0)
+        .opacity(isBypassedByPurePath ? 0.45 : 1.0)
     }
 
     // MARK: - Pitch Card
@@ -170,25 +178,29 @@ public struct SpeedAndPitchSheet: View {
                     set: { raw in
                         let snapped = Float((raw * 2.0).rounded() / 2.0)
                         player.settings.playbackPitchSemitones = PlaybackTuning.clampSemitones(snapped)
-                        player.syncDspSettings()
+                        player.applyPlaybackTuning()
                     }
                 ),
                 in: Double(PlaybackTuning.pitchSemitonesMin)...Double(PlaybackTuning.pitchSemitonesMax),
                 step: 0.5
             )
             .tint(colors.primary)
-            .disabled(isBypassedByPurePath)
+            .disabled(isPitchControlsDisabled)
 
             HStack {
                 Text("-12 st")
                 Spacer()
-                Button("0 st") {
+                Button {
                     player.settings.playbackPitchSemitones = 0
-                    player.syncDspSettings()
+                    player.applyPlaybackTuning()
                     ReChordHaptics.tick(enabled: player.settings.hapticFeedback)
+                } label: {
+                    Text("0 st")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(isBypassedByPurePath)
+                .disabled(isPitchControlsDisabled)
                 Spacer()
                 Text("+12 st")
             }
@@ -197,34 +209,55 @@ public struct SpeedAndPitchSheet: View {
         }
         .padding(14)
         .background(cardBackground)
-        .opacity(isBypassedByPurePath ? 0.50 : 1.0)
+        .opacity(isPitchControlsDisabled ? 0.45 : 1.0)
     }
 
     // MARK: - Concert Tuning Card
 
     private var concertTuningCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let options: [(ConcertTuning, String)] = [
+            (.standard440, ReChordL10n.string("concert_tuning_440", fallback: "440 Hz")),
+            (.a4_432, ReChordL10n.string("concert_tuning_432", fallback: "A4 432 Hz")),
+            (.c5_528, ReChordL10n.string("concert_tuning_528", fallback: "C5 528 Hz")),
+        ]
+
+        return VStack(alignment: .leading, spacing: 10) {
             Text(ReChordL10n.string("concert_tuning_title", fallback: "Concert tuning"))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(colors.onBackground)
 
-            Picker(
-                ReChordL10n.string("concert_tuning_title", fallback: "Concert tuning"),
-                selection: Binding(
-                    get: { player.settings.concertTuning },
-                    set: { newValue in
-                        player.settings.concertTuning = newValue
-                        player.syncDspSettings()
+            HStack(spacing: 8) {
+                ForEach(options, id: \.0.id) { option, label in
+                    let selected = player.settings.concertTuning == option
+                    Button {
+                        player.settings.concertTuning = option
+                        player.applyPlaybackTuning()
                         ReChordHaptics.tick(enabled: player.settings.hapticFeedback)
+                    } label: {
+                        Text(label)
+                            .font(.caption.weight(selected ? .semibold : .regular).monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 44)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(selected ? colors.primary.opacity(0.16) : colors.surfaceContainerHigh.opacity(0.65))
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(
+                                        selected ? colors.primary : colors.outline.opacity(0.55),
+                                        lineWidth: 1
+                                    )
+                            }
+                            .foregroundStyle(selected ? colors.primary : colors.onBackground)
+                            .contentShape(Rectangle())
                     }
-                )
-            ) {
-                Text(ReChordL10n.string("concert_tuning_440", fallback: "440 Hz")).tag(ConcertTuning.standard440)
-                Text(ReChordL10n.string("concert_tuning_432", fallback: "A4 432 Hz")).tag(ConcertTuning.a4_432)
-                Text(ReChordL10n.string("concert_tuning_528", fallback: "C5 528 Hz")).tag(ConcertTuning.c5_528)
+                    .buttonStyle(.plain)
+                    .disabled(isPitchControlsDisabled)
+                }
             }
-            .pickerStyle(.segmented)
-            .disabled(isBypassedByPurePath)
 
             Text(concertTuningSubtitle(player.settings.concertTuning))
                 .font(.caption)
@@ -233,7 +266,7 @@ public struct SpeedAndPitchSheet: View {
         }
         .padding(14)
         .background(cardBackground)
-        .opacity(isBypassedByPurePath ? 0.50 : 1.0)
+        .opacity(isPitchControlsDisabled ? 0.45 : 1.0)
     }
 
     private func concertTuningSubtitle(_ tuning: ConcertTuning) -> String {

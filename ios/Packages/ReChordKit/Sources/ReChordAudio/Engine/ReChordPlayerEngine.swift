@@ -71,15 +71,30 @@ public final class ReChordPlayerEngine {
     public var preloadNextSongHandler: (@MainActor (Song) async -> Void)?
     /// Optional hook invoked whenever a track starts playing (used for Listening History & Replay stats).
     public var onTrackStarted: (@MainActor (Song) -> Void)?
+    /// Optional hook invoked after a user or programmatic seek updates `clock.currentTime` (used by Discord Rich Presence).
+    public var onSeekCompleted: (@MainActor (Double) -> Void)?
+    /// Optional hook invoked when a track reaches natural end (`skipNext(manual: false)`), reporting `(song, elapsedSeconds, durationSeconds)`.
+    public var onNaturalTrackEnded: (@MainActor (Song, Double, Double) -> Void)?
     /// Optional async artwork data provider used to populate iOS Lock Screen & Control Center artwork.
     public var artworkDataProvider: (@MainActor (Song) async -> Data?)?
     /// True while connected to a Listen Together party (keeps YouTube sync consistent and skips add-on swaps / video autoplay).
-    public var isInListenTogetherParty: Bool = false
+    public var isInListenTogetherParty: Bool = false {
+        didSet {
+            if oldValue != isInListenTogetherParty {
+                refreshAutomixPlanIfNeeded()
+            }
+        }
+    }
 
     public var currentSong: Song? { queue.currentSong }
     public var spectrumAnalyzer: SpectrumAnalyzer { renderState.spectrum }
     public var isUsingRemoteTransport: Bool { usingRemoteTransport }
-    public var currentRouteSnapshot: AudioRouteSnapshot { sessionSupervisor.currentRoute }
+    public internal(set) var currentRouteSnapshot: AudioRouteSnapshot = AudioRouteSnapshot(
+        routeKind: .speaker,
+        portName: "Speaker",
+        hardwareSampleRateHz: 48_000,
+        systemOutputVolume: 1.0
+    )
     public internal(set) var activeLoudnessGainDb: Double? = nil
     public internal(set) var activeLoudnessSource: String? = nil
     /// True when `AVAudioSourceNode` connects directly to `AVAudioEngine.outputNode` (no `mainMixerNode`).
@@ -95,6 +110,41 @@ public final class ReChordPlayerEngine {
     /// (global Pure Path is off, Auto Pure Path on USB DAC is on, and current route is `.usbDAC`).
     public var isAutoUsbPurePathActive: Bool {
         !settings.purePathBitPerfect && settings.usbDacAutoPurePath && activeFormat.routeKind == .usbDAC
+    }
+
+    /// True when ReChord's in-app Spatial Audio stereo widener is actively processing the current track
+    /// (bypassed in Pure Path or whenever the active track is already Dolby Atmos).
+    public var isSpatialAudioEffectActive: Bool {
+        guard settings.spatialAudio,
+              !isEffectivePurePathActive,
+              !activeFormat.isSpatialDolbyAtmos else {
+            return false
+        }
+        if usingRemoteTransport {
+            return remotePlayer.isSpatialWidenerActiveOnCurrentItem
+        }
+        return true
+    }
+
+    /// True when Apple's system Spatial Audio / Dolby Atmos renderer is active on the current output route.
+    public var isAppleSpatialAudioActive: Bool {
+        currentRouteSnapshot.isSpatialAudioEnabled
+            || currentRouteSnapshot.renderingMode.isSpatialOrAtmos
+            || activeFormat.isSpatialDolbyAtmos
+    }
+
+    /// Concise Apple Spatial Audio / Dolby Atmos rendering label for Output & Pipeline UI, or nil when stereo.
+    public var activeSystemSpatialLabel: String? {
+        if activeFormat.isSpatialDolbyAtmos {
+            return "Dolby Atmos"
+        }
+        if let modeLabel = currentRouteSnapshot.renderingMode.displayLabel {
+            return modeLabel
+        }
+        if currentRouteSnapshot.isSpatialAudioEnabled {
+            return "Apple Spatial Audio"
+        }
+        return nil
     }
 
     /// Route-aware Equalizer status label (shows "Bypassed" when Pure Path or USB Auto Pure Path is active).
@@ -121,17 +171,14 @@ public final class ReChordPlayerEngine {
         return settings.isPlaybackTuningActive
     }
 
-    /// Route-aware Speed & Pitch status label ("Off", "Bypassed", or active summary).
+    /// Route-aware Speed & Pitch status label ("1.0×", "Bypassed", or active summary).
     public var activeSpeedPitchStatusLabel: String {
         if isEffectivePurePathActive {
             return "Bypassed"
         }
         if usingRemoteTransport {
             let speed = PlaybackTuning.clampSpeed(settings.playbackSpeed)
-            if abs(speed - 1.0) >= 0.005 {
-                return PlaybackTuning.formatSpeed(speed)
-            }
-            return "Off"
+            return PlaybackTuning.formatSpeed(speed)
         }
         return settings.activeSpeedPitchLabel(for: activeFormat.routeKind)
     }
@@ -199,10 +246,31 @@ public final class ReChordPlayerEngine {
         return "\(secs)s"
     }
 
-    // MARK: - AutoMix Live & Upcoming State (Android #133 Parity)
+    // MARK: - AutoMix Live & Upcoming State (Android #133 + Dual-Deck Parity)
     public internal(set) var automixLiveStatus: AutomixLiveStatus? = nil
     public internal(set) var upcomingAutomixSummary: AutomixUpcomingSummary? = nil
+    public internal(set) var automixVisualState: AutomixVisualState? = nil
+    public internal(set) var automixMixViewModel: MixTransitionViewModel? = nil
     public internal(set) var isAnalyzingAutomix: Bool = false
+
+    /// True when Music Video playback is active (AutoMix is disabled for video tracks, matching Android).
+    public var isAutomixBlockedByVideo: Bool {
+        videoDisplayRequested || activeVideoPlayer != nil || (currentSong?.isVideo == true && !settings.preferAudioOnly)
+    }
+
+    /// True when connected to a Listen Together party (AutoMix pauses in party rooms, matching Android).
+    public var isAutomixBlockedByParty: Bool {
+        isInListenTogetherParty
+    }
+
+    /// True when AutoMix is enabled and not blocked by Pure Path, Music Video, or Listen Together party.
+    public var isAutomixCurrentlyAllowed: Bool {
+        settings.automixEnabled
+            && !isEffectivePurePathActive
+            && !isAutomixBlockedByVideo
+            && !isAutomixBlockedByParty
+    }
+
     @ObservationIgnored var automixAnalysisCache: [String: TrackAnalysisResult] = [:]
     @ObservationIgnored var automixAnalysisCacheOrder: [String] = []
     @ObservationIgnored var automixActivePlan: AutoMixPlan? = nil
@@ -211,6 +279,11 @@ public final class ReChordPlayerEngine {
     @ObservationIgnored var automixArmRetryPair: String? = nil
     @ObservationIgnored var automixArmRetryCount: Int = 0
     @ObservationIgnored var automixArmRetryAfter: TimeInterval = 0
+    @ObservationIgnored var automixVisualGeneration: UInt64 = 0
+    @ObservationIgnored var automixSecondaryArmedSongId: String? = nil
+    @ObservationIgnored var automixSecondaryStartSeconds: Double = 0
+    @ObservationIgnored var automixPendingStartOffsetSongId: String? = nil
+    @ObservationIgnored var automixPendingStartOffsetSeconds: Double = 0
     @ObservationIgnored var isSleepTimerFadingOut: Bool = false
 
     /// Grace window before pausing `AVAudioEngine` and releasing `AVAudioSession` after user pauses
@@ -221,8 +294,13 @@ public final class ReChordPlayerEngine {
     public var backgroundIdleHardwareReleaseDelay: Duration = .seconds(3)
     /// Duration of the gentle volume fade-out before pausing when Sleep Timer Fade Out is enabled.
     public var sleepTimerFadeDuration: Duration = .seconds(3)
-    /// Duration of the smooth volume ramp on user pause/resume when `settings.playbackFade` is enabled.
-    public var playbackFadeDuration: Duration = .milliseconds(160)
+    /// Optional override for playback fade duration (primarily for tests); nil uses `settings.playbackFadeMs`.
+    public var playbackFadeDurationOverride: Duration? = nil
+    /// Effective duration of the smooth volume ramp on user pause/resume when `settings.playbackFadeMs > 0`.
+    public var playbackFadeDuration: Duration {
+        if let override = playbackFadeDurationOverride { return override }
+        return .milliseconds(max(0, settings.playbackFadeMs))
+    }
 
     static let logger = Logger(subsystem: "com.rechord.app", category: "PlayerEngine")
     /// Dedicated non-cooperative serial queue for blocking PCM/Opus/FLAC decode loops so `Thread.sleep`
@@ -231,6 +309,11 @@ public final class ReChordPlayerEngine {
     nonisolated static let decodeQueue = DispatchQueue(
         label: "com.rechord.audio.decode",
         qos: .userInitiated
+    )
+    /// Dedicated serial queue for pre-decoding the incoming AutoMix deck into `renderState.dualDeck.secondaryRing`.
+    nonisolated static let secondaryDecodeQueue = DispatchQueue(
+        label: "com.rechord.audio.automix.decode",
+        qos: .utility
     )
 
     struct ActiveLocalTrackMetadata: Sendable {
@@ -270,6 +353,7 @@ public final class ReChordPlayerEngine {
         var videoResolveTask: Task<Void, Never>?
         var nowPlayingArtworkTask: Task<Void, Never>?
         var automixTask: Task<Void, Never>?
+        var automixSecondaryDecodeTask: DecodeCancellationToken?
         var decodeTask: DecodeCancellationToken?
         var clockTask: Task<Void, Never>?
         var idleReleaseTask: Task<Void, Never>?
@@ -367,6 +451,10 @@ public final class ReChordPlayerEngine {
         get { managedHandles.withLock { $0.automixTask } }
         set { managedHandles.withLock { $0.automixTask = newValue } }
     }
+    var automixSecondaryDecodeTask: DecodeCancellationToken? {
+        get { managedHandles.withLock { $0.automixSecondaryDecodeTask } }
+        set { managedHandles.withLock { $0.automixSecondaryDecodeTask = newValue } }
+    }
     var decodeTask: DecodeCancellationToken? {
         get { managedHandles.withLock { $0.decodeTask } }
         set { managedHandles.withLock { $0.decodeTask = newValue } }
@@ -404,8 +492,12 @@ public final class ReChordPlayerEngine {
         }
         remotePlayer.onVideoStateChanged = { [weak self] hasVideo, activePlayer in
             guard let self else { return }
+            let wasActive = self.activeVideoPlayer != nil
             self.hasActiveVideoTrack = hasVideo
             self.activeVideoPlayer = activePlayer
+            if wasActive != (activePlayer != nil) {
+                self.refreshAutomixPlanIfNeeded()
+            }
         }
         remotePlayer.onMeasuredFormat = { [weak self] measured in
             guard let self, self.usingRemoteTransport else { return }
@@ -429,7 +521,7 @@ public final class ReChordPlayerEngine {
                 isDoPActive: self.activeFormat.isDoPActive,
                 isDolbyAtmos: measured.isDolbyAtmos || self.activeFormat.isDolbyAtmos
             )
-            self.recomputeFidelity()
+            self.syncDspSettings()
             let dur = self.remotePlayer.durationSeconds()
             self.handleMeasuredDurationUpdate(dur)
         }
@@ -548,6 +640,7 @@ public final class ReChordPlayerEngine {
         handles.videoResolveTask?.cancel()
         handles.nowPlayingArtworkTask?.cancel()
         handles.automixTask?.cancel()
+        handles.automixSecondaryDecodeTask?.cancel()
         handles.decodeTask?.cancel()
         handles.clockTask?.cancel()
         handles.idleReleaseTask?.cancel()

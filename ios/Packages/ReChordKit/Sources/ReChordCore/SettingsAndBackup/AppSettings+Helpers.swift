@@ -42,6 +42,28 @@ extension AppSettings {
         localHubHiddenCategories = []
     }
 
+    /// Returns whether the volume bar is hidden for the given Now Playing skin.
+    public func hideVolumeBar(for skin: NowPlayingSkin) -> Bool {
+        switch skin {
+        case .default: return hideVolumeBar
+        case .vinyl: return hideVolumeBarVinyl
+        case .poster: return hideVolumeBarPoster
+        case .tapeDeck: return hideVolumeBarTapeDeck
+        case .speaker: return hideVolumeBarSpeaker
+        }
+    }
+
+    /// Updates the per-skin hide-volume-bar preference.
+    public func setHideVolumeBar(_ hidden: Bool, for skin: NowPlayingSkin) {
+        switch skin {
+        case .default: hideVolumeBar = hidden
+        case .vinyl: hideVolumeBarVinyl = hidden
+        case .poster: hideVolumeBarPoster = hidden
+        case .tapeDeck: hideVolumeBarTapeDeck = hidden
+        case .speaker: hideVolumeBarSpeaker = hidden
+        }
+    }
+
     /// Effective minimum audio duration threshold for local music scanning (0 when non-music filtering is disabled).
     public var effectiveLocalMinDurationSeconds: Int {
         filterNonMusicAudio ? localMinDurationSeconds : 0
@@ -270,6 +292,62 @@ extension AppSettings {
         customEqPresets.removeAll { $0.id == id }
     }
 
+    @discardableResult
+    public func renameCustomPreset(id: String, newName: String) -> Bool {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let duplicateExists = customEqPresets.contains {
+            $0.id != id && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        guard !duplicateExists else { return false }
+        guard customEqPresets.contains(where: { $0.id == id }) else { return false }
+        customEqPresets = customEqPresets.map { preset in
+            guard preset.id == id else { return preset }
+            return CustomEqualizerPreset(
+                id: preset.id,
+                name: trimmed,
+                bandsDb: preset.bandsDb,
+                preampDb: preset.preampDb
+            )
+        }
+        return true
+    }
+
+    /// Clamps and snaps playback fade duration to Android's 100 ms steps (`0`, `100`…`1000` ms).
+    public nonisolated static func sanitizePlaybackFadeMs(_ ms: Int) -> Int {
+        guard ms > 0 else { return 0 }
+        let clamped = min(1_000, ms)
+        let snapped = ((clamped + 50) / 100) * 100
+        return max(100, min(1_000, snapped))
+    }
+
+    public nonisolated static let minLyricsOffsetMs: Int = -5_000
+    public nonisolated static let maxLyricsOffsetMs: Int = 5_000
+
+    public nonisolated static func clampLyricsOffsetMs(_ ms: Int) -> Int {
+        max(minLyricsOffsetMs, min(maxLyricsOffsetMs, ms))
+    }
+
+    public nonisolated static func clampLyricsOffsetMs(_ ms: Int64) -> Int64 {
+        max(Int64(minLyricsOffsetMs), min(Int64(maxLyricsOffsetMs), ms))
+    }
+
+    /// Combines the global lyrics timing offset with a per-song offset, clamped to ±5,000 ms.
+    public func effectiveLyricsOffsetMs(perSongMs: Int64) -> Int64 {
+        let clampedSong = Self.clampLyricsOffsetMs(perSongMs)
+        return Self.clampLyricsOffsetMs(Int64(globalLyricsOffsetMs) + clampedSong)
+    }
+
+    public nonisolated static func clampStreamAudioCacheMb(_ value: Int) -> Int {
+        max(128, min(10_240, value))
+    }
+
+    /// Backward-compatible boolean view over `playbackFadeMs` (`> 0` is enabled; setting `true` uses 200 ms).
+    public var playbackFade: Bool {
+        get { playbackFadeMs > 0 }
+        set { playbackFadeMs = newValue ? 200 : 0 }
+    }
+
     // MARK: - Like / Dislike / Pin Helpers
 
     public func isLiked(_ song: Song?) -> Bool {
@@ -391,16 +469,28 @@ extension AppSettings {
         static let scrobblePrimaryArtistOnly = "rechord.scrobble.primaryArtistOnly"
         static let discordRpcEnabled = "rechord.discord.rpcEnabled"
         static let discordUsername = "rechord.discord.username"
+        static let discordDisplayName = "rechord.discord.displayName"
+        static let discordAvatarHash = "rechord.discord.avatarHash"
         static let discordStatus = "rechord.discord.status"
         static let discordActivityKind = "rechord.discord.activityKind"
+        static let discordActivityName = "rechord.discord.activityName"
         static let discordArtworkSource = "rechord.discord.artworkSource"
+        static let discordUseDetails = "rechord.discord.useDetails"
+        static let discordShowAudioQuality = "rechord.discord.showAudioQuality"
         static let discordShowOutputDevice = "rechord.discord.showOutputDevice"
+        static let discordAdvancedMode = "rechord.discord.advancedMode"
+        static let discordButton1Text = "rechord.discord.button1Text"
+        static let discordButton1Visible = "rechord.discord.button1Visible"
+        static let discordButton2Text = "rechord.discord.button2Text"
+        static let discordButton2Visible = "rechord.discord.button2Visible"
+        static let discordInfoDismissed = "rechord.discord.infoDismissed"
 
         static let directSourceStream = "rechord.sources.directSourceStream"
         static let seamlessQualityUpgrade = "rechord.sources.seamlessQualityUpgrade"
         static let wifiAudioQuality = "rechord.audio.wifiQuality"
         static let mobileAudioQuality = "rechord.audio.mobileQuality"
         static let dolbyAtmosSpatial = "rechord.audio.dolbyAtmosSpatial"
+        static let spatialAudio = "rechord.audio.spatialAudio"
         static let jioSaavnEnabled = "rechord.sources.jioSaavnEnabled"
         static let sourceUpgradeSlackSeconds = "rechord.sources.upgradeSlackSeconds"
 
@@ -425,16 +515,21 @@ extension AppSettings {
         static let crossfadeSeconds = "rechord.audio.crossfadeSeconds"
         static let automixEnabled = "rechord.audio.automixEnabled"
         static let automixStylePreset = "rechord.audio.automixStylePreset"
+        static let automixPerformanceMode = "rechord.audio.automixPerformanceMode"
         static let automixLoudnessMatch = "rechord.audio.automixLoudnessMatch"
         static let automixHarmonicAware = "rechord.audio.automixHarmonicAware"
         static let automixLiveBadge = "rechord.audio.automixLiveBadge"
         static let automixSmartQueueOrder = "rechord.audio.automixSmartQueueOrder"
+        static let automixArtTransition = "rechord.audio.automixArtTransition"
+        static let automixMiniArtTransition = "rechord.audio.automixMiniArtTransition"
         static let gaplessPlayback = "rechord.audio.gaplessPlayback"
         static let skipSilence = "rechord.audio.skipSilence"
         static let audioNormalization = "rechord.audio.normalization"
+        static let loudnessOffOnSpeaker = "rechord.audio.loudnessOffOnSpeaker"
         static let playResetsShuffle = "rechord.audio.playResetsShuffle"
         static let continueNextAlbum = "rechord.audio.continueNextAlbum"
         static let playbackFade = "rechord.audio.playbackFade"
+        static let playbackFadeMs = "rechord.audio.playbackFadeMs"
         static let sleepTimerFadeOut = "rechord.audio.sleepTimerFadeOut"
 
         static let eqEnabled = "rechord.eq.enabled"
@@ -468,15 +563,22 @@ extension AppSettings {
 
         static let nowPlayingSkin = "rechord.ui.nowPlayingSkin"
         static let vinylFinish = "rechord.ui.vinylFinish"
+        static let vinylColorMode = "rechord.ui.vinylColorMode"
         static let vinylFullDisc = "rechord.ui.vinylFullDisc"
         static let vinylCustomColorHex = "rechord.ui.vinylCustomColorHex"
+        static let vinylSecondaryColorHex = "rechord.ui.vinylSecondaryColorHex"
         static let tapeDeckFinish = "rechord.ui.tapeDeckFinish"
+        static let tapeDeckCover = "rechord.ui.tapeDeckCover"
+        static let tapeDeckColorMode = "rechord.ui.tapeDeckColorMode"
+        static let tapeColor = "rechord.ui.tapeColor"
         static let tapeDeckCustomColorHex = "rechord.ui.tapeDeckCustomColorHex"
         static let speakerConeFinish = "rechord.ui.speakerConeFinish"
         static let speakerColorMode = "rechord.ui.speakerColorMode"
         static let speakerCustomColorHex = "rechord.ui.speakerCustomColorHex"
         static let speakerFullView = "rechord.ui.speakerFullView"
         static let speakerMoveWithMusic = "rechord.ui.speakerMoveWithMusic"
+        static let playerTheme = "rechord.ui.playerTheme"
+        static let spotifyCanvasAutoHide = "rechord.ui.spotifyCanvasAutoHide"
         static let videoAspectSquare = "rechord.ui.videoAspectSquare"
         static let lyricsStyle = "rechord.ui.lyricsStyle"
         static let syncedLyricsEnabled = "rechord.ui.syncedLyricsEnabled"
@@ -493,6 +595,10 @@ extension AppSettings {
         static let artistSignaturesEnabled = "rechord.ui.artistSignaturesEnabled"
         static let appIconOption = "rechord.ui.appIconOption"
         static let hideVolumeBar = "rechord.ui.hideVolumeBar"
+        static let hideVolumeBarVinyl = "rechord.ui.hideVolumeBarVinyl"
+        static let hideVolumeBarPoster = "rechord.ui.hideVolumeBarPoster"
+        static let hideVolumeBarTapeDeck = "rechord.ui.hideVolumeBarTapeDeck"
+        static let hideVolumeBarSpeaker = "rechord.ui.hideVolumeBarSpeaker"
         static let showTotalDuration = "rechord.ui.showTotalDuration"
         static let hideStatusBarInPlayer = "rechord.ui.hideStatusBarInPlayer"
         static let posterVisualizer = "rechord.ui.posterVisualizer"

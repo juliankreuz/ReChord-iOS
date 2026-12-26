@@ -42,9 +42,9 @@ public actor DiscordAccountStore {
         }
     }
 
-    /// Validates a Discord user token against `/api/v10/users/@me` and returns the display name or username.
-    public func verifyToken(_ rawToken: String) async throws -> String {
-        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Validates a Discord user token against `/api/v10/users/@me` and returns the full `DiscordUserProfile`.
+    public func verifyTokenProfile(_ rawToken: String) async throws -> DiscordUserProfile {
+        let token = DiscordRPCFormatter.normalizeLegacyToken(rawToken)
         guard !token.isEmpty, let url = URL(string: "https://discord.com/api/v10/users/@me") else {
             throw URLError(.userAuthenticationRequired)
         }
@@ -56,10 +56,20 @@ public actor DiscordAccountStore {
             throw URLError(.userAuthenticationRequired)
         }
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let global = json["global_name"] as? String, !global.isEmpty { return global }
-            if let username = json["username"] as? String, !username.isEmpty { return username }
+            let id = (json["id"] as? String) ?? ""
+            let username = (json["username"] as? String) ?? "discord_user"
+            let global = (json["global_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let display = (global?.isEmpty == false) ? global! : username
+            let avatar = json["avatar"] as? String
+            return DiscordUserProfile(id: id, username: username, displayName: display, avatarHash: avatar)
         }
-        return "Discord User"
+        return DiscordUserProfile(id: "", username: "discord_user", displayName: "Discord User", avatarHash: nil)
+    }
+
+    /// Validates a Discord user token against `/api/v10/users/@me` and returns the display name or username.
+    public func verifyToken(_ rawToken: String) async throws -> String {
+        let profile = try await verifyTokenProfile(rawToken)
+        return profile.displayName
     }
 }
 
@@ -88,4 +98,12 @@ public actor SpotifyAccountStore {
             try? keychain.setString(trimmed, forAccount: Self.cookieKeychainAccount)
         }
     }
+}
+
+// MARK: - Cross-Module Social Presence Notifications
+
+public extension Notification.Name {
+    static let rechordDiscordCredentialsDidChange = Notification.Name("com.rechord.discord.credentialsDidChange")
+    static let rechordDiscordSessionDidExpire = Notification.Name("com.rechord.discord.sessionDidExpire")
+    static let rechordListenBrainzTokenDidChange = Notification.Name("com.rechord.listenbrainz.tokenDidChange")
 }

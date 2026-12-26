@@ -64,6 +64,82 @@ public enum AutomixStylePreset: String, Codable, Sendable, CaseIterable, Identif
     }
 }
 
+/// Analysis thread/power profile for AutoMix, matching Android `AutomixPerformanceMode`.
+public enum AutomixPerformanceMode: String, Codable, Sendable, CaseIterable, Identifiable, Hashable {
+    case efficient = "EFFICIENT"
+    case balanced = "BALANCED"
+    case performance = "PERFORMANCE"
+
+    public var id: String { rawValue }
+
+    public var inferenceThreads: Int {
+        switch self {
+        case .efficient: return 1
+        case .balanced: return 2
+        case .performance: return 4
+        }
+    }
+
+    /// Whether background AutoMix analysis should yield to playback rather than compete with it.
+    public var yieldsToPlayback: Bool { self == .efficient }
+
+    public var titleLocalizationKey: String {
+        switch self {
+        case .efficient: return "automix_mode_efficient"
+        case .balanced: return "automix_mode_balanced"
+        case .performance: return "automix_mode_performance"
+        }
+    }
+
+    public var subtitleLocalizationKey: String {
+        switch self {
+        case .efficient: return "automix_mode_efficient_subtitle"
+        case .balanced: return "automix_mode_balanced_subtitle"
+        case .performance: return "automix_mode_performance_subtitle"
+        }
+    }
+
+    public var previewLabelKey: String {
+        switch self {
+        case .efficient: return "automix_preview_perf_efficient"
+        case .balanced: return "automix_preview_perf_balanced"
+        case .performance: return "automix_preview_perf_performance"
+        }
+    }
+
+    public var fallbackPreviewLabel: String {
+        switch self {
+        case .efficient: return "1T · Beat only"
+        case .balanced: return "Beat + Vocal"
+        case .performance: return "Full · Priority"
+        }
+    }
+
+    public var fallbackTitle: String {
+        switch self {
+        case .efficient: return "Efficient"
+        case .balanced: return "Balanced"
+        case .performance: return "Performance"
+        }
+    }
+
+    public var fallbackSubtitle: String {
+        switch self {
+        case .efficient: return "Gentler on battery and thermals; may take longer to arm"
+        case .balanced: return "Fast analysis with modest battery use"
+        case .performance: return "Fastest analysis; higher CPU and battery draw"
+        }
+    }
+
+    public static func fromStored(_ raw: String?) -> AutomixPerformanceMode? {
+        guard let token = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              !token.isEmpty else {
+            return nil
+        }
+        return AutomixPerformanceMode(rawValue: token)
+    }
+}
+
 /// User-configurable AutoMix options passed into the transition planner.
 public struct AutomixOptions: Sendable, Equatable {
     public let preset: AutomixStylePreset

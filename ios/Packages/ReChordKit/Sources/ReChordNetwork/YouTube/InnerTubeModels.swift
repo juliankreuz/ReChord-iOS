@@ -379,17 +379,22 @@ public struct BrowsePage: Sendable, Equatable {
     public let shelves: [BrowseShelf]
     public let continuationToken: String?
     public let headerThumbnailURL: URL?
+    /// True when the page's YouTube Music header/controls confirm the signed-in account owns/can edit this playlist,
+    /// false when it is a read-only playlist, and nil for non-playlist pages.
+    public let isOwnedPlaylist: Bool?
 
     public init(
         title: String? = nil,
         shelves: [BrowseShelf] = [],
         continuationToken: String? = nil,
-        headerThumbnailURL: URL? = nil
+        headerThumbnailURL: URL? = nil,
+        isOwnedPlaylist: Bool? = nil
     ) {
         self.title = title
         self.shelves = shelves
         self.continuationToken = continuationToken
         self.headerThumbnailURL = headerThumbnailURL
+        self.isOwnedPlaylist = isOwnedPlaylist
     }
 }
 

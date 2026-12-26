@@ -9,7 +9,8 @@ import ReChordDSP
 import Synchronization
 
 extension ReChordPlayerEngine {
-    func startDecoding(url: URL, song: Song, startOffsetSeconds: Double, autoPlay: Bool) {
+    func startDecoding(url: URL, song: Song, startOffsetSeconds: Double, autoPlay: Bool, notifyStarted: Bool? = nil) {
+        let shouldNotifyStarted = notifyStarted ?? (startOffsetSeconds == 0)
         sessionActivationTask?.cancel()
         sessionActivationTask = nil
         decodeTask?.cancel()
@@ -95,7 +96,7 @@ extension ReChordPlayerEngine {
                         detectedCodec: detectedCodec,
                         fileBitDepth: fileBitDepth,
                         channelCount: channelCount,
-                        isDolbyAtmos: probed?.isDolbyAtmos ?? false,
+                        isDolbyAtmos: (probed?.isDolbyAtmos ?? false) || asbd.mFormatID == kAudioFormatEnhancedAC3,
                         cueStart: cueStart,
                         cueEnd: cueEndClean,
                         trackDuration: trackDuration
@@ -119,8 +120,29 @@ extension ReChordPlayerEngine {
                 }
 
                 let effectiveAutoPlay = autoPlay && self.wantsPlayback
-                let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : metadata.sourceRateInt)
                 let preferDirect = self.settings.isPurePathEffective(for: route.routeKind)
+                // Route local Dolby Atmos & multichannel (>2ch) files through AVPlayer when not forced to
+                // stereo Pure Path so iOS decodes native Atmos objects & Apple Spatial Audio (AirPods / speakers).
+                if (metadata.isDolbyAtmos || metadata.channelCount > 2) && !preferDirect {
+                    let localSource = RemoteAudioSource(
+                        url: url,
+                        codecName: metadata.detectedCodec,
+                        bitrateKbps: songSnapshot.bitrateKbps ?? 0,
+                        sampleRateHz: metadata.sourceRateInt,
+                        bitDepth: metadata.fileBitDepth,
+                        sourceKind: songSnapshot.sourceKind
+                    )
+                    await self.activateAndPlayRemote(
+                        resolved: localSource,
+                        for: songSnapshot,
+                        startAtSeconds: startOffsetSeconds > 0 ? startOffsetSeconds : nil,
+                        notifyStarted: effectiveAutoPlay && shouldNotifyStarted,
+                        autoPlay: effectiveAutoPlay,
+                        loadGeneration: loadGen
+                    )
+                    return
+                }
+                let targetGraphRate = Double(route.hardwareSampleRateHz > 0 ? route.hardwareSampleRateHz : metadata.sourceRateInt)
                 let actualGraphRate = try self.ensureEngineConfigured(
                     sampleRate: targetGraphRate,
                     startImmediately: effectiveAutoPlay,
@@ -153,12 +175,38 @@ extension ReChordPlayerEngine {
                     autoPlay: effectiveAutoPlay
                 )
                 self.isBuffering = false
-                if effectiveAutoPlay && startOffsetSeconds == 0 {
+                if effectiveAutoPlay && shouldNotifyStarted {
                     self.onTrackStarted?(songSnapshot)
                 }
                 self.updateNowPlayingMetadata()
             } catch {
                 guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
+                // Some local Dolby Atmos / E-AC-3 containers (.m4a / .mp4 / .ec3) cannot be opened by
+                // AVAudioFile; fall back seamlessly to AVPlayer so iOS decodes native Dolby Atmos.
+                let ext = url.pathExtension.lowercased()
+                let fallbackProbe = StreamFormatProbe.probe(fileURL: url)
+                let shouldTryAVPlayerFallback = (fallbackProbe?.isDolbyAtmos == true)
+                    || ext == "ec3" || ext == "eac3" || ext == "ac3" || ext == "mp4" || ext == "m4a"
+                if shouldTryAVPlayerFallback {
+                    let effectiveAutoPlay = autoPlay && self.wantsPlayback
+                    let fallbackSource = RemoteAudioSource(
+                        url: url,
+                        codecName: fallbackProbe?.codecName ?? (ext == "ec3" || ext == "eac3" ? "EAC3" : songSnapshot.codecName ?? ext.uppercased()),
+                        bitrateKbps: songSnapshot.bitrateKbps ?? 0,
+                        sampleRateHz: fallbackProbe?.sampleRateHz ?? songSnapshot.sampleRateHz,
+                        bitDepth: fallbackProbe?.bitDepth ?? songSnapshot.bitDepth,
+                        sourceKind: songSnapshot.sourceKind
+                    )
+                    await self.activateAndPlayRemote(
+                        resolved: fallbackSource,
+                        for: songSnapshot,
+                        startAtSeconds: startOffsetSeconds > 0 ? startOffsetSeconds : nil,
+                        notifyStarted: effectiveAutoPlay && shouldNotifyStarted,
+                        autoPlay: effectiveAutoPlay,
+                        loadGeneration: loadGen
+                    )
+                    return
+                }
                 self.releaseSecurityScopedResource()
                 self.activeLocalMetadata = nil
                 self.isBuffering = false

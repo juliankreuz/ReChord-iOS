@@ -247,7 +247,10 @@ public struct AudioOutputDrawerOverlay: View {
                         listenTogetherRow(action: onOpenListenTogether)
                     }
 
-                    // 4. Volume control card
+                    // 4. Spatial Audio toggle row (Android AudioOutputSheet parity)
+                    spatialAudioRow
+
+                    // 5. Volume control card
                     volumeCard
                 }
                 .padding(.horizontal, 16)
@@ -285,7 +288,14 @@ public struct AudioOutputDrawerOverlay: View {
     }
 
     private var activeOutputRow: some View {
-        HStack(spacing: 13) {
+        let baseSubtitle = ReChordL10n.string("audio_output_playing", fallback: "Playing here")
+        let subtitle: String = {
+            if let spatialLabel = player.activeSystemSpatialLabel {
+                return "\(baseSubtitle) · \(spatialLabel)"
+            }
+            return baseSubtitle
+        }()
+        return HStack(spacing: 13) {
             ZStack {
                 Circle()
                     .fill(.white.opacity(0.16))
@@ -300,7 +310,7 @@ public struct AudioOutputDrawerOverlay: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                Text(ReChordL10n.string("audio_output_playing", fallback: "Playing here"))
+                Text(subtitle)
                     .font(.system(size: 12.5))
                     .foregroundStyle(.white.opacity(0.62))
                     .lineLimit(1)
@@ -323,7 +333,7 @@ public struct AudioOutputDrawerOverlay: View {
                 .strokeBorder(.white.opacity(0.15), lineWidth: 0.75)
         )
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(activeDeviceName), \(ReChordL10n.string("audio_output_playing", fallback: "Playing here"))")
+        .accessibilityLabel("\(activeDeviceName), \(subtitle)")
     }
 
     private var airPlayRow: some View {
@@ -446,6 +456,88 @@ public struct AudioOutputDrawerOverlay: View {
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
+    }
+
+    private var spatialAudioRow: some View {
+        let purePathBypassed = player.isEffectivePurePathActive
+        let atmosPaused = !purePathBypassed && player.activeFormat.isSpatialDolbyAtmos
+        let isOn = !purePathBypassed && player.settings.spatialAudio
+        let isHighlighted = player.isSpatialAudioEffectActive || player.isAppleSpatialAudioActive
+        let subtitle: String = {
+            if purePathBypassed {
+                return ReChordL10n.string(
+                    "bit_perfect_bypassed_footer",
+                    fallback: "Bypassed while Pure Path is active"
+                )
+            }
+            if atmosPaused {
+                return ReChordL10n.string(
+                    "spatial_audio_atmos_subtitle",
+                    fallback: "Paused while playing native Dolby Atmos"
+                )
+            }
+            if isOn {
+                return ReChordL10n.string(
+                    "spatial_audio_on_subtitle",
+                    fallback: "Wider stereo soundstage"
+                )
+            }
+            return ReChordL10n.string(
+                "spatial_audio_subtitle",
+                fallback: "Widen stereo soundstage"
+            )
+        }()
+
+        return HStack(spacing: 13) {
+            ZStack {
+                Circle()
+                    .fill(.white.opacity(isHighlighted ? 0.16 : 0.08))
+                    .frame(width: 38, height: 38)
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(isHighlighted ? 1.0 : 0.88))
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(ReChordL10n.string("spatial_audio", fallback: "Spatial audio"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.58))
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle(
+                ReChordL10n.string("spatial_audio", fallback: "Spatial audio"),
+                isOn: Binding(
+                    get: { isOn },
+                    set: { newValue in
+                        guard !player.isEffectivePurePathActive else { return }
+                        ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                        player.settings.spatialAudio = newValue
+                        player.syncDspSettings()
+                    }
+                )
+            )
+            .labelsHidden()
+            .tint(Color(white: 0.45))
+            .disabled(purePathBypassed)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .opacity(purePathBypassed ? 0.45 : 1.0)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.white.opacity(0.065))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
+        )
     }
 
     private var volumeCard: some View {

@@ -100,7 +100,22 @@ extension VinylSkinView {
         palette: VinylFinishPalette,
         cachedDisc: VinylTextureCache.CachedDisc?
     ) -> some View {
+        let showStationarySpindle = !previewOnly
+            && (frameState.isSwappingNow
+                || swipeState.isSwiping
+                || abs(frameState.currentTransform.translationX) > 0.5
+                || abs(frameState.currentTransform.translationY) > 0.5)
+        let dockEnabledForStage = !landscape && !previewOnly
+
         ZStack(alignment: .topLeading) {
+            // -1. Stationary Turntable Spindle Pin anchored at platterCenter underneath lifted/swapping discs
+            if showStationarySpindle {
+                turntableSpindlePin(platterRadius: platterRadius)
+                    .position(platterCenter)
+                    .nowPlayingDockHideWhileFlying(enabled: dockEnabledForStage)
+                    .allowsHitTesting(false)
+            }
+
             // 0. Interactive Swipe Neighbor Disc (only mounted while actively dragging horizontally)
             if !previewOnly, !frameState.isSwappingNow, swipeState.isSwiping {
                 if frameState.dragNorm < -0.005, let nextTrack = nextSong {
@@ -186,8 +201,8 @@ extension VinylSkinView {
                 isActiveDisc: true
             )
 
-            // 3. Seek arc indicator (visible while scrubbing or 3s peek on track start)
-            let arcAlpha = isScrubbing ? 1.0 : seekArcPeekAlpha
+            // 3. Seek arc indicator (visible while scrubbing, 3s peek on track start, or active AutoMix blend)
+            let arcAlpha = isScrubbing ? 1.0 : max(seekArcPeekAlpha, automixLiveStatus != nil ? 0.65 : 0.0)
             if arcAlpha > 0.01 && !previewOnly {
                 Canvas { ctx, _ in
                     drawSeekArc(ctx: &ctx, geometry: geometry, progress: effectiveProgress, alpha: arcAlpha)
@@ -225,6 +240,9 @@ extension VinylSkinView {
     ) -> some View {
         let shadowDiameter = platterRadius * 2.28
         let dockEnabled = isActiveDisc && !landscape && !previewOnly
+        let verticalLift = min(1.0, max(0.0, -transform.translationY / VinylDiscSwapMath.liftHeightPt))
+        let horizontalDetach = min(1.0, abs(transform.translationX) / max(12.0, Double(platterRadius) * 0.14))
+        let liftAmount = max(verticalLift, horizontalDetach)
         let renderedTranslationX = CGFloat(
             GestureNavigationMath.swiftUIOffsetX(
                 physicalX: transform.translationX,
@@ -258,19 +276,20 @@ extension VinylSkinView {
 
             // 1. Solid Disc Body + Pre-Rasterized Grooves + Album Label (pure GPU rotation, lift Y, scale)
             ZStack {
-                if finish == .pictureDisc {
+                if finish == .pictureDisc && song != nil {
                     ZStack {
-                        SongArtworkView(
+                        AutomixCoverTransitionView(
                             song: song,
+                            visualState: isActiveDisc ? automixVisualState : nil,
+                            enabled: isActiveDisc && !previewOnly && automixArtTransition,
+                            reduceMotion: effectiveReduceAnimation,
                             size: platterRadius * 2,
                             cornerRadius: platterRadius,
-                            placeholderSymbol: "music.note",
                             showBorder: false,
                             preservePreviousDuringLoad: false,
                             preferredPixelSize: 1024
                         )
                         .clipShape(Circle())
-                        .nowPlayingDockHideWhileFlying(enabled: dockEnabled)
 
                         if let cachedDisc {
                             Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
@@ -278,11 +297,10 @@ extension VinylSkinView {
                                 .interpolation(.medium)
                                 .frame(width: platterRadius * 2, height: platterRadius * 2)
                         }
-
-                        spindleHole(platterRadius: platterRadius)
                     }
                     .frame(width: platterRadius * 2, height: platterRadius * 2)
                     .rotationEffect(.degrees(angleDeg))
+                    .nowPlayingDockHideWhileFlying(enabled: dockEnabled)
                 } else {
                     if let cachedDisc {
                         Image(decorative: cachedDisc.image, scale: cachedDisc.scale)
@@ -297,14 +315,17 @@ extension VinylSkinView {
                     }
 
                     ZStack {
-                        SongArtworkView(
+                        AutomixCoverTransitionView(
                             song: song,
+                            visualState: isActiveDisc ? automixVisualState : nil,
+                            enabled: isActiveDisc && !previewOnly && automixArtTransition,
+                            reduceMotion: effectiveReduceAnimation,
                             size: labelDiameter,
                             cornerRadius: labelDiameter * 0.5,
-                            placeholderSymbol: "music.note",
                             showBorder: false,
                             preservePreviousDuringLoad: false,
-                            preferredPixelSize: 1024
+                            preferredPixelSize: 1024,
+                            maxBlurRadius: 4.0
                         )
                         .clipShape(Circle())
                         .nowPlayingDockHideWhileFlying(enabled: dockEnabled)
@@ -316,8 +337,6 @@ extension VinylSkinView {
                         Circle()
                             .strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
                             .frame(width: labelDiameter * 0.94, height: labelDiameter * 0.94)
-
-                        spindleHole(platterRadius: platterRadius)
                     }
                     .rotationEffect(.degrees(angleDeg))
                 }
@@ -328,6 +347,13 @@ extension VinylSkinView {
                         .opacity(transform.sheenAlpha)
                         .allowsHitTesting(false)
                 }
+
+                // Center spindle hole: stays upright to overhead lighting (outside disc rotation),
+                // lifts/translates with the record during prev/next swaps, and hides in lockstep
+                // with the flying dock cover so there is never a ghost or double hole on minimize/restore.
+                spindleHole(platterRadius: platterRadius, liftAmount: liftAmount)
+                    .nowPlayingDockHideWhileFlying(enabled: dockEnabled)
+                    .allowsHitTesting(false)
             }
             .frame(width: platterRadius * 2, height: platterRadius * 2)
             .scaleEffect(CGFloat(transform.scale))
@@ -372,10 +398,54 @@ extension VinylSkinView {
         .frame(width: diameter, height: diameter)
     }
 
-    func spindleHole(platterRadius: CGFloat) -> some View {
-        Circle()
-            .fill(Color(white: 0.08))
-            .frame(width: max(8, platterRadius * 0.068), height: max(8, platterRadius * 0.068))
+    func turntableSpindlePin(platterRadius: CGFloat) -> some View {
+        let holeSize = max(8, platterRadius * 0.068)
+        let pinSize = max(5, holeSize * 0.66)
+        return ZStack {
+            Circle()
+                .fill(Color.black.opacity(0.45))
+                .frame(width: holeSize * 1.35, height: holeSize * 1.35)
+                .blur(radius: 1.5)
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [Color(white: 0.90), Color(white: 0.52), Color(white: 0.18)],
+                        center: .topLeading,
+                        startRadius: 0,
+                        endRadius: pinSize * 0.6
+                    )
+                )
+                .frame(width: pinSize, height: pinSize)
+                .overlay(
+                    Circle()
+                        .strokeBorder(.white.opacity(0.45), lineWidth: 0.7)
+                )
+        }
+    }
+
+    func spindleHole(platterRadius: CGFloat, liftAmount: Double = 0) -> some View {
+        let diameter = max(8, platterRadius * 0.068)
+        let seatedPinAlpha = max(0.0, 1.0 - liftAmount * 1.6)
+        let holeOpacity = 1.0 - 0.18 * liftAmount
+        return Circle()
+            .fill(Color(white: 0.08).opacity(holeOpacity))
+            .frame(width: diameter, height: diameter)
+            .overlay(
+                // Subtle brushed metal spindle pin visible when the record is seated on the platter;
+                // smoothly retracts as the record lifts off the stationary turntable pin underneath.
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color(white: 0.84), Color(white: 0.44), Color(white: 0.14)],
+                            center: .topLeading,
+                            startRadius: 0,
+                            endRadius: diameter * 0.45
+                        )
+                    )
+                    .frame(width: diameter * 0.42, height: diameter * 0.42)
+                    .scaleEffect(CGFloat(max(0.2, seatedPinAlpha)))
+                    .opacity(seatedPinAlpha)
+            )
             .overlay(
                 Circle()
                     .strokeBorder(
@@ -454,6 +524,35 @@ extension VinylSkinView {
             with: .color(.white.opacity(0.88 * alpha)),
             style: StrokeStyle(lineWidth: 3.5, lineCap: .round)
         )
+
+        if durationSeconds > 8.0, let upcoming = upcomingAutomixSummary, upcoming.outgoingMixOutSeconds > 0 {
+            let mixStart = min(0.98, max(0.05, upcoming.outgoingMixOutSeconds / durationSeconds))
+            let mixEnd = min(1.0, max(mixStart, (upcoming.outgoingMixOutSeconds + upcoming.crossfadeDurationSeconds) / durationSeconds))
+            let mixStartAngle = Angle(radians: geometry.armAngleRad(forProgress: mixStart))
+            let mixEndAngle = Angle(radians: geometry.armAngleRad(forProgress: mixEnd))
+            let isLive = automixLiveStatus != nil
+
+            var blendArc = Path()
+            blendArc.addArc(center: pivot, radius: r, startAngle: mixStartAngle, endAngle: mixEndAngle, clockwise: false)
+            ctx.stroke(
+                blendArc,
+                with: .color(.white.opacity((isLive ? 0.96 : 0.48) * alpha)),
+                style: StrokeStyle(lineWidth: isLive ? 5.0 : 3.5, lineCap: .round)
+            )
+
+            // Monochrome radial tick at mix-out groove point
+            let theta = geometry.armAngleRad(forProgress: mixStart)
+            let pIn = CGPoint(x: pivot.x + cos(theta) * (r - 5), y: pivot.y + sin(theta) * (r - 5))
+            let pOut = CGPoint(x: pivot.x + cos(theta) * (r + 5), y: pivot.y + sin(theta) * (r + 5))
+            var tick = Path()
+            tick.move(to: pIn)
+            tick.addLine(to: pOut)
+            ctx.stroke(
+                tick,
+                with: .color(.white.opacity((isLive ? 1.0 : 0.78) * alpha)),
+                style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
+            )
+        }
     }
 
     func formatTime(_ seconds: Double) -> String {

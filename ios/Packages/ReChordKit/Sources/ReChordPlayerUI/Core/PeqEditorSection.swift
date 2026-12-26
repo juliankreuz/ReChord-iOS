@@ -1,5 +1,5 @@
 // ReChordPlayerUI — 20-Band Parametric EQ (PEQ) profile manager, band inspector, and AutoEQ / Poweramp importer.
-// Follows Apple iOS HIG monochrome inset-card grammar & upstream EqualizerScreen.kt PEQ parity.
+// Follows Apple iOS HIG monochrome inset-card grammar & Android EqualizerScreen.kt PEQ parity.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import Foundation
@@ -28,9 +28,7 @@ struct PeqEditorSection: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            importCard
-
+        VStack(spacing: 0) {
             if let feedback = importFeedback {
                 HStack(spacing: 8) {
                     Image(systemName: feedback.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -54,13 +52,67 @@ struct PeqEditorSection: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(cardBackground)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(colors.surfaceVariant)
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
             }
 
-            profilesSection
+            // Profiles & Import group (matches Android EqualizerScreen.kt PEQ SettingsGroup)
+            ReChordSettingsGroup(
+                header: ReChordL10n.string("equalizer_peq_profiles", fallback: "Parametric EQ profiles"),
+                footer: ReChordL10n.string(
+                    "equalizer_peq_import_footer",
+                    fallback: "Supports Equalizer APO, AutoEQ, squig.link (.txt), and Poweramp (.json) files up to 20 bands."
+                ),
+                topSpacing: 18,
+                colors: colors
+            ) {
+                Button {
+                    showFileImporter = true
+                } label: {
+                    ReChordSettingsRow(
+                        icon: "square.and.arrow.down",
+                        title: ReChordL10n.string("equalizer_peq_import", fallback: "Import PEQ profile"),
+                        subtitle: ReChordL10n.string("equalizer_peq_import_subtitle", fallback: "Load AutoEQ .txt or Poweramp .json"),
+                        showChevron: true,
+                        colors: colors
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isControlsDisabled)
+
+                if player.settings.peqProfiles.isEmpty {
+                    ReChordRowDivider(colors: colors)
+                    ReChordSettingsRow(
+                        icon: "waveform.path.ecg",
+                        title: ReChordL10n.string("equalizer_peq_empty_title", fallback: "No PEQ profiles imported"),
+                        subtitle: ReChordL10n.string("equalizer_peq_empty_subtitle", fallback: "Import a .txt or .json file to apply parametric EQ"),
+                        colors: colors
+                    )
+                    .opacity(0.65)
+                } else {
+                    ForEach(player.settings.peqProfiles) { profile in
+                        ReChordRowDivider(colors: colors)
+                        profileRow(profile, selected: activeProfile?.id == profile.id)
+                    }
+                }
+            }
 
             if let activeProfile, !activeProfile.bands.isEmpty {
-                activeBandsSection(profile: activeProfile)
+                ReChordSettingsGroup(
+                    header: ReChordL10n.format(
+                        "equalizer_peq_bands_header",
+                        fallback: "Active bands (%1$d)",
+                        activeProfile.bands.count
+                    ),
+                    topSpacing: 20,
+                    colors: colors
+                ) {
+                    activeBandsContent(profile: activeProfile)
+                }
             }
         }
         .fileImporter(
@@ -118,93 +170,10 @@ struct PeqEditorSection: View {
         }
     }
 
-    // MARK: - Import Card
-
-    private var importCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                showFileImporter = true
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "square.and.arrow.down")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(colors.onBackground)
-                        .frame(width: 24, height: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(ReChordL10n.string("equalizer_peq_import", fallback: "Import PEQ profile"))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(colors.onBackground)
-                        Text(ReChordL10n.string("equalizer_peq_import_subtitle", fallback: "Load AutoEQ .txt or Poweramp .json"))
-                            .font(.caption)
-                            .foregroundStyle(colors.onSurfaceVariant)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(colors.onSurfaceVariant.opacity(0.7))
-                }
-                .padding(14)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .background(cardBackground)
-
-            Text(ReChordL10n.string(
-                "equalizer_peq_import_footer",
-                fallback: "Supports Equalizer APO, AutoEQ, squig.link (.txt), and Poweramp (.json) files up to 20 bands."
-            ))
-            .font(.caption)
-            .foregroundStyle(colors.onSurfaceVariant)
-            .padding(.horizontal, 4)
-        }
-    }
-
-    // MARK: - Profiles List
-
-    private var profilesSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(ReChordL10n.string("equalizer_peq_profiles", fallback: "Parametric EQ profiles").uppercased())
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(0.35)
-                .foregroundStyle(colors.onSurfaceVariant)
-                .padding(.horizontal, 4)
-
-            if player.settings.peqProfiles.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.title3)
-                        .foregroundStyle(colors.onSurfaceVariant.opacity(0.75))
-                    Text(ReChordL10n.string("equalizer_peq_empty_title", fallback: "No PEQ profiles imported"))
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(colors.onBackground)
-                    Text(ReChordL10n.string("equalizer_peq_empty_subtitle", fallback: "Import a .txt or .json file to apply parametric EQ"))
-                        .font(.caption)
-                        .foregroundStyle(colors.onSurfaceVariant)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 22)
-                .padding(.horizontal, 16)
-                .background(cardBackground)
-            } else {
-                VStack(spacing: 0) {
-                    let profiles = player.settings.peqProfiles
-                    ForEach(Array(profiles.enumerated()), id: \.element.id) { idx, profile in
-                        if idx > 0 {
-                            Divider()
-                                .overlay(colors.outline)
-                                .padding(.leading, 48)
-                        }
-                        profileRow(profile, selected: activeProfile?.id == profile.id)
-                    }
-                }
-                .background(cardBackground)
-            }
-        }
-    }
+    // MARK: - Profile Row
 
     private func profileRow(_ profile: PeqProfile, selected: Bool) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 4) {
             Button {
                 player.settings.setActivePeqProfile(profile.id)
                 if !player.settings.eqEnabled && !player.isEffectivePurePathActive {
@@ -214,10 +183,10 @@ struct PeqEditorSection: View {
                 ReChordHaptics.tick(enabled: player.settings.hapticFeedback)
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: selected ? "checkmark.circle.fill" : "slider.horizontal.3")
-                        .font(.system(size: 18, weight: .medium))
+                    Image(systemName: selected ? "checkmark" : "slider.horizontal.3")
+                        .font(.system(size: 16, weight: selected ? .semibold : .regular))
                         .foregroundStyle(selected ? colors.primary : colors.onSurfaceVariant)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 22, height: 22)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(profile.name)
                             .font(.subheadline.weight(selected ? .semibold : .regular))
@@ -235,102 +204,83 @@ struct PeqEditorSection: View {
                     }
                     Spacer(minLength: 4)
                 }
+                .padding(.vertical, 10)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isControlsDisabled)
 
-            Menu {
-                Button {
-                    renameDraft = profile.name
-                    renameTarget = profile
-                } label: {
-                    Label(ReChordL10n.string("rename", fallback: "Rename"), systemImage: "pencil")
-                }
-                Button(role: .destructive) {
-                    deleteTarget = profile
-                } label: {
-                    Label(ReChordL10n.string("delete", fallback: "Delete"), systemImage: "trash")
-                }
+            Button {
+                renameDraft = profile.name
+                renameTarget = profile
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 18))
+                Image(systemName: "pencil")
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(colors.onSurfaceVariant)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 38, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(ReChordL10n.string("more_options", fallback: "More options"))
+            .disabled(isControlsDisabled)
+            .accessibilityLabel(ReChordL10n.string("rename", fallback: "Rename"))
+
+            Button {
+                deleteTarget = profile
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .frame(width: 38, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isControlsDisabled)
+            .accessibilityLabel(ReChordL10n.string("delete", fallback: "Delete"))
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 4)
-        .padding(.vertical, 6)
+        .padding(.leading, 16)
+        .padding(.trailing, 6)
     }
 
     // MARK: - Active Bands Table
 
-    private func activeBandsSection(profile: PeqProfile) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(ReChordL10n.format(
-                "equalizer_peq_bands_header",
-                fallback: "Active bands (%1$d)",
-                profile.bands.count
-            ).uppercased())
-            .font(.system(size: 11, weight: .semibold))
-            .tracking(0.35)
-            .foregroundStyle(colors.onSurfaceVariant)
-            .padding(.horizontal, 4)
+    private func activeBandsContent(profile: PeqProfile) -> some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text(ReChordL10n.string("equalizer_preamp", fallback: "Preamp"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                Spacer()
+                Text(formatGain(profile.preampDb))
+                    .font(.caption.weight(.semibold).monospaced())
+                    .foregroundStyle(colors.onBackground)
+            }
 
-            VStack(spacing: 8) {
-                HStack {
-                    Text(ReChordL10n.string("equalizer_preamp", fallback: "Preamp"))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(colors.onSurfaceVariant)
+            Divider().overlay(colors.outline)
+
+            ForEach(Array(profile.bands.enumerated()), id: \.offset) { idx, band in
+                HStack(spacing: 8) {
+                    Text(String(
+                        format: "%02d  %-2s  %@",
+                        idx + 1,
+                        (filterCode(band.kind) as NSString).utf8String ?? "PK",
+                        formatFrequency(band.frequencyHz)
+                    ))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(colors.onBackground)
+                    .lineLimit(1)
                     Spacer()
-                    Text(formatGain(profile.preampDb))
-                        .font(.caption.weight(.semibold).monospaced())
-                        .foregroundStyle(colors.onBackground)
-                }
-
-                Divider().overlay(colors.outline)
-
-                ForEach(Array(profile.bands.enumerated()), id: \.offset) { idx, band in
-                    HStack(spacing: 8) {
-                        Text(String(
-                            format: "%02d  %-2s  %@",
-                            idx + 1,
-                            (filterCode(band.kind) as NSString).utf8String ?? "PK",
-                            formatFrequency(band.frequencyHz)
-                        ))
+                    Text(String(format: "%@   Q %.2f", formatGain(band.gainDb), band.q))
                         .font(.caption.monospaced())
-                        .foregroundStyle(colors.onBackground)
+                        .foregroundStyle(colors.onSurfaceVariant)
                         .lineLimit(1)
-                        Spacer()
-                        Text(String(format: "%@   Q %.2f", formatGain(band.gainDb), band.q))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(colors.onSurfaceVariant)
-                            .lineLimit(1)
-                    }
                 }
             }
-            .padding(14)
-            .background(cardBackground)
-            .opacity(isControlsDisabled ? 0.50 : 1.0)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     // MARK: - Helpers
-
-    @ViewBuilder
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(colors.surfaceVariant)
-            .overlay {
-                if colors.isAmoled {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(colors.outline, lineWidth: 0.75)
-                }
-            }
-    }
 
     private func handleFileImportResult(_ result: Result<[URL], Error>) {
         switch result {

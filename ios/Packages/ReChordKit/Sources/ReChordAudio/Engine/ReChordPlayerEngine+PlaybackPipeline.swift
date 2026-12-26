@@ -47,7 +47,10 @@ extension ReChordPlayerEngine {
         videoResolveTask = nil
         automixTask?.cancel()
         automixTask = nil
+        disarmAutomixSecondaryDeck()
         automixLiveStatus = nil
+        automixVisualState = nil
+        automixMixViewModel = nil
         upcomingAutomixSummary = nil
         automixActivePlan = nil
         automixActiveWindow = nil
@@ -73,6 +76,8 @@ extension ReChordPlayerEngine {
             stop()
             return
         }
+        let automixOffset = consumePendingAutomixStartOffset(for: song)
+        let automixStartAt: Double? = automixOffset > 0.05 ? automixOffset : nil
         wantsPlayback = true
         if let url = song.localURL, url.isFileURL {
             usingRemoteTransport = false
@@ -116,7 +121,7 @@ extension ReChordPlayerEngine {
                     await self.activateAndPlayProgressiveWebMOpus(
                         resolved: localSource,
                         for: song,
-                        startAtSeconds: nil,
+                        startAtSeconds: automixStartAt,
                         notifyStarted: true,
                         autoPlay: self.wantsPlayback,
                         loadGeneration: loadGen
@@ -128,7 +133,7 @@ extension ReChordPlayerEngine {
                 return
             }
             clock.reset(duration: song.durationSeconds ?? 0)
-            startDecoding(url: url, song: song, startOffsetSeconds: 0, autoPlay: true)
+            startDecoding(url: url, song: song, startOffsetSeconds: automixOffset, autoPlay: true, notifyStarted: true)
             schedulePreloadNextIfEligible(loadGeneration: loadGen)
             refreshAutomixPlanIfNeeded()
             return
@@ -206,7 +211,7 @@ extension ReChordPlayerEngine {
                         await self.activateAndPlayProgressiveWebMOpus(
                             resolved: cachedSource,
                             for: song,
-                            startAtSeconds: nil,
+                            startAtSeconds: automixStartAt,
                             notifyStarted: true,
                             autoPlay: shouldPlay,
                             loadGeneration: loadGen
@@ -216,7 +221,7 @@ extension ReChordPlayerEngine {
                         self.activeStreamSourceKind = cached.sourceKind
                         self.activeStreamSourceName = cached.sourceName ?? "Stream Cache"
                         self.remotePlayer.stop()
-                        self.startDecoding(url: cachedURL, song: song, startOffsetSeconds: 0, autoPlay: shouldPlay)
+                        self.startDecoding(url: cachedURL, song: song, startOffsetSeconds: automixOffset, autoPlay: shouldPlay)
                     }
                     guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
@@ -250,7 +255,7 @@ extension ReChordPlayerEngine {
                         await self.activateAndPlayProgressiveWebMOpus(
                             resolved: resolved,
                             for: effectiveSong,
-                            startAtSeconds: nil,
+                            startAtSeconds: automixStartAt,
                             notifyStarted: true,
                             autoPlay: shouldPlay,
                             loadGeneration: loadGen
@@ -260,7 +265,7 @@ extension ReChordPlayerEngine {
                         self.activeStreamSourceKind = .download
                         self.activeStreamSourceName = "Downloads"
                         self.remotePlayer.stop()
-                        self.startDecoding(url: resolved.url, song: effectiveSong, startOffsetSeconds: 0, autoPlay: shouldPlay)
+                        self.startDecoding(url: resolved.url, song: effectiveSong, startOffsetSeconds: automixOffset, autoPlay: shouldPlay)
                     }
                     guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
@@ -270,7 +275,7 @@ extension ReChordPlayerEngine {
                 await self.activateAndPlayRemote(
                     resolved: resolved,
                     for: effectiveSong,
-                    startAtSeconds: nil,
+                    startAtSeconds: automixStartAt,
                     notifyStarted: true,
                     autoPlay: shouldPlay,
                     loadGeneration: loadGen
@@ -531,8 +536,7 @@ extension ReChordPlayerEngine {
             isDoPActive: false,
             isDolbyAtmos: isAtmos
         )
-        recomputeFidelity()
-        applyPlaybackTuningToNodes()
+        syncDspSettings()
         remotePlayer.load(source: resolved, autoPlay: effectiveAutoPlay, startAtSeconds: startAtSeconds)
         isBuffering = false
         isPlaying = effectiveAutoPlay

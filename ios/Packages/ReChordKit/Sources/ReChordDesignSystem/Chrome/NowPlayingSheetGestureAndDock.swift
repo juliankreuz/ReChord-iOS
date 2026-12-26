@@ -146,6 +146,7 @@ private struct NowPlayingDockTargetModifier: ViewModifier {
     let landsAt: Double
     let usesCustomShapeMask: Bool
     let targetScale: CGFloat
+    let spindleDiameter: CGFloat
     let enabled: Bool
     let angleProvider: (@MainActor () -> Double)?
 
@@ -178,6 +179,7 @@ private struct NowPlayingDockTargetModifier: ViewModifier {
             cornerRadius: cornerRadius * safeScale,
             landsAt: landsAt,
             usesCustomShapeMask: usesCustomShapeMask,
+            spindleDiameter: spindleDiameter * safeScale,
             angleProvider: angleProvider,
             token: anchorToken
         )
@@ -218,6 +220,9 @@ private struct NowPlayingDockTargetModifier: ViewModifier {
             .onChange(of: usesCustomShapeMask) { _, _ in
                 reportCurrentTarget()
             }
+            .onChange(of: spindleDiameter) { _, _ in
+                reportCurrentTarget()
+            }
             .onDisappear {
                 controller?.clearTargetArtwork(token: anchorToken)
             }
@@ -256,6 +261,7 @@ public extension View {
         landsAt: Double = 1.0,
         usesCustomShapeMask: Bool = false,
         targetScale: CGFloat = 1.0,
+        spindleDiameter: CGFloat = 0,
         enabled: Bool = true,
         angleProvider: (@MainActor () -> Double)? = nil
     ) -> some View {
@@ -265,6 +271,7 @@ public extension View {
                 landsAt: landsAt,
                 usesCustomShapeMask: usesCustomShapeMask,
                 targetScale: targetScale,
+                spindleDiameter: spindleDiameter,
                 enabled: enabled,
                 angleProvider: angleProvider
             )

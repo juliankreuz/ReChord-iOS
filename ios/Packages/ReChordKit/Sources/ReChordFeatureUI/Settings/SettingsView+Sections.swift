@@ -129,12 +129,24 @@ extension SettingsView {
                 list.append(CategoryRowEntry(id: "atmos", divided: false, view: AnyView(
                     ReChordSettingsToggleRow(
                         icon: "dot.radiowaves.left.and.right",
-                        title: "Dolby Atmos",
-                        subtitle: "Play the more immersive, surround version of a song when there is one.",
+                        title: ReChordL10n.string("dolby_atmos", fallback: "Dolby Atmos"),
+                        subtitle: player.isEffectivePurePathActive
+                            ? ReChordL10n.string(
+                                "bit_perfect_bypassed_footer",
+                                fallback: "Bypassed while Pure Path is active"
+                            )
+                            : ReChordL10n.string(
+                                "dolby_atmos_subtitle",
+                                fallback: "Play the more immersive, surround version of a song when there is one."
+                            ),
                         isOn: Binding(
-                            get: { player.settings.dolbyAtmosSpatial },
-                            set: { player.settings.dolbyAtmosSpatial = $0 }
+                            get: { !player.isEffectivePurePathActive && player.settings.dolbyAtmosSpatial },
+                            set: { newValue in
+                                guard !player.isEffectivePurePathActive else { return }
+                                player.settings.dolbyAtmosSpatial = newValue
+                            }
                         ),
+                        disabled: player.isEffectivePurePathActive,
                         colors: colors
                     )
                 )))
@@ -251,7 +263,7 @@ extension SettingsView {
 
         // 2. Playback
         let playbackTitle = ReChordL10n.string("playback", fallback: "Playback")
-        if matches(playbackTitle, "Playback", "Pure Path", "USB", "DAC", "DoP", "ReplayGain", "Preamp", "Clipping", "Crossfade", "Gapless", "Skip Silence", "Shuffle", "Fade", "Sleep Timer", "Equalizer", "EQ", "PEQ", "Parametric", "AutoEQ", "Speed", "Pitch", "Tempo", "432", "432Hz", "528", "528Hz", "Tuning", "Concert tuning", "Automix", "AutoMix", "Beatmatch", "Harmonic", "Smart queue", "Transition style", "Loudness matching") {
+        if matches(playbackTitle, "Playback", "Pure Path", "USB", "DAC", "DoP", "ReplayGain", "Preamp", "Clipping", "Crossfade", "Gapless", "Skip Silence", "Shuffle", "Fade", "Sleep Timer", "Equalizer", "EQ", "PEQ", "Parametric", "AutoEQ", "Speed", "Pitch", "Tempo", "432", "432Hz", "528", "528Hz", "Tuning", "Concert tuning", "Spatial", "Spatial audio", "Stereo Expand", "Stereo Widener", "Surround", "Automix", "AutoMix", "Beatmatch", "Harmonic", "Smart queue", "Transition style", "Loudness matching") {
             list.append(CategoryRowEntry(id: "playback", view: AnyView(
                 NavigationLink {
                     PlaybackSettingsSubmenu(

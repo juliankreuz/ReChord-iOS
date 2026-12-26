@@ -5,9 +5,10 @@
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
 import AuthenticationServices
+import ReChordAudio
 import ReChordCore
-import ReChordNetwork
 import ReChordDesignSystem
+import ReChordNetwork
 import SwiftUI
 
 // MARK: - Account & Integrations Screen
@@ -15,6 +16,7 @@ import SwiftUI
 public struct AccountAndIntegrationsSettingsView: View {
     public let online: OnlineMusicStore
     public let settings: AppSettings
+    public let player: ReChordPlayerEngine?
     @Binding public var showSignIn: Bool
     public var onOpenAccountSwitcher: (() -> Void)?
 
@@ -23,6 +25,7 @@ public struct AccountAndIntegrationsSettingsView: View {
 
     @State private var isSpotifyConnected = false
     @State private var isDiscordConnected = false
+    @State private var isDiscordSessionExpired = false
     @State private var hasListenBrainzToken = false
     @State private var openListenBrainz = false
     @State private var openSpotifySettings = false
@@ -35,11 +38,13 @@ public struct AccountAndIntegrationsSettingsView: View {
     public init(
         online: OnlineMusicStore,
         settings: AppSettings,
+        player: ReChordPlayerEngine? = nil,
         showSignIn: Binding<Bool>,
         onOpenAccountSwitcher: (() -> Void)? = nil
     ) {
         self.online = online
         self.settings = settings
+        self.player = player
         self._showSignIn = showSignIn
         self.onOpenAccountSwitcher = onOpenAccountSwitcher
     }
@@ -56,21 +61,31 @@ public struct AccountAndIntegrationsSettingsView: View {
         if let name = online.activeAccountDisplayName, !name.isEmpty {
             return name
         }
-        return "YouTube Music default profile"
+        return ReChordL10n.string("default_youtube_profile", fallback: "YouTube Music default profile")
     }
 
     private var discordSubtitle: String {
-        guard isDiscordConnected else { return "Tap to connect" }
-        guard settings.discordRpcEnabled else { return "Connected · Presence off" }
+        if isDiscordSessionExpired {
+            return ReChordL10n.string("discord_session_expired", fallback: "Session expired — tap to sign in again")
+        }
+        guard isDiscordConnected else {
+            return ReChordL10n.string("tap_to_connect", fallback: "Tap to connect")
+        }
+        guard settings.discordRpcEnabled else {
+            return ReChordL10n.string("connected_presence_off", fallback: "Connected · Presence off")
+        }
         let user = settings.discordUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        return user.isEmpty ? "Sharing listens" : "Sharing as \(user)"
+        if !user.isEmpty {
+            return ReChordL10n.format("sharing_as", fallback: "Sharing as @%@", user)
+        }
+        return ReChordL10n.string("sharing_listens", fallback: "Sharing listens")
     }
 
     private var listenBrainzSubtitle: String {
-        if hasListenBrainzToken {
-            return settings.listenBrainzEnabled ? "Connected · Scrobbling on" : "Connected · Paused"
+        if settings.listenBrainzEnabled && hasListenBrainzToken {
+            return ReChordL10n.string("connected", fallback: "Connected")
         }
-        return "Tap to configure"
+        return ReChordL10n.string("enter_token_to_enable", fallback: "Enter token to enable")
     }
 
     public var body: some View {
@@ -81,7 +96,10 @@ public struct AccountAndIntegrationsSettingsView: View {
                     if !isLocalOnly {
                         ReChordSettingsGroup(
                             footer: online.isSignedInToYouTube
-                                ? "A Google account can have Personal and Brand profiles. Each has its own library, likes and history."
+                                ? ReChordL10n.string(
+                                    "account_profiles_help",
+                                    fallback: "A Google account can have Personal and Brand profiles. Each has its own library, likes and history."
+                                )
                                 : nil,
                             topSpacing: 16,
                             colors: colors
@@ -108,7 +126,7 @@ public struct AccountAndIntegrationsSettingsView: View {
                                 } label: {
                                     ReChordSettingsRow(
                                         icon: "person.2",
-                                        title: "Listen as",
+                                        title: ReChordL10n.string("listen_as", fallback: "Listen as"),
                                         subtitle: activeChannelSubtitle,
                                         showChevron: true,
                                         colors: colors
@@ -126,7 +144,7 @@ public struct AccountAndIntegrationsSettingsView: View {
                                             .font(.system(size: 18, weight: .regular))
                                             .foregroundStyle(ReChordPalette.accentRed)
                                             .frame(width: 22, height: 22, alignment: .center)
-                                        Text("Sign Out")
+                                        Text(ReChordL10n.string("sign_out", fallback: "Sign Out"))
                                             .font(.system(size: 16, weight: .medium))
                                             .foregroundStyle(ReChordPalette.accentRed)
                                         Spacer()
@@ -195,22 +213,27 @@ public struct AccountAndIntegrationsSettingsView: View {
 
                     // 3. Rich Presence (Discord) Group
                     ReChordSettingsGroup(
-                        header: "Rich Presence",
-                        footer: "Show what you are playing on your Discord profile.",
+                        header: ReChordL10n.string("rich_presence", fallback: "Rich presence"),
+                        footer: ReChordL10n.string(
+                            "rich_presence_footer",
+                            fallback: "Show what you are playing on your Discord profile."
+                        ),
                         topSpacing: isLocalOnly ? 16 : 26,
                         colors: colors
                     ) {
                         NavigationLink {
                             DiscordSettingsView(
                                 settings: settings,
+                                player: player,
                                 onStatusChanged: { connected in
                                     isDiscordConnected = connected
+                                    if connected { isDiscordSessionExpired = false }
                                 }
                             )
                         } label: {
                             ReChordSettingsRow(
                                 icon: "gamecontroller",
-                                title: "Discord",
+                                title: ReChordL10n.string("discord", fallback: "Discord"),
                                 subtitle: discordSubtitle,
                                 showChevron: true,
                                 colors: colors
@@ -221,8 +244,11 @@ public struct AccountAndIntegrationsSettingsView: View {
 
                     // 4. Scrobbling (ListenBrainz) Group with inline monochrome switch
                     ReChordSettingsGroup(
-                        header: "Scrobbling",
-                        footer: "Scrobble your listens to ListenBrainz.",
+                        header: ReChordL10n.string("scrobbling", fallback: "Scrobbling"),
+                        footer: ReChordL10n.string(
+                            "listenbrainz_token_description",
+                            fallback: "Paste your ListenBrainz user token to enable scrobbling."
+                        ),
                         colors: colors
                     ) {
                         HStack(spacing: 12) {
@@ -230,7 +256,7 @@ public struct AccountAndIntegrationsSettingsView: View {
                                 openListenBrainz = true
                             } label: {
                                 HStack(spacing: 14) {
-                                    Image(systemName: "waveform.path.ecg")
+                                    Image(systemName: "cloud")
                                         .font(.system(size: 18, weight: .regular))
                                         .foregroundStyle(colors.onBackground)
                                         .frame(width: 22, height: 22, alignment: .center)
@@ -251,12 +277,13 @@ public struct AccountAndIntegrationsSettingsView: View {
                             }
                             .buttonStyle(.plain)
 
-                            Toggle("ListenBrainz scrobbling", isOn: Binding(
+                            Toggle("ListenBrainz", isOn: Binding(
                                 get: { settings.listenBrainzEnabled && hasListenBrainzToken },
                                 set: { wantOn in
                                     if wantOn {
                                         if hasListenBrainzToken {
                                             settings.listenBrainzEnabled = true
+                                            NotificationCenter.default.post(name: .rechordListenBrainzTokenDidChange, object: nil)
                                         } else {
                                             openListenBrainz = true
                                         }
@@ -276,9 +303,15 @@ public struct AccountAndIntegrationsSettingsView: View {
                             ReChordRowDivider(colors: colors)
 
                             ReChordSettingsToggleRow(
-                                icon: "person",
-                                title: "Scrobble Primary Artist Only",
-                                subtitle: "Strip featured collaborators when submitting listens",
+                                icon: "waveform",
+                                title: ReChordL10n.string(
+                                    "scrobble_primary_artist_only",
+                                    fallback: "Only scrobble primary artist"
+                                ),
+                                subtitle: ReChordL10n.string(
+                                    "scrobble_primary_artist_only_subtitle",
+                                    fallback: "Use the first artist when a track credits multiple artists"
+                                ),
                                 isOn: Binding(
                                     get: { settings.scrobblePrimaryArtistOnly },
                                     set: { settings.scrobblePrimaryArtistOnly = $0 }
@@ -312,7 +345,7 @@ public struct AccountAndIntegrationsSettingsView: View {
                 .zIndex(20)
             }
         }
-        .navigationTitle("Account & Integrations")
+        .navigationTitle(ReChordL10n.string("account_integrations", fallback: "Account & Integrations"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -328,6 +361,9 @@ public struct AccountAndIntegrationsSettingsView: View {
         }
         .task {
             await refreshIntegrationStates()
+            for await _ in NotificationCenter.default.notifications(named: .rechordDiscordSessionDidExpire) {
+                isDiscordSessionExpired = true
+            }
         }
         .onChange(of: online.authRevision) { _, _ in
             refreshTask?.cancel()
@@ -387,7 +423,14 @@ public struct AccountAndIntegrationsSettingsView: View {
         async let lb = ListenBrainzClient.shared.hasSavedToken()
         let (spotify, discordLegacy, discordOAuth, listenBrainz) = await (sp, dcLegacy, dcOAuth, lb)
         isSpotifyConnected = spotify
-        isDiscordConnected = (discordOAuth != nil) || discordLegacy
+        if let tokens = discordOAuth {
+            let expiredWithoutRefresh = tokens.isExpired() && (tokens.refreshToken?.isEmpty ?? true)
+            isDiscordSessionExpired = expiredWithoutRefresh
+            isDiscordConnected = !expiredWithoutRefresh
+        } else {
+            isDiscordSessionExpired = false
+            isDiscordConnected = discordLegacy
+        }
         hasListenBrainzToken = listenBrainz
         if online.isSignedInToYouTube && online.currentAccount == nil {
             await online.loadAccount()
@@ -440,17 +483,17 @@ struct ReChordAccountCard: View {
     private var primaryTitle: String {
         if isSignedIn {
             if let name, !name.isEmpty { return name }
-            return "Signed in"
+            return ReChordL10n.string("signed_in", fallback: "Signed in")
         }
-        return "Not signed in"
+        return ReChordL10n.string("not_signed_in", fallback: "Not signed in")
     }
 
     private var secondarySubtitle: String {
         if isSignedIn {
             if let email, !email.isEmpty { return email }
-            return "YouTube Music account"
+            return ReChordL10n.string("default_youtube_profile", fallback: "YouTube Music account")
         }
-        return "Tap to sign in with Google"
+        return ReChordL10n.string("tap_to_connect", fallback: "Tap to sign in with Google")
     }
 
     @ViewBuilder

@@ -277,6 +277,10 @@ extension InnerTubeParser {
             return (resolvedArtist, knownAlbum ?? partAlbum, refs, duration)
         }
 
+        let playlistItemData = item["playlistItemData"] as? [String: Any]
+        let setVideoId = (playlistItemData?["playlistSetVideoId"] as? String)
+            ?? (playlistItemData?["setVideoId"] as? String)
+
         // 1. Direct track identity (`playlistItemData.videoId` or `navigationEndpoint.watchEndpoint.videoId`)
         if let directVideoId = extractDirectVideoId(from: item) {
             let meta = resolvedTrackMetadata()
@@ -293,6 +297,7 @@ extension InnerTubeParser {
                 albumName: meta.albumName,
                 isVideo: isVideo,
                 isExplicit: isExplicit,
+                setVideoId: setVideoId,
                 sourceKind: .youtube,
                 codecName: nil
             )
@@ -331,6 +336,7 @@ extension InnerTubeParser {
                 albumName: meta.albumName,
                 isVideo: isVideo,
                 isExplicit: isExplicit,
+                setVideoId: setVideoId,
                 sourceKind: .youtube,
                 codecName: nil
             )

@@ -10,6 +10,7 @@ extension OnlineMusicStore {
         if !force && (!libraryShelves.isEmpty || !youtubeLikedSongs.isEmpty || !librarySongs.isEmpty) { return }
         if force {
             libraryLoadGeneration += 1
+            playlistOwnershipCache.removeAll()
         }
         let generation = libraryLoadGeneration
         let signedIn = await innerTube.isSignedIn
@@ -23,6 +24,7 @@ extension OnlineMusicStore {
                 youtubeLikedSongIds = []
                 librarySongs = []
                 likedContinuationToken = nil
+                playlistOwnershipCache.removeAll()
                 libraryError = nil
                 isLoadingLibrary = false
             }
@@ -77,6 +79,11 @@ extension OnlineMusicStore {
             youtubeLikedSongs = merged
             youtubeLikedSongIds = seen
             likedContinuationToken = (addedAny && page.continuationToken != token) ? page.continuationToken : nil
+            syncPlaylistTrackCount(
+                playlistId: "VLLM",
+                count: merged.count,
+                hasMore: likedContinuationToken != nil
+            )
         } catch {
             if generation == libraryLoadGeneration {
                 likedContinuationToken = nil
@@ -276,6 +283,7 @@ extension OnlineMusicStore {
         )
 
         recordPlaylistMembership(playlistId: canonicalId, songs: songs)
+        recordPlaylistOwnership(playlistId: canonicalId, isOwned: true)
 
         let newItem = BrowseItem.collection(collection)
         if let idx = libraryShelves.firstIndex(where: { $0.id == "FEmusic_liked_playlists" }) {

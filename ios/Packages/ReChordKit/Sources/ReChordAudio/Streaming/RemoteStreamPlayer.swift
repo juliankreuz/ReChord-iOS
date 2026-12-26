@@ -11,11 +11,14 @@ import ReChordCore
 import ReChordDSP
 import Synchronization
 
-/// Per-item, lock-free context owned by `MTAudioProcessingTap` for read-only heard-bass observation.
+/// Per-item, lock-free context owned by `MTAudioProcessingTap` for stereo spatial widening
+/// (non-Atmos stereo items only) and read-only heard-bass observation.
 /// Each `AVPlayerItem` gets its own instance so overlapping teardown never causes concurrent writers.
-private final class HeardBassTapContext: @unchecked Sendable {
+private final class RemoteAudioTapContext: @unchecked Sendable {
     let analyzer = HeardBassAnalyzer()
+    let spatial = RealtimeSpatialAudio()
     let enabled = Atomic<Bool>(false)
+    let spatialEnabled = Atomic<Bool>(false)
     var sampleRate: Double = 48_000
     var channelCount: Int32 = 2
     var isNonInterleaved: Bool = true
@@ -119,8 +122,20 @@ final class RemoteStreamPlayer {
     private var desiredPlayIntent: Bool = false
     private(set) var desiredPlaybackRate: Float = 1.0
     private var isSpectrumEnabled: Bool = false
+    private var isSpatialAudioEnabled: Bool = false
+    private var isPurePathActive: Bool = false
     private var currentSourceIsHLS: Bool = false
-    private var activeTapContext: HeardBassTapContext?
+    private var currentItemIsSpatialOrMultichannel: Bool = false
+    private var activeTapContext: RemoteAudioTapContext?
+
+    /// True when the active `AVPlayerItem` has our stereo `MTAudioProcessingTap` attached
+    /// (non-HLS, non-Atmos, stereo) so ReChord's in-app Spatial Audio stereo widener is active.
+    var isSpatialWidenerActiveOnCurrentItem: Bool {
+        guard isSpatialAudioEnabled, !isPurePathActive, !currentSourceIsHLS, !currentItemIsSpatialOrMultichannel else {
+            return false
+        }
+        return activeTapContext != nil
+    }
 
     deinit {
         let task = formatInspectTaskBox.withLock { box -> Task<Void, Never>? in
@@ -171,6 +186,7 @@ final class RemoteStreamPlayer {
         let asset = AVURLAsset(url: source.url, options: assetOptions)
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .spectral
+        item.allowedAudioSpatializationFormats = isPurePathActive ? [] : .monoStereoAndMultichannel
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
         player.defaultRate = desiredPlaybackRate
@@ -389,6 +405,7 @@ final class RemoteStreamPlayer {
 
     func seek(to seconds: Double) {
         activeTapContext?.analyzer.clear()
+        activeTapContext?.spatial.resetState()
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         audioPlayer?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         if !videoSharesAudioPlayer {
@@ -402,6 +419,21 @@ final class RemoteStreamPlayer {
         if !enabled {
             activeTapContext?.analyzer.clear()
         }
+    }
+
+    func setSpatialAudioEnabled(_ enabled: Bool) {
+        isSpatialAudioEnabled = enabled
+        let effective = enabled && !isPurePathActive && !currentItemIsSpatialOrMultichannel
+        activeTapContext?.spatialEnabled.store(effective, ordering: .releasing)
+        activeTapContext?.spatial.setEnabled(effective)
+    }
+
+    func setPurePathActive(_ active: Bool) {
+        isPurePathActive = active
+        audioPlayer?.currentItem?.allowedAudioSpatializationFormats = active ? [] : .monoStereoAndMultichannel
+        let effective = isSpatialAudioEnabled && !active && !currentItemIsSpatialOrMultichannel
+        activeTapContext?.spatialEnabled.store(effective, ordering: .releasing)
+        activeTapContext?.spatial.setEnabled(effective)
     }
 
     /// Returns heard bass loudness in `[0...1]` aligned to `AVPlayer.currentTime()`, or `-1` when unheard/unavailable.
@@ -537,10 +569,6 @@ final class RemoteStreamPlayer {
             }
             if Task.isCancelled || self.audioPlayer?.currentItem !== item { return }
 
-            if !self.currentSourceIsHLS && item.audioMix == nil {
-                self.attachHeardBassTap(to: item, audioTrack: track)
-            }
-
             let descriptions = (try? await track.load(.formatDescriptions)) ?? []
             let estimatedRate = (try? await track.load(.estimatedDataRate)) ?? 0
             if Task.isCancelled || self.audioPlayer?.currentItem !== item { return }
@@ -579,6 +607,14 @@ final class RemoteStreamPlayer {
                 }
             }
 
+            let isSpatialOrMultichannel = isDolbyAtmos || (channelCount ?? 2) > 2
+            self.currentItemIsSpatialOrMultichannel = isSpatialOrMultichannel
+            // Never attach an MTAudioProcessingTap / AVAudioMix to Dolby Atmos or multichannel items:
+            // CoreMedia mixes tapped tracks down to stereo PCM, which would destroy native Atmos & Spatial Audio.
+            if !self.currentSourceIsHLS && !isSpatialOrMultichannel && item.audioMix == nil {
+                self.attachAudioTap(to: item, audioTrack: track)
+            }
+
             let bitrateKbps: Int? = estimatedRate > 0 ? Int((estimatedRate / 1000.0).rounded()) : nil
             self.onMeasuredFormat?(MeasuredRemoteAudioFormat(
                 codecName: codecName,
@@ -591,10 +627,13 @@ final class RemoteStreamPlayer {
         }
     }
 
-    private func attachHeardBassTap(to item: AVPlayerItem, audioTrack: AVAssetTrack) {
-        let context = HeardBassTapContext()
+    private func attachAudioTap(to item: AVPlayerItem, audioTrack: AVAssetTrack) {
+        let context = RemoteAudioTapContext()
         context.enabled.store(isSpectrumEnabled, ordering: .relaxed)
-        guard let tap = Self.createHeardBassTap(context: context) else { return }
+        let spatialOn = isSpatialAudioEnabled && !isPurePathActive && !currentItemIsSpatialOrMultichannel
+        context.spatialEnabled.store(spatialOn, ordering: .releasing)
+        context.spatial.setEnabled(spatialOn)
+        guard let tap = Self.createAudioTap(context: context) else { return }
 
         let inputParams = AVMutableAudioMixInputParameters(track: audioTrack)
         inputParams.audioTapProcessor = tap
@@ -604,27 +643,28 @@ final class RemoteStreamPlayer {
         item.audioMix = audioMix
     }
 
-    nonisolated private static func createHeardBassTap(context: HeardBassTapContext) -> MTAudioProcessingTap? {
+    nonisolated private static func createAudioTap(context: RemoteAudioTapContext) -> MTAudioProcessingTap? {
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: Unmanaged.passUnretained(context).toOpaque(),
             init: { _, clientInfo, tapStorageOut in
                 guard let clientInfo else { return }
-                _ = Unmanaged<HeardBassTapContext>.fromOpaque(clientInfo).retain()
+                _ = Unmanaged<RemoteAudioTapContext>.fromOpaque(clientInfo).retain()
                 tapStorageOut.pointee = clientInfo
             },
             finalize: { tap in
                 let storage = MTAudioProcessingTapGetStorage(tap)
-                Unmanaged<HeardBassTapContext>.fromOpaque(storage).release()
+                Unmanaged<RemoteAudioTapContext>.fromOpaque(storage).release()
             },
             prepare: { tap, _, processingFormat in
                 let storage = MTAudioProcessingTapGetStorage(tap)
-                let ctx = Unmanaged<HeardBassTapContext>.fromOpaque(storage).takeUnretainedValue()
+                let ctx = Unmanaged<RemoteAudioTapContext>.fromOpaque(storage).takeUnretainedValue()
                 let asbd = processingFormat.pointee
                 ctx.sampleRate = asbd.mSampleRate > 0 ? asbd.mSampleRate : 48_000
                 ctx.channelCount = max(1, Int32(asbd.mChannelsPerFrame))
                 ctx.isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
                 ctx.isFloat32 = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0 && asbd.mBitsPerChannel == 32
+                ctx.spatial.setSampleRate(ctx.sampleRate)
             },
             unprepare: nil,
             process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
@@ -642,17 +682,16 @@ final class RemoteStreamPlayer {
                 guard frames > 0 else { return }
 
                 let storage = MTAudioProcessingTapGetStorage(tap)
-                let ctx = Unmanaged<HeardBassTapContext>.fromOpaque(storage).takeUnretainedValue()
+                let ctx = Unmanaged<RemoteAudioTapContext>.fromOpaque(storage).takeUnretainedValue()
                 if (flagsOut.pointee & kMTAudioProcessingTapFlag_StartOfStream) != 0 {
                     ctx.analyzer.clear()
+                    ctx.spatial.resetState()
                 }
-                guard ctx.enabled.load(ordering: .relaxed), ctx.isFloat32 else { return }
+                guard ctx.isFloat32 else { return }
 
-                let startTime = timeRange.start
-                guard startTime.isNumeric else { return }
-                let startSec = startTime.seconds
-                guard startSec.isFinite else { return }
-                let firstFrameTimeUs = Int64((startSec * 1_000_000.0).rounded())
+                let runSpatial = ctx.channelCount == 2 && ctx.spatialEnabled.load(ordering: .acquiring)
+                let runBass = ctx.enabled.load(ordering: .relaxed)
+                guard runSpatial || runBass else { return }
 
                 let abl = UnsafeMutableAudioBufferListPointer(bufferListInOut)
                 if ctx.isNonInterleaved {
@@ -661,21 +700,29 @@ final class RemoteStreamPlayer {
                           let leftData = leftBuf.mData?.assumingMemoryBound(to: Float.self) else {
                         return
                     }
-                    let rightData: UnsafePointer<Float>?
+                    let rightMutable: UnsafeMutablePointer<Float>?
                     if abl.count >= 2,
                        Int(abl[1].mDataByteSize) >= frames * MemoryLayout<Float>.size,
                        let rightRaw = abl[1].mData?.assumingMemoryBound(to: Float.self) {
-                        rightData = UnsafePointer(rightRaw)
+                        rightMutable = rightRaw
                     } else {
-                        rightData = nil
+                        rightMutable = nil
                     }
-                    ctx.analyzer.observePlanar(
-                        left: UnsafePointer(leftData),
-                        right: rightData,
-                        frameCount: frames,
-                        sampleRate: ctx.sampleRate,
-                        firstFrameTimeUs: firstFrameTimeUs
-                    )
+                    if runSpatial, let rightMutable {
+                        ctx.spatial.processPlanar(left: leftData, right: rightMutable, frameCount: frames)
+                    }
+                    if runBass {
+                        let startTime = timeRange.start
+                        guard startTime.isNumeric, startTime.seconds.isFinite else { return }
+                        let firstFrameTimeUs = Int64((startTime.seconds * 1_000_000.0).rounded())
+                        ctx.analyzer.observePlanar(
+                            left: UnsafePointer(leftData),
+                            right: rightMutable.map { UnsafePointer($0) },
+                            frameCount: frames,
+                            sampleRate: ctx.sampleRate,
+                            firstFrameTimeUs: firstFrameTimeUs
+                        )
+                    }
                 } else {
                     let requiredBytes = frames * Int(ctx.channelCount) * MemoryLayout<Float>.size
                     guard let buf = abl.first,
@@ -683,13 +730,21 @@ final class RemoteStreamPlayer {
                           let data = buf.mData?.assumingMemoryBound(to: Float.self) else {
                         return
                     }
-                    ctx.analyzer.observeInterleaved(
-                        samples: UnsafePointer(data),
-                        channelCount: ctx.channelCount,
-                        frameCount: frames,
-                        sampleRate: ctx.sampleRate,
-                        firstFrameTimeUs: firstFrameTimeUs
-                    )
+                    if runSpatial {
+                        ctx.spatial.processInterleaved(data, frameCount: frames)
+                    }
+                    if runBass {
+                        let startTime = timeRange.start
+                        guard startTime.isNumeric, startTime.seconds.isFinite else { return }
+                        let firstFrameTimeUs = Int64((startTime.seconds * 1_000_000.0).rounded())
+                        ctx.analyzer.observeInterleaved(
+                            samples: UnsafePointer(data),
+                            channelCount: ctx.channelCount,
+                            frameCount: frames,
+                            sampleRate: ctx.sampleRate,
+                            firstFrameTimeUs: firstFrameTimeUs
+                        )
+                    }
                 }
             }
         )
@@ -714,9 +769,12 @@ final class RemoteStreamPlayer {
         formatInspectTask?.cancel()
         formatInspectTask = nil
         activeTapContext?.enabled.store(false, ordering: .relaxed)
+        activeTapContext?.spatialEnabled.store(false, ordering: .releasing)
+        activeTapContext?.spatial.setEnabled(false)
         activeTapContext?.analyzer.clear()
         activeTapContext = nil
         currentSourceIsHLS = false
+        currentItemIsSpatialOrMultichannel = false
         statusObservation?.invalidate()
         statusObservation = nil
         videoStatusObservation?.invalidate()

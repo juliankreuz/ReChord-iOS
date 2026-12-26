@@ -24,6 +24,7 @@ public final class ReChordAppContainer {
     public let remoteLibraries: RemoteLibraryStore
     public let jellyfinStore: JellyfinStore
     public let listenTogether: ListenTogetherStore
+    public let scrobblePresence: ScrobblePresenceCoordinator
 
     public private(set) var incomingDeepLink: ReChordDeepLinkRequest?
     private var hasActivatedScene = false
@@ -141,7 +142,7 @@ public final class ReChordAppContainer {
                 : appSettings.wifiAudioQuality
             let tier = OnlineMusicStore.addonQualityTier(
                 for: activeQuality,
-                dolbyAtmos: appSettings.dolbyAtmosSpatial
+                dolbyAtmos: appSettings.dolbyAtmosSpatial && !(audioEngine?.isEffectivePurePathActive ?? false)
             )
             let inParty = audioEngine?.isInListenTogetherParty ?? false
             let effectiveDirectStream = appSettings.directSourceStream
@@ -188,7 +189,7 @@ public final class ReChordAppContainer {
                 : appSettings.wifiAudioQuality
             let tier = OnlineMusicStore.addonQualityTier(
                 for: activeQuality,
-                dolbyAtmos: appSettings.dolbyAtmosSpatial
+                dolbyAtmos: appSettings.dolbyAtmosSpatial && !(audioEngine?.isEffectivePurePathActive ?? false)
             )
             guard let resolved = await onlineStore.resolveAddonUpgrade(
                 for: song,
@@ -215,7 +216,7 @@ public final class ReChordAppContainer {
             let activeQuality = isCellular ? appSettings.mobileAudioQuality : appSettings.wifiAudioQuality
             let tier = OnlineMusicStore.addonQualityTier(
                 for: activeQuality,
-                dolbyAtmos: appSettings.dolbyAtmosSpatial
+                dolbyAtmos: appSettings.dolbyAtmosSpatial && !(audioEngine?.isEffectivePurePathActive ?? false)
             )
             let inParty = audioEngine?.isInListenTogetherParty ?? false
             let effectiveDirectStream = appSettings.directSourceStream
@@ -322,6 +323,7 @@ public final class ReChordAppContainer {
         self.remoteLibraries = remoteLibraryStore
         self.jellyfinStore = jellyfin
         self.listenTogether = listenTogetherStore
+        self.scrobblePresence = ScrobblePresenceCoordinator(player: audioEngine, settings: appSettings)
     }
 
     public func consumeDeepLink() {
@@ -367,12 +369,15 @@ public final class ReChordAppContainer {
         async let statsBoot: Void = statsStore.hydrateFromDiskIfNeeded()
         async let onlineBoot: Void = online.hydrateStartupStateIfNeeded()
         _ = await (audioBoot, statsBoot, onlineBoot)
+        scrobblePresence.start()
+        await scrobblePresence.flushListenBrainzOnBootstrap()
     }
 
     public func handleMemoryWarning() async {
         await ArtworkCache.shared.purgeAll()
         await CanvasRepository.shared.trimMemory()
         await online.purgeMemoryCaches()
+        await scrobblePresence.handleMemoryWarning()
         TapeDeckTextureCache.shared.purgeAll()
         VinylTextureCache.shared.purgeAll()
         MeshBackdropCache.shared.purgeAll()

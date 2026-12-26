@@ -39,6 +39,8 @@ struct SpeakerAnimatedDriverLayer: View {
     let hasActiveImpulse: Bool
     let motionDriver: SpeakerMotionDriver
     let swapVisual: SpeakerSwapVisualState
+    let automixVisualState: AutomixVisualState?
+    let automixArtTransition: Bool
     let sampleBassEnergy: (() -> Float)?
     let onSettled: @MainActor @Sendable () -> Void
 
@@ -239,6 +241,9 @@ struct SpeakerAnimatedDriverLayer: View {
                         screenNewAlpha: motion.screenNewAlpha,
                         screenOldAlpha: motion.screenOldAlpha,
                         hideArtworkForDock: hideCapArtworkForDock,
+                        automixVisualState: previewOnly ? nil : automixVisualState,
+                        automixArtTransition: !previewOnly && automixArtTransition,
+                        reduceAnimation: reduceAnimation,
                         pixelGridTile: pixelGridTile
                     )
                     .equatable()

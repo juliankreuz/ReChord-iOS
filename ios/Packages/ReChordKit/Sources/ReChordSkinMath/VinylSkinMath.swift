@@ -237,18 +237,45 @@ public struct VinylTonearmGeometry: Sendable, Equatable {
         return max(0, min(1, raw))
     }
 
-    /// Returns true only when a touch lands near the tonearm stylus/arm tube or the playable right-side groove arc,
-    /// leaving the rest of the stage free for vertical dismiss and horizontal `AlternateTrackSwipe`.
-    public func isInTonearmScrubZone(point: SkinPoint, currentProgress: Double, tolerance: Double = 44.0) -> Bool {
+    /// Computes relative scrub progress from a touch-down anchor so touching the headshell never
+    /// snaps/jumps playback position before the finger actually moves.
+    public func relativeProgress(
+        startingProgress: Double,
+        anchorPoint: SkinPoint,
+        currentPoint: SkinPoint
+    ) -> Double {
+        let a0 = rawAngleRad(for: anchorPoint)
+        let a1 = rawAngleRad(for: currentPoint)
+        var delta = a1 - a0
+        if delta > .pi { delta -= 2.0 * .pi }
+        if delta < -.pi { delta += 2.0 * .pi }
+        let span = innerGrooveAngleRad - outerGrooveAngleRad
+        guard abs(span) > 1e-4 else { return max(0, min(1, startingProgress)) }
+        return max(0, min(1, startingProgress + delta / span))
+    }
+
+    private func rawAngleRad(for point: SkinPoint) -> Double {
+        let dx = point.x - pivot.x
+        let dy = point.y - pivot.y
+        var angle = atan2(dy, dx)
+        if angle < 0 { angle += 2.0 * .pi }
+        return angle
+    }
+
+    /// Returns true only when a touch lands on the headshell/stylus region of the tonearm
+    /// (`t ∈ [0.72, 1.0]` with a comfortable 40pt stylus halo), matching Android's mistouch
+    /// prevention so upper-arm or disc swipes never accidentally grab the tonearm.
+    public func isInTonearmScrubZone(point: SkinPoint, currentProgress: Double, tolerance: Double = 40.0) -> Bool {
         let tip = stylusPoint(forProgress: currentProgress)
         if point.distance(to: tip) <= tolerance {
             return true
         }
-        // Distance to segment pivot -> stylus tip (grabbing anywhere along the tonearm tube)
+        // Restrict shaft hit-testing to the headshell & lower neck (0.72...1.0) so disc swipes
+        // near the pivot or mid-platter cannot misfire tonearm scrubbing.
         let seg = tip - pivot
         let segLenSq = seg.dot(seg)
         if segLenSq > 1e-6 {
-            let t = max(0.18, min(1.0, (point - pivot).dot(seg) / segLenSq))
+            let t = max(0.72, min(1.0, (point - pivot).dot(seg) / segLenSq))
             let closest = pivot + seg * t
             if point.distance(to: closest) <= tolerance * 0.72 {
                 return true
