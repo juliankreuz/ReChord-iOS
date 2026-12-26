@@ -11,6 +11,7 @@ import SwiftUI
 
 struct LocalCollectionDetailView: View {
     let group: LocalNamedGroup
+    var library: LocalLibraryStore? = nil
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore?
     let actions: LocalTrackActions?
@@ -26,22 +27,29 @@ struct LocalCollectionDetailView: View {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
+    private var resolvedGroup: LocalNamedGroup {
+        guard let library else { return group }
+        return LocalMusicLibraryQueries.liveGroup(matching: group, in: library)
+    }
+
     private var isFavoriteArtist: Bool {
-        group.isLocalArtistGroup && player.settings.isFavoriteLocalArtist(group.id)
+        resolvedGroup.isLocalArtistGroup && player.settings.isFavoriteLocalArtist(resolvedGroup.id)
     }
 
     private func recomputeSort() {
+        let currentSongs = resolvedGroup.songs
         let option = player.settings.localSongsSort
-        availableSortFields = LibrarySortEngine.availableSongFields(for: group.songs, activeField: option.field)
+        availableSortFields = LibrarySortEngine.availableSongFields(for: currentSongs, activeField: option.field)
         sortedSongs = LibrarySortEngine.sortSongs(
-            group.songs,
+            currentSongs,
             by: option,
             ignoreArticles: player.settings.localIgnoreArticles
         )
     }
 
     var body: some View {
-        let fullSongs = sortedSongs.isEmpty ? group.songs : sortedSongs
+        let currentGroup = resolvedGroup
+        let fullSongs = sortedSongs.isEmpty ? currentGroup.songs : sortedSongs
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let matcher = LocalSearchMatcher(query: trimmedQuery)
         let activeSongs: [Song] = matcher.isEmpty
@@ -51,11 +59,11 @@ struct LocalCollectionDetailView: View {
         List {
             Section {
                 DetailHeroHeader(
-                    song: group.songs.first,
+                    song: currentGroup.songs.first,
                     remoteURL: nil,
-                    title: group.title,
-                    isCircular: group.isCircularArtwork,
-                    placeholderSymbol: group.placeholderSymbol,
+                    title: currentGroup.title,
+                    isCircular: currentGroup.isCircularArtwork,
+                    placeholderSymbol: currentGroup.placeholderSymbol,
                     framedSize: 168,
                     fullBleed: useFullBleed,
                     meshBackground: player.settings.detailMeshBackground,
@@ -63,12 +71,12 @@ struct LocalCollectionDetailView: View {
                     colors: colors
                 ) {
                     HStack(spacing: 6) {
-                        Text(group.subtitle)
+                        Text(currentGroup.subtitle)
                             .font(.system(size: 13.5))
                             .foregroundStyle(colors.onSurfaceVariant)
-                        if group.isHiRes {
+                        if currentGroup.isHiRes {
                             QualityBadge(text: "HI-RES", isHiRes: true)
-                        } else if group.isLossless {
+                        } else if currentGroup.isLossless {
                             QualityBadge(text: "LOSSLESS")
                         }
                     }
@@ -77,7 +85,7 @@ struct LocalCollectionDetailView: View {
                         Button {
                             player.playCollection(activeSongs, startIndex: 0, shuffle: false)
                         } label: {
-                            Label("Play", systemImage: "play.fill")
+                            Label(ReChordL10n.string("play", fallback: "Play"), systemImage: "play.fill")
                         }
                         .buttonStyle(ReChordActionButtonStyle(prominent: true))
                         .disabled(activeSongs.isEmpty)
@@ -85,7 +93,7 @@ struct LocalCollectionDetailView: View {
                         Button {
                             player.playCollection(activeSongs, startIndex: 0, shuffle: true)
                         } label: {
-                            Label("Shuffle", systemImage: "shuffle")
+                            Label(ReChordL10n.string("shuffle", fallback: "Shuffle"), systemImage: "shuffle")
                         }
                         .buttonStyle(ReChordActionButtonStyle(prominent: false))
                         .disabled(activeSongs.isEmpty)
@@ -122,7 +130,7 @@ struct LocalCollectionDetailView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(colors.background.ignoresSafeArea())
-        .navigationTitle(group.title)
+        .navigationTitle(currentGroup.title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -131,12 +139,12 @@ struct LocalCollectionDetailView: View {
             prompt: Text(ReChordL10n.string("search_songs_placeholder", fallback: "Filter songs"))
         )
         .toolbar {
-            if group.isLocalArtistGroup || group.songs.count > 1 {
+            if currentGroup.isLocalArtistGroup || currentGroup.songs.count > 1 {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if group.isLocalArtistGroup {
+                    if currentGroup.isLocalArtistGroup {
                         Button {
                             ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
-                            player.settings.toggleFavoriteLocalArtist(group.asFavoriteLocalArtist)
+                            player.settings.toggleFavoriteLocalArtist(currentGroup.asFavoriteLocalArtist)
                         } label: {
                             Image(systemName: isFavoriteArtist ? "star.fill" : "star")
                                 .font(.system(size: 16, weight: .semibold))
@@ -149,7 +157,7 @@ struct LocalCollectionDetailView: View {
                         )
                     }
 
-                    if group.songs.count > 1 {
+                    if currentGroup.songs.count > 1 {
                         LibrarySortMenuButton(
                             scope: .songs,
                             availableFields: availableSortFields,
@@ -164,7 +172,7 @@ struct LocalCollectionDetailView: View {
             }
         }
         .onAppear { recomputeSort() }
-        .onChange(of: group.songs) { _, _ in recomputeSort() }
+        .onChange(of: currentGroup.songs) { _, _ in recomputeSort() }
         .onChange(of: player.settings.localSongsSort) { _, _ in recomputeSort() }
         .onChange(of: player.settings.localIgnoreArticles) { _, _ in recomputeSort() }
     }

@@ -13,6 +13,7 @@ struct ArtistAllSongsView: View {
     let artistTitle: String
     let initialSongs: [Song]
     let shelves: [BrowseShelf]
+    let moreSongsBrowseId: String?
     let player: ReChordPlayerEngine
     let online: OnlineMusicStore
 
@@ -33,6 +34,7 @@ struct ArtistAllSongsView: View {
         artistTitle: String,
         initialSongs: [Song],
         shelves: [BrowseShelf],
+        moreSongsBrowseId: String? = nil,
         player: ReChordPlayerEngine,
         online: OnlineMusicStore
     ) {
@@ -40,6 +42,7 @@ struct ArtistAllSongsView: View {
         self.artistTitle = artistTitle
         self.initialSongs = initialSongs
         self.shelves = shelves
+        self.moreSongsBrowseId = moreSongsBrowseId
         self.player = player
         self.online = online
         self._songs = State(initialValue: initialSongs)
@@ -253,7 +256,8 @@ struct ArtistAllSongsView: View {
             let hydrated = await online.hydrateArtistAllSongs(
                 browseId: artistBrowseId,
                 baseSongs: initialSongs,
-                shelves: shelves
+                shelves: shelves,
+                moreSongsBrowseId: moreSongsBrowseId
             ) { batch in
                 guard !Task.isCancelled else { return }
                 songs = batch

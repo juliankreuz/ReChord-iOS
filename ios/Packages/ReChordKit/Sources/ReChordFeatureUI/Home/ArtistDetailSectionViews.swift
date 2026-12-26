@@ -450,18 +450,22 @@ struct ArtistShelfAllItemsView: View {
             isLoading = true
             defer { isLoading = false }
             if let page = try? await online.browseCollection(browseId: moreBrowseId, params: shelf.moreParams) {
+                guard !Task.isCancelled else { return }
                 let rawItems: [BrowseItem]
                 if shelf.isVideoShelf {
-                    rawItems = page.shelves.flatMap(\.items)
+                    rawItems = page.shelves.flatMap(\.items).map { item in
+                        guard case .song(let song) = item else { return item }
+                        return .song(song.markedAsVideo())
+                    }
                 } else {
-                    rawItems = page.shelves.compactMap { $0.isolatingVideos() }.flatMap(\.items)
+                    rawItems = page.shelves.compactMap { s -> BrowseShelf? in
+                        guard let isolated = s.isolatingVideos(), !isolated.isVideoShelf else { return nil }
+                        return isolated
+                    }.flatMap(\.items)
                 }
                 if !rawItems.isEmpty {
                     var seen = Set<String>()
-                    let merged = rawItems.filter { seen.insert($0.id).inserted }
-                    if merged.count >= items.count {
-                        items = merged
-                    }
+                    items = rawItems.filter { seen.insert($0.id).inserted }
                 }
             }
         }
@@ -500,13 +504,13 @@ struct ArtistAboutSectionView: View {
                             if let subs = cleanSubscribers {
                                 metricTile(
                                     value: subs,
-                                    label: ReChordL10n.string("subscribers", fallback: "Subscribers")
+                                    label: ReChordL10n.string("artist_subscribers_label", fallback: "Subscribers")
                                 )
                             }
                             if let monthly = cleanMonthlyListeners {
                                 metricTile(
                                     value: monthly,
-                                    label: ReChordL10n.string("monthly_listeners", fallback: "Monthly listeners")
+                                    label: ReChordL10n.string("artist_monthly_listeners_label", fallback: "Monthly listeners")
                                 )
                             }
                         }
@@ -580,23 +584,37 @@ struct ArtistAboutSectionView: View {
         )
     }
 
-    /// Strips redundant trailing English unit labels (e.g. `"1.2M subscribers"` -> `"1.2M"`,
-    /// `"42.1M monthly audience"` -> `"42.1M"`) so metric tiles show crisp numbers above the localized caption.
+    /// Strips redundant unit labels (e.g. `"1.2M subscribers"` -> `"1.2M"`,
+    /// `"42.1M monthly audience"` -> `"42.1M"`, `"1,2 Mio. Abonnenten"` -> `"1,2 Mio."`)
+    /// so metric tiles show crisp numbers above the localized caption.
     static func extractCompactMetric(from raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let suffixes = [
-            " monthly listeners",
-            " monthly audience",
-            " subscribers",
-            " subscriber",
-            " listeners",
+            " monthly listeners", " monthly audience", " subscribers", " subscriber", " listeners",
+            " abonnenten", " monatliche hörer", " monatliches publikum",
+            " suscriptores", " oyentes mensuales", " audiencia mensual",
+            " d’abonnés", " d'abonnés", " abonnés", " auditeurs mensuels",
+            " inscritos", " ouvintes mensais",
+            " iscritti", " ascoltatori mensili",
+            " subskrybentów", " miesięcznych słuchaczy",
+            " abone", " aylık dinleyici",
+            " подписчиков", " слушателей в месяц",
+            " pendengar bulanan",
+            " người đăng ký", " người nghe hằng tháng",
+            " คนติดตาม", " ผู้ติดตาม", " ผู้ฟังรายเดือน",
+            " מנויים", " מאזינים חודשיים",
+            " सदस्य", " मासिक श्रोता",
+            "人のチャンネル登録者", " チャンネル登録者", "人の月間視聴者", " 月間視聴者", "月間視聴者",
+            " 位订阅者", "位订阅者", " 位訂閱者", "位訂閱者", " 名订阅者", "名订阅者", " 名訂閱者", "名訂閱者",
+            " 位月度听众", "位月度听众", " 位每月聽眾", "位每月聽眾", " 名月度听众", "名月度听众", " 名每月聽眾", "名每月聽眾",
+            "月度听众", "每月聽眾",
+            " 구독자", " 명의 월간 시청자", "명의 월간 시청자",
         ]
-        let lower = trimmed.lowercased()
         for suffix in suffixes {
-            if lower.hasSuffix(suffix) {
-                let candidate = String(trimmed.dropLast(suffix.count))
+            if let range = trimmed.range(of: suffix, options: [.anchored, .backwards, .caseInsensitive]) {
+                let candidate = String(trimmed[..<range.lowerBound])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !candidate.isEmpty {
                     return candidate

@@ -24,6 +24,7 @@ extension OnlineMusicStore {
                 youtubeLikedSongIds = []
                 librarySongs = []
                 likedContinuationToken = nil
+                seenLikedContinuationTokens.removeAll()
                 playlistOwnershipCache.removeAll()
                 libraryError = nil
                 isLoadingLibrary = false
@@ -46,6 +47,7 @@ extension OnlineMusicStore {
             youtubeLikedSongIds = Set(result.likedSongs.map(\.videoId))
             librarySongs = result.librarySongs
             likedContinuationToken = result.likedContinuationToken
+            seenLikedContinuationTokens.removeAll()
             sessionExpiredNotice = nil
         } catch {
             guard generation == libraryLoadGeneration else { return }
@@ -56,9 +58,10 @@ extension OnlineMusicStore {
         }
     }
 
-    /// Appends the next continuation page of `VLLM` Liked Music songs.
+    /// Appends the next continuation page of `VLLM` Liked Music songs, skipping video-only
+    /// continuation pages cleanly instead of terminating pagination prematurely.
     public func loadMoreLikedSongs() async {
-        guard !isLoadingMoreLikedSongs, let token = likedContinuationToken, !token.isEmpty else { return }
+        guard !isLoadingMoreLikedSongs, let initialToken = likedContinuationToken, !initialToken.isEmpty else { return }
         let generation = libraryLoadGeneration
         isLoadingMoreLikedSongs = true
         defer {
@@ -67,18 +70,43 @@ extension OnlineMusicStore {
             }
         }
         do {
-            let page = try await innerTube.browsePlaylistContinuation(token: token)
-            guard generation == libraryLoadGeneration else { return }
             var seen = youtubeLikedSongIds
             var merged = youtubeLikedSongs
-            var addedAny = false
-            for song in page.songs where !song.isVideo && seen.insert(song.videoId).inserted {
-                merged.append(song)
-                addedAny = true
+            var currentToken: String? = initialToken
+            var pagesFetched = 0
+            var addedAnyAudio = false
+            let maxPagesPerRequest = 3
+
+            while let token = currentToken, !token.isEmpty, pagesFetched < maxPagesPerRequest {
+                guard seenLikedContinuationTokens.insert(token).inserted else {
+                    currentToken = nil
+                    break
+                }
+                pagesFetched += 1
+                let page = try await innerTube.browsePlaylistContinuation(token: token)
+                guard generation == libraryLoadGeneration else { return }
+                for song in page.songs where !song.isVideo && seen.insert(song.videoId).inserted {
+                    merged.append(song)
+                    addedAnyAudio = true
+                }
+                if let next = page.continuationToken,
+                   !next.isEmpty,
+                   next != token,
+                   !seenLikedContinuationTokens.contains(next),
+                   !page.songs.isEmpty {
+                    currentToken = next
+                } else {
+                    currentToken = nil
+                }
+                if addedAnyAudio {
+                    break
+                }
             }
+
+            guard generation == libraryLoadGeneration else { return }
             youtubeLikedSongs = merged
             youtubeLikedSongIds = seen
-            likedContinuationToken = (addedAny && page.continuationToken != token) ? page.continuationToken : nil
+            likedContinuationToken = currentToken
             syncPlaylistTrackCount(
                 playlistId: "VLLM",
                 count: merged.count,

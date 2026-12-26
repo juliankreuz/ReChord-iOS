@@ -266,8 +266,101 @@ enum LocalMusicLibraryQueries {
             ignoreArticles: settings.localIgnoreArticles,
             allowArticleStripping: category.allowsArticleStripping,
             title: \.title,
-            artist: { $0.songs.first?.artist ?? "" },
+            artist: { Self.groupArtistSortKey(for: $0) },
             songs: \.songs
+        )
+    }
+
+    static func groupArtistSortKey(for group: LocalNamedGroup) -> String {
+        guard let first = group.songs.first else { return "" }
+        if let albumArtist = first.albumArtist?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !albumArtist.isEmpty {
+            return albumArtist
+        }
+        return first.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @MainActor
+    static func liveGroup(matching group: LocalNamedGroup, in library: LocalLibraryStore) -> LocalNamedGroup {
+        let canonicalId = FavoriteLocalArtist.canonicalBrowseId(group.id)
+        if canonicalId.hasPrefix("artist::") || canonicalId.hasPrefix("albumArtist::") {
+            let isAlbumArtist = canonicalId.hasPrefix("albumArtist::")
+            let candidates = isAlbumArtist ? albumArtistGroups(from: library) : artistGroups(from: library)
+            if let exact = candidates.first(where: { $0.id == group.id || $0.id == canonicalId }) {
+                return LocalNamedGroup(
+                    id: group.id,
+                    title: exact.title,
+                    subtitle: exact.subtitle,
+                    songs: exact.songs,
+                    isCircularArtwork: exact.isCircularArtwork,
+                    placeholderSymbol: exact.placeholderSymbol,
+                    isHiRes: exact.isHiRes,
+                    isLossless: exact.isLossless
+                )
+            }
+            // Fall back to case-insensitive title matching (handles Android backup IDs like
+            // `local_artist:42` and re-cased tags, matching `LibraryView.resolvedLocalArtistGroup`).
+            let matchingSongs = allSongs(from: library).filter { song in
+                let raw = isAlbumArtist
+                    ? ((song.albumArtist?.isEmpty == false ? song.albumArtist : nil) ?? song.artist)
+                    : song.artist
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedName = trimmed.isEmpty ? "Unknown Artist" : trimmed
+                return resolvedName.localizedCaseInsensitiveCompare(group.title) == .orderedSame
+            }
+            if !matchingSongs.isEmpty {
+                return LocalNamedGroup(
+                    id: group.id,
+                    title: group.title,
+                    subtitle: pluralize(matchingSongs.count, singular: "song", plural: "songs"),
+                    songs: matchingSongs,
+                    isCircularArtwork: group.isCircularArtwork,
+                    placeholderSymbol: group.placeholderSymbol,
+                    isHiRes: matchingSongs.contains(where: \.isHiRes),
+                    isLossless: matchingSongs.contains(where: \.isLossless)
+                )
+            }
+            guard !library.isScanning else { return group }
+            return LocalNamedGroup(
+                id: group.id,
+                title: group.title,
+                subtitle: pluralize(0, singular: "song", plural: "songs"),
+                songs: [],
+                isCircularArtwork: group.isCircularArtwork,
+                placeholderSymbol: group.placeholderSymbol,
+                isHiRes: false,
+                isLossless: false
+            )
+        }
+
+        let candidates: [LocalNamedGroup]?
+        if group.id.hasPrefix("album::") {
+            candidates = albumGroups(from: library)
+        } else if group.id.hasPrefix("genre::") {
+            candidates = genreGroups(from: library)
+        } else if group.id.hasPrefix("year::") {
+            candidates = yearGroups(from: library)
+        } else if group.id.hasPrefix("folder::") {
+            candidates = folderGroups(from: library)
+        } else if group.id.hasPrefix("playlist::") {
+            candidates = playlistGroups(from: library)
+        } else {
+            candidates = nil
+        }
+        guard let candidates else { return group }
+        if let match = candidates.first(where: { $0.id == group.id }) {
+            return match
+        }
+        guard !library.isScanning else { return group }
+        return LocalNamedGroup(
+            id: group.id,
+            title: group.title,
+            subtitle: pluralize(0, singular: "song", plural: "songs"),
+            songs: [],
+            isCircularArtwork: group.isCircularArtwork,
+            placeholderSymbol: group.placeholderSymbol,
+            isHiRes: false,
+            isLossless: false
         )
     }
 

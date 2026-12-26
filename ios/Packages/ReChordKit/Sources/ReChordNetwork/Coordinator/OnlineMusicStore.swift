@@ -59,6 +59,7 @@ public final class OnlineMusicStore {
     public internal(set) var youtubeLikedSongIds: Set<String> = []
     public internal(set) var librarySongs: [Song] = []
     public internal(set) var likedContinuationToken: String?
+    var seenLikedContinuationTokens: Set<String> = []
     public internal(set) var isLoadingMoreLikedSongs: Bool = false
     public internal(set) var isLoadingLibrary: Bool = false
     public internal(set) var libraryError: String?

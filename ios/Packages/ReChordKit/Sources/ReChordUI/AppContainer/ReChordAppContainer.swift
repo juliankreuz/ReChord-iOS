@@ -72,11 +72,29 @@ public final class ReChordAppContainer {
                 discNumber: song.discNumber.map(String.init) ?? ""
             )
             let normalizedCover = context.artworkData.flatMap { AudioTagEditor.normalizeCoverImage($0) }
+            let embeddableArtwork: (data: Data, isPng: Bool)? = {
+                if let normalizedCover {
+                    return normalizedCover
+                }
+                guard let raw = context.artworkData, raw.count >= 4 else { return nil }
+                // Only fall back to raw bytes when they carry verified JPEG or PNG signatures;
+                // never embed HTML, WebP, or corrupt responses mislabeled as JPEG.
+                let isJpeg = raw[raw.startIndex] == 0xFF
+                    && raw[raw.index(raw.startIndex, offsetBy: 1)] == 0xD8
+                    && raw[raw.index(raw.startIndex, offsetBy: 2)] == 0xFF
+                let isPng = raw[raw.startIndex] == 0x89
+                    && raw[raw.index(raw.startIndex, offsetBy: 1)] == 0x50
+                    && raw[raw.index(raw.startIndex, offsetBy: 2)] == 0x4E
+                    && raw[raw.index(raw.startIndex, offsetBy: 3)] == 0x47
+                if isPng { return (raw, true) }
+                if isJpeg { return (raw, false) }
+                return nil
+            }()
             do {
                 try await AudioTagEditor.writeTagsAndArtwork(
                     payload,
-                    artworkData: normalizedCover?.data ?? context.artworkData,
-                    artworkIsPng: normalizedCover?.isPng ?? context.artworkIsPng,
+                    artworkData: embeddableArtwork?.data,
+                    artworkIsPng: embeddableArtwork?.isPng ?? false,
                     to: stagedURL,
                     for: song
                 )
@@ -87,39 +105,20 @@ public final class ReChordAppContainer {
             }
         }
 
-        // Invalidate cached thumbnails for committed downloads and refresh Local Music if the file
-        // was saved inside a configured local music directory.
+        // Invalidate cached thumbnails for committed downloads and refresh Local Music off-main if the file
+        // was saved inside a configured (and non-excluded) local music directory.
         downloadStore.onDownloadCommitted = { [weak localLibraryStore, weak appSettings] committedURL in
             Task { @MainActor [weak localLibraryStore, weak appSettings] in
                 await ArtworkCache.shared.invalidate(forAudioURL: committedURL)
                 guard let library = localLibraryStore,
                       let settings = appSettings,
-                      library.isConfigured,
-                      !library.isScanning else {
+                      library.isConfigured else {
                     return
                 }
-                let committedPath = LocalLibraryScanner.canonicalPath(for: committedURL)
-                let shouldRefresh: Bool = {
-                    if library.scanMode == .allFolders,
-                       let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                        let docsPath = LocalLibraryScanner.canonicalPath(for: docs)
-                        if committedPath.hasPrefix(docsPath + "/") || committedPath == docsPath {
-                            return true
-                        }
-                    }
-                    for folder in library.bookmarkedFolders {
-                        if let folderURL = library.resolveFolderURL(folder) {
-                            let folderPath = LocalLibraryScanner.canonicalPath(for: folderURL)
-                            if committedPath.hasPrefix(folderPath + "/") || committedPath == folderPath {
-                                return true
-                            }
-                        }
-                    }
-                    return false
-                }()
-                if shouldRefresh {
-                    library.refresh(minDurationSeconds: settings.effectiveLocalMinDurationSeconds)
-                }
+                library.refreshIfContainingFile(
+                    committedURL,
+                    minDurationSeconds: settings.effectiveLocalMinDurationSeconds
+                )
             }
         }
 

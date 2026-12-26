@@ -40,6 +40,7 @@ public final class LocalLibraryStore {
     private let defaults: UserDefaults
     private var scanTask: Task<Void, Never>?
     private var scanGeneration: Int = 0
+    private var pendingRescanMinDuration: Int?
 
     private static let bookmarksKey = "rechord.library.folderBookmarks"
     private static let excludedKey = "rechord.library.excludedFolders"
@@ -253,9 +254,68 @@ public final class LocalLibraryStore {
         scanGeneration &+= 1
         scanTask?.cancel()
         scanTask = nil
+        pendingRescanMinDuration = nil
         isScanning = false
         scanProcessedCount = 0
         scanTotalCount = 0
+    }
+
+    /// Checks off `@MainActor` whether `fileURL` belongs to a scanned local folder (and is not in an
+    /// excluded folder), then triggers a refresh — or coalesces a trailing follow-up scan if one is
+    /// already running so batch downloads never drop newly committed tracks.
+    public func refreshIfContainingFile(_ fileURL: URL, minDurationSeconds overrideMinDuration: Int? = nil) {
+        guard isConfigured else { return }
+        let activeMode = scanMode
+        let foldersSnapshot = bookmarkedFolders
+        let excludedSnapshot = excludedFolders
+        let docsURL = Self.builtInDocumentsURL
+
+        Task.detached(priority: .utility) { [weak self] in
+            let committedPath = LocalLibraryScanner.canonicalPath(for: fileURL)
+            let parentPath = LocalLibraryScanner.canonicalPath(for: fileURL.deletingLastPathComponent())
+
+            func matchesFolder(_ folderURL: URL, includeSubfolders: Bool) -> Bool {
+                let folderPath = LocalLibraryScanner.canonicalPath(for: folderURL)
+                if includeSubfolders {
+                    return committedPath == folderPath || committedPath.hasPrefix(folderPath + "/")
+                }
+                return parentPath == folderPath
+            }
+
+            if activeMode == .allFolders {
+                for excluded in excludedSnapshot {
+                    if let exURL = LocalLibraryStore.resolveBookmarkOffMain(excluded, builtInDocumentsURL: docsURL),
+                       matchesFolder(exURL, includeSubfolders: excluded.includeSubfolders) {
+                        return
+                    }
+                }
+            }
+
+            var matched = false
+            if activeMode == .allFolders, let docsURL,
+               matchesFolder(docsURL, includeSubfolders: true) {
+                matched = true
+            }
+            if !matched {
+                for folder in foldersSnapshot {
+                    if let folderURL = LocalLibraryStore.resolveBookmarkOffMain(folder, builtInDocumentsURL: docsURL),
+                       matchesFolder(folderURL, includeSubfolders: folder.includeSubfolders) {
+                        matched = true
+                        break
+                    }
+                }
+            }
+            guard matched else { return }
+
+            await MainActor.run { [weak self] in
+                guard let self, self.isConfigured else { return }
+                if self.isScanning {
+                    self.pendingRescanMinDuration = max(0, overrideMinDuration ?? self.minDurationSeconds)
+                } else {
+                    self.refresh(minDurationSeconds: overrideMinDuration)
+                }
+            }
+        }
     }
 
     public func forceFullRescan(minDurationSeconds: Int? = nil) {
@@ -348,6 +408,7 @@ public final class LocalLibraryStore {
             return
         }
         let effectiveMinDuration = max(0, self.minDurationSeconds)
+        pendingRescanMinDuration = nil
         let activeMode = self.scanMode
         let foldersSnapshot = self.bookmarkedFolders
         let excludedSnapshot = self.excludedFolders
@@ -471,6 +532,10 @@ public final class LocalLibraryStore {
                 self.isScanning = false
                 self.scanProcessedCount = 0
                 self.scanTotalCount = 0
+                if let queuedMinDuration = self.pendingRescanMinDuration {
+                    self.pendingRescanMinDuration = nil
+                    self.refresh(minDurationSeconds: queuedMinDuration)
+                }
             }
         }
     }

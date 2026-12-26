@@ -32,6 +32,7 @@ public struct BrowseCollectionDetailView: View {
     @State private var artistPage: BrowsePage?
     @State private var isSubscribedState: Bool?
     @State private var isUpdatingSubscription = false
+    @State private var hasUserToggledSubscription = false
     @State private var selectedArtistShelfForAll: BrowseShelf?
     @State private var resolvedHeaderThumbnailURL: URL?
     @State private var showArtistAllSongs = false
@@ -207,6 +208,7 @@ public struct BrowseCollectionDetailView: View {
                     artistTitle: effectiveTitle,
                     initialSongs: songs,
                     shelves: collectionShelves,
+                    moreSongsBrowseId: artistPage?.moreSongsBrowseId,
                     player: player,
                     online: online
                 )
@@ -418,7 +420,9 @@ public struct BrowseCollectionDetailView: View {
                         .disabled(displayedSongs.isEmpty)
                     }
 
-                    if let channelId = artistChannelId, online.isSignedInToYouTube {
+                    if let channelId = artistChannelId,
+                       online.isSignedInToYouTube,
+                       artistPage != nil {
                         let subscribed = isSubscribedState ?? false
                         Button {
                             toggleArtistSubscription(channelId: channelId)
@@ -461,6 +465,7 @@ public struct BrowseCollectionDetailView: View {
         guard !isUpdatingSubscription else { return }
         let previous = isSubscribedState ?? false
         let target = !previous
+        hasUserToggledSubscription = true
         isSubscribedState = target
         isUpdatingSubscription = true
         Task { @MainActor in
@@ -592,7 +597,9 @@ public struct BrowseCollectionDetailView: View {
             if collection.kind == .artist {
                 page = try await online.browseArtistPage(browseId: collection.browseId)
                 artistPage = page
-                isSubscribedState = page.isSubscribed
+                if !isUpdatingSubscription && !hasUserToggledSubscription {
+                    isSubscribedState = page.isSubscribed
+                }
             } else {
                 page = try await online.browseCollection(browseId: collection.browseId)
                 artistPage = nil
@@ -628,7 +635,7 @@ public struct BrowseCollectionDetailView: View {
                 }
                 songs = collection.kind == .album ? rawSongs.filter { !$0.isVideo } : rawSongs
                 collectionShelves = page.shelves.compactMap { shelf -> BrowseShelf? in
-                    let isolated = shelf.isolatingVideos() ?? shelf
+                    guard let isolated = shelf.isolatingVideos(), !isolated.isVideoShelf else { return nil }
                     let cols = isolated.items.filter {
                         if case .collection = $0 { return true }
                         return false

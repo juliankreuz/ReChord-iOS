@@ -8,7 +8,7 @@ import ReChordCore
 
 extension AudioTagEditor {
     public static let maxEmbeddedLyricsChars = LyricsSerializer.maxLyricsChars * 2
-    private static let managedVorbisLyricsKeys: Set<String> = [
+    static let managedVorbisLyricsKeys: Set<String> = [
         "LYRICS",
         "UNSYNCEDLYRICS",
         "UNSYNCED LYRICS",
@@ -191,21 +191,6 @@ extension AudioTagEditor {
         }()
         let expectedReadBack = cleanEnhanced ?? cleanPlain
 
-        if ext == "m4a" || ext == "mp4" || ext == "webm" {
-            var existingTags: AudioTagPayload = await Task.detached(priority: .userInitiated) {
-                guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
-                    return AudioTagPayload()
-                }
-                if ext == "webm" {
-                    return readMatroskaTags(data) ?? AudioTagPayload()
-                }
-                return readMP4Tags(data) ?? AudioTagPayload()
-            }.value
-            existingTags.lyrics = expectedReadBack
-            try await writeTagsAndArtwork(existingTags, artworkData: nil, to: url, for: song)
-            return
-        }
-
         try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             let initialAttrs: [FileAttributeKey: Any]
@@ -220,39 +205,6 @@ extension AudioTagEditor {
                 throw AudioTagEditorError.malformedContainer("Audio file is empty.")
             }
 
-            let newHeader: Data
-            let audioOffset: UInt64
-
-            switch ext {
-            case "flac":
-                let (headerData, offset) = try readFlacHeaderSection(from: url)
-                guard offset < initialSize else {
-                    throw AudioTagEditorError.malformedContainer("FLAC file contains no audio frames.")
-                }
-                newHeader = try buildUpdatedFlacLyricsHeader(
-                    headerData,
-                    plainOrSynced: cleanPlain,
-                    enhancedLrc: cleanEnhanced
-                )
-                audioOffset = offset
-            case "mp3":
-                let (headerData, offset) = try readID3HeaderSection(from: url)
-                guard offset < initialSize else {
-                    throw AudioTagEditorError.malformedContainer("MP3 file contains no audio frames.")
-                }
-                newHeader = try buildUpdatedID3LyricsHeader(
-                    headerData,
-                    plainOrSynced: cleanPlain,
-                    enhancedLrc: cleanEnhanced
-                )
-                audioOffset = offset
-            default:
-                throw AudioTagEditorError.unsupportedFormat(ext)
-            }
-
-            let expectedAudioBytes = initialSize - audioOffset
-            let expectedFinalSize = UInt64(newHeader.count) + expectedAudioBytes
-
             let tempURL = url.deletingLastPathComponent()
                 .appendingPathComponent(".\(url.lastPathComponent).rechord-lyr-tmp-\(UUID().uuidString)")
             var swapSucceeded = false
@@ -262,66 +214,143 @@ extension AudioTagEditor {
                 }
             }
 
-            do {
-                guard fm.createFile(atPath: tempURL.path, contents: nil) else {
-                    throw AudioTagEditorError.ioFailed("Unable to create temporary file for atomic lyrics write.")
+            if ext == "m4a" || ext == "mp4" || ext == "webm" {
+                guard initialSize <= Self.maxInMemoryContainerBytes else {
+                    throw AudioTagEditorError.malformedContainer("Container exceeds 256 MB in-memory lyrics rewrite ceiling.")
                 }
-                let outHandle = try FileHandle(forWritingTo: tempURL)
-                let inHandle = try FileHandle(forReadingFrom: url)
-                defer {
-                    try? inHandle.close()
-                    try? outHandle.close()
+                let raw: Data
+                do {
+                    raw = try Data(contentsOf: url, options: [.mappedIfSafe])
+                } catch {
+                    throw AudioTagEditorError.ioFailed(error.localizedDescription)
                 }
-
-                try outHandle.write(contentsOf: newHeader)
-                try inHandle.seek(toOffset: audioOffset)
-
-                var copiedBytes: UInt64 = 0
-                while copiedBytes < expectedAudioBytes {
-                    let remaining = expectedAudioBytes - copiedBytes
-                    let toRead = Int(min(UInt64(streamChunkBytes), remaining))
-                    guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
-                        break
+                let updated: Data
+                if ext == "webm" {
+                    updated = try rewriteMatroskaLyrics(raw, lyrics: expectedReadBack)
+                } else {
+                    updated = try rewriteMP4Lyrics(raw, lyrics: expectedReadBack)
+                }
+                do {
+                    try updated.write(to: tempURL, options: .atomic)
+                } catch {
+                    throw AudioTagEditorError.ioFailed(error.localizedDescription)
+                }
+                let writtenSize = ((try? fm.attributesOfItem(atPath: tempURL.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+                guard writtenSize == UInt64(updated.count) else {
+                    throw AudioTagEditorError.readBackVerificationFailed("Written \(ext.uppercased()) temp file size mismatch.")
+                }
+                let verifyData: Data
+                do {
+                    verifyData = try Data(contentsOf: tempURL, options: [.mappedIfSafe])
+                } catch {
+                    throw AudioTagEditorError.readBackVerificationFailed("Failed to read back written \(ext.uppercased()) file: \(error.localizedDescription)")
+                }
+                if ext == "webm" {
+                    guard let verified = readMatroskaTags(verifyData)?.lyrics,
+                          sanitizedLyrics(verified) == expectedReadBack else {
+                        throw AudioTagEditorError.readBackVerificationFailed("WebM lyrics did not match written payload.")
                     }
-                    try outHandle.write(contentsOf: chunk)
-                    copiedBytes += UInt64(chunk.count)
+                } else {
+                    guard let verified = readMP4Tags(verifyData)?.lyrics,
+                          sanitizedLyrics(verified) == expectedReadBack else {
+                        throw AudioTagEditorError.readBackVerificationFailed("MP4 lyrics did not match written payload.")
+                    }
                 }
-                guard copiedBytes == expectedAudioBytes else {
-                    throw AudioTagEditorError.readBackVerificationFailed("Copied audio payload length mismatch.")
-                }
-                try outHandle.synchronize()
-            } catch let err as AudioTagEditorError {
-                throw err
-            } catch {
-                throw AudioTagEditorError.ioFailed(error.localizedDescription)
-            }
+            } else {
+                let newHeader: Data
+                let audioOffset: UInt64
 
-            // Read-back verification BEFORE touching the original file.
-            let tempAttrs = try? fm.attributesOfItem(atPath: tempURL.path)
-            let actualTempSize = (tempAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
-            guard actualTempSize == expectedFinalSize else {
-                throw AudioTagEditorError.readBackVerificationFailed("Output file size mismatch.")
-            }
+                switch ext {
+                case "flac":
+                    let (headerData, offset) = try readFlacHeaderSection(from: url)
+                    guard offset < initialSize else {
+                        throw AudioTagEditorError.malformedContainer("FLAC file contains no audio frames.")
+                    }
+                    newHeader = try buildUpdatedFlacLyricsHeader(
+                        headerData,
+                        plainOrSynced: cleanPlain,
+                        enhancedLrc: cleanEnhanced
+                    )
+                    audioOffset = offset
+                case "mp3":
+                    let (headerData, offset) = try readID3HeaderSection(from: url)
+                    guard offset < initialSize else {
+                        throw AudioTagEditorError.malformedContainer("MP3 file contains no audio frames.")
+                    }
+                    newHeader = try buildUpdatedID3LyricsHeader(
+                        headerData,
+                        plainOrSynced: cleanPlain,
+                        enhancedLrc: cleanEnhanced
+                    )
+                    audioOffset = offset
+                default:
+                    throw AudioTagEditorError.unsupportedFormat(ext)
+                }
 
-            switch ext {
-            case "flac":
-                let (verifyHeader, verifyAudioOffset) = try readFlacHeaderSection(from: tempURL)
-                guard verifyAudioOffset == UInt64(newHeader.count) else {
-                    throw AudioTagEditorError.readBackVerificationFailed("FLAC audio offset changed on read-back.")
+                let expectedAudioBytes = initialSize - audioOffset
+                let expectedFinalSize = UInt64(newHeader.count) + expectedAudioBytes
+
+                do {
+                    guard fm.createFile(atPath: tempURL.path, contents: nil) else {
+                        throw AudioTagEditorError.ioFailed("Unable to create temporary file for atomic lyrics write.")
+                    }
+                    let outHandle = try FileHandle(forWritingTo: tempURL)
+                    let inHandle = try FileHandle(forReadingFrom: url)
+                    defer {
+                        try? inHandle.close()
+                        try? outHandle.close()
+                    }
+
+                    try outHandle.write(contentsOf: newHeader)
+                    try inHandle.seek(toOffset: audioOffset)
+
+                    var copiedBytes: UInt64 = 0
+                    while copiedBytes < expectedAudioBytes {
+                        let remaining = expectedAudioBytes - copiedBytes
+                        let toRead = Int(min(UInt64(streamChunkBytes), remaining))
+                        guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
+                            break
+                        }
+                        try outHandle.write(contentsOf: chunk)
+                        copiedBytes += UInt64(chunk.count)
+                    }
+                    guard copiedBytes == expectedAudioBytes else {
+                        throw AudioTagEditorError.readBackVerificationFailed("Copied audio payload length mismatch.")
+                    }
+                    try outHandle.synchronize()
+                } catch let err as AudioTagEditorError {
+                    throw err
+                } catch {
+                    throw AudioTagEditorError.ioFailed(error.localizedDescription)
                 }
-                guard readFlacEmbeddedLyrics(verifyHeader) == expectedReadBack else {
-                    throw AudioTagEditorError.readBackVerificationFailed("FLAC lyrics did not match written payload.")
+
+                // Read-back verification BEFORE touching the original file.
+                let tempAttrs = try? fm.attributesOfItem(atPath: tempURL.path)
+                let actualTempSize = (tempAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
+                guard actualTempSize == expectedFinalSize else {
+                    throw AudioTagEditorError.readBackVerificationFailed("Output file size mismatch.")
                 }
-            case "mp3":
-                let (verifyHeader, verifyAudioOffset) = try readID3HeaderSection(from: tempURL)
-                guard verifyAudioOffset == UInt64(newHeader.count) else {
-                    throw AudioTagEditorError.readBackVerificationFailed("ID3 audio offset changed on read-back.")
+
+                switch ext {
+                case "flac":
+                    let (verifyHeader, verifyAudioOffset) = try readFlacHeaderSection(from: tempURL)
+                    guard verifyAudioOffset == UInt64(newHeader.count) else {
+                        throw AudioTagEditorError.readBackVerificationFailed("FLAC audio offset changed on read-back.")
+                    }
+                    guard readFlacEmbeddedLyrics(verifyHeader) == expectedReadBack else {
+                        throw AudioTagEditorError.readBackVerificationFailed("FLAC lyrics did not match written payload.")
+                    }
+                case "mp3":
+                    let (verifyHeader, verifyAudioOffset) = try readID3HeaderSection(from: tempURL)
+                    guard verifyAudioOffset == UInt64(newHeader.count) else {
+                        throw AudioTagEditorError.readBackVerificationFailed("ID3 audio offset changed on read-back.")
+                    }
+                    guard readID3v2EmbeddedLyrics(verifyHeader) == expectedReadBack else {
+                        throw AudioTagEditorError.readBackVerificationFailed("ID3 lyrics did not match written payload.")
+                    }
+                default:
+                    break
                 }
-                guard readID3v2EmbeddedLyrics(verifyHeader) == expectedReadBack else {
-                    throw AudioTagEditorError.readBackVerificationFailed("ID3 lyrics did not match written payload.")
-                }
-            default:
-                break
             }
 
             // Confirm the source file was not concurrently modified while streaming.
@@ -645,7 +674,7 @@ extension AudioTagEditor {
 
     /// Computes the decoded body range of an ID3v2.3/v2.4 frame after skipping optional grouping
     /// and data-length-indicator prefix bytes; returns `nil` for unsupported compressed/encrypted/unsynced frames.
-    private static func id3FrameBodyRange(
+    static func id3FrameBodyRange(
         bytes: [UInt8],
         frameHeaderOffset offset: Int,
         frameSize: Int,
@@ -782,7 +811,7 @@ extension AudioTagEditor {
         return decodeID3EncodedBytes(Data(bytes[textStart..<bytes.count]), encoding: encoding)
     }
 
-    private static func decodeID3TXXX(_ bytes: [UInt8]) -> (description: String, value: String)? {
+    static func decodeID3TXXX(_ bytes: [UInt8]) -> (description: String, value: String)? {
         guard bytes.count >= 3 else { return nil }
         let encoding = bytes[0]
         let descStart = 1

@@ -318,6 +318,7 @@ public struct LibraryView: View {
             .navigationDestination(item: $selectedFavoriteLocalArtist) { favorite in
                 LocalCollectionDetailView(
                     group: resolvedLocalArtistGroup(for: favorite),
+                    library: library,
                     player: player,
                     online: online,
                     actions: nil,

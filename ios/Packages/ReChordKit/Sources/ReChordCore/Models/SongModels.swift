@@ -243,6 +243,50 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         )
     }
 
+    /// Returns a copy of this track tagged as a video (`isVideo = true`, `isVideoOrigin = true`)
+    /// while preserving all metadata, queue, and local audio fields.
+    public func markedAsVideo() -> Song {
+        Song(
+            videoId: videoId,
+            title: title,
+            artist: artist,
+            thumbnailURL: thumbnailURL,
+            durationSeconds: durationSeconds,
+            artistId: artistId,
+            artists: artists,
+            albumId: albumId,
+            albumName: albumName,
+            albumArtist: albumArtist,
+            genre: genre,
+            trackNumber: trackNumber,
+            discNumber: discNumber,
+            year: year,
+            isVideo: true,
+            isVideoOrigin: true,
+            isExplicit: isExplicit,
+            setVideoId: setVideoId,
+            queueTier: queueTier,
+            queueEntryId: queueEntryId,
+            radioName: radioName,
+            localURL: localURL,
+            sourceKind: sourceKind,
+            codecName: codecName,
+            sampleRateHz: sampleRateHz,
+            bitDepth: bitDepth,
+            channelCount: channelCount,
+            bitrateKbps: bitrateKbps,
+            replayGainTrackDb: replayGainTrackDb,
+            replayGainAlbumDb: replayGainAlbumDb,
+            cueStartSeconds: cueStartSeconds,
+            cueEndSeconds: cueEndSeconds,
+            dateAdded: dateAdded,
+            dateModified: dateModified,
+            fileSizeBytes: fileSizeBytes,
+            isMqa: isMqa,
+            mqaOriginalSampleRateHz: mqaOriginalSampleRateHz
+        )
+    }
+
     /// True when this track is a virtual slice of a monolithic album image defined by a `.cue` sheet.
     /// Tag writers and file deleters must never mutate the shared backing image from a CUE-split track.
     public var isCueSplitTrack: Bool {

@@ -321,6 +321,7 @@ public struct BrowseShelf: Sendable, Hashable, Identifiable {
     public let moreBrowseId: String?
     public let moreParams: String?
     public let isTopCard: Bool
+    public let isDedicatedVideoShelf: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -331,7 +332,8 @@ public struct BrowseShelf: Sendable, Hashable, Identifiable {
         subjectBrowseId: String? = nil,
         moreBrowseId: String? = nil,
         moreParams: String? = nil,
-        isTopCard: Bool = false
+        isTopCard: Bool = false,
+        isDedicatedVideoShelf: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -342,6 +344,7 @@ public struct BrowseShelf: Sendable, Hashable, Identifiable {
         self.moreBrowseId = moreBrowseId
         self.moreParams = moreParams
         self.isTopCard = isTopCard
+        self.isDedicatedVideoShelf = isDedicatedVideoShelf
     }
 
     /// Canonical `HomeSections` key for this shelf.
@@ -349,29 +352,37 @@ public struct BrowseShelf: Sendable, Hashable, Identifiable {
         HomeSections.key(title: title, moreBrowseId: moreBrowseId, moreParams: moreParams)
     }
 
-    /// Single source of truth for titles that identify a dedicated video shelf.
+    /// Single source of truth for titles that identify a dedicated video shelf across YouTube Music locales.
     public static func isVideoShelfTitle(_ title: String) -> Bool {
         let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower == "videos"
-            || lower == "live performances"
-            || lower.contains("music video")
-            || lower.contains("video chart")
-            || lower.contains("recommended music video")
-            || lower.contains("top music video")
-            || lower.contains("live performance")
+        guard !lower.isEmpty else { return false }
+        let exactMatches: Set<String> = [
+            "videos", "video", "vidéos", "vídeos", "filmy", "videolar",
+            "видео", "動画", "동영상", "视频", "影片", "วิดีโอ", "סרטונים", "वीडियो",
+            "live performances", "performances live", "actuaciones en directo",
+            "apresentações ao vivo", "live-auftritte", "esibizioni dal vivo",
+            "występy na żywo", "canlı performanslar", "выступления вживую",
+            "ライブ パフォーマンス", "ライブパフォーマンス", "라이브 공연",
+            "现场演出", "現場演出", "การแสดงสด", "הופעות חיות",
+            "लाइव परफॉर्मेंस", "penampilan live", "biểu diễn trực tiếp",
+        ]
+        if exactMatches.contains(lower) {
+            return true
+        }
+        let substrings = [
+            "music video", "video chart", "recommended music video", "top music video",
+            "live performance", "vidéos musicales", "vídeos musicales", "vídeos de música",
+            "musikvideos", "video musicali", "teledyski", "müzik videoları",
+            "клипы", "ミュージック ビデオ", "뮤직비디오", "音乐视频", "音樂影片",
+        ]
+        return substrings.contains { lower.contains($0) }
     }
 
     /// True when this shelf is a dedicated video shelf (`Videos`, `Live performances`, `Music videos`,
-    /// `Video charts`, etc.). Videos are strictly confined to these shelves and never mix into audio shelves.
+    /// `Video charts`, or a parser-verified Artist video carousel). Videos are strictly confined to these shelves
+    /// and never mix into audio shelves.
     public var isVideoShelf: Bool {
-        if Self.isVideoShelfTitle(title) {
-            return true
-        }
-        let songItems = items.compactMap { item -> Song? in
-            if case .song(let s) = item { return s }
-            return nil
-        }
-        return !songItems.isEmpty && songItems.count == items.count && songItems.allSatisfy(\.isVideo)
+        isDedicatedVideoShelf || Self.isVideoShelfTitle(title)
     }
 
     /// True when this shelf displays circular artist portraits (`Fans might also like`, `Artists`, `Subscriptions`).

@@ -79,9 +79,11 @@ struct UpstreamV1325Phase3LibraryTests {
         let readWord = await AudioTagEditor.readEmbeddedLyrics(from: fileURL)
         #expect(readWord == enhanced)
 
-        // Existing metadata tags, picture block, and audio bytes must be untouched
+        // Existing metadata tags, picture block, and audio bytes must be untouched (and LYRICS populated)
+        var expectedSyncedTags = baseTags
+        expectedSyncedTags.lyrics = synced
         let readTags = try await AudioTagEditor.readTags(from: fileURL)
-        #expect(readTags == baseTags)
+        #expect(readTags == expectedSyncedTags)
         let diskBytes = try Data(contentsOf: fileURL)
         #expect(diskBytes.suffix(audioTail.count) == audioTail)
         #expect(AudioTagEditor.flacHeaderContainsPicture(diskBytes))
@@ -91,7 +93,9 @@ struct UpstreamV1325Phase3LibraryTests {
         try await AudioTagEditor.writeLyrics(plainOrSynced: plain, enhancedLrc: nil, to: fileURL)
         let readPlain = await AudioTagEditor.readEmbeddedLyrics(from: fileURL)
         #expect(readPlain == plain)
-        #expect(try await AudioTagEditor.readTags(from: fileURL) == baseTags)
+        var expectedPlainTags = baseTags
+        expectedPlainTags.lyrics = plain
+        #expect(try await AudioTagEditor.readTags(from: fileURL) == expectedPlainTags)
     }
 
     @Test("MP3 ID3v2.3 & ID3v2.4 embedded lyrics preserve frames, handle grouped+DLI TXXX flags, and strip stale word lyrics")

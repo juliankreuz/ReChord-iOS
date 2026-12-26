@@ -218,10 +218,12 @@ extension AudioTagEditor {
                 case "TRACKNUMBER": result.trackNumber = val
                 case "DISCNUMBER": result.discNumber = val
                 case "GENRE": result.genre = val
-                case "LYRICS": result.lyrics = val
                 default: break
                 }
             } else {
+                if key == "LYRICS" {
+                    result.lyrics = val
+                }
                 unmanaged.append(Data(rawSlice))
             }
         }
@@ -249,7 +251,7 @@ extension AudioTagEditor {
                 if !tags.lyrics.isEmpty,
                    let str = String(data: raw, encoding: .utf8),
                    let eq = str.firstIndex(of: "="),
-                   str[..<eq].uppercased() == "LYRICS" {
+                   managedVorbisLyricsKeys.contains(str[..<eq].uppercased()) {
                     continue
                 }
                 comments.append(raw)
@@ -448,7 +450,19 @@ extension AudioTagEditor {
                 guard frameSize > 0, offset + frameTotal <= end else {
                     throw AudioTagEditorError.malformedContainer("Truncated ID3v2 frame \(frameId).")
                 }
-                let dropForLyrics = (!tags.lyrics.isEmpty && frameId == "USLT")
+                var dropForLyrics = (!tags.lyrics.isEmpty && frameId == "USLT")
+                if !tags.lyrics.isEmpty,
+                   frameId == "TXXX",
+                   let bodyRange = id3FrameBodyRange(
+                       bytes: bytes,
+                       frameHeaderOffset: offset,
+                       frameSize: frameSize,
+                       version: version
+                   ),
+                   let (desc, _) = decodeID3TXXX(Array(bytes[bodyRange])),
+                   desc.uppercased() == LyricsSerializer.wordLyricsTagField.uppercased() {
+                    dropForLyrics = true
+                }
                 if !managedID3FrameIDs.contains(frameId) && !dropForLyrics {
                     // Copy unmanaged frame header + flags + payload verbatim (e.g., APIC, TXXX, existing USLT).
                     preservedFrames.append(contentsOf: bytes[offset..<(offset + frameTotal)])

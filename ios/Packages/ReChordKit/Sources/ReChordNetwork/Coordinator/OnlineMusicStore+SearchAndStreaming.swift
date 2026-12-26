@@ -453,7 +453,14 @@ extension OnlineMusicStore {
 
         let query = "\(song.title) \(song.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
-        let hits = await search(query: query, scope: .youtube)
+        let hits: [Song]
+        if toVideo {
+            // Standard audio search hardlocks out videos; use the dedicated Videos search filter
+            // when resolving an audio track's video counterpart.
+            hits = await searchRich(query: query, filter: .videos).songs
+        } else {
+            hits = await search(query: query, scope: .youtube)
+        }
         let matchingKind = hits.filter { candidate in
             candidate.isYouTubeTrack && candidate.isVideo == toVideo
         }
@@ -521,10 +528,12 @@ extension OnlineMusicStore {
             }
         }
 
-        // Fallback: YouTube Music Songs-filtered search, respecting audio vs video preference.
+        // Fallback: YouTube Music Songs/Videos search, respecting audio vs video preference.
         let query = "\(seed.artist) \(seed.title)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return [] }
-        let searchHits = await search(query: query, scope: .youtube)
+        let searchHits: [Song] = wantVideos
+            ? await searchRich(query: query, filter: .videos).songs
+            : await search(query: query, scope: .youtube)
         return QueueBuilder.extend(
             existing: baseline,
             candidates: filterSongsIfNeeded(searchHits),
@@ -582,7 +591,8 @@ extension OnlineMusicStore {
                 subjectBrowseId: shelf.subjectBrowseId,
                 moreBrowseId: shelf.moreBrowseId,
                 moreParams: shelf.moreParams,
-                isTopCard: shelf.isTopCard
+                isTopCard: shelf.isTopCard,
+                isDedicatedVideoShelf: shelf.isDedicatedVideoShelf
             )
         }
     }

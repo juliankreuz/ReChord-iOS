@@ -116,7 +116,7 @@ public final class DownloadStore {
 
     private nonisolated static let logger = Logger(subsystem: "com.rechord.app", category: "DownloadStore")
 
-    private let baseDirectory: URL
+    let baseDirectory: URL
     private let documentsDirectory: URL
     private let indexURL: URL
     private let injectedSession: URLSession?
@@ -131,12 +131,12 @@ public final class DownloadStore {
     private var taskTokens: [String: UUID] = [:]
     private var preparingTokens: [String: UUID] = [:]
     private static let maxTrackedInactiveStates = 128
-    private var hasHydratedFromDisk = false
+    var hasHydratedFromDisk = false
     private var hydrationTask: Task<Void, Never>?
     private var pendingDeletedVideoIds: Set<String> = []
-    private var inFlightArtworkCounts: [String: Int] = [:]
+    var inFlightArtworkCounts: [String: Int] = [:]
     private var hasPendingMutationsBeforeHydration = false
-    private var writesLocked = false
+    var writesLocked = false
 
     /// Whether the on-disk `downloads-index.json` was found corrupted and write-locked to prevent overwriting user data.
     public var isIndexWriteLocked: Bool {
@@ -513,23 +513,31 @@ public final class DownloadStore {
 
                 let ext = Self.fileExtension(for: effectiveStream.mimeType, fallbackCodec: effectiveStream.codecName)
                 let enrichedSong = Self.enrichSongMetadata(song, from: effectiveStream, options: options)
+                // Pre-register deterministic candidate sidecar paths BEFORE leaving MainActor so
+                // concurrent deletes cannot reclaim a sidecar written during this download.
+                let candidateArtPaths = Self.candidateArtworkSidecarRelativePaths(
+                    for: enrichedSong,
+                    stream: effectiveStream
+                )
+                for path in candidateArtPaths {
+                    self.inFlightArtworkCounts[path, default: 0] += 1
+                }
+                defer {
+                    for path in candidateArtPaths {
+                        let remaining = (self.inFlightArtworkCounts[path] ?? 1) - 1
+                        if remaining > 0 { self.inFlightArtworkCounts[path] = remaining }
+                        else { self.inFlightArtworkCounts.removeValue(forKey: path) }
+                    }
+                }
                 let fetchedArtwork = await Self.fetchAndPersistDownloadArtwork(
                     for: enrichedSong,
                     stream: effectiveStream,
                     baseDirectory: artworkBaseDir,
-                    session: customSession
+                    session: customSession,
+                    allowsCellular: !options.wifiOnly
                 )
-                let inFlightArtRel = fetchedArtwork?.relativePath ?? ""
-                if !inFlightArtRel.isEmpty {
-                    self.inFlightArtworkCounts[inFlightArtRel, default: 0] += 1
-                }
-                defer {
-                    if !inFlightArtRel.isEmpty {
-                        let remaining = (self.inFlightArtworkCounts[inFlightArtRel] ?? 1) - 1
-                        if remaining > 0 { self.inFlightArtworkCounts[inFlightArtRel] = remaining }
-                        else { self.inFlightArtworkCounts.removeValue(forKey: inFlightArtRel) }
-                    }
-                }
+                try Task.checkCancellation()
+                guard self.taskTokens[videoId] == token else { return }
                 let metadata = DownloadPathTemplate.metadataFor(
                     song: enrichedSong,
                     explicitAlbumArtist: options.explicitAlbumArtist,
@@ -738,13 +746,8 @@ public final class DownloadStore {
         records.removeAll { $0.song.videoId == videoId }
         activeStates.removeValue(forKey: videoId)
         trackedSongs.removeValue(forKey: videoId)
-        let activeArtworkPaths = Set(records.compactMap(\.localArtworkRelativePath))
-            .union(inFlightArtworkCounts.keys)
-        let artBaseDir = baseDirectory
-        Task.detached(priority: .utility) {
-            Self.reclaimOrphanedArtworkSidecars(keeping: activeArtworkPaths, baseDirectory: artBaseDir)
-        }
         if hasHydratedFromDisk {
+            scheduleOrphanArtworkCleanup()
             saveIndex()
         } else {
             pendingDeletedVideoIds.insert(videoId)
@@ -876,8 +879,12 @@ public final class DownloadStore {
             records = merged
         }
         let shouldPersist = hasPendingMutationsBeforeHydration
+        let hadPendingDeletes = !pendingDeletedVideoIds.isEmpty
         pendingDeletedVideoIds.removeAll()
         hasPendingMutationsBeforeHydration = false
+        if hadPendingDeletes {
+            scheduleOrphanArtworkCleanup()
+        }
         if shouldPersist {
             saveIndex()
         }
@@ -972,25 +979,5 @@ public final class DownloadStore {
         } catch {
             Self.logger.error("Failed to persist downloads index: \(error.localizedDescription, privacy: .private)")
         }
-    }
-
-    /// Marks an app-managed download directory or file as excluded from iCloud/iTunes backup (App Store Guideline 2.23).
-    public nonisolated static func excludeFromBackup(_ url: URL) {
-        var mutableURL = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? mutableURL.setResourceValues(values)
-    }
-
-    private static func defaultDownloadsDirectory() -> URL {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return support.appendingPathComponent("ReChord/Downloads", isDirectory: true)
-    }
-
-    private static func defaultDocumentsDownloadsDirectory() -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            ?? defaultDownloadsDirectory()
-        return docs.appendingPathComponent("Downloads", isDirectory: true)
     }
 }

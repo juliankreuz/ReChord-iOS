@@ -419,6 +419,7 @@ extension OnlineMusicStore {
         browseId: String,
         baseSongs: [Song],
         shelves: [BrowseShelf],
+        moreSongsBrowseId: String? = nil,
         onBatch: @escaping @MainActor ([Song]) -> Void
     ) async -> [Song] {
         guard !isLocalOnlyMode else {
@@ -430,12 +431,42 @@ extension OnlineMusicStore {
             return filtered
         }
 
+        // 0. If the artist page exposes a canonical Top Songs "More songs" endpoint (e.g. `VLOLAK5uy_...`
+        //    or `MPADUC...`), fetch it first so non-album singles, remixes, and features are preserved.
+        var seedSongs = baseSongs
+        var anyFailed = false
+        if let moreSongsId = moreSongsBrowseId, !moreSongsId.isEmpty {
+            guard !Task.isCancelled else { return filterSongsIfNeeded(baseSongs) }
+            do {
+                let songsPage = try await innerTube.browse(browseId: moreSongsId)
+                let endpointSongs: [Song] = songsPage.shelves.flatMap { shelf -> [Song] in
+                    guard let isolated = shelf.isolatingVideos(), !isolated.isVideoShelf else { return [] }
+                    return isolated.items.compactMap { item in
+                        if case .song(let s) = item, !s.isVideo { return s }
+                        return nil
+                    }
+                }
+                if !endpointSongs.isEmpty {
+                    var seenIds = Set(seedSongs.map(\.videoId))
+                    for song in endpointSongs where seenIds.insert(song.videoId).inserted {
+                        seedSongs.append(song)
+                    }
+                    if seedSongs.count > baseSongs.count {
+                        onBatch(filterSongsIfNeeded(seedSongs))
+                    }
+                }
+            } catch is CancellationError {
+                return filterSongsIfNeeded(baseSongs)
+            } catch {
+                anyFailed = true
+            }
+        }
+
         // 1. Expand any discography shelf that has a "See all" browse endpoint so full album/single
         //    catalogs beyond the initial preview carousel are discovered.
         var expandedShelves = shelves
-        var anyFailed = false
         for shelf in shelves {
-            guard !Task.isCancelled else { return filterSongsIfNeeded(baseSongs) }
+            guard !Task.isCancelled else { return filterSongsIfNeeded(seedSongs) }
             let shelfHasReleases = shelf.items.contains { item in
                 if case .collection(let c) = item { return c.browseId.hasPrefix("MPREb") }
                 return false
@@ -445,7 +476,7 @@ extension OnlineMusicStore {
                     let morePage = try await innerTube.browse(browseId: moreId, params: shelf.moreParams)
                     expandedShelves.append(contentsOf: morePage.shelves)
                 } catch is CancellationError {
-                    return filterSongsIfNeeded(baseSongs)
+                    return filterSongsIfNeeded(seedSongs)
                 } catch {
                     anyFailed = true
                 }
@@ -455,7 +486,14 @@ extension OnlineMusicStore {
         let allReleases = Self.collectArtistReleases(from: expandedShelves)
         let releases = Array(allReleases.prefix(Self.maxHydratedArtistReleases))
         guard !releases.isEmpty else {
-            return filterSongsIfNeeded(baseSongs)
+            let finalFiltered = filterSongsIfNeeded(seedSongs)
+            if !anyFailed && !seedSongs.isEmpty && seedSongs.count > baseSongs.count {
+                if artistDiscographyCache.count >= Self.maxArtistDiscographyCache {
+                    artistDiscographyCache.removeAll()
+                }
+                artistDiscographyCache[browseId] = seedSongs
+            }
+            return finalFiltered
         }
 
         var tracksByReleaseId: [String: [Song]] = [:]
@@ -505,7 +543,7 @@ extension OnlineMusicStore {
                         let now = ContinuousClock.now
                         if releasesSinceLastEmit >= 4 || (now - lastEmitTime) >= .milliseconds(250) {
                             let merged = Self.mergeDiscographyTracks(
-                                baseSongs: baseSongs,
+                                baseSongs: seedSongs,
                                 releases: releases,
                                 tracksByReleaseId: tracksByReleaseId
                             )
@@ -526,9 +564,9 @@ extension OnlineMusicStore {
             }
         }
 
-        guard !Task.isCancelled else { return filterSongsIfNeeded(baseSongs) }
+        guard !Task.isCancelled else { return filterSongsIfNeeded(seedSongs) }
         let finalUnfiltered = Self.mergeDiscographyTracks(
-            baseSongs: baseSongs,
+            baseSongs: seedSongs,
             releases: releases,
             tracksByReleaseId: tracksByReleaseId
         )

@@ -76,12 +76,14 @@ extension InnerTubeParser {
                 let subjectBrowseId = extractSubjectBrowseId(from: basicHeader?["title"])
                 let moreEndpoint = extractMoreEndpoint(from: basicHeader)
                 let rawContents = carousel["contents"] as? [Any] ?? []
-                let isDedicatedVideoShelf = BrowseShelf.isVideoShelfTitle(shelfTitle)
+                let rawParsed = rawContents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: title) }
+                let allItemsAreVideos = !rawParsed.isEmpty && rawParsed.allSatisfy { item in
+                    if case .song(let song) = item { return song.isVideo }
+                    return false
+                }
+                let isDedicatedVideoShelf = BrowseShelf.isVideoShelfTitle(shelfTitle) || allItemsAreVideos
 
-                let parsedItems: [BrowseItem] = rawContents.compactMap { raw in
-                    guard let item = parseBrowseItemWithCredit(raw, fallbackArtist: title) else {
-                        return nil
-                    }
+                let parsedItems: [BrowseItem] = rawParsed.compactMap { item in
                     if isDedicatedVideoShelf {
                         if case .song(let song) = item, !song.isVideo {
                             return .song(markAsVideo(song))
@@ -105,7 +107,8 @@ extension InnerTubeParser {
                         layout: .carousel,
                         subjectBrowseId: subjectBrowseId ?? moreEndpoint?.browseId,
                         moreBrowseId: moreEndpoint?.browseId,
-                        moreParams: moreEndpoint?.params
+                        moreParams: moreEndpoint?.params,
+                        isDedicatedVideoShelf: isDedicatedVideoShelf
                     )
                     orderedShelves.append(shelf)
                 }
@@ -120,7 +123,7 @@ extension InnerTubeParser {
                 }
                 if (monthlyListenerCount ?? "").isEmpty,
                    let subheader = runsText(descShelf["subheader"]), !subheader.isEmpty,
-                   subheader.localizedCaseInsensitiveContains("monthly") || subheader.localizedCaseInsensitiveContains("listener") {
+                   subheader.rangeOfCharacter(from: .decimalDigits) != nil {
                     monthlyListenerCount = subheader
                 }
             }
@@ -234,36 +237,6 @@ extension InnerTubeParser {
     }
 
     private static func markAsVideo(_ song: Song) -> Song {
-        Song(
-            videoId: song.videoId,
-            title: song.title,
-            artist: song.artist,
-            thumbnailURL: song.thumbnailURL,
-            durationSeconds: song.durationSeconds,
-            artistId: song.artistId,
-            artists: song.artists,
-            albumId: song.albumId,
-            albumName: song.albumName,
-            albumArtist: song.albumArtist,
-            genre: song.genre,
-            trackNumber: song.trackNumber,
-            discNumber: song.discNumber,
-            year: song.year,
-            isVideo: true,
-            isVideoOrigin: true,
-            isExplicit: song.isExplicit,
-            setVideoId: song.setVideoId,
-            queueTier: song.queueTier,
-            queueEntryId: song.queueEntryId,
-            radioName: song.radioName,
-            localURL: song.localURL,
-            sourceKind: song.sourceKind,
-            codecName: song.codecName,
-            sampleRateHz: song.sampleRateHz,
-            bitDepth: song.bitDepth,
-            channelCount: song.channelCount,
-            bitrateKbps: song.bitrateKbps,
-            dateAdded: song.dateAdded
-        )
+        song.markedAsVideo()
     }
 }

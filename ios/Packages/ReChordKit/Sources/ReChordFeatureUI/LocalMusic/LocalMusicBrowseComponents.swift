@@ -129,14 +129,20 @@ struct LocalCollectionBrowseContent: View {
     var ignoreArticles: LocalIgnoreArticlesMode = .none
     var hapticsEnabled: Bool = true
     var showAlphabetIndex: Bool = true
+    var quickJumpField: LibrarySortField? = nil
     var isFavoriteArtist: ((LocalNamedGroup) -> Bool)? = nil
     var onToggleFavoriteArtist: ((LocalNamedGroup) -> Void)? = nil
     let onSelectGroup: (LocalNamedGroup) -> Void
 
     private var alphabetIndexModel: AlphabetIndexModel {
         guard showAlphabetIndex else { return AlphabetIndexModel(sections: []) }
+        let labels: [String] = if quickJumpField == .artist {
+            groups.map { LocalMusicLibraryQueries.groupArtistSortKey(for: $0) }
+        } else {
+            groups.map(\.title)
+        }
         return AlphabetIndexModel.build(
-            from: groups.map(\.title),
+            from: labels,
             ignoreArticles: ignoreArticles
         )
     }
@@ -536,8 +542,18 @@ struct LocalCategoryGroupsScreen: View {
 
     var body: some View {
         let currentGroups = displayedGroups
-        let aggregatedSongs = currentGroups.flatMap(\.songs)
-        let quickJumpEnabled = LocalMusicLibraryQueries.quickJumpField(for: activeSort) != nil
+        let aggregatedSongs: [Song] = {
+            var seen = Set<String>()
+            var result: [Song] = []
+            for group in currentGroups {
+                for song in group.songs where seen.insert(song.id).inserted {
+                    result.append(song)
+                }
+            }
+            return result
+        }()
+        let quickJumpField = LocalMusicLibraryQueries.quickJumpField(for: activeSort)
+        let quickJumpEnabled = quickJumpField != nil
             && category != .years
             && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
@@ -583,6 +599,7 @@ struct LocalCategoryGroupsScreen: View {
                         ignoreArticles: category.allowsArticleStripping ? player.settings.localIgnoreArticles : .none,
                         hapticsEnabled: player.settings.hapticFeedback,
                         showAlphabetIndex: quickJumpEnabled,
+                        quickJumpField: quickJumpField,
                         isFavoriteArtist: { player.settings.isFavoriteLocalArtist($0.id) },
                         onToggleFavoriteArtist: { player.settings.toggleFavoriteLocalArtist($0.asFavoriteLocalArtist) },
                         onSelectGroup: { selectedGroup = $0 }
@@ -663,6 +680,7 @@ struct LocalCategoryGroupsScreen: View {
         .navigationDestination(item: $selectedGroup) { group in
             LocalCollectionDetailView(
                 group: group,
+                library: library,
                 player: player,
                 online: online,
                 actions: actions

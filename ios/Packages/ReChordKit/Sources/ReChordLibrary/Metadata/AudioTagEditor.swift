@@ -218,6 +218,8 @@ public enum AudioTagEditor {
         guard canWrite(url: url) else {
             throw AudioTagEditorError.unsupportedFormat(ext)
         }
+        var effectiveArtworkData: Data?
+        var effectiveArtworkIsPng = artworkIsPng
         if let artworkData {
             guard !artworkData.isEmpty else {
                 throw AudioTagEditorError.malformedContainer("Artwork image data is empty.")
@@ -225,10 +227,15 @@ public enum AudioTagEditor {
             guard artworkData.count <= 15 * 1024 * 1024 else {
                 throw AudioTagEditorError.malformedContainer("Artwork image exceeds 15 MiB limit.")
             }
+            let prepared = try prepareArtworkForEmbedding(artworkData)
+            effectiveArtworkData = prepared.data
+            effectiveArtworkIsPng = prepared.isPng
         }
-        guard tags != nil || artworkData != nil else { return }
+        guard tags != nil || effectiveArtworkData != nil else { return }
 
         let normalizedTags = tags?.normalized
+        let finalArtworkData = effectiveArtworkData
+        let finalArtworkIsPng = effectiveArtworkIsPng
 
         try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
@@ -261,8 +268,8 @@ public enum AudioTagEditor {
                     tempURL: tempURL,
                     initialSize: initialSize,
                     tags: normalizedTags,
-                    artworkData: artworkData,
-                    artworkIsPng: artworkIsPng
+                    artworkData: finalArtworkData,
+                    artworkIsPng: finalArtworkIsPng
                 )
             case "m4a", "mp4":
                 guard initialSize <= Self.maxInMemoryContainerBytes else {
@@ -270,30 +277,38 @@ public enum AudioTagEditor {
                 }
                 let raw: Data
                 do {
-                    raw = try Data(contentsOf: url)
+                    raw = try Data(contentsOf: url, options: [.mappedIfSafe])
                 } catch {
                     throw AudioTagEditorError.ioFailed(error.localizedDescription)
                 }
                 let updated = try rewriteMP4TagsAndArtwork(
                     raw,
                     tags: normalizedTags,
-                    artworkData: artworkData,
-                    artworkIsPng: artworkIsPng
+                    artworkData: finalArtworkData,
+                    artworkIsPng: finalArtworkIsPng
                 )
                 do {
                     try updated.write(to: tempURL, options: .atomic)
                 } catch {
                     throw AudioTagEditorError.ioFailed(error.localizedDescription)
                 }
+                let writtenSize = ((try? fm.attributesOfItem(atPath: tempURL.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+                guard writtenSize == UInt64(updated.count) else {
+                    throw AudioTagEditorError.readBackVerificationFailed("Written MP4 temp file size mismatch.")
+                }
+                let verifyData: Data
+                do {
+                    verifyData = try Data(contentsOf: tempURL, options: [.mappedIfSafe])
+                } catch {
+                    throw AudioTagEditorError.readBackVerificationFailed("Failed to read back written MP4 file: \(error.localizedDescription)")
+                }
                 if let expectedTags = normalizedTags {
-                    guard let verified = readMP4Tags(updated),
-                          verified.title == expectedTags.title,
-                          verified.artist == expectedTags.artist,
-                          verified.album == expectedTags.album else {
+                    guard let verified = readMP4Tags(verifyData),
+                          tagsMatchForReadBack(verified: verified, expected: expectedTags, requireNumericIndicesOnly: true) else {
                         throw AudioTagEditorError.readBackVerificationFailed("MP4 tags did not match written payload.")
                     }
                 }
-                if artworkData != nil, !mp4ContainsArtwork(updated) {
+                if finalArtworkData != nil, !mp4ContainsArtwork(verifyData) {
                     throw AudioTagEditorError.readBackVerificationFailed("MP4 covr atom missing on read-back.")
                 }
             case "webm":
@@ -302,27 +317,38 @@ public enum AudioTagEditor {
                 }
                 let raw: Data
                 do {
-                    raw = try Data(contentsOf: url)
+                    raw = try Data(contentsOf: url, options: [.mappedIfSafe])
                 } catch {
                     throw AudioTagEditorError.ioFailed(error.localizedDescription)
                 }
                 let updated = try rewriteMatroskaTagsAndArtwork(
                     raw,
                     tags: normalizedTags,
-                    artworkData: artworkData,
-                    artworkIsPng: artworkIsPng
+                    artworkData: finalArtworkData,
+                    artworkIsPng: finalArtworkIsPng
                 )
                 do {
                     try updated.write(to: tempURL, options: .atomic)
                 } catch {
                     throw AudioTagEditorError.ioFailed(error.localizedDescription)
                 }
-                if let expectedTags = normalizedTags, !expectedTags.title.isEmpty {
-                    guard let verified = readMatroskaTags(updated), verified.title == expectedTags.title else {
+                let writtenSize = ((try? fm.attributesOfItem(atPath: tempURL.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+                guard writtenSize == UInt64(updated.count) else {
+                    throw AudioTagEditorError.readBackVerificationFailed("Written WebM temp file size mismatch.")
+                }
+                let verifyData: Data
+                do {
+                    verifyData = try Data(contentsOf: tempURL, options: [.mappedIfSafe])
+                } catch {
+                    throw AudioTagEditorError.readBackVerificationFailed("Failed to read back written WebM file: \(error.localizedDescription)")
+                }
+                if let expectedTags = normalizedTags, hasAnyNonEmptyTagField(expectedTags) {
+                    guard let verified = readMatroskaTags(verifyData),
+                          tagsMatchForReadBack(verified: verified, expected: expectedTags) else {
                         throw AudioTagEditorError.readBackVerificationFailed("WebM tags did not match written payload.")
                     }
                 }
-                if artworkData != nil, extractMatroskaArtwork(updated) == nil {
+                if finalArtworkData != nil, extractMatroskaArtwork(verifyData) == nil {
                     throw AudioTagEditorError.readBackVerificationFailed("WebM cover attachment missing on read-back.")
                 }
             default:
@@ -445,7 +471,7 @@ public enum AudioTagEditor {
             }
             if let tags {
                 let verifyTags = try readFlacVorbisComments(verifyHeader)
-                guard verifyTags == tags else {
+                guard tagsMatchForReadBack(verified: verifyTags, expected: tags) else {
                     throw AudioTagEditorError.readBackVerificationFailed("FLAC tags did not match written payload.")
                 }
             }
@@ -460,7 +486,8 @@ public enum AudioTagEditor {
                 throw AudioTagEditorError.readBackVerificationFailed("ID3 audio offset changed on read-back.")
             }
             if let tags {
-                guard let verifyTags = readID3v2Tags(verifyHeader), verifyTags == tags else {
+                guard let verifyTags = readID3v2Tags(verifyHeader),
+                      tagsMatchForReadBack(verified: verifyTags, expected: tags) else {
                     throw AudioTagEditorError.readBackVerificationFailed("ID3 tags did not match written payload.")
                 }
             }
@@ -522,6 +549,130 @@ public enum AudioTagEditor {
         var output = try buildUpdatedID3ArtworkHeader(existingHeader, imageData: jpegData, isPng: false)
         output.append(contentsOf: bytes[audioOffset...])
         return output
+    }
+
+    /// Validates artwork bytes before embedding: JPEG and PNG pass through with exact MIME detection;
+    /// WebP/GIF are transcoded to JPEG so container MIME/type codes (`image/jpeg`, `covr` type 13) stay accurate;
+    /// unrecognized or undecodable bytes fail closed.
+    private static func prepareArtworkForEmbedding(_ rawData: Data) throws -> (data: Data, isPng: Bool) {
+        guard rawData.count >= 4 else {
+            throw AudioTagEditorError.malformedContainer("Artwork data is not a recognized image format.")
+        }
+        enum DetectedFormat { case jpeg, png, needsTranscode, unknown }
+        let format: DetectedFormat = rawData.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            guard bytes.count >= 4 else { return .unknown }
+            if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+                return .png
+            }
+            if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+                return .jpeg
+            }
+            if bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38 {
+                return .needsTranscode
+            }
+            if bytes.count >= 12,
+               bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46,
+               bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+                return .needsTranscode
+            }
+            return .unknown
+        }
+        switch format {
+        case .png:
+            return (rawData, true)
+        case .jpeg:
+            return (rawData, false)
+        case .needsTranscode:
+            guard let transcoded = normalizeCoverImage(rawData) else {
+                throw AudioTagEditorError.malformedContainer("Artwork image could not be decoded into JPEG or PNG.")
+            }
+            return transcoded
+        case .unknown:
+            throw AudioTagEditorError.malformedContainer("Artwork data is not a recognized image format.")
+        }
+    }
+
+    /// Returns `true` if `data` starts with a recognized JPEG, PNG, WebP, or GIF image signature.
+    public static func hasRecognizedImageSignature(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        return data.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            guard bytes.count >= 4 else { return false }
+            // JPEG: FF D8 FF
+            if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF { return true }
+            // PNG: 89 50 4E 47
+            if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 { return true }
+            // GIF: 47 49 46 38 ("GIF8")
+            if bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38 { return true }
+            // WebP: RIFF....WEBP
+            if bytes.count >= 12,
+               bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46,
+               bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Compares read-back tags against the requested write payload.
+    /// Empty `expected.lyrics` preserves existing embedded lyrics on disk, so `verified.lyrics`
+    /// is asserted only when `expected.lyrics` is non-empty.
+    static func tagsMatchForReadBack(
+        verified: AudioTagPayload,
+        expected: AudioTagPayload,
+        requireNumericIndicesOnly: Bool = false
+    ) -> Bool {
+        guard verified.title == expected.title,
+              verified.artist == expected.artist,
+              verified.album == expected.album,
+              verified.year == expected.year,
+              verified.albumArtist == expected.albumArtist,
+              verified.genre == expected.genre else {
+            return false
+        }
+        if requireNumericIndicesOnly {
+            guard verified.trackNumber == normalizedMP4IndexPairString(expected.trackNumber),
+                  verified.discNumber == normalizedMP4IndexPairString(expected.discNumber) else {
+                return false
+            }
+        } else {
+            guard verified.trackNumber == expected.trackNumber,
+                  verified.discNumber == expected.discNumber else {
+                return false
+            }
+        }
+        if !expected.lyrics.isEmpty && verified.lyrics != expected.lyrics {
+            return false
+        }
+        return true
+    }
+
+    static func hasAnyNonEmptyTagField(_ tags: AudioTagPayload) -> Bool {
+        !tags.title.isEmpty
+            || !tags.artist.isEmpty
+            || !tags.album.isEmpty
+            || !tags.year.isEmpty
+            || !tags.trackNumber.isEmpty
+            || !tags.albumArtist.isEmpty
+            || !tags.genre.isEmpty
+            || !tags.discNumber.isEmpty
+            || !tags.lyrics.isEmpty
+    }
+
+    private static func normalizedMP4IndexPairString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let parts = trimmed.split(separator: "/")
+        guard let first = parts.first,
+              let num = Int(first.trimmingCharacters(in: .whitespaces)),
+              num > 0 else {
+            return ""
+        }
+        let clampedNum = min(num, Int(UInt16.max))
+        let tot = parts.count > 1 ? (Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0) : 0
+        let clampedTot = min(max(0, tot), Int(UInt16.max))
+        return clampedTot > 0 ? "\(clampedNum)/\(clampedTot)" : String(clampedNum)
     }
 
     static func imageDimensions(for imageData: Data) -> (width: Int, height: Int) {

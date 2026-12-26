@@ -339,8 +339,9 @@ extension LocalMusicView {
         if selectedTab.supportsGridView {
             let groups = groupsForCategory(selectedTab, hiResFilter: player.settings.localHiResOnly)
             let base = LocalMusicLibraryQueries.countLabel(for: selectedTab, count: groups.count)
-            let allGroupSongs = groups.flatMap(\.songs)
-            if let playtime = LocalMusicSortEngine.formatPlaytime(for: allGroupSongs) {
+            var seenIds = Set<String>()
+            let uniqueGroupSongs = groups.flatMap(\.songs).filter { seenIds.insert($0.id).inserted }
+            if let playtime = LocalMusicSortEngine.formatPlaytime(for: uniqueGroupSongs) {
                 return "\(base) · \(playtime)"
             }
             return base
@@ -404,6 +405,7 @@ extension LocalMusicView {
                     ignoreArticles: selectedTab.allowsArticleStripping ? player.settings.localIgnoreArticles : .none,
                     hapticsEnabled: player.settings.hapticFeedback,
                     showAlphabetIndex: quickJumpField != nil && selectedTab != .years,
+                    quickJumpField: quickJumpField,
                     isFavoriteArtist: { player.settings.isFavoriteLocalArtist($0.id) },
                     onToggleFavoriteArtist: { player.settings.toggleFavoriteLocalArtist($0.asFavoriteLocalArtist) },
                     onSelectGroup: { selectedGroup = $0 }
@@ -535,14 +537,14 @@ extension LocalMusicView {
             Button {
                 player.playCollection(songs, startIndex: 0, shuffle: false)
             } label: {
-                Label("Play", systemImage: "play.fill")
+                Label(ReChordL10n.string("play", fallback: "Play"), systemImage: "play.fill")
             }
             .buttonStyle(ReChordActionButtonStyle(prominent: true))
 
             Button {
                 player.playCollection(songs, startIndex: 0, shuffle: true)
             } label: {
-                Label("Shuffle", systemImage: "shuffle")
+                Label(ReChordL10n.string("shuffle", fallback: "Shuffle"), systemImage: "shuffle")
             }
             .buttonStyle(ReChordActionButtonStyle(prominent: false))
         }

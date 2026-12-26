@@ -335,6 +335,7 @@ public struct LocalMusicView: View {
             .navigationDestination(item: $selectedGroup) { group in
                 LocalCollectionDetailView(
                     group: group,
+                    library: library,
                     player: player,
                     online: online,
                     actions: trackActions
