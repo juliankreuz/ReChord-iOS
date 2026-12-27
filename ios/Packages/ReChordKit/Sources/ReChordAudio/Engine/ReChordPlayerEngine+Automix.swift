@@ -518,7 +518,9 @@ extension ReChordPlayerEngine {
 
             if !usingRemoteTransport && automixSecondaryArmedSongId == nextSong?.videoId {
                 // Real dual-deck overlap inside CoreAudio render callback — keep unity master mixer volume!
-                if let mixer = engine?.mainMixerNode, abs(mixer.outputVolume - 1.0) > 0.005 {
+                if !isDirectOutputGraphActive,
+                   let mixer = engine?.mainMixerNode,
+                   abs(mixer.outputVolume - 1.0) > 0.005 {
                     restoreUnityOutputVolume()
                 }
                 renderState.dualDeck.updateGains(

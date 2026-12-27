@@ -16,6 +16,7 @@ import UIKit
 struct SpeakerAnimatedDriverLayer: View {
     let stageSize: CGSize
     let geometry: SpeakerDriverGeometry
+    let finish: SpeakerConeFinish
     let palette: SpeakerVisualPalette
     let chassisBitmap: SpeakerTextureCache.CachedBitmap?
     let chassisCanvasSide: CGFloat
@@ -118,6 +119,16 @@ struct SpeakerAnimatedDriverLayer: View {
                         .frame(width: chassisCanvasSide, height: chassisCanvasSide)
                         .scaleEffect(joltScale)
                         .position(x: center.x, y: center.y + joltY)
+                } else if driverRadius > 4 {
+                    SpeakerStaticChassisCanvas(
+                        radius: driverRadius,
+                        screwTurn: geometry.screwTurn,
+                        palette: palette,
+                        grainImage: grainImage
+                    )
+                    .frame(width: chassisCanvasSide, height: chassisCanvasSide)
+                    .scaleEffect(joltScale)
+                    .position(x: center.x, y: center.y + joltY)
                 }
 
                 // 3. Dynamic rolling rubber surround (crest & shadow react to cone push in real time)
@@ -142,6 +153,20 @@ struct SpeakerAnimatedDriverLayer: View {
                             .resizable()
                             .interpolation(.medium)
                             .frame(width: coneCanvasSide, height: coneCanvasSide)
+                    } else if coneRadius > 4 {
+                        let detailScale: CGFloat = driverRadius >= 110.0 ? 1.0 : 0.5
+                        let weave = finish == .woven
+                            ? SpeakerProceduralTiles.shared.weaveTile(stepPoints: 4.0 * detailScale, renderScale: displayScale)
+                            : nil
+                        SpeakerStaticConeCanvas(
+                            coneRadius: coneRadius,
+                            finish: finish,
+                            palette: palette,
+                            detailScale: detailScale,
+                            grainImage: grainImage,
+                            weaveTile: weave
+                        )
+                        .frame(width: coneCanvasSide, height: coneCanvasSide)
                     }
 
                     // Dynamic cone push sheen, pull depth & air ripples (exact `SpeakerDriver.kt L1290–1324`)

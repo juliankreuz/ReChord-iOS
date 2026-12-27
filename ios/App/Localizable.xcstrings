@@ -53376,6 +53376,131 @@
         }
       }
     },
+    "choose_layout_preview_subtitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wähle ein Layout für „Jetzt läuft“"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a Now Playing layout"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elige un diseño de En reproducción"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choisissez une disposition de Lecture en cours"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "בחירת פריסת ״מתנגן כעת״"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नाउ प्लेइंग लेआउट चुनें"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pilih tata letak Sedang Diputar"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scegli un layout per In riproduzione"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再生中画面のレイアウトを選択"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지금 재생 중 레이아웃 선택"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wybierz układ ekranu Odtwarzane"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Escolha um layout para Reproduzindo agora"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Выберите макет экрана воспроизведения"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เลือกเลย์เอาต์หน้าจอกำลังเล่น"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Şimdi Çalınıyor düzenini seçin"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chọn bố cục màn hình Đang phát"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選擇「現正播放」版面配置"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择“正在播放”布局"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選擇「現正播放」版面配置"
+          }
+        },
+        "zh-TW": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選擇「現正播放」版面配置"
+          }
+        }
+      }
+    },
     "choose_lyrics_provider": {
       "extractionState": "manual",
       "localizations": {
@@ -190997,6 +191122,131 @@
           "stringUnit": {
             "state": "translated",
             "value": "Source"
+          }
+        }
+      }
+    },
+    "pipeline_speaker_fixed_48khz": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nein — Der integrierte Lautsprecher ist von iOS auf 48 kHz festgelegt (USB-DAC für native Rate anschließen)"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No — Built-in speaker is fixed at 48 kHz by iOS (connect a USB DAC for native rate)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No — El altavoz integrado está fijado en 48 kHz por iOS (conecta un DAC USB para frecuencia nativa)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non — Le haut-parleur intégré est fixé à 48 kHz par iOS (connectez un DAC USB pour la fréquence native)"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "לא — הרמקול המובנה מקובע ל-48 kHz על ידי iOS (חברו USB DAC לקצב דגימה מקורי)"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नहीं — iOS द्वारा बिल्ट-इन स्पीकर 48 kHz पर फिक्स है (नेटिव रेट के लिए USB DAC कनेक्ट करें)"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak — Speaker bawaan dikunci pada 48 kHz oleh iOS (hubungkan USB DAC untuk laju sampel asli)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No — L'altoparlante integrato è fissato a 48 kHz da iOS (collega un DAC USB per la frequenza nativa)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "いいえ — 内蔵スピーカーはiOSにより48 kHzに固定されています（ネイティブ出力にはUSB DACを接続してください）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "아니요 — 내장 스피커는 iOS에서 48 kHz로 고정되어 있습니다(네이티브 샘플레이트 출력은 USB DAC 연결 필요)"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie — Wbudowany głośnik jest zablokowany na 48 kHz przez iOS (podłącz USB DAC dla natywnej częstotliwości)"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não — O alto-falante integrado é fixado em 48 kHz pelo iOS (conecte um DAC USB para taxa nativa)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нет — Встроенный динамик зафиксирован iOS на 48 kГц (подключите USB-ЦАП для нативной частоты)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่ — ลำโพงในตัวถูก iOS ล็อกไว้ที่ 48 kHz (เชื่อมต่อ USB DAC เพื่อใช้อัตราเดิม)"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hayır — Dahili hoparlör iOS tarafından 48 kHz'e sabitlenmiştir (doğal örnekleme hızı için USB DAC bağlayın)"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Không — Loa tích hợp bị iOS cố định ở 48 kHz (kết nối USB DAC để phát tần số gốc)"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "否 — iOS 將內置揚聲器鎖定於 48 kHz（連接 USB DAC 以使用原生取樣率）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "否 — iOS 将内置扬声器锁定在 48 kHz（连接 USB DAC 以输出原生采样率）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "否 — iOS 將內建揚聲器鎖定於 48 kHz（連接 USB DAC 以使用原生取樣率）"
+          }
+        },
+        "zh-TW": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "否 — iOS 將內建揚聲器鎖定於 48 kHz（連接 USB DAC 以使用原生取樣率）"
           }
         }
       }

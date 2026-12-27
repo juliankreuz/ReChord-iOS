@@ -132,6 +132,7 @@ extension NowPlayingView {
                             sleepTimerPill
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
+                        .frame(height: AudioQualityTierBadge.standardHeight)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -227,6 +228,7 @@ extension NowPlayingView {
                         sleepTimerPill
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
+                    .frame(height: AudioQualityTierBadge.standardHeight)
 
                     playerActionRow
                     Spacer(minLength: 6)

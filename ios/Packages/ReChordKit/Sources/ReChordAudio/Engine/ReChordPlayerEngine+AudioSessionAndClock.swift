@@ -15,7 +15,8 @@ extension ReChordPlayerEngine {
     func negotiateAudioSessionForTrack(
         preferredSampleRateHz: Int?,
         matchNativeRate: Bool,
-        forceRateRenegotiation: Bool = false
+        forceRateRenegotiation: Bool = false,
+        preserveRemoteTransport: Bool = false
     ) async -> AudioRouteSnapshot {
         let nativeMatchingSetting = settings.nativeSampleRateMatching
         let purePathSetting = settings.purePathBitPerfect
@@ -45,12 +46,14 @@ extension ReChordPlayerEngine {
             }
             if matchPolicy(currentRoute.routeKind) {
                 let currentHardwareRate = currentRoute.hardwareSampleRateHz
-                let currentEngineRate = Int(engineSampleRate.rounded())
+                let currentEngineRate = engineSampleRate.isFinite
+                    ? ReChordSafeMath.safeRoundedInt(engineSampleRate, min: 0, max: 2_000_000, default: 0)
+                    : 0
                 if forceRateRenegotiation
                     || abs(currentHardwareRate - targetRate) >= 1
                     || (engine != nil && abs(currentEngineRate - targetRate) >= 1)
-                    || usingRemoteTransport {
-                    if usingRemoteTransport {
+                    || (!preserveRemoteTransport && usingRemoteTransport) {
+                    if !preserveRemoteTransport && usingRemoteTransport {
                         remotePlayer.stop()
                         usingRemoteTransport = false
                     }
@@ -80,6 +83,11 @@ extension ReChordPlayerEngine {
             matchNativeRateForRoute: matchPolicy,
             forceRateRenegotiation: forceRateRenegotiation
         )
+        // Latch `lastNegotiatedRateKey` once negotiation completes for this route + desired rate so
+        // trailing `routeChangeNotification` events from our own session cycle never cause an infinite
+        // reconfigure loop on fixed-rate (e.g. 48 kHz-only) USB DACs. Late asynchronous UAC2 clock
+        // locks are handled cleanly by `lateHardwareRateLock` in `.routeChanged` and by
+        // `handleEngineConfigurationChange`.
         if matchPolicy(route.routeKind), let targetRate = preferredSampleRateHz, targetRate >= 8_000 {
             lastNegotiatedRateKey = RouteRateNegotiationKey(
                 routeKind: route.routeKind,
@@ -132,7 +140,8 @@ extension ReChordPlayerEngine {
             let route = await negotiateAudioSessionForTrack(
                 preferredSampleRateHz: sourceRate,
                 matchNativeRate: true,
-                forceRateRenegotiation: forceRateRenegotiation
+                forceRateRenegotiation: forceRateRenegotiation,
+                preserveRemoteTransport: true
             )
             guard !Task.isCancelled, trackLoadGeneration == loadGen else { return }
             updateActiveRouteSnapshot(with: route)
@@ -351,13 +360,21 @@ extension ReChordPlayerEngine {
                 RouteRateNegotiationKey(routeKind: snapshot.routeKind, portName: snapshot.portName, desiredSampleRateHz: $0)
             }
             let effectiveHardwareRate = verifiedRateForSameRoute ?? snapshot.hardwareSampleRateHz
+            // Detect a late UAC2 hardware clock lock where CoreAudio finished switching to `desiredRate`
+            // after our activation poll window closed, while our running AVAudioEngine is still on the old rate.
+            let lateHardwareRateLock = !routeSwitched
+                && matchRate
+                && desiredRate != nil
+                && abs(snapshot.hardwareSampleRateHz - (desiredRate ?? 0)) < 1
+                && verifiedRateForSameRoute != nil
+                && abs((verifiedRateForSameRoute ?? 0) - (desiredRate ?? 0)) >= 1
             let rateMismatch = matchRate
                 && desiredRate != nil
                 && abs(effectiveHardwareRate - (desiredRate ?? 0)) >= 1
                 && rateKey != lastNegotiatedRateKey
             let graphMismatch = !usingRemoteTransport && engine != nil && requestedDirectOutputGraph != shouldPreferDirectOutputGraph
 
-            if routeSwitched || rateMismatch || graphMismatch {
+            if routeSwitched || rateMismatch || lateHardwareRateLock || graphMismatch {
                 if routeSwitched {
                     lastNegotiatedRateKey = nil
                 }
@@ -365,10 +382,11 @@ extension ReChordPlayerEngine {
                     needsEngineReconfigureOnResume = true
                     teardownEngine()
                 } else if currentSong != nil {
+                    let shouldForceRenegotiation = routeSwitched || (rateMismatch && !lateHardwareRateLock)
                     routeReconfigureTask?.cancel()
                     routeReconfigureTask = Task { @MainActor [weak self] in
                         guard let self else { return }
-                        await self.reconfigureActiveOutputPipeline(forceRateRenegotiation: routeSwitched || rateMismatch)
+                        await self.reconfigureActiveOutputPipeline(forceRateRenegotiation: shouldForceRenegotiation)
                     }
                 }
             }
@@ -430,7 +448,9 @@ extension ReChordPlayerEngine {
         if liveRate.isFinite && liveRate >= 8_000 && liveRate <= 1_536_000 {
             return Int(liveRate.rounded())
         }
-        return engineSampleRate > 0 ? Int(engineSampleRate.rounded()) : nil
+        return (engineSampleRate.isFinite && engineSampleRate >= 8_000 && engineSampleRate <= 1_536_000)
+            ? Int(engineSampleRate.rounded())
+            : nil
     }
 
     public func updateActiveRouteSnapshot() {

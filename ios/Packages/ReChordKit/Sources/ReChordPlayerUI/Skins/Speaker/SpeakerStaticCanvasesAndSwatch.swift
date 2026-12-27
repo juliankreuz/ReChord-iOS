@@ -49,19 +49,20 @@ public struct SpeakerFinishSwatch: View {
         let coneR = r * CGFloat(SpeakerDriverGeometry.coneFraction)
         let capR = r * CGFloat(SpeakerDriverGeometry.capFraction)
         let bezelR = capR * SpeakerLighting.bezelRatio
-        let cachedChassis = SpeakerTextureCache.shared.chassisBitmap(
+        let cachedChassis = SpeakerTextureCache.shared.cachedChassisBitmap(
             driverRadius: r,
             screwTurn: 0.0,
-            palette: palette,
-            displayScale: displayScale
+            palette: palette
         )
-        let cachedCone = SpeakerTextureCache.shared.coneBitmap(
+        let cachedCone = SpeakerTextureCache.shared.cachedConeBitmap(
             driverRadius: r,
             finish: finish,
-            palette: palette,
-            displayScale: displayScale
+            palette: palette
         )
         let grain = SpeakerProceduralTiles.shared.grainImage
+        let weave = (cachedCone == nil && finish == .woven)
+            ? SpeakerProceduralTiles.shared.weaveTile(stepPoints: 2.0, renderScale: displayScale)
+            : nil
 
         ZStack {
             if let cachedChassis {
@@ -69,6 +70,14 @@ public struct SpeakerFinishSwatch: View {
                     .resizable()
                     .interpolation(.medium)
                     .frame(width: r * SpeakerTextureCache.chassisCanvasFactor, height: r * SpeakerTextureCache.chassisCanvasFactor)
+            } else {
+                SpeakerStaticChassisCanvas(
+                    radius: r,
+                    screwTurn: 0.0,
+                    palette: palette,
+                    grainImage: grain
+                )
+                .frame(width: r * SpeakerTextureCache.chassisCanvasFactor, height: r * SpeakerTextureCache.chassisCanvasFactor)
             }
             Canvas { ctx, canvasSize in
                 let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
@@ -88,6 +97,16 @@ public struct SpeakerFinishSwatch: View {
                     .resizable()
                     .interpolation(.medium)
                     .frame(width: coneR * SpeakerTextureCache.coneCanvasFactor, height: coneR * SpeakerTextureCache.coneCanvasFactor)
+            } else {
+                SpeakerStaticConeCanvas(
+                    coneRadius: coneR,
+                    finish: finish,
+                    palette: palette,
+                    detailScale: 0.5,
+                    grainImage: grain,
+                    weaveTile: weave
+                )
+                .frame(width: coneR * SpeakerTextureCache.coneCanvasFactor, height: coneR * SpeakerTextureCache.coneCanvasFactor)
             }
             Canvas { ctx, canvasSize in
                 let c = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)

@@ -139,22 +139,32 @@ enum AudioPipelineFormatter {
 
     static func bitExactVerdict(assessment: AudioFidelity.Assessment, format: PlaybackAudioFormat) -> String {
         if assessment.isBitPerfectCandidate {
+            let routeTag = format.routeKind == .usbDAC ? "CoreAudio USB" : "CoreAudio wired"
             if assessment.isMqaPassthrough {
-                return "Yes (CoreAudio USB MQA Passthrough)"
+                return "Yes (\(routeTag) MQA Passthrough)"
             }
             if assessment.mqaNeedsUnityVolume {
-                return "Yes (CoreAudio USB native rate · set 100% for MQA)"
+                return "Yes (\(routeTag) native rate · set 100% for MQA)"
             }
             if assessment.softwareVolumeAttenuated {
-                return "Yes (CoreAudio USB native rate · software volume)"
+                return "Yes (\(routeTag) native rate · software volume)"
             }
-            return format.isDoPActive ? "Yes (CoreAudio USB DoP)" : "Yes (CoreAudio USB native rate)"
+            return format.isDoPActive ? "Yes (CoreAudio USB DoP)" : "Yes (\(routeTag) native rate)"
         }
         if assessment.dsdBlockedBySoftwareVolume {
             return ReChordL10n.format(
                 "pipeline_dsd_pcm_software_volume",
                 fallback: "No — DSD converted to PCM (set volume to %@ for DoP)",
                 (1.0).formatted(.percent)
+            )
+        }
+        if format.routeKind == .speaker,
+           let src = format.sourceSampleRateHz, src > 0,
+           let out = format.outputSampleRateHz, out > 0,
+           src != out {
+            return ReChordL10n.string(
+                "pipeline_speaker_fixed_48khz",
+                fallback: "No — Built-in speaker is fixed at 48 kHz by iOS (connect a USB DAC for native rate)"
             )
         }
         if let firstDeduction = assessment.deductions.first {

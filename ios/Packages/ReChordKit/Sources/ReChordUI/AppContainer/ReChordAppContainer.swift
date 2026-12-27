@@ -432,6 +432,7 @@ public final class ReChordAppContainer {
         await scrobblePresence.handleMemoryWarning()
         TapeDeckTextureCache.shared.purgeAll()
         VinylTextureCache.shared.purgeAll()
+        SpeakerTextureCache.shared.purgeAll()
         MeshBackdropCache.shared.purgeAll()
     }
 

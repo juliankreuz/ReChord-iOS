@@ -150,6 +150,7 @@ extension ReChordPlayerEngine {
                 )
                 self.restoreUnityOutputVolume()
 
+                self.currentRouteSnapshot = route
                 self.activeLocalMetadata = metadata
                 self.activeFormat = PlaybackAudioFormat(
                     codecName: metadata.detectedCodec,
@@ -303,18 +304,26 @@ extension ReChordPlayerEngine {
         startImmediately: Bool = true,
         preferDirectOutput: Bool? = nil
     ) throws -> Double {
+        let safeSampleRate = (sampleRate.isFinite && sampleRate >= 8_000 && sampleRate <= 1_536_000)
+            ? sampleRate
+            : 48_000
         let wantDirectOutput = preferDirectOutput ?? shouldPreferDirectOutputGraph
         if let existing = engine,
-           abs(engineSampleRate - sampleRate) < 1.0,
+           abs(engineSampleRate - safeSampleRate) < 1.0,
            requestedDirectOutputGraph == wantDirectOutput {
-            let liveHardwareRate = existing.outputNode.outputFormat(forBus: 0).sampleRate
-            let hardwareRateMatches = !liveHardwareRate.isFinite
-                || liveHardwareRate < 8_000
-                || abs(liveHardwareRate - sampleRate) < 1.0
+            let liveFormat = existing.outputNode.outputFormat(forBus: 0)
+            let liveHardwareRate = liveFormat.sampleRate
+            let hardwareRateMatches = liveFormat.channelCount > 0
+                && liveHardwareRate.isFinite
+                && liveHardwareRate >= 8_000
+                && liveHardwareRate <= 1_536_000
+                && abs(liveHardwareRate - safeSampleRate) < 1.0
             if hardwareRateMatches {
                 applyPlaybackTuningToNodes()
                 if startImmediately && !existing.isRunning {
-                    try existing.start()
+                    try ReChordObjCExceptionGuard.run {
+                        try existing.start()
+                    }
                 }
                 syncOutputLatency()
                 return engineSampleRate
@@ -323,80 +332,141 @@ extension ReChordPlayerEngine {
 
         teardownEngine()
 
-        func buildEngine(directToOutput: Bool, omitTimePitch: Bool) throws -> (AVAudioEngine, AVAudioSourceNode, AVAudioUnitTimePitch?, Double, Bool) {
+        func buildEngine(
+            directToOutput: Bool,
+            omitTimePitch: Bool,
+            preferredRate: Double,
+            allowPostStartRebuild: Bool
+        ) throws -> (AVAudioEngine, AVAudioSourceNode, AVAudioUnitTimePitch?, Double, Bool) {
             let newEngine = AVAudioEngine()
-            let hwOutFormat = newEngine.outputNode.outputFormat(forBus: 0)
-            let effectiveRate: Double = {
-                if hwOutFormat.sampleRate.isFinite && hwOutFormat.sampleRate >= 8_000 && hwOutFormat.sampleRate <= 1_536_000 {
-                    // When direct-to-outputNode is requested, always match outputNode's true hardware clock;
-                    // otherwise prefer the negotiated session rate if it matches hardware closely.
-                    if directToOutput || abs(hwOutFormat.sampleRate - sampleRate) >= 1.0 {
+            do {
+                let hwOutFormat = newEngine.outputNode.outputFormat(forBus: 0)
+                let hasLiveHardwareOutput = hwOutFormat.channelCount > 0
+                    && hwOutFormat.sampleRate.isFinite
+                    && hwOutFormat.sampleRate >= 8_000
+                    && hwOutFormat.sampleRate <= 1_536_000
+                if !hasLiveHardwareOutput && (startImmediately || directToOutput) {
+                    throw NSError(
+                        domain: "ReChordPlayerEngine",
+                        code: -3,
+                        userInfo: [NSLocalizedDescriptionKey: "Audio hardware output is temporarily unavailable during route configuration."]
+                    )
+                }
+
+                let effectiveRate: Double = {
+                    guard hasLiveHardwareOutput else { return preferredRate }
+                    // Match outputNode's live hardware clock whenever direct output or rate divergence is present
+                    // so AVAudioEngine never encounters a hardware-vs-graph mismatch.
+                    if directToOutput || abs(hwOutFormat.sampleRate - preferredRate) >= 1.0 {
                         return hwOutFormat.sampleRate
                     }
+                    return preferredRate
+                }()
+                let safeRateInt = ReChordSafeMath.safeRoundedInt(effectiveRate, min: 0, max: 2_000_000, default: 0)
+                guard let stereoFormat = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: effectiveRate,
+                    channels: 2,
+                    interleaved: false
+                ) else {
+                    throw NSError(
+                        domain: "ReChordPlayerEngine",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "Unsupported audio output sample rate (\(safeRateInt) Hz)."]
+                    )
                 }
-                return sampleRate
-            }()
-            guard let stereoFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: effectiveRate,
-                channels: 2,
-                interleaved: false
-            ) else {
-                throw NSError(
-                    domain: "ReChordPlayerEngine",
-                    code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "Unsupported audio output sample rate (\(Int(effectiveRate.rounded())) Hz)."]
-                )
+
+                let node = Self.makeSourceNode(format: stereoFormat, renderState: renderState)
+                newEngine.attach(node)
+
+                let canConnectDirect = directToOutput
+                    && hasLiveHardwareOutput
+                    && hwOutFormat.channelCount == 2
+                    && abs(hwOutFormat.sampleRate - effectiveRate) < 1.0
+
+                let attachedTimePitch: AVAudioUnitTimePitch?
+                if canConnectDirect {
+                    // Direct sourceNode -> outputNode bypasses AVAudioMixerNode and AVAudioUnitTimePitch completely.
+                    try ReChordObjCExceptionGuard.run {
+                        newEngine.connect(node, to: newEngine.outputNode, format: stereoFormat)
+                    }
+                    attachedTimePitch = nil
+                } else if omitTimePitch {
+                    // Pure Path fallback (e.g. multichannel USB DAC whose outputNode is >2ch or direct fallback):
+                    // still omit AVAudioUnitTimePitch completely and keep unity-gain mainMixerNode.
+                    try ReChordObjCExceptionGuard.run {
+                        newEngine.connect(node, to: newEngine.mainMixerNode, format: stereoFormat)
+                    }
+                    newEngine.mainMixerNode.outputVolume = 1.0
+                    attachedTimePitch = nil
+                } else {
+                    let tp = AVAudioUnitTimePitch()
+                    let tpActive = settings.isPlaybackTuningActive
+                    tp.rate = tpActive ? PlaybackTuning.clampSpeed(settings.playbackSpeed) : 1.0
+                    tp.pitch = tpActive ? settings.effectivePlaybackPitchCents : 0.0
+                    tp.bypass = !tpActive
+                    newEngine.attach(tp)
+                    try ReChordObjCExceptionGuard.run {
+                        newEngine.connect(node, to: tp, format: stereoFormat)
+                        newEngine.connect(tp, to: newEngine.mainMixerNode, format: stereoFormat)
+                    }
+                    newEngine.mainMixerNode.outputVolume = 1.0
+                    attachedTimePitch = tp
+                }
+
+                try ReChordObjCExceptionGuard.run {
+                    newEngine.prepare()
+                }
+                if startImmediately {
+                    try ReChordObjCExceptionGuard.run {
+                        try newEngine.start()
+                    }
+                    // If hardware clock switched on start(), rebuild once so sourceNode, decoders,
+                    // and EQ all match the live clock instead of running at mismatched speed/pitch.
+                    let postStartRate = newEngine.outputNode.outputFormat(forBus: 0).sampleRate
+                    if allowPostStartRebuild,
+                       postStartRate.isFinite,
+                       postStartRate >= 8_000,
+                       postStartRate <= 1_536_000,
+                       abs(postStartRate - effectiveRate) >= 1.0 {
+                        newEngine.stop()
+                        newEngine.reset()
+                        return try buildEngine(
+                            directToOutput: directToOutput,
+                            omitTimePitch: omitTimePitch,
+                            preferredRate: postStartRate,
+                            allowPostStartRebuild: false
+                        )
+                    }
+                }
+                return (newEngine, node, attachedTimePitch, effectiveRate, canConnectDirect)
+            } catch {
+                newEngine.stop()
+                newEngine.reset()
+                throw error
             }
-
-            let node = Self.makeSourceNode(format: stereoFormat, renderState: renderState)
-            newEngine.attach(node)
-
-            let canConnectDirect = directToOutput
-                && hwOutFormat.channelCount == 2
-                && hwOutFormat.sampleRate.isFinite
-                && abs(hwOutFormat.sampleRate - effectiveRate) < 1.0
-
-            let attachedTimePitch: AVAudioUnitTimePitch?
-            if canConnectDirect {
-                // Direct sourceNode -> outputNode bypasses AVAudioMixerNode and AVAudioUnitTimePitch completely.
-                newEngine.connect(node, to: newEngine.outputNode, format: stereoFormat)
-                attachedTimePitch = nil
-            } else if omitTimePitch {
-                // Pure Path fallback (e.g. multichannel USB DAC whose outputNode is >2ch or direct fallback):
-                // still omit AVAudioUnitTimePitch completely and keep unity-gain mainMixerNode.
-                newEngine.connect(node, to: newEngine.mainMixerNode, format: stereoFormat)
-                newEngine.mainMixerNode.outputVolume = 1.0
-                attachedTimePitch = nil
-            } else {
-                let tp = AVAudioUnitTimePitch()
-                let tpActive = settings.isPlaybackTuningActive
-                tp.rate = tpActive ? PlaybackTuning.clampSpeed(settings.playbackSpeed) : 1.0
-                tp.pitch = tpActive ? settings.effectivePlaybackPitchCents : 0.0
-                tp.bypass = !tpActive
-                newEngine.attach(tp)
-                newEngine.connect(node, to: tp, format: stereoFormat)
-                newEngine.connect(tp, to: newEngine.mainMixerNode, format: stereoFormat)
-                newEngine.mainMixerNode.outputVolume = 1.0
-                attachedTimePitch = tp
-            }
-
-            newEngine.prepare()
-            if startImmediately {
-                try newEngine.start()
-            }
-            return (newEngine, node, attachedTimePitch, effectiveRate, canConnectDirect)
         }
 
         let built: (AVAudioEngine, AVAudioSourceNode, AVAudioUnitTimePitch?, Double, Bool)
         do {
-            built = try buildEngine(directToOutput: wantDirectOutput, omitTimePitch: wantDirectOutput)
+            built = try buildEngine(
+                directToOutput: wantDirectOutput,
+                omitTimePitch: wantDirectOutput,
+                preferredRate: safeSampleRate,
+                allowPostStartRebuild: true
+            )
         } catch {
             guard wantDirectOutput else { throw error }
-            // Defensive fallback: if an unusual hardware driver rejects direct outputNode wiring,
-            // fall back cleanly to unity-gain mainMixerNode while still omitting AVAudioUnitTimePitch.
+            // Defensive fallback: if an unusual hardware driver (such as an MFi Lightning/USB DAC)
+            // rejects direct outputNode wiring with an Error or NSException, fall back cleanly to
+            // unity-gain mainMixerNode while still omitting AVAudioUnitTimePitch.
             Self.logger.warning("Direct CoreAudio outputNode graph rejected (\(error.localizedDescription, privacy: .public)); falling back to unity mainMixerNode.")
-            built = try buildEngine(directToOutput: false, omitTimePitch: wantDirectOutput)
+            built = try buildEngine(
+                directToOutput: false,
+                omitTimePitch: wantDirectOutput,
+                preferredRate: safeSampleRate,
+                allowPostStartRebuild: true
+            )
         }
 
         self.engine = built.0
@@ -428,8 +498,13 @@ extension ReChordPlayerEngine {
     ) -> AVAudioSourceNode {
         let sampleRate = format.sampleRate
         return AVAudioSourceNode(format: format) { _, timestamp, frameCount, audioBufferList -> OSStatus in
+            let frames = Int(frameCount)
+            guard frames > 0 else { return noErr }
+            let requiredBytes = frames * MemoryLayout<Float>.size
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
             guard abl.count >= 2,
+                  Int(abl[0].mDataByteSize) >= requiredBytes,
+                  Int(abl[1].mDataByteSize) >= requiredBytes,
                   let left = abl[0].mData?.assumingMemoryBound(to: Float.self),
                   let right = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
                 return noErr
@@ -438,7 +513,7 @@ extension ReChordPlayerEngine {
                 ? timestamp.pointee.mHostTime
                 : 0
             renderState.render(
-                frameCount: Int(frameCount),
+                frameCount: frames,
                 leftOut: left,
                 rightOut: right,
                 sampleRate: sampleRate,
@@ -528,7 +603,9 @@ extension ReChordPlayerEngine {
         guard let engine else { return }
         if !engine.isRunning {
             do {
-                try engine.start()
+                try ReChordObjCExceptionGuard.run {
+                    try engine.start()
+                }
             } catch {
                 Self.logger.error("AVAudioEngine.start() failed: \(error.localizedDescription, privacy: .public)")
                 lastError = "Audio output could not start: \(error.localizedDescription)"
@@ -548,6 +625,7 @@ extension ReChordPlayerEngine {
         if let node = sourceNode {
             engine?.detach(node)
         }
+        engine?.reset()
         timePitchNode = nil
         sourceNode = nil
         engine = nil

@@ -1,4 +1,5 @@
 // Interactive full-screen Now Playing sheet host overlay & 120 Hz animatable dock flight layers.
+import AVFoundation
 import CoreGraphics
 import Observation
 import ReChordCore
@@ -6,6 +7,9 @@ import ReChordSkinMath
 import ReChordLibrary
 import ReChordDesignSystem
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 // MARK: - Full-Screen Edge-Aware Sheet Clip Shape & 120Hz Animatable Layers
 
@@ -162,7 +166,7 @@ private struct NowPlayingSheetPresentedContainer<Content: View>: View {
                 )
             )
             .offset(y: controller.offsetY)
-            .allowsHitTesting(!controller.isClosing)
+            .allowsHitTesting(controller.shouldAcceptHitTesting)
             .accessibilityElement(children: .contain)
             .accessibilityAddTraits(.isModal)
             .onAppear {
@@ -445,6 +449,8 @@ public struct NowPlayingSheetHost<Content: View>: View {
     public let reduceMotion: Bool
     public let content: () -> Content
 
+    @Environment(\.scenePhase) private var scenePhase
+
     public init(
         controller: NowPlayingSheetController,
         song: Song? = nil,
@@ -501,7 +507,35 @@ public struct NowPlayingSheetHost<Content: View>: View {
             .onChange(of: reduceMotion) { _, newReduced in
                 controller.setDockReduceMotion(newReduced)
             }
+            .onChange(of: scenePhase) { _, _ in
+                controller.reconcileAfterSystemInterruption()
+            }
+            #if os(iOS)
+            .task {
+                let sheetController = controller
+                let stream = AsyncStream<Void> { continuation in
+                    let names: [Notification.Name] = [
+                        UIApplication.willResignActiveNotification,
+                        UIApplication.didBecomeActiveNotification,
+                        AVAudioSession.interruptionNotification,
+                    ]
+                    nonisolated(unsafe) let tokens = names.map { name in
+                        NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+                            continuation.yield(())
+                        }
+                    }
+                    continuation.onTermination = { _ in
+                        for token in tokens {
+                            NotificationCenter.default.removeObserver(token)
+                        }
+                    }
+                }
+                for await _ in stream {
+                    sheetController.reconcileAfterSystemInterruption()
+                }
+            }
+            #endif
         }
-        .allowsHitTesting(controller.isMounted && !controller.isClosing)
+        .allowsHitTesting(controller.isMounted && !controller.isClosing && (controller.isExpanded || controller.isDragging))
     }
 }

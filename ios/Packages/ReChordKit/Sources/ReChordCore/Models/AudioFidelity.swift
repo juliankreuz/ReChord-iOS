@@ -241,11 +241,11 @@ public enum AudioFidelity {
             ))
         }
 
-        if inputs.routeKind == .usbDAC {
+        if inputs.routeKind == .usbDAC || (inputs.routeKind == .wiredHeadphones && inputs.purePathRequested) {
             let vol = inputs.systemOutputVolume
             if !vol.isFinite || vol <= 0.001 {
                 deductions.append(Deduction(label: "System output muted", points: 100))
-            } else if vol < 0.995 && inputs.isDoPActive {
+            } else if inputs.routeKind == .usbDAC && vol < 0.995 && inputs.isDoPActive {
                 let pct = max(1, min(99, Int((vol * 100).rounded())))
                 deductions.append(Deduction(
                     label: "USB volume below 100% (\(pct)%) · 100% required for DoP",
@@ -265,10 +265,18 @@ public enum AudioFidelity {
             return src == out
         }()
 
-        let isUSBBitPerfectCandidate = inputs.routeKind == .usbDAC
+        let isWiredDongleBitPerfectCandidate = inputs.routeKind == .wiredHeadphones
+            && inputs.purePathRequested
+            && inputs.dspBypassed
             && ratesKnownAndMatched
             && deductions.isEmpty
-            && (inputs.dspBypassed || activeEffects.isEmpty)
+            && activeEffects.isEmpty
+
+        let isUSBBitPerfectCandidate = (inputs.routeKind == .usbDAC
+            && ratesKnownAndMatched
+            && deductions.isEmpty
+            && (inputs.dspBypassed || activeEffects.isEmpty))
+            || isWiredDongleBitPerfectCandidate
 
         let verification: Verification
         if !deductions.isEmpty {
@@ -279,8 +287,16 @@ public enum AudioFidelity {
             verification = .unverified
         }
 
-        let mqaNeedsUnityVolume = inputs.isMqa && isUSBBitPerfectCandidate && (softwareAttenuated || usbVolumeAttenuated)
+        let wiredPurePathVolumeAttenuated = inputs.routeKind == .wiredHeadphones
+            && inputs.purePathRequested
+            && inputs.systemOutputVolume.isFinite
+            && inputs.systemOutputVolume > 0.001
+            && inputs.systemOutputVolume < 0.995
+        let mqaNeedsUnityVolume = inputs.isMqa
+            && isUSBBitPerfectCandidate
+            && (softwareAttenuated || usbVolumeAttenuated || wiredPurePathVolumeAttenuated)
         let isMqaPassthrough = inputs.isMqa && isUSBBitPerfectCandidate && !mqaNeedsUnityVolume
+        let transportTag = inputs.routeKind == .usbDAC ? "CoreAudio USB UAC2" : "CoreAudio Wired Direct"
 
         let verificationDetail: String
         switch verification {
@@ -289,17 +305,17 @@ public enum AudioFidelity {
                 verificationDetail = "DoP DSD stream matched to CoreAudio USB DAC at unity gain"
             } else if isMqaPassthrough {
                 if let orig = inputs.mqaOriginalSampleRateHz, orig > 0 {
-                    verificationDetail = "MQA passthrough (\(formatRate(orig)) studio master) via CoreAudio USB UAC2 · DSP bypassed"
+                    verificationDetail = "MQA passthrough (\(formatRate(orig)) studio master) via \(transportTag) · DSP bypassed"
                 } else {
-                    verificationDetail = "MQA passthrough via CoreAudio USB UAC2 · DSP bypassed"
+                    verificationDetail = "MQA passthrough via \(transportTag) · DSP bypassed"
                 }
             } else {
                 let graphTag = inputs.directOutputGraphActive ? "Direct output" : "DSP bypassed"
                 if inputs.systemOutputVolume.isFinite && inputs.systemOutputVolume > 0.001 && inputs.systemOutputVolume < 0.995 {
                     let pct = max(1, min(99, Int((inputs.systemOutputVolume * 100).rounded())))
-                    verificationDetail = "Native rate matched via CoreAudio USB UAC2 · \(graphTag) · Volume \(pct)%"
+                    verificationDetail = "Native rate matched via \(transportTag) · \(graphTag) · Volume \(pct)%"
                 } else {
-                    verificationDetail = "Native rate matched via CoreAudio USB UAC2 · \(graphTag)"
+                    verificationDetail = "Native rate matched via \(transportTag) · \(graphTag)"
                 }
             }
         case .unverified:
@@ -317,9 +333,9 @@ public enum AudioFidelity {
             if inputs.isDoPActive {
                 outputLabel = "CoreAudio USB (DoP)"
             } else if isMqaPassthrough {
-                outputLabel = "CoreAudio USB (MQA Passthrough)"
+                outputLabel = inputs.routeKind == .usbDAC ? "CoreAudio USB (MQA Passthrough)" : "CoreAudio Wired (MQA Passthrough)"
             } else {
-                outputLabel = "CoreAudio USB (Bit-Exact)"
+                outputLabel = inputs.routeKind == .usbDAC ? "CoreAudio USB (Bit-Exact)" : "CoreAudio Wired (Bit-Exact)"
             }
         } else {
             outputLabel = inputs.routeKind.displayName

@@ -793,6 +793,20 @@ public struct PlaybackAudioFormat: Sendable, Equatable {
         return .none
     }
 
+    /// Returns `true` when Now Playing should show `"Upgrading quality"` — either during an
+    /// active seamless lossless upgrade or while resolving/buffering a remote track before its
+    /// live audio format has been measured. Local disk files and mid-track scrubs never flash it.
+    public static func shouldShowUpgradingBadge(
+        isUpgradingQuality: Bool,
+        isBuffering: Bool,
+        hasConfirmedFormat: Bool,
+        isLocalTrack: Bool
+    ) -> Bool {
+        if isUpgradingQuality { return true }
+        guard !isLocalTrack, isBuffering else { return false }
+        return !hasConfirmedFormat
+    }
+
     /// Concise live format summary for Now Playing pill and Audio Pipeline sheet.
     public var technicalBadgeText: String? {
         guard let codec = codecName?.trimmingCharacters(in: .whitespacesAndNewlines), !codec.isEmpty else {

@@ -91,6 +91,74 @@ public final class NowPlayingSheetController {
         )
     }
 
+    /// Whether the presented sheet content should intercept touches.
+    /// Never blocks the MiniPlayer underneath when closed, closing, or visually faded out
+    /// at the bottom edge waiting for an open animation to begin.
+    public var shouldAcceptHitTesting: Bool {
+        guard isMounted, !isClosing else { return false }
+        if isDragging { return true }
+        if isExpanded && !isOpening { return true }
+        return openFraction > NowPlayingSheetMotionMath.dockFadeLead
+    }
+
+    /// Reconciles any in-flight drag, pending open, or mid-flight spring after backgrounding,
+    /// app-switcher interruption, or an audio-session interruption so a stranded invisible sheet
+    /// can never block restoring from the MiniPlayer.
+    public func reconcileAfterSystemInterruption() {
+        let liveOffset = isMounted ? currentPresentationOffsetY() : offsetY
+        let resolution = NowPlayingSheetMotionMath.interruptionResolution(
+            isMounted: isMounted,
+            isExpanded: isExpanded,
+            isOpening: isOpening,
+            isClosing: isClosing,
+            isDragging: isDragging,
+            hasPendingOpen: pendingOpenToken != nil,
+            offset: Double(liveOffset),
+            travel: Double(effectiveTravel)
+        )
+        switch resolution {
+        case .noOp:
+            if !isMounted {
+                clearSpringTracking()
+                pendingOpenToken = nil
+                fallbackSettleTask?.cancel()
+                fallbackSettleTask = nil
+                isOpening = false
+                isClosing = false
+                isDragging = false
+                isExpanded = false
+                offsetY = 0
+                syncDockFlightState()
+            }
+        case .unmountClosed:
+            transitionToken &+= 1
+            pendingOpenToken = nil
+            fallbackSettleTask?.cancel()
+            fallbackSettleTask = nil
+            clearSpringTracking()
+            isOpening = false
+            isClosing = false
+            isDragging = false
+            isExpanded = false
+            isMounted = false
+            snapOffsetWithoutAnimation(0)
+            syncDockFlightState()
+            PlayerOrientationController.shared.reset()
+        case .snapOpen:
+            transitionToken &+= 1
+            pendingOpenToken = nil
+            fallbackSettleTask?.cancel()
+            fallbackSettleTask = nil
+            clearSpringTracking()
+            isOpening = false
+            isClosing = false
+            isDragging = false
+            isExpanded = true
+            snapOffsetWithoutAnimation(0)
+            syncDockFlightState()
+        }
+    }
+
     public func setDockReduceMotion(_ reduced: Bool) {
         guard dockReduceMotion != reduced else { return }
         dockReduceMotion = reduced
@@ -238,6 +306,10 @@ public final class NowPlayingSheetController {
                 guard !Task.isCancelled else { return }
                 self?.finishCloseIfCurrent(token: token)
             }
+        } else if isMounted && !isExpanded && !isClosing && !isOpening && !isDragging {
+            isMounted = false
+            offsetY = 0
+            syncDockFlightState()
         } else if isMounted && !isExpanded && !isClosing {
             offsetY = fullHeight
         }
@@ -250,8 +322,9 @@ public final class NowPlayingSheetController {
     public func open(reduceMotion: Bool) {
         if isMounted {
             // Check early-return guard BEFORE mutating tokens/tasks so double-taps or deep links
-            // while already open/opening never strand an in-flight transition.
-            guard isClosing || (!isOpening && (offsetY > 0.5 || !isExpanded)) else { return }
+            // while already open/opening never strand an in-flight transition. Still allow recovery
+            // if a prior mount's pending open animation never started (`pendingOpenToken != nil`).
+            guard isClosing || pendingOpenToken != nil || (!isOpening && (offsetY > 0.5 || !isExpanded)) else { return }
             dockReduceMotion = reduceMotion
             let liveOffset = currentPresentationOffsetY()
             transitionToken &+= 1
@@ -300,6 +373,13 @@ public final class NowPlayingSheetController {
         offsetY = effectiveTravel
         pendingOpenToken = token
         isMounted = true
+        // Arm the settle guard immediately so a dropped `.onAppear` (e.g. backgrounding mid-mount)
+        // can never strand `isOpening == true` with the sheet invisible off-screen.
+        fallbackSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            self?.finishOpenIfCurrent(token: token)
+        }
     }
 
     /// Called by `NowPlayingSheetHost` from `.onAppear` on the mounted sheet content so the
@@ -379,7 +459,7 @@ public final class NowPlayingSheetController {
         reduceMotion: Bool
     ) {
         dockReduceMotion = reduceMotion
-        guard isMounted else {
+        guard isMounted, isDragging else {
             isDragging = false
             syncDockFlightState()
             return
@@ -457,7 +537,7 @@ public final class NowPlayingSheetController {
     /// Settles an interactive drag using release position + vertical velocity (pt/s).
     public func endDrag(offset: CGFloat, velocityY: CGFloat, reduceMotion: Bool) {
         dockReduceMotion = reduceMotion
-        guard isMounted else {
+        guard isMounted, isDragging else {
             isDragging = false
             syncDockFlightState()
             return
@@ -574,9 +654,12 @@ public final class NowPlayingSheetController {
         velocityY: CGFloat,
         reduceMotion: Bool
     ) {
+        fallbackSettleTask?.cancel()
+        fallbackSettleTask = nil
         let from = fromOverride ?? Double(offsetY)
         if reduceMotion || from < 1.0 {
             clearSpringTracking()
+            pendingOpenToken = nil
             isOpening = false
             offsetY = 0
             syncDockFlightState()
@@ -610,6 +693,7 @@ public final class NowPlayingSheetController {
 
     private func finishOpenIfCurrent(token: UInt64) {
         guard transitionToken == token, isOpening else { return }
+        pendingOpenToken = nil
         fallbackSettleTask?.cancel()
         fallbackSettleTask = nil
         clearSpringTracking()

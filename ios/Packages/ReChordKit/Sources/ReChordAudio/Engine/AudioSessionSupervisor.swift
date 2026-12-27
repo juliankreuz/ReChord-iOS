@@ -1,6 +1,7 @@
 // ReChordAudio — CoreAudio / AVAudioSession route, sample-rate, and interruption supervisor.
 // Licensed under GNU GPL-3.0-or-later (see LICENSE and NOTICE).
 
+import AudioToolbox
 import AVFAudio
 import Foundation
 import os
@@ -122,9 +123,26 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
             policy: policy,
             options: []
         )
-        // Enable multichannel & Dolby Atmos / Apple Spatial Audio output on AirPods,
-        // built-in spatial speakers, AirPlay, CarPlay, and HDMI per Apple AVFAudio guidelines.
-        try? session.setSupportsMultichannelContent(true)
+        let currentOutputPort = session.currentRoute.outputs.first?.portType
+        let isStereoDirectHardware = useDirectHardwarePolicy
+            && currentOutputPort != .HDMI
+            && currentOutputPort != .displayPort
+        let maxChannels = session.maximumOutputNumberOfChannels
+        if isStereoDirectHardware {
+            // Keep stereo direct hardware paths strictly 2-channel so iOS CoreAudio does not
+            // force a multichannel spatial mixer onto a stereo UAC2 USB DAC.
+            try? session.setSupportsMultichannelContent(false)
+            if maxChannels >= 1 {
+                try? session.setPreferredOutputNumberOfChannels(min(2, maxChannels))
+            }
+        } else {
+            // Enable multichannel & Dolby Atmos / Apple Spatial Audio output on AirPods,
+            // built-in spatial speakers, AirPlay, CarPlay, and HDMI per Apple AVFAudio guidelines.
+            try? session.setSupportsMultichannelContent(true)
+            if maxChannels >= 1 {
+                try? session.setPreferredOutputNumberOfChannels(maxChannels)
+            }
+        }
         #endif
     }
 
@@ -136,17 +154,21 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
 
     func setActive(_ active: Bool, notifyOthers: Bool) throws {
         #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
         if active {
-            try AVAudioSession.sharedInstance().setActive(true)
+            try session.setActive(true)
         } else {
             let options: AVAudioSession.SetActiveOptions = notifyOthers ? .notifyOthersOnDeactivation : []
             do {
-                try AVAudioSession.sharedInstance().setActive(false, options: options)
+                try session.setActive(false, options: options)
             } catch let error as NSError where
                 error.domain == NSOSStatusErrorDomain
                 && error.code == AVAudioSession.ErrorCode.isBusy.rawValue {
-                // Per Apple AVFAudio docs, deactivating with running objects stops them and
-                // still transitions the audio session to inactive while reporting `.isBusy`.
+                // Retry once after a brief bounded yield so newly torn-down audio units finish
+                // releasing I/O; rethrow if still busy so callers never mistake a busy session
+                // for an unsupported DAC sample rate.
+                Thread.sleep(forTimeInterval: 0.035)
+                try session.setActive(false, options: options)
             }
         }
         #endif
@@ -158,17 +180,22 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
         let output = session.currentRoute.outputs.first
         let kind = Self.mapPortType(output?.portType)
         let portName = output?.portName ?? kind.displayName
-        let rate = Int(session.sampleRate.rounded())
+        let rawRate = session.sampleRate
+        let rate = (rawRate.isFinite && rawRate >= 8_000 && rawRate <= 1_536_000)
+            ? Int(rawRate.rounded())
+            : 48_000
         let channels = max(1, session.outputNumberOfChannels)
+        let outputLatency = session.outputLatency.isFinite ? max(0, session.outputLatency) : 0
+        let ioBufferDuration = session.ioBufferDuration.isFinite ? max(0, session.ioBufferDuration) : 0
         return AudioRouteSnapshot(
             routeKind: kind,
             portName: portName,
-            hardwareSampleRateHz: rate > 0 ? rate : 48_000,
+            hardwareSampleRateHz: rate,
             requestedSampleRateHz: requestedSampleRateHz,
             outputChannels: channels,
             systemOutputVolume: session.outputVolume,
-            outputLatencySeconds: max(0, session.outputLatency),
-            ioBufferDurationSeconds: max(0, session.ioBufferDuration),
+            outputLatencySeconds: outputLatency,
+            ioBufferDurationSeconds: ioBufferDuration,
             isSpatialAudioEnabled: output?.isSpatialAudioEnabled ?? false,
             renderingMode: Self.mapRenderingMode(session.renderingMode)
         )
@@ -188,20 +215,55 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
 
     func waitForHardwareClockSettle() {
         #if os(iOS)
-        // Brief bounded poll slice on the serial sessionQueue so UAC2 USB DACs finish re-clocking
-        // without blocking longer than necessary once the hardware rate locks.
-        Thread.sleep(forTimeInterval: 0.04)
+        // Bounded 75 ms poll slice on the serial sessionQueue so slower UAC2 USB DACs finish
+        // re-clocking (4 polls = 300 ms per pass) without blocking longer once the clock locks.
+        Thread.sleep(forTimeInterval: 0.075)
         #endif
     }
 
     func probeHardwareOutputSampleRateHz() -> Int? {
         #if os(iOS)
-        let probeEngine = AVAudioEngine()
-        probeEngine.prepare()
-        let rate = probeEngine.outputNode.outputFormat(forBus: 0).sampleRate
-        probeEngine.stop()
-        guard rate.isFinite, rate >= 8_000, rate <= 1_536_000 else { return nil }
-        return Int(rate.rounded())
+        // Lightweight non-competing CoreAudio device sample-rate query: avoids spinning up a
+        // second AVAudioEngine whose prepare()/stop() can destabilize an active UAC2 render graph.
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var queue: AudioQueueRef?
+        let status = AudioQueueNewOutput(
+            &asbd,
+            { _, _, _ in },
+            nil,
+            nil,
+            nil,
+            0,
+            &queue
+        )
+        guard status == noErr, let queue else { return nil }
+        defer { AudioQueueDispose(queue, true) }
+
+        var deviceRate: Float64 = 0
+        var propSize = UInt32(MemoryLayout<Float64>.size)
+        let propStatus = AudioQueueGetProperty(
+            queue,
+            kAudioQueueDeviceProperty_SampleRate,
+            &deviceRate,
+            &propSize
+        )
+        guard propStatus == noErr,
+              deviceRate.isFinite,
+              deviceRate >= 8_000,
+              deviceRate <= 1_536_000 else {
+            return nil
+        }
+        return Int(deviceRate.rounded())
         #else
         return nil
         #endif
@@ -274,9 +336,11 @@ public final class AudioSessionSupervisor {
     }
 
     private let backend: any AudioSessionBackend
+    private nonisolated let nowProvider: @Sendable () -> TimeInterval
     private nonisolated let sessionStateLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private nonisolated let lastRequestedRateLock = OSAllocatedUnfairLock<Int?>(initialState: nil)
-    private nonisolated let unsupportedRatesLock = OSAllocatedUnfairLock<Set<UnsupportedRateKey>>(initialState: [])
+    private nonisolated let unsupportedRatesLock = OSAllocatedUnfairLock<[UnsupportedRateKey: TimeInterval]>(initialState: [:])
+    internal nonisolated static let unsupportedRateCooldownSeconds: TimeInterval = 15.0
 
     #if os(iOS)
     private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
@@ -285,10 +349,15 @@ public final class AudioSessionSupervisor {
 
     public init() {
         self.backend = SystemAudioSessionBackend()
+        self.nowProvider = { ProcessInfo.processInfo.systemUptime }
     }
 
-    internal init(backend: any AudioSessionBackend) {
+    internal init(
+        backend: any AudioSessionBackend,
+        nowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
         self.backend = backend
+        self.nowProvider = nowProvider
     }
 
     /// Marks the supervisor's tracked audio-session state as inactive (e.g. when iOS interrupts
@@ -499,6 +568,7 @@ public final class AudioSessionSupervisor {
         forceRateRenegotiation: Bool
     ) async -> AudioRouteSnapshot {
         let backend = self.backend
+        let nowProvider = self.nowProvider
         let stateLock = self.sessionStateLock
         let rateLock = self.lastRequestedRateLock
         let unsupportedLock = self.unsupportedRatesLock
@@ -506,6 +576,7 @@ public final class AudioSessionSupervisor {
             Self.sessionQueue.async {
                 let result = Self.performActivate(
                     backend: backend,
+                    nowProvider: nowProvider,
                     sessionStateLock: stateLock,
                     lastRequestedRateLock: rateLock,
                     unsupportedRatesLock: unsupportedLock,
@@ -530,12 +601,14 @@ public final class AudioSessionSupervisor {
         forceRateRenegotiation: Bool = false
     ) -> AudioRouteSnapshot {
         let backend = self.backend
+        let nowProvider = self.nowProvider
         let stateLock = self.sessionStateLock
         let rateLock = self.lastRequestedRateLock
         let unsupportedLock = self.unsupportedRatesLock
         let snapshot = Self.sessionQueue.sync {
             Self.performActivate(
                 backend: backend,
+                nowProvider: nowProvider,
                 sessionStateLock: stateLock,
                 lastRequestedRateLock: rateLock,
                 unsupportedRatesLock: unsupportedLock,
@@ -593,9 +666,10 @@ public final class AudioSessionSupervisor {
 
     nonisolated private static func performActivate(
         backend: any AudioSessionBackend,
+        nowProvider: @Sendable () -> TimeInterval,
         sessionStateLock: OSAllocatedUnfairLock<Bool>,
         lastRequestedRateLock: OSAllocatedUnfairLock<Int?>,
-        unsupportedRatesLock: OSAllocatedUnfairLock<Set<UnsupportedRateKey>>,
+        unsupportedRatesLock: OSAllocatedUnfairLock<[UnsupportedRateKey: TimeInterval]>,
         preferredSampleRateHz: Int?,
         matchNativeRate: Bool,
         matchNativeRateForRoute: (@Sendable (AudioRouteKind) -> Bool)?,
@@ -646,7 +720,15 @@ public final class AudioSessionSupervisor {
         }
         let knownUnsupportedRate: Bool = {
             guard !forceRateRenegotiation, let key = unsupportedKey else { return false }
-            return unsupportedRatesLock.withLock { $0.contains(key) }
+            let now = nowProvider()
+            return unsupportedRatesLock.withLock { dict in
+                guard let recordedAt = dict[key] else { return false }
+                if now - recordedAt < Self.unsupportedRateCooldownSeconds {
+                    return true
+                }
+                dict.removeValue(forKey: key)
+                return false
+            }
         }()
         let needsReclockCycle = validPreferredRate != nil
             && before.routeKind.supportsNativeClockSwitching
@@ -692,7 +774,7 @@ public final class AudioSessionSupervisor {
                             backend: backend,
                             targetRate: targetRate,
                             allowSettleWait: true,
-                            maxPolls: 2,
+                            maxPolls: 4,
                             preferHardwareProbe: detectedStaleSessionRate
                         )
                     } else {
@@ -710,9 +792,10 @@ public final class AudioSessionSupervisor {
                     rateHz: targetRate
                 )
                 if abs(after.hardwareSampleRateHz - targetRate) < 1 {
-                    unsupportedRatesLock.withLock { _ = $0.remove(resultKey) }
+                    unsupportedRatesLock.withLock { _ = $0.removeValue(forKey: resultKey) }
                 } else if allowSettleWait && didDeactivateBeforeRequest && sessionStateLock.withLock({ $0 }) {
-                    unsupportedRatesLock.withLock { _ = $0.insert(resultKey) }
+                    let recordedAt = nowProvider()
+                    unsupportedRatesLock.withLock { $0[resultKey] = recordedAt }
                 }
                 return after
             }
@@ -778,9 +861,10 @@ public final class AudioSessionSupervisor {
                     rateHz: targetRate
                 )
                 if abs(postActivate.hardwareSampleRateHz - targetRate) < 1 {
-                    unsupportedRatesLock.withLock { _ = $0.remove(resultKey) }
+                    unsupportedRatesLock.withLock { _ = $0.removeValue(forKey: resultKey) }
                 } else if allowSettleWait && didDeactivateForDrift && sessionStateLock.withLock({ $0 }) {
-                    unsupportedRatesLock.withLock { _ = $0.insert(resultKey) }
+                    let recordedAt = nowProvider()
+                    unsupportedRatesLock.withLock { $0[resultKey] = recordedAt }
                 }
                 return postActivate
             }
@@ -871,7 +955,9 @@ public final class AudioSessionSupervisor {
             outputChannels: snapshot.outputChannels,
             systemOutputVolume: snapshot.systemOutputVolume,
             outputLatencySeconds: snapshot.outputLatencySeconds,
-            ioBufferDurationSeconds: snapshot.ioBufferDurationSeconds
+            ioBufferDurationSeconds: snapshot.ioBufferDurationSeconds,
+            isSpatialAudioEnabled: snapshot.isSpatialAudioEnabled,
+            renderingMode: snapshot.renderingMode
         )
     }
 }

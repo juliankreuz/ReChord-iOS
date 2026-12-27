@@ -426,4 +426,45 @@ public enum NowPlayingSheetMotionMath: Sendable {
         let t = min(1.0, max(0.0, (openFraction - 0.04) / 0.28))
         return t * t * (3.0 - 2.0 * t)
     }
+
+    // MARK: - System Interruption & Foreground Recovery
+
+    /// Target settled state for `NowPlayingSheetController` when a system interruption
+    /// (backgrounding, app switcher, audio interruption, or cancelled gesture) occurs.
+    public enum InterruptionResolution: Equatable, Sendable {
+        case noOp
+        case unmountClosed
+        case snapOpen
+    }
+
+    /// Decides how to reconcile a mounted Now Playing sheet after backgrounding or a system
+    /// interruption so an invisible/stranded sheet never blocks restoring from the MiniPlayer.
+    public static func interruptionResolution(
+        isMounted: Bool,
+        isExpanded: Bool,
+        isOpening: Bool,
+        isClosing: Bool,
+        isDragging: Bool,
+        hasPendingOpen: Bool,
+        offset: Double,
+        travel: Double
+    ) -> InterruptionResolution {
+        guard isMounted else { return .noOp }
+        let safeTravel = sanitizedTravel(travel)
+        let clampedOffset = clampedInteractiveOffset(rawOffset: offset, travel: safeTravel)
+
+        if isClosing || !isExpanded || hasPendingOpen {
+            return .unmountClosed
+        }
+        if isDragging || isOpening {
+            if safeTravel > 0 && clampedOffset >= safeTravel * 0.5 {
+                return .unmountClosed
+            }
+            return .snapOpen
+        }
+        if safeTravel > 0 && clampedOffset >= safeTravel * 0.5 {
+            return .unmountClosed
+        }
+        return clampedOffset > 0.5 ? .snapOpen : .noOp
+    }
 }

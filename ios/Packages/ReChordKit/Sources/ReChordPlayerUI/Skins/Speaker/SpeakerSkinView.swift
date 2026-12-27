@@ -58,6 +58,7 @@ public struct SpeakerSkinView: View {
     @State private var swipeState = TrackSwipeState()
     @State private var cachedPortraitScrewTurn: Double = 0.0
     @State private var punchStartTime: TimeInterval = 0
+    @State private var textureCacheEpoch: Int = 0
 
     private var effectiveReduceAnimation: Bool {
         reduceAnimation || systemReduceMotion
@@ -132,9 +133,15 @@ public struct SpeakerSkinView: View {
         )
     }
 
-    private var prewarmKey: String {
+    private func makePrewarmTaskKey(
+        driverRadius: CGFloat,
+        screwTurn: Double,
+        palette: SpeakerVisualPalette
+    ) -> String {
         let p = palette.rgb
-        return "\(landscape)|\(fullView)|\(finish.rawValue)|\(p.frameLight.quantizedRGB24)|\(p.cone.quantizedRGB24)|\(Int(displayScale * 4))|\(previewOnly)|\(centeredPreview)"
+        let isLargeBucket = driverRadius >= 110.0
+        let screwTurnHalfDeg = ReChordSafeMath.safeRoundedInt(screwTurn * 2.0, min: -720, max: 720)
+        return "\(landscape)|\(fullView)|\(isLargeBucket)|\(screwTurnHalfDeg)|\(finish.rawValue)|\(p.frameLight.quantizedRGB24)|\(p.frameDark.quantizedRGB24)|\(p.screw.quantizedRGB24)|\(p.cone.quantizedRGB24)|\(p.coneDeep.quantizedRGB24)|\(Int(displayScale * 4))|\(previewOnly)|\(centeredPreview)|\(SpeakerTextureCache.shared.purgeEpoch)"
     }
 
     public var body: some View {
@@ -160,24 +167,29 @@ public struct SpeakerSkinView: View {
             let coneSide = Self.coneCanvasSide(coneRadius: coneRadius)
             let capDiameter = max(16.0, CGFloat(geometry.capRadius * 2.0))
             let bezelDiameter = capDiameter * SpeakerLighting.bezelRatio
-
-            let cachedChassis = SpeakerTextureCache.shared.chassisBitmap(
+            let warmupTaskKey = makePrewarmTaskKey(
                 driverRadius: driverRadius,
                 screwTurn: geometry.screwTurn,
-                palette: resolvedPalette,
-                displayScale: displayScale
+                palette: resolvedPalette
             )
-            let cachedCone = SpeakerTextureCache.shared.coneBitmap(
+
+            let _ = textureCacheEpoch
+            let cachedChassis = SpeakerTextureCache.shared.cachedChassisBitmap(
+                driverRadius: driverRadius,
+                screwTurn: geometry.screwTurn,
+                palette: resolvedPalette
+            )
+            let cachedCone = SpeakerTextureCache.shared.cachedConeBitmap(
                 driverRadius: driverRadius,
                 finish: finish,
-                palette: resolvedPalette,
-                displayScale: displayScale
+                palette: resolvedPalette
             )
 
             ZStack(alignment: .topLeading) {
                 SpeakerAnimatedDriverLayer(
                     stageSize: geo.size,
                     geometry: geometry,
+                    finish: finish,
                     palette: resolvedPalette,
                     chassisBitmap: cachedChassis,
                     chassisCanvasSide: chassisSide,
@@ -235,7 +247,35 @@ public struct SpeakerSkinView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .contentShape(Rectangle())
-            .task(id: prewarmKey) {
+            .task(id: warmupTaskKey) {
+                // Rasterize static chassis & cone textures strictly outside SwiftUI `View.body`
+                // so `ImageRenderer` never re-enters an active AttributeGraph layout pass.
+                let needsWarmup = SpeakerTextureCache.shared.cachedChassisBitmap(
+                    driverRadius: driverRadius,
+                    screwTurn: geometry.screwTurn,
+                    palette: resolvedPalette
+                ) == nil || SpeakerTextureCache.shared.cachedConeBitmap(
+                    driverRadius: driverRadius,
+                    finish: finish,
+                    palette: resolvedPalette
+                ) == nil
+                if needsWarmup {
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    _ = SpeakerTextureCache.shared.chassisBitmap(
+                        driverRadius: driverRadius,
+                        screwTurn: geometry.screwTurn,
+                        palette: resolvedPalette,
+                        displayScale: displayScale
+                    )
+                    _ = SpeakerTextureCache.shared.coneBitmap(
+                        driverRadius: driverRadius,
+                        finish: finish,
+                        palette: resolvedPalette,
+                        displayScale: displayScale
+                    )
+                    textureCacheEpoch &+= 1
+                }
                 guard !previewOnly, !centeredPreview else { return }
                 if !landscape {
                     cachedPortraitScrewTurn = geometry.screwTurn

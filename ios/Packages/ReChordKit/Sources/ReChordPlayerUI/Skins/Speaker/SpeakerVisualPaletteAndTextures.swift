@@ -325,8 +325,8 @@ final class SpeakerProceduralTiles {
 // MARK: - Bounded Pre-Rasterized Texture Cache (Zero Per-Frame Draw Calls & Zero Leaks)
 
 @MainActor
-internal final class SpeakerTextureCache: NSObject {
-    static let shared = SpeakerTextureCache(maxEntriesPerKind: 10)
+public final class SpeakerTextureCache: NSObject {
+    public static let shared = SpeakerTextureCache(maxEntriesPerKind: 6)
     /// Centered square canvas diameter multiplier for cast frame bitmaps (`1.02 * 2`, tight around frame + screws).
     static let chassisCanvasFactor: CGFloat = 2.04
     /// Centered square canvas diameter multiplier for cone bitmaps (`1.015 * 2`, scaling proportionally across sizes).
@@ -358,7 +358,7 @@ internal final class SpeakerTextureCache: NSObject {
     private var coneEntries: [ConeKey: CachedBitmap] = [:]
     private var coneOrder: [ConeKey] = []
 
-    init(maxEntriesPerKind: Int = 10) {
+    init(maxEntriesPerKind: Int = 6) {
         self.maxEntriesPerKind = max(1, maxEntriesPerKind)
         super.init()
         #if canImport(UIKit)
@@ -385,13 +385,51 @@ internal final class SpeakerTextureCache: NSObject {
 
     var chassisCount: Int { chassisEntries.count }
     var coneCount: Int { coneEntries.count }
+    private(set) var purgeEpoch: UInt64 = 0
 
-    func purgeAll() {
+    public func purgeAll() {
         chassisEntries.removeAll(keepingCapacity: false)
         chassisOrder.removeAll(keepingCapacity: false)
         coneEntries.removeAll(keepingCapacity: false)
         coneOrder.removeAll(keepingCapacity: false)
         SpeakerProceduralTiles.shared.purgeAll()
+        purgeEpoch &+= 1
+    }
+
+    /// Pure cache-only lookup safe to invoke inside SwiftUI `View.body` without re-entering `ImageRenderer`.
+    func cachedChassisBitmap(
+        driverRadius: CGFloat,
+        screwTurn: Double,
+        palette: SpeakerVisualPalette
+    ) -> CachedBitmap? {
+        guard driverRadius > 4 else { return nil }
+        let isLargeBucket = driverRadius >= 110.0
+        let screwTurnHalfDeg = ReChordSafeMath.safeRoundedInt(screwTurn * 2.0, min: -720, max: 720)
+        let key = ChassisKey(
+            isLargeBucket: isLargeBucket,
+            screwTurnHalfDeg: screwTurnHalfDeg,
+            frameLightRGB24: palette.rgb.frameLight.quantizedRGB24,
+            frameDarkRGB24: palette.rgb.frameDark.quantizedRGB24,
+            screwRGB24: palette.rgb.screw.quantizedRGB24
+        )
+        return chassisEntries[key]
+    }
+
+    /// Pure cache-only lookup safe to invoke inside SwiftUI `View.body` without re-entering `ImageRenderer`.
+    func cachedConeBitmap(
+        driverRadius: CGFloat,
+        finish: SpeakerConeFinish,
+        palette: SpeakerVisualPalette
+    ) -> CachedBitmap? {
+        guard driverRadius > 4 else { return nil }
+        let isLargeBucket = driverRadius >= 110.0
+        let key = ConeKey(
+            isLargeBucket: isLargeBucket,
+            finish: finish,
+            coneRGB24: palette.rgb.cone.quantizedRGB24,
+            coneDeepRGB24: palette.rgb.coneDeep.quantizedRGB24
+        )
+        return coneEntries[key]
     }
 
     /// Computes a memory-safe quantized backing scale so no texture exceeds `maxPixelDimension` per side

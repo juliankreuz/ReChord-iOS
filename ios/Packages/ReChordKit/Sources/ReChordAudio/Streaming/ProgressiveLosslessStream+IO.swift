@@ -264,7 +264,10 @@ extension ProgressiveLosslessStream {
         var framesSize = UInt32(MemoryLayout<Int64>.size)
         ExtAudioFileGetProperty(extAudioFile, kExtAudioFileProperty_FileLengthFrames, &framesSize, &fileFrames)
 
-        let sr = probed.sampleRateHz ?? (asbd.mSampleRate > 0 ? Int(asbd.mSampleRate.rounded()) : 44_100)
+        let safeAsbdRate: Int = (asbd.mSampleRate.isFinite && asbd.mSampleRate >= 8_000 && asbd.mSampleRate <= 1_536_000)
+            ? ReChordSafeMath.safeRoundedInt(asbd.mSampleRate, min: 8_000, max: 1_536_000, default: 44_100)
+            : 44_100
+        let sr = probed.sampleRateHz ?? safeAsbdRate
         let ch = probed.channelCount ?? (asbd.mChannelsPerFrame > 0 ? Int(asbd.mChannelsPerFrame) : 2)
         let bits = probed.bitDepth ?? (asbd.mBitsPerChannel > 0 ? Int(asbd.mBitsPerChannel) : 16)
         let duration: Double? = (fileFrames > 0 && sr > 0) ? (Double(fileFrames) / Double(sr)) : nil

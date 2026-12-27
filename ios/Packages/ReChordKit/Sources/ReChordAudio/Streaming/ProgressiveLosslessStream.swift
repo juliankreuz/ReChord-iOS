@@ -382,6 +382,38 @@ public final class ProgressiveLosslessStream: NSObject, URLSessionDataDelegate, 
             return
         }
 
+        // When hardware forces resampling (e.g. 44.1/96 kHz source on a fixed-48 kHz built-in speaker),
+        // configure CoreAudio's internal AudioConverter for maximum mastering-grade SRC quality.
+        if abs(sourceRate - targetSampleRate) > 0.5 {
+            var converter: AudioConverterRef?
+            var converterSize = UInt32(MemoryLayout<AudioConverterRef?>.size)
+            if ExtAudioFileGetProperty(extAudioFile, kExtAudioFileProperty_AudioConverter, &converterSize, &converter) == noErr,
+               let converter {
+                var quality: UInt32 = kAudioConverterQuality_Max
+                AudioConverterSetProperty(
+                    converter,
+                    kAudioConverterSampleRateConverterQuality,
+                    UInt32(MemoryLayout<UInt32>.size),
+                    &quality
+                )
+                var complexity: UInt32 = kAudioConverterSampleRateConverterComplexity_Mastering
+                AudioConverterSetProperty(
+                    converter,
+                    kAudioConverterSampleRateConverterComplexity,
+                    UInt32(MemoryLayout<UInt32>.size),
+                    &complexity
+                )
+                // Re-apply converter settings so ExtAudioFile adopts the updated SRC configuration.
+                var converterConfig: CFArray? = nil
+                ExtAudioFileSetProperty(
+                    extAudioFile,
+                    kExtAudioFileProperty_ConverterConfig,
+                    UInt32(MemoryLayout<CFArray?>.size),
+                    &converterConfig
+                )
+            }
+        }
+
         if startSeconds.isFinite && startSeconds > 0.05 && sourceRate.isFinite && sourceRate > 0 {
             let upperFrame = fileFrames > 0 ? fileFrames : Int64.max
             let targetFrame = ReChordSafeMath.safeRoundedInt64(startSeconds * sourceRate, min: 0, max: upperFrame, default: 0)

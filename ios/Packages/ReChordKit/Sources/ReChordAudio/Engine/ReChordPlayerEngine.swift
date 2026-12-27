@@ -89,6 +89,20 @@ public final class ReChordPlayerEngine {
     public var currentSong: Song? { queue.currentSong }
     public var spectrumAnalyzer: SpectrumAnalyzer { renderState.spectrum }
     public var isUsingRemoteTransport: Bool { usingRemoteTransport }
+
+    /// True while Now Playing should show the pulsing `"Upgrading quality"` indicator —
+    /// either during seamless lossless upgrade or while resolving/buffering an unconfirmed stream.
+    public var isShowingUpgradingQualityBadge: Bool {
+        let isDiskBacked = currentSong.map {
+            $0.localURL?.isFileURL == true || $0.sourceKind == .local || $0.sourceKind == .download
+        } ?? false
+        return PlaybackAudioFormat.shouldShowUpgradingBadge(
+            isUpgradingQuality: isUpgradingQuality,
+            isBuffering: isBuffering,
+            hasConfirmedFormat: activeFormat.codecName != nil,
+            isLocalTrack: isDiskBacked
+        )
+    }
     public internal(set) var currentRouteSnapshot: AudioRouteSnapshot = AudioRouteSnapshot(
         routeKind: .speaker,
         portName: "Speaker",
@@ -520,6 +534,16 @@ public final class ReChordPlayerEngine {
                 self.refreshAutomixPlanIfNeeded()
             }
         }
+        remotePlayer.onBufferingChanged = { [weak self] waiting in
+            guard let self, self.usingRemoteTransport else { return }
+            if waiting {
+                if self.wantsPlayback {
+                    self.isBuffering = true
+                }
+            } else {
+                self.isBuffering = false
+            }
+        }
         remotePlayer.onMeasuredFormat = { [weak self] measured in
             guard let self, self.usingRemoteTransport else { return }
             let nextCodec = measured.codecName ?? self.activeFormat.codecName
@@ -527,9 +551,10 @@ public final class ReChordPlayerEngine {
                 guard let c = nextCodec?.lowercased() else { return false }
                 return ["flac", "alac", "wav", "aiff", "pcm", "dsd"].contains { c.contains($0) }
             }()
+            let nextSourceRate = measured.sampleRateHz ?? self.activeFormat.sourceSampleRateHz
             self.activeFormat = PlaybackAudioFormat(
                 codecName: nextCodec,
-                sourceSampleRateHz: measured.sampleRateHz ?? self.activeFormat.sourceSampleRateHz,
+                sourceSampleRateHz: nextSourceRate,
                 outputSampleRateHz: self.activeFormat.outputSampleRateHz,
                 sourceBitDepth: nextIsLossless ? (measured.bitDepth ?? self.activeFormat.sourceBitDepth) : nil,
                 outputBitDepth: self.activeFormat.outputBitDepth,
@@ -545,6 +570,28 @@ public final class ReChordPlayerEngine {
             self.syncDspSettings()
             let dur = self.remotePlayer.durationSeconds()
             self.handleMeasuredDurationUpdate(dur)
+            // If AVPlayer just revealed a native sample rate that differs from the current hardware clock
+            // on a native-rate-switching output (e.g. 44.1 / 96 kHz ALAC over USB DAC), renegotiate now.
+            if let measuredRate = measured.sampleRateHz,
+               measuredRate >= 8_000,
+               self.isPlaying,
+               self.wantsPlayback,
+               self.settings.shouldMatchNativeSampleRate(for: self.activeFormat.routeKind),
+               let outRate = self.activeFormat.outputSampleRateHz,
+               abs(outRate - measuredRate) >= 1 {
+                let rateKey = RouteRateNegotiationKey(
+                    routeKind: self.activeFormat.routeKind,
+                    portName: self.activeFormat.outputPortName,
+                    desiredSampleRateHz: measuredRate
+                )
+                if rateKey != self.lastNegotiatedRateKey {
+                    self.routeReconfigureTask?.cancel()
+                    self.routeReconfigureTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.reconfigureActiveOutputPipeline(forceRateRenegotiation: true)
+                    }
+                }
+            }
         }
         remotePlayer.onPlaybackError = { [weak self] message in
             guard let self else { return }

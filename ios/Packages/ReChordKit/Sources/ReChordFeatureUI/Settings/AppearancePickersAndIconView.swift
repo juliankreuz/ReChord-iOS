@@ -105,7 +105,10 @@ struct NowPlayingLayoutSettingsView: View {
                         ReChordSettingsRow(
                             icon: skinIcon(player.settings.nowPlayingSkin),
                             title: ReChordL10n.string("choose_layout_preview", fallback: "Visual layout picker"),
-                            subtitle: skinSubtitle(player.settings.nowPlayingSkin),
+                            subtitle: ReChordL10n.string(
+                                "choose_layout_preview_subtitle",
+                                fallback: "Choose a Now Playing layout"
+                            ),
                             value: player.settings.nowPlayingSkin.displayName,
                             showChevron: true,
                             colors: colors
@@ -253,16 +256,6 @@ struct NowPlayingLayoutSettingsView: View {
         case .poster: return "photo"
         case .tapeDeck: return "recordingtape"
         case .speaker: return "hifispeaker"
-        }
-    }
-
-    private func skinSubtitle(_ skin: NowPlayingSkin) -> String {
-        switch skin {
-        case .default: return "Full artwork with dynamic backdrop"
-        case .vinyl: return "Spinning record platter & turntable tonearm"
-        case .poster: return "Full-bleed curved cover with rim visualizer"
-        case .tapeDeck: return "Open reel-to-reel deck with magnetic tape transport"
-        case .speaker: return "Acoustic driver with live bass excursion & curved arc"
         }
     }
 }

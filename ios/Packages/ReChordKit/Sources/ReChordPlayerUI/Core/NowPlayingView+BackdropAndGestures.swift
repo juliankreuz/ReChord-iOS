@@ -142,6 +142,14 @@ extension NowPlayingView {
             if showLyrics || showQueue { return }
         }
 
+        // Clear any stale `.rejected` latch left behind when an earlier gesture was cancelled
+        // without delivering `.onEnded` (e.g. backgrounding or system gesture interruption).
+        if sheetGestureState.activeDragAxis == .rejected,
+           sheetGestureState.activeDragStartedOnHandle != startedOnHandle {
+            sheetGestureState.activeDragAxis = .undecided
+            sheetGestureState.activeDragStartedOnHandle = false
+        }
+
         if sheetGestureState.activeDragAxis == .undecided {
             if !startedOnHandle && sheetGestureState.hasActiveChildGesture {
                 sheetGestureState.activeDragAxis = .rejected

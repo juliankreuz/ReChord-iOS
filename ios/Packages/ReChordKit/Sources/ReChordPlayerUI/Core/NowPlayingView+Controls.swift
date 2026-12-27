@@ -20,7 +20,7 @@ extension NowPlayingView {
         AudioQualityTierBadge(
             format: player.activeFormat,
             fallbackFormatText: player.currentSong?.technicalBadgeText,
-            isUpgrading: player.isUpgradingQuality,
+            isUpgrading: player.isShowingUpgradingQualityBadge,
             compact: false,
             reduceMotion: reduceMotion,
             hapticEnabled: hapticsEnabled,
@@ -436,7 +436,7 @@ struct ThinScrubberRow: View {
                         AudioQualityTierBadge(
                             format: player.activeFormat,
                             fallbackFormatText: player.currentSong?.technicalBadgeText,
-                            isUpgrading: player.isUpgradingQuality,
+                            isUpgrading: player.isShowingUpgradingQualityBadge,
                             compact: true,
                             reduceMotion: reduceMotion,
                             hapticEnabled: hapticEnabled,
@@ -484,6 +484,7 @@ struct ThinScrubberRow: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Toggle remaining or total duration")
             }
+            .frame(minHeight: AudioQualityTierBadge.compactHeight + 2)
             .padding(.top, 2)
 
             if showQualityLabel,

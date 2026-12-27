@@ -317,6 +317,10 @@ final class PlaybackRenderState: Sendable {
         }
     }
 
+    var outputLatencyUs: Int64 {
+        counters.outputLatencyUs
+    }
+
     func setOutputLatencyUs(_ latencyUs: Int64) {
         counters.setOutputLatencyUs(max(0, latencyUs))
     }
@@ -396,7 +400,10 @@ final class PlaybackRenderState: Sendable {
                 let baseTimeUs = hostTime > 0
                     ? MachHostClock.hostTimeToMicros(hostTime)
                     : MachHostClock.nowMicros()
-                let audibleTimeUs = baseTimeUs + counters.outputLatencyUs
+                let clampedLatencyUs = max(0, min(10_000_000, counters.outputLatencyUs))
+                let audibleTimeUs = baseTimeUs > (Int64.max - clampedLatencyUs)
+                    ? Int64.max
+                    : (baseTimeUs + clampedLatencyUs)
                 heardBass.observePlanar(
                     left: leftOut,
                     right: rightOut,

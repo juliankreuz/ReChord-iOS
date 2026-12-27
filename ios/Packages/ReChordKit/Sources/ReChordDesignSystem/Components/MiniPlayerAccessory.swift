@@ -124,6 +124,7 @@ private struct MiniPlayerAccessoryContent: View {
     @Environment(\.nowPlayingSheetController) private var sheetController
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.scenePhase) private var scenePhase
 
     @GestureState private var isMiniDragAlive = false
     @State private var miniArtToken = UUID()
@@ -286,6 +287,11 @@ private struct MiniPlayerAccessoryContent: View {
         }
         .onChange(of: isMiniDragAlive) { _, alive in
             if !alive && dragAxis != .undecided {
+                settleInterruptedMiniDrag()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active && (dragAxis != .undecided || pullLiftOffset != 0 || swipeOffsetX != 0) {
                 settleInterruptedMiniDrag()
             }
         }

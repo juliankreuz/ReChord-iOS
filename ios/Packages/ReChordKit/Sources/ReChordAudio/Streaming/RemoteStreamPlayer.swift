@@ -100,6 +100,7 @@ final class RemoteStreamPlayer {
     private nonisolated(unsafe) var endObserver: NSObjectProtocol?
     private nonisolated(unsafe) var failObserver: NSObjectProtocol?
     private nonisolated(unsafe) var statusObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var timeControlStatusObservation: NSKeyValueObservation?
     private nonisolated(unsafe) var videoStatusObservation: NSKeyValueObservation?
     private var pendingVideoURL: URL?
     private var pendingVideoAssetOptions: [String: Any] = [:]
@@ -111,6 +112,7 @@ final class RemoteStreamPlayer {
     var hasVideoTrack: Bool { pendingVideoURL != nil }
     var onTrackEnded: (() -> Void)?
     var onPlaybackError: ((String) -> Void)?
+    var onBufferingChanged: ((Bool) -> Void)?
     var onVideoStateChanged: ((_ hasVideo: Bool, _ activePlayer: AVPlayer?) -> Void)?
     var onMeasuredFormat: ((MeasuredRemoteAudioFormat) -> Void)?
     private let formatInspectTaskBox = Mutex<Task<Void, Never>?>(nil)
@@ -151,6 +153,7 @@ final class RemoteStreamPlayer {
             NotificationCenter.default.removeObserver(failObserver)
         }
         statusObservation?.invalidate()
+        timeControlStatusObservation?.invalidate()
         videoStatusObservation?.invalidate()
         let ap = audioPlayer
         let vp = videoPlayer
@@ -229,6 +232,15 @@ final class RemoteStreamPlayer {
                           let currentItem = owner.audioPlayer?.currentItem else { return }
                     owner.inspectMeasuredAudioFormat(for: currentItem)
                 }
+            }
+        }
+
+        timeControlStatusObservation = Self.observeTimeControlStatus(player) { [weak self] tcStatus in
+            guard let owner = self else { return }
+            let waiting = (tcStatus == .waitingToPlayAtSpecifiedRate)
+            Task { @MainActor in
+                guard owner.loadGeneration == generation else { return }
+                owner.onBufferingChanged?(waiting)
             }
         }
 
@@ -446,8 +458,9 @@ final class RemoteStreamPlayer {
         let time = player.currentTime()
         guard time.isNumeric else { return -1 }
         let sec = time.seconds
-        guard sec.isFinite else { return -1 }
-        return ctx.analyzer.readBass(atTimeUs: Int64((sec * 1_000_000.0).rounded()))
+        guard sec.isFinite, sec >= 0 else { return -1 }
+        let timeUs = ReChordSafeMath.safeRoundedInt64(sec * 1_000_000.0, min: 0, max: Int64.max / 2, default: 0)
+        return ctx.analyzer.readBass(atTimeUs: timeUs)
     }
 
     func currentSeconds() -> Double {
@@ -582,8 +595,8 @@ final class RemoteStreamPlayer {
             if let desc = descriptions.first,
                let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
                 let asbd = asbdPtr.pointee
-                if asbd.mSampleRate > 0 {
-                    sampleRateHz = Int(asbd.mSampleRate.rounded())
+                if asbd.mSampleRate.isFinite, asbd.mSampleRate >= 8_000, asbd.mSampleRate <= 1_536_000 {
+                    sampleRateHz = ReChordSafeMath.safeRoundedInt(asbd.mSampleRate, min: 8_000, max: 1_536_000, default: 48_000)
                 }
                 if asbd.mChannelsPerFrame > 0 {
                     channelCount = Int(asbd.mChannelsPerFrame)
@@ -615,7 +628,9 @@ final class RemoteStreamPlayer {
                 self.attachAudioTap(to: item, audioTrack: track)
             }
 
-            let bitrateKbps: Int? = estimatedRate > 0 ? Int((estimatedRate / 1000.0).rounded()) : nil
+            let bitrateKbps: Int? = (estimatedRate.isFinite && estimatedRate > 0 && estimatedRate < 1_000_000_000)
+                ? ReChordSafeMath.safeRoundedInt(Double(estimatedRate) / 1000.0, min: 1, max: 1_000_000, default: 128)
+                : nil
             self.onMeasuredFormat?(MeasuredRemoteAudioFormat(
                 codecName: codecName,
                 sampleRateHz: sampleRateHz,
@@ -713,8 +728,9 @@ final class RemoteStreamPlayer {
                     }
                     if runBass {
                         let startTime = timeRange.start
-                        guard startTime.isNumeric, startTime.seconds.isFinite else { return }
-                        let firstFrameTimeUs = Int64((startTime.seconds * 1_000_000.0).rounded())
+                        let sec = startTime.seconds
+                        guard startTime.isNumeric, sec.isFinite, sec >= 0 else { return }
+                        let firstFrameTimeUs = ReChordSafeMath.safeRoundedInt64(sec * 1_000_000.0, min: 0, max: Int64.max / 2, default: 0)
                         ctx.analyzer.observePlanar(
                             left: UnsafePointer(leftData),
                             right: rightMutable.map { UnsafePointer($0) },
@@ -735,8 +751,9 @@ final class RemoteStreamPlayer {
                     }
                     if runBass {
                         let startTime = timeRange.start
-                        guard startTime.isNumeric, startTime.seconds.isFinite else { return }
-                        let firstFrameTimeUs = Int64((startTime.seconds * 1_000_000.0).rounded())
+                        let sec = startTime.seconds
+                        guard startTime.isNumeric, sec.isFinite, sec >= 0 else { return }
+                        let firstFrameTimeUs = ReChordSafeMath.safeRoundedInt64(sec * 1_000_000.0, min: 0, max: Int64.max / 2, default: 0)
                         ctx.analyzer.observeInterleaved(
                             samples: UnsafePointer(data),
                             channelCount: ctx.channelCount,
@@ -777,6 +794,8 @@ final class RemoteStreamPlayer {
         currentItemIsSpatialOrMultichannel = false
         statusObservation?.invalidate()
         statusObservation = nil
+        timeControlStatusObservation?.invalidate()
+        timeControlStatusObservation = nil
         videoStatusObservation?.invalidate()
         videoStatusObservation = nil
         if let endObserver {
@@ -813,6 +832,16 @@ final class RemoteStreamPlayer {
     ) -> NSKeyValueObservation {
         item.observe(\.status, options: [.new]) { observedItem, _ in
             onStatus(observedItem.status, observedItem.error?.localizedDescription)
+        }
+    }
+
+    /// Registers `AVPlayer.timeControlStatus` KVO strictly outside `@MainActor` isolation.
+    nonisolated internal static func observeTimeControlStatus(
+        _ player: AVPlayer,
+        onStatus: @escaping @Sendable (AVPlayer.TimeControlStatus) -> Void
+    ) -> NSKeyValueObservation {
+        player.observe(\.timeControlStatus, options: [.new]) { observedPlayer, _ in
+            onStatus(observedPlayer.timeControlStatus)
         }
     }
 

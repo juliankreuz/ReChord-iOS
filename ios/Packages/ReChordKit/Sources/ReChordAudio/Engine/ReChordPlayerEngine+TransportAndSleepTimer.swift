@@ -234,20 +234,30 @@ extension ReChordPlayerEngine {
     }
 
     func syncOutputLatency() {
-        let sessionLatency = sessionSupervisor.currentRoute.outputLatencySeconds
-        let sourceLatency = sourceNode?.outputPresentationLatency ?? 0
+        let clampLatency: (TimeInterval?) -> TimeInterval = { raw in
+            guard let raw, raw.isFinite, raw > 0 else { return 0 }
+            return min(5.0, raw)
+        }
+        let sessionLatency = clampLatency(sessionSupervisor.currentRoute.outputLatencySeconds)
+        let sourceLatency = clampLatency(sourceNode?.outputPresentationLatency)
         let timePitchLatency: TimeInterval = {
-            guard let tp = timePitchNode, !tp.bypass, tp.latency.isFinite else { return 0 }
-            return max(0, tp.latency)
+            guard let tp = timePitchNode, !tp.bypass else { return 0 }
+            return clampLatency(tp.latency)
         }()
-        let outputLatency = engine?.outputNode.presentationLatency ?? 0
+        let outputLatency = clampLatency(engine?.outputNode.presentationLatency)
         // `sourceNode.outputPresentationLatency` already includes downstream node & hardware latency;
         // add `timePitchNode.latency` only to `sessionLatency` and `outputLatency` so it is never double-counted.
-        let effectiveSeconds = max(
-            0,
-            max(sessionLatency + timePitchLatency, max(sourceLatency, outputLatency + timePitchLatency))
+        let effectiveSeconds = min(
+            10.0,
+            max(0, max(sessionLatency + timePitchLatency, max(sourceLatency, outputLatency + timePitchLatency)))
         )
-        renderState.setOutputLatencyUs(Int64((effectiveSeconds * 1_000_000.0).rounded()))
+        let latencyUs = ReChordSafeMath.safeRoundedInt64(
+            effectiveSeconds * 1_000_000.0,
+            min: 0,
+            max: 10_000_000,
+            default: 0
+        )
+        renderState.setOutputLatencyUs(latencyUs)
     }
 
     /// Samples the live latency-compensated heard bass loudness `[0...1]` matching Android `HeardSpectrum.bass()`,
@@ -430,7 +440,8 @@ extension ReChordPlayerEngine {
                     let route = await self.negotiateAudioSessionForTrack(
                         preferredSampleRateHz: preferredRate,
                         matchNativeRate: preferredRate != nil,
-                        forceRateRenegotiation: self.needsEngineReconfigureOnResume
+                        forceRateRenegotiation: self.needsEngineReconfigureOnResume,
+                        preserveRemoteTransport: true
                     )
                     guard !Task.isCancelled, self.isPlaying, self.usingRemoteTransport else { return }
                     self.isAudioHardwareSuspendedForIdle = false

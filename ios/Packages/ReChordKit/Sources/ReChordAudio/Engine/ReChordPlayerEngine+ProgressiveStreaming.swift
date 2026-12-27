@@ -106,6 +106,7 @@ extension ReChordPlayerEngine {
             timePitchNode?.reset()
 
             usingRemoteTransport = false
+            currentRouteSnapshot = route
             activeStreamSourceKind = resolved.sourceKind
             activeStreamSourceName = resolved.sourceName
             activeFormat = PlaybackAudioFormat(

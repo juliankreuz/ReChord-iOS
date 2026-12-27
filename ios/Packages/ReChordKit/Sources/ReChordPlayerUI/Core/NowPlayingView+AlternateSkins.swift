@@ -228,6 +228,7 @@ extension NowPlayingView {
                 playbackQualityLabel
                 sleepTimerPill
             }
+            .frame(height: AudioQualityTierBadge.standardHeight)
 
             playerActionRow
         }

@@ -191,5 +191,6 @@ void rechord_spatial_process_interleaved(
 }
 #endif
 
+#include "rechord_objc_try.h"
 
 #endif // RECHORD_DSP_RT_H

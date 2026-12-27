@@ -528,7 +528,8 @@ extension ReChordPlayerEngine {
 
         let route = await negotiateAudioSessionForTrack(
             preferredSampleRateHz: resolved.sampleRateHz,
-            matchNativeRate: resolved.sampleRateHz != nil
+            matchNativeRate: resolved.sampleRateHz != nil,
+            preserveRemoteTransport: true
         )
         if Task.isCancelled || currentSong?.videoId != song.videoId { return }
         if let loadGeneration, trackLoadGeneration != loadGeneration { return }
