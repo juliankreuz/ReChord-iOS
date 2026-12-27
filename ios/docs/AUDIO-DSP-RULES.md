@@ -21,7 +21,7 @@ Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `Aud
   - Use `StreamFormatProbe` (`ReChordCore`) to classify containers and formats deterministically before routing.
   - Route remote lossless HTTP/FLAC/ALAC streams through `ProgressiveLosslessStream` and WebM/Opus streams (e.g., itag 251) through `ProgressiveWebMOpusStream` (EBML/SimpleBlock demuxer + CoreAudio `kAudioFormatOpus` decoder), sending `ReChordVersion.userAgent` on outbound requests.
   - Keep `AVPlayer`-based HLS/MP4 playback in `RemoteStreamPlayer` cleanly isolated from off-main-thread KVO/seek callbacks (zero Swift 6 actor-queue traps).
-- **Queue, Repeat, Stop After & Autoplay:** Preserve queue order, manual reorder (including upward/downward drag-to-reorder), Shuffle/Play intent, one-shot `sleepTimerStopAfterEntryId` pause-and-reset behavior, and paused state through `QueueEngine`. Keep Repeat (`Off` / `All` / `One`) independent from Autoplay—never hide or suppress Autoplay solely because Repeat All is enabled.
+- **Queue, Cold-Start Persistence, Repeat, Stop After & Autoplay:** Preserve queue order, manual reorder (including upward/downward drag-to-reorder), Shuffle/Play intent, one-shot `sleepTimerStopAfterEntryId` pause-and-reset behavior, and paused state through `QueueEngine`. Persist the active queue and playback position across cold starts via `PersistedQueueStore` (`queue_state_v1.json`), restoring paused without waking audio output and filtering out online entries when in `Local Only` mode. Keep Repeat (`Off` / `All` / `One`) independent from Autoplay—never hide or suppress Autoplay solely because Repeat All is enabled.
 - **Audio Route & Interruption Safety (`AudioSessionSupervisor`):**
   - Track route snapshots (`AudioRouteSnapshot`) and interruption/route-change events (`AudioSessionEvent`) deterministically.
   - Honor play/pause intent across route changes; handle Bluetooth disconnect by pausing cleanly instead of blasting speaker audio.
@@ -51,11 +51,11 @@ Covers `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, `ReChordLoopMixC`, `Aud
 - Follow ReChord's diagnostic fidelity policy (`../../docs/features/audio-fidelity-ui-optimization.md`):
   - The 0–100 `AudioFidelity` score assesses known alteration of **decoded PCM** (diagnostic only, never changes audio routing).
   - Separate verification verdict from score: resampling, DSD-to-PCM conversion, active DSP (`12-Band Equalizer` / `Tone Pad Equalizer` / `Parametric EQ`, `Speed & Pitch`), Bluetooth re-encoding, and precision narrowing lower the score; missing metadata blocks `VERIFIED` without inventing arbitrary deductions.
-  - Scope MQA unity-volume checks (`mqaNeedsUnityVolume`) strictly to USB bit-perfect candidates (`isUSBBitPerfectCandidate`), excluding `isMqaPassthrough` when software attenuation breaks MQA unfolding (`AudioPipelineVerdictHelpers`).
+  - Scope MQA unity-volume checks (`mqaNeedsUnityVolume`) strictly to USB bit-perfect candidates (`isUSBBitPerfectCandidate`), excluding `isMqaPassthrough` when software attenuation breaks MQA unfolding, and surface `dsdBlockedBySoftwareVolume` clearly when software volume forces DSD playback through PCM (`AudioPipelineVerdictHelpers`).
   - Always reflect the active output's confirmed format—never stale telemetry from a previous track or deck.
 
 ## Audio Tests to Run
 When modifying `ReChordAudio`, `ReChordDSP`, `ReChordAnalyzerC`, or `ReChordLoopMixC`, run:
-- `ReChordAudioTests` (includes `WebMOpusStreamerTests`, `StopAfterAndAutomixEngineTests`, and `UpstreamV1325Phase2AudioTests`)
+- `ReChordAudioTests` (includes `WebMOpusStreamerTests`, `StopAfterAndAutomixEngineTests`, `PersistedQueueStoreTests`, and `UpstreamV1325Phase2AudioTests`)
 - `ReChordDSPTests` (includes `DsdAndAutoMixEngineTests`, `AutoMixV1324Tests`, and `ParametricEqDspTests`)
-- `ReChordCoreTests` (for `Equalizer`, `PeqProfile`, `PlaybackTuning`, `AudioFidelity`, `QueueEngine`, `SmartQueueOrderer`, `StreamFormatProbe`, `UpstreamV1324ParityTests`, `UpstreamV1325Phase1Tests`)
+- `ReChordCoreTests` (for `Equalizer`, `PeqProfile`, `PlaybackTuning`, `AudioFidelity`, `QueueEngine`, `SmartQueueOrderer`, `StreamFormatProbe`, `UpstreamV1324ParityTests`, `UpstreamV1325Phase1Tests`, `ReleaseDateAndFidelityV1326Tests`)
