@@ -211,6 +211,7 @@ extension LocalMusicCategory {
         case .folders:
             return [
                 .titleAsc, .titleDesc,
+                .yearDesc, .yearAsc,
                 .dateAdded, .dateAddedOldest,
                 .dateModified, .dateModifiedOldest,
                 .durationDesc, .durationAsc,
@@ -231,6 +232,7 @@ extension LocalMusicCategory {
         case .playlists:
             return [
                 .titleAsc, .titleDesc,
+                .yearDesc, .yearAsc,
                 .dateAdded, .dateAddedOldest,
                 .dateModified, .dateModifiedOldest,
                 .durationDesc, .durationAsc,
@@ -245,7 +247,10 @@ extension LocalMusicCategory {
 
 /// Pure sorting, applicability filtering, and playtime formatting helpers for Local Music.
 public enum LocalMusicSortEngine {
-    public static func allCompactSpecs(useNameLabel: Bool) -> [CompactLocalSortSpec] {
+    public static func allCompactSpecs(
+        useNameLabel: Bool,
+        useYearLabel: Bool = false
+    ) -> [CompactLocalSortSpec] {
         [
             CompactLocalSortSpec(
                 id: "title",
@@ -281,8 +286,8 @@ public enum LocalMusicSortEngine {
             ),
             CompactLocalSortSpec(
                 id: "year",
-                localizationKey: "sort_year",
-                fallbackLabel: "Year",
+                localizationKey: useYearLabel ? "sort_year" : "sort_release_date",
+                fallbackLabel: useYearLabel ? "Year" : "Release date",
                 ascending: .yearAsc,
                 descending: .yearDesc,
                 defaultOption: .yearDesc
@@ -373,7 +378,7 @@ public enum LocalMusicSortEngine {
         guard !allowed.isEmpty else { return [] }
 
         let hasGenre = songs.contains { !($0.genre?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
-        let hasYear = songs.contains { ($0.year ?? 0) > 0 }
+        let hasReleaseDate = songs.contains { $0.normalizedReleaseDateKey != nil }
         let hasDateAdded = songs.contains { $0.dateAdded != nil }
         let hasDateModified = songs.contains { $0.dateModified != nil }
         let hasDuration = songs.contains { ($0.durationSeconds ?? 0) > 0 }
@@ -391,7 +396,7 @@ public enum LocalMusicSortEngine {
             case .genreAsc, .genreDesc:
                 return hasGenre
             case .yearAsc, .yearDesc:
-                return category == .years || hasYear
+                return category == .years || hasReleaseDate
             case .dateAdded, .dateAddedOldest:
                 return category == .recentlyAdded || hasDateAdded
             case .dateModified, .dateModifiedOldest:
@@ -411,7 +416,10 @@ public enum LocalMusicSortEngine {
             }
         }
 
-        let specs = allCompactSpecs(useNameLabel: category.usesNameSortLabel).filter { spec in
+        let specs = allCompactSpecs(
+            useNameLabel: category.usesNameSortLabel,
+            useYearLabel: category == .years
+        ).filter { spec in
             let inCategory = allowed.contains(spec.ascending) || allowed.contains(spec.descending)
             guard inCategory else { return false }
             return isApplicable(spec.defaultOption) || spec.matches(activeSort)
@@ -434,6 +442,7 @@ public enum LocalMusicSortEngine {
                 artistKey: LibrarySortEngine.sortKey(song.artist, ignoreArticles: ignoreArticles),
                 albumKey: LibrarySortEngine.sortKey(song.albumName ?? "", ignoreArticles: ignoreArticles),
                 genreKey: song.genre?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                releaseDateKey: song.normalizedReleaseDateKey,
                 filenameKey: song.localURL?.lastPathComponent ?? song.title,
                 folderPathKey: song.localURL?.deletingLastPathComponent().path ?? ""
             )
@@ -466,8 +475,15 @@ public enum LocalMusicSortEngine {
             case .genreAsc, .genreDesc:
                 let g = lhs.genreKey.localizedCaseInsensitiveCompare(rhs.genreKey)
                 cmp = g != .orderedSame ? g : lhs.titleKey.localizedCaseInsensitiveCompare(rhs.titleKey)
-            case .yearAsc, .yearDesc:
-                cmp = compareComparable(lhs.song.year ?? 0, rhs.song.year ?? 0)
+            case .yearDesc:
+                // Missing release dates always sort last regardless of direction.
+                let l = lhs.releaseDateKey ?? Int.min
+                let r = rhs.releaseDateKey ?? Int.min
+                cmp = compareComparable(l, r)
+            case .yearAsc:
+                let l = lhs.releaseDateKey ?? Int.max
+                let r = rhs.releaseDateKey ?? Int.max
+                cmp = compareComparable(l, r)
             case .dateAdded, .dateAddedOldest:
                 cmp = compareComparable(lhs.song.dateAdded ?? .distantPast, rhs.song.dateAdded ?? .distantPast)
             case .dateModified, .dateModifiedOldest:
@@ -527,7 +543,8 @@ public enum LocalMusicSortEngine {
             titleKey: String,
             artistKey: String,
             genreKey: String,
-            year: Int,
+            maxReleaseDateKey: Int?,
+            minReleaseDateKey: Int?,
             dateAdded: Date,
             dateModified: Date,
             totalDuration: Double,
@@ -540,8 +557,10 @@ public enum LocalMusicSortEngine {
             let rawArtist = artist(group)
             let firstGenre = list.compactMap { $0.genre?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first(where: { !$0.isEmpty }) ?? ""
-            let parsedYear = Int(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))
-            let maxYear = list.compactMap(\.year).max() ?? parsedYear ?? 0
+            let parsedTitleKey = ReleaseDateParser.normalizedKey(releaseDate: nil, year: Int(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)))
+            let songReleaseKeys = list.compactMap(\.normalizedReleaseDateKey)
+            let maxDateKey = songReleaseKeys.max() ?? parsedTitleKey
+            let minDateKey = songReleaseKeys.min() ?? parsedTitleKey
             let latestAdded = list.compactMap(\.dateAdded).max() ?? .distantPast
             let latestModified = list.compactMap { $0.dateModified ?? $0.dateAdded }.max() ?? .distantPast
             let totalDuration = list.compactMap(\.durationSeconds).filter { $0.isFinite && $0 > 0 }.reduce(0, +)
@@ -553,7 +572,8 @@ public enum LocalMusicSortEngine {
                 titleKey: LibrarySortEngine.sortKey(rawTitle, ignoreArticles: effectiveArticles),
                 artistKey: LibrarySortEngine.sortKey(rawArtist, ignoreArticles: effectiveArticles),
                 genreKey: firstGenre,
-                year: maxYear,
+                maxReleaseDateKey: maxDateKey,
+                minReleaseDateKey: minDateKey,
                 dateAdded: latestAdded,
                 dateModified: latestModified,
                 totalDuration: totalDuration,
@@ -576,8 +596,10 @@ public enum LocalMusicSortEngine {
             case .genreAsc, .genreDesc:
                 let g = lhs.genreKey.localizedCaseInsensitiveCompare(rhs.genreKey)
                 cmp = g != .orderedSame ? g : lhs.titleKey.localizedCaseInsensitiveCompare(rhs.titleKey)
-            case .yearAsc, .yearDesc:
-                cmp = compareComparable(lhs.year, rhs.year)
+            case .yearDesc:
+                cmp = compareComparable(lhs.maxReleaseDateKey ?? Int.min, rhs.maxReleaseDateKey ?? Int.min)
+            case .yearAsc:
+                cmp = compareComparable(lhs.minReleaseDateKey ?? Int.max, rhs.minReleaseDateKey ?? Int.max)
             case .dateAdded, .dateAddedOldest:
                 cmp = compareComparable(lhs.dateAdded, rhs.dateAdded)
             case .dateModified, .dateModifiedOldest:
@@ -659,7 +681,7 @@ public struct LocalSearchMatcher: Sendable, Hashable {
         }
     }
 
-    /// Matches a track across title, artist, album, albumArtist, genre, filename, and parent folder name.
+    /// Matches a track across title, artist, album, albumArtist, genre, release date/year, filename, and parent folder name.
     public func matches(song: Song) -> Bool {
         matches(fields: [
             song.title,
@@ -667,6 +689,7 @@ public struct LocalSearchMatcher: Sendable, Hashable {
             song.albumName,
             song.albumArtist,
             song.genre,
+            song.releaseDate,
             song.year.map(String.init),
             song.localURL?.lastPathComponent,
             song.localURL?.deletingLastPathComponent().lastPathComponent,

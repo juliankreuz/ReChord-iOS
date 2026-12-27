@@ -128,6 +128,8 @@ public enum AudioFidelity {
         public let mqaNeedsUnityVolume: Bool
         /// True when in-app software volume is attenuated below 100% (not muted).
         public let softwareVolumeAttenuated: Bool
+        /// True when a DSD stream fell back to PCM decimation while volume was below 100%.
+        public let dsdBlockedBySoftwareVolume: Bool
     }
 
     private static let bluetoothCodecPoints = 12
@@ -158,8 +160,24 @@ public enum AudioFidelity {
             ))
         }
 
+        let softwareAttenuated = inputs.inAppSoftwareVolume.isFinite
+            && inputs.inAppSoftwareVolume > 0.001
+            && inputs.inAppSoftwareVolume < 0.995
+        let usbVolumeAttenuated = inputs.routeKind == .usbDAC
+            && inputs.systemOutputVolume.isFinite
+            && inputs.systemOutputVolume > 0.001
+            && inputs.systemOutputVolume < 0.995
+        let dsdBlockedBySoftwareVolume = inputs.isDSD
+            && !inputs.isDoPActive
+            && (softwareAttenuated || usbVolumeAttenuated)
+
         if inputs.isDSD && !inputs.isDoPActive {
-            deductions.append(Deduction(label: "DSD decimated to PCM", points: dsdConversionPoints))
+            deductions.append(Deduction(
+                label: dsdBlockedBySoftwareVolume
+                    ? "DSD converted to PCM · set volume to 100% for DoP"
+                    : "DSD decimated to PCM",
+                points: dsdConversionPoints
+            ))
         }
 
         if let srcRate = inputs.sourceSampleRateHz, srcRate > 0,
@@ -207,9 +225,6 @@ public enum AudioFidelity {
             }
         }
 
-        let softwareAttenuated = inputs.inAppSoftwareVolume.isFinite
-            && inputs.inAppSoftwareVolume > 0.001
-            && inputs.inAppSoftwareVolume < 0.995
         if !inputs.inAppSoftwareVolume.isFinite || inputs.inAppSoftwareVolume <= 0.001 {
             deductions.append(Deduction(label: "App output muted", points: 100))
         } else if softwareAttenuated && inputs.isDoPActive {
@@ -220,10 +235,6 @@ public enum AudioFidelity {
             ))
         }
 
-        let usbVolumeAttenuated = inputs.routeKind == .usbDAC
-            && inputs.systemOutputVolume.isFinite
-            && inputs.systemOutputVolume > 0.001
-            && inputs.systemOutputVolume < 0.995
         if inputs.routeKind == .usbDAC {
             let vol = inputs.systemOutputVolume
             if !vol.isFinite || vol <= 0.001 {
@@ -331,7 +342,8 @@ public enum AudioFidelity {
             isBitPerfectCandidate: isUSBBitPerfectCandidate,
             isMqaPassthrough: isMqaPassthrough,
             mqaNeedsUnityVolume: mqaNeedsUnityVolume,
-            softwareVolumeAttenuated: softwareAttenuated
+            softwareVolumeAttenuated: softwareAttenuated,
+            dsdBlockedBySoftwareVolume: dsdBlockedBySoftwareVolume
         )
     }
 

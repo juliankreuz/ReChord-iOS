@@ -22,14 +22,18 @@ struct LocalCollectionDetailView: View {
     @State private var sortedSongs: [Song] = []
     @State private var availableSortFields: [LibrarySortField] = [.title]
     @State private var searchText = ""
+    @State private var showBatchTagEditor = false
+    @State private var artworkReloadNonce: UInt64 = 0
+    @State private var overriddenGroup: LocalNamedGroup?
 
     private var colors: ReChordColors {
         ReChordColors.resolve(colorScheme: colorScheme, preference: themePreference)
     }
 
     private var resolvedGroup: LocalNamedGroup {
-        guard let library else { return group }
-        return LocalMusicLibraryQueries.liveGroup(matching: group, in: library)
+        let base = overriddenGroup ?? group
+        guard let library else { return base }
+        return LocalMusicLibraryQueries.liveGroup(matching: base, in: library)
     }
 
     private var isFavoriteArtist: Bool {
@@ -139,7 +143,7 @@ struct LocalCollectionDetailView: View {
             prompt: Text(ReChordL10n.string("search_songs_placeholder", fallback: "Filter songs"))
         )
         .toolbar {
-            if currentGroup.isLocalArtistGroup || currentGroup.songs.count > 1 {
+            if currentGroup.isLocalArtistGroup || (currentGroup.isLocalAlbumGroup && library != nil) || currentGroup.songs.count > 1 {
                 ToolbarItemGroup(placement: .primaryAction) {
                     if currentGroup.isLocalArtistGroup {
                         Button {
@@ -157,6 +161,18 @@ struct LocalCollectionDetailView: View {
                         )
                     }
 
+                    if currentGroup.isLocalAlbumGroup, library != nil, !currentGroup.songs.isEmpty {
+                        Button {
+                            ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                            showBatchTagEditor = true
+                        } label: {
+                            Image(systemName: "tag")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(colors.onBackground)
+                        }
+                        .accessibilityLabel(ReChordL10n.string("edit_album_tags", fallback: "Edit album tags"))
+                    }
+
                     if currentGroup.songs.count > 1 {
                         LibrarySortMenuButton(
                             scope: .songs,
@@ -171,6 +187,24 @@ struct LocalCollectionDetailView: View {
                 }
             }
         }
+        .sheet(isPresented: $showBatchTagEditor) {
+            if let library {
+                LocalBatchTagEditorSheet(
+                    albumTitle: currentGroup.title,
+                    songs: currentGroup.songs,
+                    library: library,
+                    player: player
+                ) { result in
+                    artworkReloadNonce &+= 1
+                    if let firstId = result.updatedSongs.first?.id,
+                       let refreshed = LocalMusicLibraryQueries.albumGroups(from: library)
+                           .first(where: { $0.songs.contains(where: { $0.id == firstId }) }) {
+                        overriddenGroup = refreshed
+                    }
+                }
+            }
+        }
+        .environment(\.rechordArtworkReloadNonce, artworkReloadNonce)
         .onAppear { recomputeSort() }
         .onChange(of: currentGroup.songs) { _, _ in recomputeSort() }
         .onChange(of: player.settings.localSongsSort) { _, _ in recomputeSort() }

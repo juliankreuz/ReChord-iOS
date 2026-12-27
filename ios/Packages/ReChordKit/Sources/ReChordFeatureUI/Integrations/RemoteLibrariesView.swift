@@ -267,6 +267,7 @@ public struct WebDAVBrowserView: View {
 public struct TagEditorSheet: View {
     public let song: Song
     public let library: LocalLibraryStore?
+    public let player: ReChordPlayerEngine?
     public let onSaved: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -280,9 +281,15 @@ public struct TagEditorSheet: View {
     @State private var artworkRefreshNonce = 0
     @State private var errorMessage: String?
 
-    public init(song: Song, library: LocalLibraryStore? = nil, onSaved: @escaping () -> Void = {}) {
+    public init(
+        song: Song,
+        library: LocalLibraryStore? = nil,
+        player: ReChordPlayerEngine? = nil,
+        onSaved: @escaping () -> Void = {}
+    ) {
         self.song = song
         self.library = library
+        self.player = player
         self.onSaved = onSaved
     }
 
@@ -379,10 +386,17 @@ public struct TagEditorSheet: View {
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                     loaded = try? await AudioTagEditor.readTags(from: url)
                 }
-                if let loaded {
-                    tags = loaded
-                    if tags.title.isEmpty { tags.title = song.title }
-                    if tags.artist.isEmpty { tags.artist = song.artist }
+                tags = loaded ?? AudioTagPayload()
+                if tags.title.isEmpty { tags.title = song.title }
+                if tags.artist.isEmpty { tags.artist = song.artist }
+                if tags.album.isEmpty, let album = song.albumName { tags.album = album }
+                if tags.albumArtist.isEmpty, let aa = song.albumArtist { tags.albumArtist = aa }
+                if tags.genre.isEmpty, let genre = song.genre { tags.genre = genre }
+                if tags.year.isEmpty, let rd = song.effectiveReleaseDate { tags.year = rd }
+                if tags.trackNumber.isEmpty, let tn = song.trackNumber { tags.trackNumber = String(tn) }
+                if tags.discNumber.isEmpty, let dn = song.discNumber { tags.discNumber = String(dn) }
+                if loaded == nil {
+                    errorMessage = "Could not read existing file tags; pre-filled from library metadata."
                 }
                 isLoading = false
             }
@@ -427,7 +441,7 @@ public struct TagEditorSheet: View {
                 .buttonStyle(.plain)
             }
 
-            Text("Tags are written atomically to a temporary file and swapped cleanly so lossless FLAC and MP3 audio frames are never corrupted.")
+            Text("Tags are written atomically to a temporary file and swapped cleanly across FLAC, MP3, M4A, M4B, ALAC, OGG, Opus, and WebM without re-encoding audio.")
                 .font(.caption)
                 .foregroundStyle(colors.onSurfaceVariant)
                 .multilineTextAlignment(.center)
@@ -444,22 +458,32 @@ public struct TagEditorSheet: View {
 
     private var metadataFieldsColumn: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("METADATA")
+            Text(ReChordL10n.string("metadata", fallback: "Metadata").uppercased())
                 .font(.caption.weight(.semibold))
                 .tracking(0.4)
                 .foregroundStyle(colors.onSurfaceVariant)
                 .padding(.horizontal, 4)
 
             VStack(spacing: 0) {
-                tagFieldRow(label: "Title", text: $tags.title)
+                tagFieldRow(label: ReChordL10n.string("title", fallback: "Title"), text: $tags.title)
                 Divider().overlay(colors.outline).padding(.leading, 14)
-                tagFieldRow(label: "Artist", text: $tags.artist)
+                tagFieldRow(label: ReChordL10n.string("artist", fallback: "Artist"), text: $tags.artist)
                 Divider().overlay(colors.outline).padding(.leading, 14)
-                tagFieldRow(label: "Album", text: $tags.album)
+                tagFieldRow(label: ReChordL10n.string("album", fallback: "Album"), text: $tags.album)
                 Divider().overlay(colors.outline).padding(.leading, 14)
-                tagFieldRow(label: "Year", text: $tags.year)
+                tagFieldRow(label: ReChordL10n.string("album_artist", fallback: "Album Artist"), text: $tags.albumArtist)
                 Divider().overlay(colors.outline).padding(.leading, 14)
-                tagFieldRow(label: "Track Number", text: $tags.trackNumber)
+                tagFieldRow(label: ReChordL10n.string("genre", fallback: "Genre"), text: $tags.genre)
+                Divider().overlay(colors.outline).padding(.leading, 14)
+                tagFieldRow(
+                    label: ReChordL10n.string("release_date", fallback: "Release date"),
+                    placeholder: "YYYY-MM-DD",
+                    text: $tags.year
+                )
+                Divider().overlay(colors.outline).padding(.leading, 14)
+                tagFieldRow(label: ReChordL10n.string("track_number", fallback: "Track Number"), text: $tags.trackNumber)
+                Divider().overlay(colors.outline).padding(.leading, 14)
+                tagFieldRow(label: ReChordL10n.string("disc_number", fallback: "Disc Number"), text: $tags.discNumber)
             }
             .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
@@ -478,12 +502,12 @@ public struct TagEditorSheet: View {
         }
     }
 
-    private func tagFieldRow(label: String, text: Binding<String>) -> some View {
+    private func tagFieldRow(label: String, placeholder: String? = nil, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(colors.onSurfaceVariant)
-            TextField(label, text: text)
+            TextField(placeholder ?? label, text: text)
                 .font(.body)
                 .foregroundStyle(colors.onBackground)
                 .disabled(!AudioTagEditor.canEditTags(for: song) || isSaving)
@@ -524,6 +548,7 @@ public struct TagEditorSheet: View {
         let payload = tags
         let songSnapshot = song
         let lib = library
+        let eng = player
         Task { @MainActor in
             do {
                 if let lib {
@@ -536,6 +561,31 @@ public struct TagEditorSheet: View {
                     try await AudioTagEditor.writeTags(payload, to: url, for: songSnapshot)
                 }
                 await ArtworkCache.shared.invalidate(forAudioURL: url)
+
+                let trimmedTitle = payload.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedArtist = payload.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedAlbum = payload.album.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedAlbumArtist = payload.albumArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedGenre = payload.genre.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedDate = payload.year.trimmingCharacters(in: .whitespacesAndNewlines)
+                let parsedRelease = ReleaseDateParser.parseReleaseDate(trimmedDate)
+                let parsedYear = ReleaseDateParser.parseYear(parsedRelease ?? trimmedDate)
+                let parsedTrack = Int(payload.trackNumber.split(separator: "/").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+                let parsedDisc = Int(payload.discNumber.split(separator: "/").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+                let updatedSong = songSnapshot.applyingTagUpdates(
+                    title: trimmedTitle.isEmpty ? nil : trimmedTitle,
+                    artist: trimmedArtist.isEmpty ? nil : trimmedArtist,
+                    albumName: .some(trimmedAlbum.isEmpty ? nil : trimmedAlbum),
+                    albumArtist: .some(trimmedAlbumArtist.isEmpty ? nil : trimmedAlbumArtist),
+                    genre: .some(trimmedGenre.isEmpty ? nil : trimmedGenre),
+                    trackNumber: .some((parsedTrack ?? 0) > 0 ? parsedTrack : nil),
+                    discNumber: .some((parsedDisc ?? 0) > 0 ? parsedDisc : nil),
+                    year: .some(parsedYear),
+                    releaseDate: .some(parsedRelease)
+                )
+                lib?.applyUpdatedSongs([updatedSong])
+                eng?.refreshMetadataInQueue(for: [updatedSong])
+
                 isSaving = false
                 onSaved()
                 dismiss()

@@ -206,12 +206,13 @@ extension OnlineMusicStore {
     }
 
     /// Saves imported tracks to YouTube Music when signed in (chunked in 50s, matching Android
-    /// `MainViewModel.createPlaylistWithVideoIds`), falling back to `importedPlaylists` on-device
-    /// when signed out or if YouTube Music creation fails.
+    /// `MainViewModel.createPlaylistWithVideoIds`), or directly to `importedPlaylists` on-device
+    /// when `saveToDevice` is true, signed out, or if YouTube Music creation fails.
     public func createPlaylistWithImportedSongs(
         title: String,
         privacy: PlaylistPrivacy,
-        songs: [Song]
+        songs: [Song],
+        saveToDevice: Bool = false
     ) async -> PlaylistImportSaveResult {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = trimmed.isEmpty ? "New playlist" : trimmed
@@ -221,8 +222,9 @@ extension OnlineMusicStore {
             !song.videoId.isEmpty && seenIds.insert(song.videoId).inserted
         }
 
-        if isSignedInToYouTube && !uniqueSongs.isEmpty {
-            let initialBatch = Array(uniqueSongs.prefix(50))
+        let ytEligibleSongs = uniqueSongs.filter { !$0.videoId.contains(":") }
+        if !saveToDevice && isSignedInToYouTube && !ytEligibleSongs.isEmpty {
+            let initialBatch = Array(ytEligibleSongs.prefix(50))
             do {
                 if let createdId = try await innerTube.createPlaylist(
                     title: resolvedTitle,
@@ -232,9 +234,9 @@ extension OnlineMusicStore {
                 ), !createdId.isEmpty {
                     let canonicalId = InnerTubeClient.canonicalPlaylistId(createdId)
                     var acceptedSongs = initialBatch
-                    var partialFailure = false
-                    if uniqueSongs.count > 50 {
-                        let remainder = Array(uniqueSongs.dropFirst(50))
+                    var partialFailure = ytEligibleSongs.count < uniqueSongs.count
+                    if ytEligibleSongs.count > 50 {
+                        let remainder = Array(ytEligibleSongs.dropFirst(50))
                         var offset = 0
                         while offset < remainder.count {
                             let end = min(offset + 50, remainder.count)

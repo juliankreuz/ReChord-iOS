@@ -132,6 +132,7 @@ struct LocalCollectionBrowseContent: View {
     var quickJumpField: LibrarySortField? = nil
     var isFavoriteArtist: ((LocalNamedGroup) -> Bool)? = nil
     var onToggleFavoriteArtist: ((LocalNamedGroup) -> Void)? = nil
+    var onEditAlbumTags: ((LocalNamedGroup) -> Void)? = nil
     let onSelectGroup: (LocalNamedGroup) -> Void
 
     private var alphabetIndexModel: AlphabetIndexModel {
@@ -210,6 +211,17 @@ struct LocalCollectionBrowseContent: View {
                                     )
                                 }
                             }
+                            if group.isLocalAlbumGroup, let onEditAlbumTags {
+                                Button {
+                                    ReChordHaptics.tap(enabled: hapticsEnabled)
+                                    onEditAlbumTags(group)
+                                } label: {
+                                    Label(
+                                        ReChordL10n.string("edit_album_tags", fallback: "Edit album tags"),
+                                        systemImage: "tag"
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -271,6 +283,17 @@ struct LocalCollectionBrowseContent: View {
                                             ? ReChordL10n.string("unfavorite_local_artist", fallback: "Remove from favorites")
                                             : ReChordL10n.string("favorite_local_artist", fallback: "Favorite artist"),
                                         systemImage: isFav ? "star.slash" : "star"
+                                    )
+                                }
+                            }
+                            if group.isLocalAlbumGroup, let onEditAlbumTags {
+                                Button {
+                                    ReChordHaptics.tap(enabled: hapticsEnabled)
+                                    onEditAlbumTags(group)
+                                } label: {
+                                    Label(
+                                        ReChordL10n.string("edit_album_tags", fallback: "Edit album tags"),
+                                        systemImage: "tag"
                                     )
                                 }
                             }
@@ -495,6 +518,7 @@ struct LocalCategoryGroupsScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
     @State private var selectedGroup: LocalNamedGroup?
+    @State private var editingAlbumGroup: LocalNamedGroup?
     @State private var hiResOnly = false
     @State private var searchText = ""
     @State private var isSearchPresented = false
@@ -602,6 +626,7 @@ struct LocalCategoryGroupsScreen: View {
                         quickJumpField: quickJumpField,
                         isFavoriteArtist: { player.settings.isFavoriteLocalArtist($0.id) },
                         onToggleFavoriteArtist: { player.settings.toggleFavoriteLocalArtist($0.asFavoriteLocalArtist) },
+                        onEditAlbumTags: { editingAlbumGroup = $0 },
                         onSelectGroup: { selectedGroup = $0 }
                     )
                 }

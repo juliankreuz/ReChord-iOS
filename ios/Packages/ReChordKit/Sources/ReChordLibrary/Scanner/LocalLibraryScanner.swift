@@ -169,6 +169,7 @@ public actor LocalLibraryScanner {
                             trackNumber: trackEntry.trackNumber,
                             discNumber: baseMeta.discNumber,
                             year: sheet.year ?? baseMeta.year,
+                            releaseDate: sheet.year.map { String(format: "%04d", $0) } ?? baseMeta.releaseDate,
                             localURL: candidate,
                             sourceKind: .local,
                             codecName: baseMeta.codecName,
@@ -409,6 +410,10 @@ public actor LocalLibraryScanner {
         var albumArtist: String? = nil
         var genre: String? = nil
         var year: Int? = nil
+        var releaseDate: String? = nil
+        var id3PrimaryDate: String? = nil
+        var id3FallbackDate: String? = nil
+        var id3TdatRaw: String? = nil
         var trackNumber: Int? = nil
         var discNumber: Int? = nil
         var durationSeconds: Double? = nil
@@ -474,7 +479,12 @@ public actor LocalLibraryScanner {
                     case .commonKeyType:
                         if genre == nil { genre = trimmed }
                     case .commonKeyCreationDate:
-                        if year == nil { year = Self.parseYear(from: trimmed) }
+                        if let parsedDate = ReleaseDateParser.parseReleaseDate(trimmed) {
+                            releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, parsedDate)
+                            if year == nil { year = ReleaseDateParser.parseYear(parsedDate) }
+                        } else if year == nil {
+                            year = Self.parseYear(from: trimmed)
+                        }
                     default: break
                     }
                 }
@@ -511,13 +521,30 @@ public actor LocalLibraryScanner {
                             let cleaned = Self.cleanGenre(val)
                             if let cleaned { genre = cleaned }
                         }
-                    } else if year == nil,
-                              identifierRaw.contains("year") || identifierRaw.contains("releasedate") || identifierRaw.contains("creationdate")
-                                || identifierRaw.hasSuffix("/tyer") || identifierRaw.hasSuffix("/tdrc") || identifierRaw.hasSuffix("/©day")
-                                || keyRaw == "tyer" || keyRaw == "tdrc" || keyRaw == "date" || keyRaw == "year" || keyRaw == "©day" {
-                        if let val = try? await item.load(.stringValue), let parsed = Self.parseYear(from: val) {
-                            year = parsed
-                        } else if let num = try? await item.load(.numberValue), (1000...2999).contains(num.intValue) {
+                    } else if identifierRaw.hasSuffix("/tdat") || keyRaw == "tdat" {
+                        if let val = try? await item.load(.stringValue) {
+                            let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty { id3TdatRaw = trimmed }
+                        }
+                    } else if identifierRaw.contains("year") || identifierRaw.contains("releasedate") || identifierRaw.contains("creationdate")
+                                || identifierRaw.hasSuffix("/tyer") || identifierRaw.hasSuffix("/tdrc") || identifierRaw.hasSuffix("/tdrl")
+                                || identifierRaw.hasSuffix("/tdor") || identifierRaw.hasSuffix("/tory") || identifierRaw.hasSuffix("/©day")
+                                || keyRaw == "tyer" || keyRaw == "tdrc" || keyRaw == "tdrl" || keyRaw == "tdor"
+                                || keyRaw == "tory" || keyRaw == "date" || keyRaw == "originaldate" || keyRaw == "year" || keyRaw == "©day" {
+                        if let val = try? await item.load(.stringValue) {
+                            let parsedDate = ReleaseDateParser.parseReleaseDate(val)
+                            let isFallbackTag = identifierRaw.hasSuffix("/tdrl") || identifierRaw.hasSuffix("/tdor")
+                                || identifierRaw.hasSuffix("/tory") || keyRaw == "tdrl" || keyRaw == "tdor" || keyRaw == "tory"
+                            if isFallbackTag {
+                                id3FallbackDate = ReleaseDateParser.preferMoreSpecific(id3FallbackDate, parsedDate)
+                            } else {
+                                id3PrimaryDate = ReleaseDateParser.preferMoreSpecific(id3PrimaryDate, parsedDate)
+                                releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, parsedDate)
+                            }
+                            if year == nil, let parsedYear = ReleaseDateParser.parseYear(parsedDate ?? val) {
+                                year = parsedYear
+                            }
+                        } else if year == nil, let num = try? await item.load(.numberValue), (1000...2999).contains(num.intValue) {
                             year = num.intValue
                         }
                     } else if trackNumber == nil,
@@ -562,6 +589,7 @@ public actor LocalLibraryScanner {
             if albumName == nil, let al = flacMeta.albumName, !al.isEmpty { albumName = al }
             if albumArtist == nil, let aa = flacMeta.albumArtist, !aa.isEmpty { albumArtist = aa }
             if genre == nil, let g = flacMeta.genre, !g.isEmpty { genre = g }
+            releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, flacMeta.releaseDate)
             if year == nil { year = flacMeta.year }
             if trackNumber == nil { trackNumber = flacMeta.trackNumber }
             if discNumber == nil { discNumber = flacMeta.discNumber }
@@ -576,12 +604,48 @@ public actor LocalLibraryScanner {
             if albumName == nil, !mkvMeta.album.isEmpty { albumName = mkvMeta.album }
             if albumArtist == nil, !mkvMeta.albumArtist.isEmpty { albumArtist = mkvMeta.albumArtist }
             if genre == nil, !mkvMeta.genre.isEmpty { genre = mkvMeta.genre }
-            if year == nil, let parsedYear = Self.parseYear(from: mkvMeta.year) { year = parsedYear }
+            if let mkvDate = ReleaseDateParser.parseReleaseDate(mkvMeta.year) {
+                releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, mkvDate)
+                if year == nil { year = ReleaseDateParser.parseYear(mkvDate) }
+            } else if year == nil, let parsedYear = Self.parseYear(from: mkvMeta.year) {
+                year = parsedYear
+            }
             if trackNumber == nil, let parsedTrack = Self.parseLeadingPositiveInt(from: mkvMeta.trackNumber) {
                 trackNumber = parsedTrack
             }
             if discNumber == nil, let parsedDisc = Self.parseLeadingPositiveInt(from: mkvMeta.discNumber) {
                 discNumber = parsedDisc
+            }
+        } else if (extLower == "ogg" || extLower == "oga" || extLower == "opus"),
+                  let oggMeta = AudioTagEditor.readOggTags(from: url) {
+            if title == fallbackTitle, !oggMeta.title.isEmpty { title = oggMeta.title }
+            if artist == "Unknown Artist", !oggMeta.artist.isEmpty { artist = oggMeta.artist }
+            if albumName == nil, !oggMeta.album.isEmpty { albumName = oggMeta.album }
+            if albumArtist == nil, !oggMeta.albumArtist.isEmpty { albumArtist = oggMeta.albumArtist }
+            if genre == nil, !oggMeta.genre.isEmpty { genre = oggMeta.genre }
+            if let oggDate = ReleaseDateParser.parseReleaseDate(oggMeta.year) {
+                releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, oggDate)
+                if year == nil { year = ReleaseDateParser.parseYear(oggDate) }
+            } else if year == nil, let parsedYear = Self.parseYear(from: oggMeta.year) {
+                year = parsedYear
+            }
+            if trackNumber == nil, let parsedTrack = Self.parseLeadingPositiveInt(from: oggMeta.trackNumber) {
+                trackNumber = parsedTrack
+            }
+            if discNumber == nil, let parsedDisc = Self.parseLeadingPositiveInt(from: oggMeta.discNumber) {
+                discNumber = parsedDisc
+            }
+        }
+
+        if let resolvedId3 = ReleaseDateParser.resolveID3ReleaseDate(
+            year: year,
+            primary: id3PrimaryDate ?? releaseDate,
+            fallback: id3FallbackDate,
+            tdat: id3TdatRaw
+        ) {
+            releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, resolvedId3)
+            if year == nil {
+                year = ReleaseDateParser.parseYear(releaseDate)
             }
         }
 
@@ -608,6 +672,7 @@ public actor LocalLibraryScanner {
             trackNumber: trackNumber,
             discNumber: discNumber,
             year: year,
+            releaseDate: releaseDate,
             localURL: url,
             sourceKind: .local,
             codecName: codecName,

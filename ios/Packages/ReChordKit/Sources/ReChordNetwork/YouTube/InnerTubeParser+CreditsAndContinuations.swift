@@ -239,6 +239,32 @@ extension InnerTubeParser {
         return nil
     }
 
+    /// Extracts a 4-digit release year from an album/single/EP detail header subtitle
+    /// (e.g. `"Album • 2024"` -> `2024`), skipping playlist/mix headers.
+    static func extractAlbumHeaderYear(_ root: [String: Any]) -> Int? {
+        let releaseHeaderKeys = [
+            "musicResponsiveHeaderRenderer",
+            "musicDetailHeaderRenderer",
+        ]
+        for key in releaseHeaderKeys {
+            guard let header = findFirstDictionary(forKey: key, in: root) else { continue }
+            let subtitleRaw = runsText(header["subtitle"]) ?? ""
+            let subtitleParts = splitMetadataParts(subtitleRaw)
+            let isPlaylistOrMixHeader = subtitleParts.contains { part in
+                let lower = part.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return lower == "playlist" || lower.hasSuffix(" playlist") || lower == "mix"
+            }
+            if isPlaylistOrMixHeader { continue }
+            for part in subtitleParts {
+                let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let year = ReleaseDateParser.parseYear(trimmed), trimmed.count == 4 {
+                    return year
+                }
+            }
+        }
+        return nil
+    }
+
     static func isNonArtistSegment(_ part: String) -> Bool {
         let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return true }

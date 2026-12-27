@@ -434,7 +434,18 @@ public struct NowPlayingView: View {
         }
         .sheet(isPresented: $showSongInfo) {
             if let song = infoSongOverride ?? player.currentSong {
-                SongInfoSheet(song: song, activeFormat: player.activeFormat)
+                let canEdit = AudioTagEditor.canEditTags(for: song) && makeTagEditorSheet != nil
+                SongInfoSheet(
+                    song: song,
+                    activeFormat: player.activeFormat,
+                    onEditTags: canEdit ? {
+                        showSongInfo = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(220))
+                            editingTagSong = song
+                        }
+                    } : nil
+                )
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
                     .environment(\.rechordReduceDynamicBlur, reduceBlur)
                     .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))

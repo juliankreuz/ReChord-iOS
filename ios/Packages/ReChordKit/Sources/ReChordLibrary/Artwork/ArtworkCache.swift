@@ -367,10 +367,18 @@ public actor ArtworkCache {
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
-            if url.pathExtension.lowercased() == "webm" {
+            let extLower = url.pathExtension.lowercased()
+            if extLower == "webm" {
                 if let mkvArt = AudioTagEditor.extractMatroskaArtwork(from: url),
                    mkvArt.count <= Self.maxRemoteArtworkBytes,
                    let image = Self.downsample(data: mkvArt, maxPixelSize: boundedSize) {
+                    return .found(image)
+                }
+            } else if extLower == "ogg" || extLower == "oga" || extLower == "opus" {
+                if let oggData = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+                   let oggArt = AudioTagEditor.extractOggArtwork(oggData),
+                   oggArt.count <= Self.maxRemoteArtworkBytes,
+                   let image = Self.downsample(data: oggArt, maxPixelSize: boundedSize) {
                     return .found(image)
                 }
             }

@@ -219,6 +219,26 @@ public struct QobuzTrack: Codable, Sendable, Equatable {
         public let title: String?
         public let artist: Artist?
         public let image: AlbumImage?
+        public let releaseDateOriginal: String?
+
+        enum CodingKeys: String, CodingKey {
+            case title
+            case artist
+            case image
+            case releaseDateOriginal = "release_date_original"
+        }
+
+        public init(
+            title: String? = nil,
+            artist: Artist? = nil,
+            image: AlbumImage? = nil,
+            releaseDateOriginal: String? = nil
+        ) {
+            self.title = title
+            self.artist = artist
+            self.image = image
+            self.releaseDateOriginal = releaseDateOriginal
+        }
     }
 
     public let id: Int64
@@ -436,4 +456,40 @@ struct QobuzTrackSearchResponse: Codable, Sendable {
         let items: [QobuzTrack]?
     }
     let tracks: TracksContainer?
+}
+
+/// Decoded page returned by `/api.json/0.2/playlist/get?extra=tracks`.
+struct QobuzPlaylistResponse: Codable, Sendable {
+    struct TracksContainer: Codable, Sendable {
+        let total: Int?
+        let items: [QobuzTrack]?
+    }
+    let name: String?
+    let tracksCount: Int?
+    let images300: [String]?
+    let imageRectangle: [String]?
+    let tracks: TracksContainer?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case tracksCount = "tracks_count"
+        case images300
+        case imageRectangle = "image_rectangle"
+        case tracks
+    }
+}
+
+/// Paginated playlist result returned by `QobuzClient.fetchPlaylist(playlistId:)`.
+public struct QobuzPlaylistFetchResult: Sendable, Equatable {
+    public let title: String
+    public let coverUrl: String?
+    public let tracks: [QobuzTrack]
+    public let partial: Bool
+
+    public init(title: String, coverUrl: String? = nil, tracks: [QobuzTrack], partial: Bool = false) {
+        self.title = title
+        self.coverUrl = coverUrl
+        self.tracks = tracks
+        self.partial = partial
+    }
 }

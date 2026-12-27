@@ -195,6 +195,17 @@ extension LocalMusicView {
                     )
                 }
             }
+            if group.isLocalAlbumGroup {
+                Button {
+                    ReChordHaptics.tap(enabled: player.settings.hapticFeedback)
+                    editingAlbumGroup = group
+                } label: {
+                    Label(
+                        ReChordL10n.string("edit_album_tags", fallback: "Edit album tags"),
+                        systemImage: "tag"
+                    )
+                }
+            }
         }
         .listRowBackground(colors.background)
     }
@@ -408,6 +419,7 @@ extension LocalMusicView {
                     quickJumpField: quickJumpField,
                     isFavoriteArtist: { player.settings.isFavoriteLocalArtist($0.id) },
                     onToggleFavoriteArtist: { player.settings.toggleFavoriteLocalArtist($0.asFavoriteLocalArtist) },
+                    onEditAlbumTags: { editingAlbumGroup = $0 },
                     onSelectGroup: { selectedGroup = $0 }
                 )
             }

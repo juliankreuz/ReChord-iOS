@@ -289,6 +289,12 @@ extension ReChordPlayerEngine {
         if resolveTask != nil {
             resolveTask?.cancel()
             resolveTask = nil
+            if let song = currentSong,
+               engine == nil,
+               remotePlayer.audioPlayer == nil,
+               clock.currentTime > 1.0 {
+                pendingRestoredStartOffset = (videoId: song.videoId, seconds: clock.currentTime)
+            }
         }
         seamlessUpgradeTask?.cancel()
         seamlessUpgradeTask = nil
@@ -327,6 +333,7 @@ extension ReChordPlayerEngine {
                 self.haltActiveTransportForPause()
                 self.restoreUnityOutputVolume()
                 self.playbackFadeTask = nil
+                self.schedulePersistQueue(fromUserMutation: false, immediate: true)
                 self.scheduleIdleHardwareRelease(delay: self.isAppForeground ? self.idleHardwareReleaseDelay : self.backgroundIdleHardwareReleaseDelay)
             }
             updateNowPlayingMetadata()
@@ -336,6 +343,7 @@ extension ReChordPlayerEngine {
         haltActiveTransportForPause()
         restoreUnityOutputVolume()
         updateNowPlayingMetadata()
+        schedulePersistQueue(fromUserMutation: false, immediate: true)
         // Keep USB DAC / AVAudioEngine warm briefly in foreground for pop-free quick resume,
         // then pause engine & deactivate AVAudioSession so iOS and DAC enter low-power sleep.
         scheduleIdleHardwareRelease(delay: isAppForeground ? idleHardwareReleaseDelay : backgroundIdleHardwareReleaseDelay)
@@ -444,7 +452,13 @@ extension ReChordPlayerEngine {
             updateNowPlayingMetadata()
             return
         }
-        if engine == nil && !needsEngineReconfigureOnResume && !needsSeekOnResume {
+        if engine == nil
+            && activeLocalMetadata == nil
+            && activeProgressiveStream == nil
+            && activeWebMOpusStream == nil
+            && remotePlayer.audioPlayer == nil {
+            needsEngineReconfigureOnResume = false
+            needsSeekOnResume = false
             loadAndPlayCurrent()
             return
         }

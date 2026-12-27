@@ -244,6 +244,7 @@ struct PosterMeasuredLayout {
         }
 
         let fitWidth = max(1.0, maxWidth * 0.94)
+        let safeMaxBase = sanitizedFontSize(maxBase, fallback: 28.0)
         let multiSub = subTexts.count > 1
         let subGap = multiSub ? 4.0 : 6.0
         let subMaxLines = (multiSub && (maxHeight < 160.0 || isBackground)) ? 1 : 2
@@ -252,7 +253,7 @@ struct PosterMeasuredLayout {
         let subScaleRatio = multiSub ? 0.27 : 0.32
         let subFloorRatio = multiSub ? 0.58 : 0.65
         let subLineHeightRatio = multiSub ? 1.18 : 1.22
-        let minBase = min(maxBase, 12.0)
+        let minBase = min(safeMaxBase, 12.0)
 
         struct FitCandidate {
             let base: Double
@@ -265,9 +266,10 @@ struct PosterMeasuredLayout {
         }
 
         func evaluate(_ candidateBase: Double) -> FitCandidate {
-            let space = candidateBase * spaceFactor
-            let subFloor = min(subMinFloor, candidateBase * subFloorRatio)
-            let subSize = max(subFloor, min(subMax, candidateBase * subScaleRatio))
+            let safeBase = sanitizedFontSize(candidateBase, fallback: minBase)
+            let space = safeBase * spaceFactor
+            let subFloor = min(subMinFloor, safeBase * subFloorRatio)
+            let subSize = sanitizedFontSize(max(subFloor, min(subMax, safeBase * subScaleRatio)), fallback: subMinFloor)
             let subHeights: [Double] = subTexts.map { sub in
                 measureSubText(
                     sub.text,
@@ -280,7 +282,7 @@ struct PosterMeasuredLayout {
             let subsHeight = subHeights.reduce(0.0, +) + Double(subHeights.count) * subGap
 
             let sizes: [(w: Double, h: Double)] = words.enumerated().map { idx, word in
-                let fontSize = candidateBase * scales[idx]
+                let fontSize = sanitizedFontSize(safeBase * scales[idx], fallback: safeBase)
                 return measureBoldWord(word.text, fontSize: fontSize)
             }
             let widths = sizes.map(\.w)
@@ -323,7 +325,7 @@ struct PosterMeasuredLayout {
         }
 
         var best: FitCandidate?
-        _ = PosterExpressiveMath.binarySearchMaxFit(minSize: minBase, maxSize: maxBase, iterations: 8) { candidate in
+        _ = PosterExpressiveMath.binarySearchMaxFit(minSize: minBase, maxSize: safeMaxBase, iterations: 8) { candidate in
             let res = evaluate(candidate)
             if res.fits { best = res }
             return res.fits
@@ -431,6 +433,13 @@ struct PosterMeasuredLayout {
         )
     }
 
+    /// Guards against NaN, Infinity, or non-positive font sizes during transient layout transitions (b1f77921 parity).
+    static func sanitizedFontSize(_ value: Double, fallback: Double = 12.0) -> Double {
+        let safeFallback = (fallback.isFinite && fallback > 0) ? min(512.0, max(1.0, fallback)) : 12.0
+        guard value.isFinite, value > 0 else { return safeFallback }
+        return min(512.0, max(1.0, value))
+    }
+
     private static func measureSubText(
         _ text: String,
         fontSize: Double,
@@ -438,44 +447,47 @@ struct PosterMeasuredLayout {
         maxLines: Int,
         maxWidth: Double
     ) -> Double {
-        let tracking = -fontSize * 0.02
-        let lineHeight = fontSize * lineHeightRatio
-        let maxHeight = lineHeight * Double(maxLines)
+        let safeSize = sanitizedFontSize(fontSize, fallback: 13.0)
+        let safeWidth = (maxWidth.isFinite && maxWidth > 1.0) ? maxWidth : 1.0
+        let tracking = -safeSize * 0.02
+        let lineHeight = safeSize * lineHeightRatio
+        let maxHeight = lineHeight * Double(max(1, maxLines))
         #if os(iOS)
-        let font = UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold)
+        let font = UIFont.systemFont(ofSize: CGFloat(safeSize), weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .kern: CGFloat(tracking),
         ]
         let rect = (text as NSString).boundingRect(
-            with: CGSize(width: CGFloat(max(1.0, maxWidth)), height: CGFloat(maxHeight + 4.0)),
+            with: CGSize(width: CGFloat(safeWidth), height: CGFloat(maxHeight + 4.0)),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: attrs,
             context: nil
         )
         return min(maxHeight, max(lineHeight, ceil(Double(rect.height))))
         #elseif os(macOS)
-        let font = NSFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold)
+        let font = NSFont.systemFont(ofSize: CGFloat(safeSize), weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .kern: CGFloat(tracking),
         ]
         let rect = (text as NSString).boundingRect(
-            with: CGSize(width: CGFloat(max(1.0, maxWidth)), height: CGFloat(maxHeight + 4.0)),
+            with: CGSize(width: CGFloat(safeWidth), height: CGFloat(maxHeight + 4.0)),
             options: [.usesLineFragmentOrigin],
             attributes: attrs
         )
         return min(maxHeight, max(lineHeight, ceil(Double(rect.height))))
         #else
-        let estLines = max(1.0, min(Double(maxLines), ceil((Double(text.count) * fontSize * 0.52) / max(1.0, maxWidth))))
+        let estLines = max(1.0, min(Double(maxLines), ceil((Double(text.count) * safeSize * 0.52) / safeWidth)))
         return estLines * lineHeight
         #endif
     }
 
     private static func measureBoldWord(_ word: String, fontSize: Double) -> (w: Double, h: Double) {
-        let tracking = -fontSize * 0.035
+        let safeSize = sanitizedFontSize(fontSize, fallback: 16.0)
+        let tracking = -safeSize * 0.035
         #if os(iOS)
-        let font = UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .bold)
+        let font = UIFont.systemFont(ofSize: CGFloat(safeSize), weight: .bold)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .kern: CGFloat(tracking),
@@ -486,17 +498,17 @@ struct PosterMeasuredLayout {
             attributes: attrs,
             context: nil
         )
-        return (max(1.0, ceil(Double(rect.width))), max(fontSize * 0.92, Double(font.lineHeight) * 0.96))
+        return (max(1.0, ceil(Double(rect.width))), max(safeSize * 0.92, Double(font.lineHeight) * 0.96))
         #elseif os(macOS)
-        let font = NSFont.systemFont(ofSize: CGFloat(fontSize), weight: .bold)
+        let font = NSFont.systemFont(ofSize: CGFloat(safeSize), weight: .bold)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .kern: CGFloat(tracking),
         ]
         let size = (word as NSString).size(withAttributes: attrs)
-        return (max(1.0, ceil(Double(size.width))), max(fontSize * 0.92, Double(size.height) * 0.96))
+        return (max(1.0, ceil(Double(size.width))), max(safeSize * 0.92, Double(size.height) * 0.96))
         #else
-        return (max(1.0, Double(word.count) * fontSize * 0.56), fontSize * 0.96)
+        return (max(1.0, Double(word.count) * safeSize * 0.56), safeSize * 0.96)
         #endif
     }
 }

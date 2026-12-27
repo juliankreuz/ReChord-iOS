@@ -358,7 +358,7 @@ public struct ReChordRootView: View {
         song: Song,
         onSaved: @escaping () -> Void
     ) -> AnyView {
-        AnyView(TagEditorSheet(song: song, library: library, onSaved: onSaved))
+        AnyView(TagEditorSheet(song: song, library: library, player: player, onSaved: onSaved))
     }
 
     @ViewBuilder

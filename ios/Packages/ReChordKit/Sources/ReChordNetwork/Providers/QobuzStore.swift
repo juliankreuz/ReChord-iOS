@@ -339,6 +339,7 @@ public final class QobuzStore {
                     thumbnailURL: track.bestArtworkURL,
                     durationSeconds: track.duration > 0 ? Double(track.duration) : nil,
                     albumName: track.album?.title,
+                    releaseDate: ReleaseDateParser.parseReleaseDate(track.album?.releaseDateOriginal),
                     isExplicit: track.parentalWarning,
                     sourceKind: .qobuz,
                     codecName: preferredQuality == .mp3_320 ? "MP3" : "FLAC",

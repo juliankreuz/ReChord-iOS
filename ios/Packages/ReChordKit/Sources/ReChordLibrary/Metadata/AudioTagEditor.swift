@@ -92,14 +92,16 @@ public enum AudioTagEditor {
         "ALBUMARTIST", "ALBUM_ARTIST", "GENRE", "DISCNUMBER",
     ]
     static let managedID3FrameIDs: Set<String> = [
-        "TIT2", "TPE1", "TALB", "TYER", "TDRC", "TRCK",
+        "TIT2", "TPE1", "TALB", "TYER", "TDAT", "TDRC", "TDRL", "TRCK",
         "TPE2", "TCON", "TPOS",
     ]
 
     /// Returns true if the file's extension supports lossless in-place tag & cover-art editing.
     public static func canWrite(url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
-        return ext == "flac" || ext == "mp3" || ext == "m4a" || ext == "mp4" || ext == "webm"
+        return ext == "flac" || ext == "mp3" || ext == "m4a" || ext == "mp4"
+            || ext == "m4b" || ext == "alac" || ext == "webm"
+            || ext == "ogg" || ext == "oga" || ext == "opus"
     }
 
     /// Returns true if the given song is a standalone local editable audio file (never a CUE-split track).
@@ -165,13 +167,21 @@ public enum AudioTagEditor {
                 return id3
             }
         }
-        if ext == "m4a" || ext == "mp4" {
+        if ext == "m4a" || ext == "mp4" || ext == "m4b" || ext == "alac" {
             let mp4: AudioTagPayload? = await Task.detached(priority: .userInitiated) {
                 guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
                 return readMP4Tags(data)
             }.value
             if let mp4 {
                 return mp4
+            }
+        }
+        if ext == "ogg" || ext == "oga" || ext == "opus" {
+            let ogg: AudioTagPayload? = await Task.detached(priority: .userInitiated) {
+                readOggTags(from: url)
+            }.value
+            if let ogg {
+                return ogg
             }
         }
         if ext == "webm" {
@@ -271,7 +281,7 @@ public enum AudioTagEditor {
                     artworkData: finalArtworkData,
                     artworkIsPng: finalArtworkIsPng
                 )
-            case "m4a", "mp4":
+            case "m4a", "mp4", "m4b", "alac":
                 guard initialSize <= Self.maxInMemoryContainerBytes else {
                     throw AudioTagEditorError.malformedContainer("MP4/M4A file exceeds 256 MB in-memory tag rewrite ceiling.")
                 }
@@ -310,6 +320,46 @@ public enum AudioTagEditor {
                 }
                 if finalArtworkData != nil, !mp4ContainsArtwork(verifyData) {
                     throw AudioTagEditorError.readBackVerificationFailed("MP4 covr atom missing on read-back.")
+                }
+            case "ogg", "oga", "opus":
+                guard initialSize <= Self.maxInMemoryContainerBytes else {
+                    throw AudioTagEditorError.malformedContainer("Ogg/Opus file exceeds 256 MB in-memory tag rewrite ceiling.")
+                }
+                let raw: Data
+                do {
+                    raw = try Data(contentsOf: url, options: [.mappedIfSafe])
+                } catch {
+                    throw AudioTagEditorError.ioFailed(error.localizedDescription)
+                }
+                let updated = try rewriteOggTagsAndArtwork(
+                    raw,
+                    tags: normalizedTags,
+                    artworkData: finalArtworkData,
+                    artworkIsPng: finalArtworkIsPng
+                )
+                do {
+                    try updated.write(to: tempURL, options: .atomic)
+                } catch {
+                    throw AudioTagEditorError.ioFailed(error.localizedDescription)
+                }
+                let writtenSize = ((try? fm.attributesOfItem(atPath: tempURL.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+                guard writtenSize == UInt64(updated.count) else {
+                    throw AudioTagEditorError.readBackVerificationFailed("Written Ogg temp file size mismatch.")
+                }
+                let verifyData: Data
+                do {
+                    verifyData = try Data(contentsOf: tempURL, options: [.mappedIfSafe])
+                } catch {
+                    throw AudioTagEditorError.readBackVerificationFailed("Failed to read back written Ogg file: \(error.localizedDescription)")
+                }
+                if let expectedTags = normalizedTags {
+                    guard let verified = readOggTags(verifyData),
+                          tagsMatchForReadBack(verified: verified, expected: expectedTags) else {
+                        throw AudioTagEditorError.readBackVerificationFailed("Ogg/Opus tags did not match written payload.")
+                    }
+                }
+                if finalArtworkData != nil, !oggContainsArtwork(verifyData) {
+                    throw AudioTagEditorError.readBackVerificationFailed("Ogg/Opus METADATA_BLOCK_PICTURE missing on read-back.")
                 }
             case "webm":
                 guard initialSize <= Self.maxInMemoryContainerBytes else {

@@ -55,7 +55,7 @@ public enum LibrarySortField: String, Codable, Sendable, CaseIterable, Identifia
         case .dateAdded:
             return "Date Added"
         case .year:
-            return "Year"
+            return "Release Date"
         case .trackCount:
             return "Tracks"
         }
@@ -134,7 +134,7 @@ public enum LibrarySortEngine {
         var albums = Set<String>()
         var durations = Set<Int>()
         var dates = Set<Int64>()
-        var years = Set<Int>()
+        var releaseDates = Set<Int>()
 
         for song in songs {
             let t = song.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -152,8 +152,8 @@ public enum LibrarySortEngine {
             if let added = song.dateAdded {
                 dates.insert(ReChordSafeMath.safeRoundedInt64(added.timeIntervalSince1970))
             }
-            if let year = song.year, year > 0 {
-                years.insert(year)
+            if let releaseKey = song.normalizedReleaseDateKey {
+                releaseDates.insert(releaseKey)
             }
         }
 
@@ -163,7 +163,7 @@ public enum LibrarySortEngine {
         if albums.count >= 2 { fields.append(.album) }
         if durations.count >= 2 { fields.append(.duration) }
         if dates.count >= 2 { fields.append(.dateAdded) }
-        if years.count >= 2 { fields.append(.year) }
+        if releaseDates.count >= 2 { fields.append(.year) }
 
         if !fields.contains(activeField) {
             fields.insert(activeField, at: 0)
@@ -210,7 +210,8 @@ public enum LibrarySortEngine {
                 song: song,
                 titleKey: sortKey(song.title, ignoreArticles: ignoreArticles),
                 artistKey: sortKey(song.artist, ignoreArticles: ignoreArticles),
-                albumKey: sortKey(song.albumName ?? "", ignoreArticles: ignoreArticles)
+                albumKey: sortKey(song.albumName ?? "", ignoreArticles: ignoreArticles),
+                releaseDateKey: song.normalizedReleaseDateKey
             )
         }
         let ascending = option.direction == .ascending
@@ -234,8 +235,9 @@ public enum LibrarySortEngine {
                 let rd = rhs.song.dateAdded ?? .distantPast
                 cmp = ld == rd ? .orderedSame : (ld < rd ? .orderedAscending : .orderedDescending)
             case .year:
-                let ly = lhs.song.year ?? 0
-                let ry = rhs.song.year ?? 0
+                // Missing release dates always sort last regardless of direction.
+                let ly = lhs.releaseDateKey ?? (ascending ? Int.max : Int.min)
+                let ry = rhs.releaseDateKey ?? (ascending ? Int.max : Int.min)
                 cmp = ly == ry ? .orderedSame : (ly < ry ? .orderedAscending : .orderedDescending)
             }
             if cmp == .orderedSame {

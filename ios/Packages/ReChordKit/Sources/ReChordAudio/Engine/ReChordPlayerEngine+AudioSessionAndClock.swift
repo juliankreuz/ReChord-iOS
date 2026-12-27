@@ -94,7 +94,9 @@ extension ReChordPlayerEngine {
 
     /// Rebuilds the active playback pipeline after a route switch (e.g. USB DAC hot-plug),
     /// engine configuration change, or live Pure Path / sample-rate setting toggle.
-    func reconfigureActiveOutputPipeline(forceRateRenegotiation: Bool) async {
+    /// Retries up to 2 times with bounded backoff when CoreAudio output start fails transiently
+    /// (e.g. locked/backgrounded output reconfiguration, matching Android f8d3c131 resilience).
+    func reconfigureActiveOutputPipeline(forceRateRenegotiation: Bool, retryCount: Int = 0) async {
         let loadGen = trackLoadGeneration
         let resumePos = clock.currentTime
 
@@ -186,7 +188,10 @@ extension ReChordPlayerEngine {
                 updateNowPlayingMetadata()
                 return
             } catch {
-                Self.logger.error("Failed to reconfigure engine for progressive lossless stream: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to reconfigure engine for progressive lossless stream (attempt \(retryCount + 1)): \(error.localizedDescription, privacy: .public)")
+                if await retryOutputReconfigureIfEligible(retryCount: retryCount, loadGeneration: loadGen) {
+                    return
+                }
                 needsEngineReconfigureOnResume = true
                 handleDecodeError("Unable to reconfigure audio output: \(error.localizedDescription)")
                 return
@@ -206,7 +211,10 @@ extension ReChordPlayerEngine {
                 updateNowPlayingMetadata()
                 return
             } catch {
-                Self.logger.error("Failed to reconfigure engine for WebM/Opus stream: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to reconfigure engine for WebM/Opus stream (attempt \(retryCount + 1)): \(error.localizedDescription, privacy: .public)")
+                if await retryOutputReconfigureIfEligible(retryCount: retryCount, loadGeneration: loadGen) {
+                    return
+                }
                 needsEngineReconfigureOnResume = true
                 handleDecodeError("Unable to reconfigure audio output: \(error.localizedDescription)")
                 return
@@ -226,7 +234,10 @@ extension ReChordPlayerEngine {
                 updateNowPlayingMetadata()
                 return
             } catch {
-                Self.logger.error("Failed to reconfigure engine for local track: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to reconfigure engine for local track (attempt \(retryCount + 1)): \(error.localizedDescription, privacy: .public)")
+                if await retryOutputReconfigureIfEligible(retryCount: retryCount, loadGeneration: loadGen) {
+                    return
+                }
                 needsEngineReconfigureOnResume = true
                 handleDecodeError("Unable to reconfigure audio output: \(error.localizedDescription)")
                 return
@@ -238,6 +249,17 @@ extension ReChordPlayerEngine {
             teardownEngine()
             updateActiveRouteSnapshot(with: route)
         }
+    }
+
+    private func retryOutputReconfigureIfEligible(retryCount: Int, loadGeneration loadGen: UInt64) async -> Bool {
+        guard retryCount < 2, wantsPlayback, isPlaying else { return false }
+        let delayMs: UInt64 = retryCount == 0 ? 250 : 600
+        try? await Task.sleep(for: .milliseconds(delayMs))
+        guard !Task.isCancelled, trackLoadGeneration == loadGen, wantsPlayback, isPlaying else {
+            return true
+        }
+        await reconfigureActiveOutputPipeline(forceRateRenegotiation: true, retryCount: retryCount + 1)
+        return true
     }
 
     func handleEngineConfigurationChange() {

@@ -28,6 +28,10 @@ struct LocalNamedGroup: Identifiable, Hashable {
         FavoriteLocalArtist.isValidArtistBrowseId(id)
     }
 
+    var isLocalAlbumGroup: Bool {
+        id.hasPrefix("album::")
+    }
+
     var asFavoriteLocalArtist: FavoriteLocalArtist {
         FavoriteLocalArtist(browseId: id, title: title, thumbnailUrl: nil)
     }
@@ -75,6 +79,7 @@ public struct LocalMusicView: View {
     @State var showClearLibraryConfirm = false
     @State var searchText = ""
     @State var editingTagSong: Song?
+    @State var editingAlbumGroup: LocalNamedGroup?
     @State var changeArtworkSong: Song?
     @State var saveLyricsSong: Song?
     @State var webdavUploadSong: Song?
@@ -371,10 +376,19 @@ public struct LocalMusicView: View {
             }
             .sheet(item: $editingTagSong) { song in
                 if AudioTagEditor.canEditTags(for: song) {
-                    TagEditorSheet(song: song, library: library) {
+                    TagEditorSheet(song: song, library: library, player: player) {
                         artworkReloadNonce &+= 1
-                        library.refresh(minDurationSeconds: player.settings.effectiveLocalMinDurationSeconds)
                     }
+                }
+            }
+            .sheet(item: $editingAlbumGroup) { group in
+                LocalBatchTagEditorSheet(
+                    albumTitle: group.title,
+                    songs: group.songs,
+                    library: library,
+                    player: player
+                ) { _ in
+                    artworkReloadNonce &+= 1
                 }
             }
             .sheet(item: $changeArtworkSong) { song in
@@ -396,7 +410,24 @@ public struct LocalMusicView: View {
                 LocalFolderTracksSheet(folderURL: request.folderURL, library: library, player: player)
             }
             .sheet(item: $infoSong) { song in
-                SongInfoSheet(song: song)
+                let canEdit = AudioTagEditor.canEditTags(for: song)
+                SongInfoSheet(
+                    song: song,
+                    onEditTags: canEdit ? {
+                        infoSong = nil
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(220))
+                            editingTagSong = song
+                        }
+                    } : nil,
+                    onChangeArtwork: canEdit ? {
+                        infoSong = nil
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(220))
+                            changeArtworkSong = song
+                        }
+                    } : nil
+                )
             }
             .sheet(item: $saveLyricsSong) { song in
                 SaveLocalLyricsSheet(

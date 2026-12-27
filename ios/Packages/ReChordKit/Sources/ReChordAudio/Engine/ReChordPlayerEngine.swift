@@ -357,10 +357,12 @@ public final class ReChordPlayerEngine {
         var decodeTask: DecodeCancellationToken?
         var clockTask: Task<Void, Never>?
         var idleReleaseTask: Task<Void, Never>?
+        var queuePersistTask: Task<Void, Never>?
         var activeSecurityScopedURL: URL?
     }
 
     let sessionSupervisor: AudioSessionSupervisor
+    let queueStore: PersistedQueueStore
     let nowPlayingBridge = NowPlayingBridge()
     let renderState: PlaybackRenderState
     let remotePlayer = RemoteStreamPlayer()
@@ -382,6 +384,8 @@ public final class ReChordPlayerEngine {
     var cachedNowPlayingArtworkSongId: String? = nil
     var activeLocalMetadata: ActiveLocalTrackMetadata? = nil
     @ObservationIgnored var hasBootstrappedAudioSystem: Bool = false
+    @ObservationIgnored var didMutateQueueSinceLaunch: Bool = false
+    @ObservationIgnored var pendingRestoredStartOffset: (videoId: String, seconds: Double)? = nil
     var activeLocalPlaybackURL: URL?
     var trackLoadGeneration: UInt64 = 0
     // Mutated strictly on @MainActor; stopped/removed in deinit when no other references exist.
@@ -467,22 +471,37 @@ public final class ReChordPlayerEngine {
         get { managedHandles.withLock { $0.idleReleaseTask } }
         set { managedHandles.withLock { $0.idleReleaseTask = newValue } }
     }
+    var queuePersistTask: Task<Void, Never>? {
+        get { managedHandles.withLock { $0.queuePersistTask } }
+        set { managedHandles.withLock { $0.queuePersistTask = newValue } }
+    }
     var activeSecurityScopedURL: URL? {
         get { managedHandles.withLock { $0.activeSecurityScopedURL } }
         set { managedHandles.withLock { $0.activeSecurityScopedURL = newValue } }
     }
 
-    public convenience init(settings: AppSettings, deferAudioSetup: Bool = false) {
-        self.init(settings: settings, sessionSupervisor: AudioSessionSupervisor(), deferAudioSetup: deferAudioSetup)
+    public convenience init(
+        settings: AppSettings,
+        deferAudioSetup: Bool = false,
+        queueStore: PersistedQueueStore = .shared
+    ) {
+        self.init(
+            settings: settings,
+            sessionSupervisor: AudioSessionSupervisor(),
+            deferAudioSetup: deferAudioSetup,
+            queueStore: queueStore
+        )
     }
 
     internal init(
         settings: AppSettings,
         sessionSupervisor: AudioSessionSupervisor,
-        deferAudioSetup: Bool = false
+        deferAudioSetup: Bool = false,
+        queueStore: PersistedQueueStore = .shared
     ) {
         self.settings = settings
         self.sessionSupervisor = sessionSupervisor
+        self.queueStore = queueStore
         self.renderState = PlaybackRenderState(sampleRate: 48_000)
         self.fidelityAssessment = AudioFidelity.assess(AudioFidelity.Inputs(routeKind: .speaker))
 
@@ -644,6 +663,7 @@ public final class ReChordPlayerEngine {
         handles.decodeTask?.cancel()
         handles.clockTask?.cancel()
         handles.idleReleaseTask?.cancel()
+        handles.queuePersistTask?.cancel()
         handles.activeProgressiveStream?.cancel()
         handles.activeWebMOpusStream?.cancel()
         engine?.stop()

@@ -110,6 +110,7 @@ extension ReChordPlayerEngine {
         if let nextIdx = queue.nextIndex(manual: manual) {
             queue.currentIndex = nextIdx
             reconcileStopAfterTrackWithQueue()
+            schedulePersistQueue()
             loadAndPlayCurrent()
             return
         }
@@ -192,6 +193,7 @@ extension ReChordPlayerEngine {
                 self.queue = QueueEngine.appendAutoplay(additions, in: self.queue)
                 if self.queue.items.indices.contains(previousCount) {
                     self.queue.currentIndex = previousCount
+                    self.schedulePersistQueue(fromUserMutation: false)
                     self.loadAndPlayCurrent()
                 } else {
                     self.isBuffering = false
@@ -219,6 +221,7 @@ extension ReChordPlayerEngine {
         }
         queue.currentIndex = prevIdx
         reconcileStopAfterTrackWithQueue()
+        schedulePersistQueue()
         loadAndPlayCurrent()
     }
 
@@ -251,6 +254,20 @@ extension ReChordPlayerEngine {
         if usingRemoteTransport {
             remotePlayer.seek(to: clamped)
             updateNowPlayingMetadata(refreshLiveClock: false)
+            schedulePersistQueue(fromUserMutation: false)
+            return
+        }
+        // If this track was restored on cold start and has not yet loaded any transport/engine,
+        // update the pending restored start offset without waking hardware or setting `needsSeekOnResume`.
+        if !isPlaying,
+           engine == nil,
+           activeLocalMetadata == nil,
+           activeProgressiveStream == nil,
+           activeWebMOpusStream == nil,
+           remotePlayer.audioPlayer == nil {
+            pendingRestoredStartOffset = clamped > 0.05 ? (videoId: song.videoId, seconds: clamped) : nil
+            updateNowPlayingMetadata(refreshLiveClock: false)
+            schedulePersistQueue(fromUserMutation: false)
             return
         }
         // Never wake AVAudioEngine against a deactivated AVAudioSession when seeking while paused & idle-suspended.
@@ -261,6 +278,7 @@ extension ReChordPlayerEngine {
             needsSeekOnResume = true
             remotePlayer.syncVideoToExternalClock(seconds: clamped, playing: false, forceSeek: true)
             updateNowPlayingMetadata(refreshLiveClock: false)
+            schedulePersistQueue(fromUserMutation: false)
             return
         }
         if let progressive = activeProgressiveStream {
@@ -268,6 +286,7 @@ extension ReChordPlayerEngine {
             restartProgressiveDecode(stream: progressive, startOffsetSeconds: clamped, autoPlay: isPlaying)
             remotePlayer.syncVideoToExternalClock(seconds: clamped, playing: isPlaying, forceSeek: true)
             updateNowPlayingMetadata(refreshLiveClock: false)
+            schedulePersistQueue(fromUserMutation: false)
             return
         }
         if let webmOpus = activeWebMOpusStream {
@@ -275,16 +294,19 @@ extension ReChordPlayerEngine {
             restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: clamped, autoPlay: isPlaying)
             remotePlayer.syncVideoToExternalClock(seconds: clamped, playing: isPlaying, forceSeek: true)
             updateNowPlayingMetadata(refreshLiveClock: false)
+            schedulePersistQueue(fromUserMutation: false)
             return
         }
         if let meta = activeLocalMetadata, meta.songVideoId == song.videoId {
             restartLocalDecode(metadata: meta, startOffsetSeconds: clamped, autoPlay: isPlaying)
             updateNowPlayingMetadata(refreshLiveClock: false)
+            schedulePersistQueue(fromUserMutation: false)
             return
         }
         guard let url = activeLocalPlaybackURL ?? song.localURL else { return }
         startDecoding(url: url, song: song, startOffsetSeconds: clamped, autoPlay: isPlaying)
         updateNowPlayingMetadata(refreshLiveClock: false)
+        schedulePersistQueue(fromUserMutation: false)
     }
 
     /// Syncs EQ, Pure Path (global or USB DAC Auto Pure Path), Skip Silence, ReplayGain, and Loudness Normalization settings atomically.

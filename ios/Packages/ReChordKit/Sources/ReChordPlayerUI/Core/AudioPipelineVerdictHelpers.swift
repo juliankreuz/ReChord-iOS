@@ -150,6 +150,12 @@ enum AudioPipelineFormatter {
             }
             return format.isDoPActive ? "Yes (CoreAudio USB DoP)" : "Yes (CoreAudio USB native rate)"
         }
+        if assessment.dsdBlockedBySoftwareVolume {
+            return ReChordL10n.string(
+                "pipeline_dsd_pcm_software_volume",
+                fallback: "No — DSD converted to PCM (set volume to 100% for DoP)"
+            )
+        }
         if let firstDeduction = assessment.deductions.first {
             return "No — \(firstDeduction.label)"
         }

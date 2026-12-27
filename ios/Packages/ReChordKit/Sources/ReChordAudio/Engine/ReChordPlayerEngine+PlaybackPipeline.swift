@@ -77,7 +77,9 @@ extension ReChordPlayerEngine {
             return
         }
         let automixOffset = consumePendingAutomixStartOffset(for: song)
-        let automixStartAt: Double? = automixOffset > 0.05 ? automixOffset : nil
+        let restoredOffset = consumePendingRestoredStartOffset(for: song) ?? 0
+        let initialOffset = automixOffset > 0.05 ? automixOffset : restoredOffset
+        let initialStartAt: Double? = initialOffset > 0.05 ? initialOffset : nil
         wantsPlayback = true
         if let url = song.localURL, url.isFileURL {
             usingRemoteTransport = false
@@ -99,7 +101,8 @@ extension ReChordPlayerEngine {
                 restoreUnityOutputVolume()
                 isBuffering = true
                 clock.reset(duration: song.durationSeconds ?? 0)
-                updateNowPlayingMetadata()
+                if initialOffset > 0.05 { clock.currentTime = initialOffset }
+                updateNowPlayingMetadata(refreshLiveClock: false)
                 let localSource = RemoteAudioSource(
                     url: url,
                     headers: [:],
@@ -121,7 +124,7 @@ extension ReChordPlayerEngine {
                     await self.activateAndPlayProgressiveWebMOpus(
                         resolved: localSource,
                         for: song,
-                        startAtSeconds: automixStartAt,
+                        startAtSeconds: initialStartAt,
                         notifyStarted: true,
                         autoPlay: self.wantsPlayback,
                         loadGeneration: loadGen
@@ -133,7 +136,7 @@ extension ReChordPlayerEngine {
                 return
             }
             clock.reset(duration: song.durationSeconds ?? 0)
-            startDecoding(url: url, song: song, startOffsetSeconds: automixOffset, autoPlay: true, notifyStarted: true)
+            startDecoding(url: url, song: song, startOffsetSeconds: initialOffset, autoPlay: true, notifyStarted: true)
             schedulePreloadNextIfEligible(loadGeneration: loadGen)
             refreshAutomixPlanIfNeeded()
             return
@@ -176,7 +179,8 @@ extension ReChordPlayerEngine {
         isPlaying = false
         isBuffering = true
         clock.reset(duration: song.durationSeconds ?? 0)
-        updateNowPlayingMetadata()
+        if initialOffset > 0.05 { clock.currentTime = initialOffset }
+        updateNowPlayingMetadata(refreshLiveClock: false)
 
         resolveTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -211,7 +215,7 @@ extension ReChordPlayerEngine {
                         await self.activateAndPlayProgressiveWebMOpus(
                             resolved: cachedSource,
                             for: song,
-                            startAtSeconds: automixStartAt,
+                            startAtSeconds: initialStartAt,
                             notifyStarted: true,
                             autoPlay: shouldPlay,
                             loadGeneration: loadGen
@@ -221,7 +225,7 @@ extension ReChordPlayerEngine {
                         self.activeStreamSourceKind = cached.sourceKind
                         self.activeStreamSourceName = cached.sourceName ?? "Stream Cache"
                         self.remotePlayer.stop()
-                        self.startDecoding(url: cachedURL, song: song, startOffsetSeconds: automixOffset, autoPlay: shouldPlay)
+                        self.startDecoding(url: cachedURL, song: song, startOffsetSeconds: initialOffset, autoPlay: shouldPlay)
                     }
                     guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
@@ -255,7 +259,7 @@ extension ReChordPlayerEngine {
                         await self.activateAndPlayProgressiveWebMOpus(
                             resolved: resolved,
                             for: effectiveSong,
-                            startAtSeconds: automixStartAt,
+                            startAtSeconds: initialStartAt,
                             notifyStarted: true,
                             autoPlay: shouldPlay,
                             loadGeneration: loadGen
@@ -265,7 +269,7 @@ extension ReChordPlayerEngine {
                         self.activeStreamSourceKind = .download
                         self.activeStreamSourceName = "Downloads"
                         self.remotePlayer.stop()
-                        self.startDecoding(url: resolved.url, song: effectiveSong, startOffsetSeconds: automixOffset, autoPlay: shouldPlay)
+                        self.startDecoding(url: resolved.url, song: effectiveSong, startOffsetSeconds: initialOffset, autoPlay: shouldPlay)
                     }
                     guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
@@ -275,7 +279,7 @@ extension ReChordPlayerEngine {
                 await self.activateAndPlayRemote(
                     resolved: resolved,
                     for: effectiveSong,
-                    startAtSeconds: automixStartAt,
+                    startAtSeconds: initialStartAt,
                     notifyStarted: true,
                     autoPlay: shouldPlay,
                     loadGeneration: loadGen
@@ -303,12 +307,16 @@ extension ReChordPlayerEngine {
                 }
             } catch {
                 if Task.isCancelled || self.trackLoadGeneration != loadGen { return }
+                if restoredOffset > 0.05 && self.currentSong?.videoId == song.videoId {
+                    self.pendingRestoredStartOffset = (videoId: song.videoId, seconds: restoredOffset)
+                    self.clock.currentTime = restoredOffset
+                }
                 self.isBuffering = false
                 self.isPlaying = false
                 self.wantsPlayback = false
                 self.isUpgradingQuality = false
                 self.lastError = error.localizedDescription
-                self.updateNowPlayingMetadata()
+                self.updateNowPlayingMetadata(refreshLiveClock: false)
             }
         }
     }
@@ -365,9 +373,12 @@ extension ReChordPlayerEngine {
                 }
             }
             guard let self else { return }
+            if !manualRequest && self.isInListenTogetherParty { return }
             guard let upgraded = await upgrader(song) else { return }
             guard !Task.isCancelled,
                   !self.isLocalOnlyMode,
+                  (manualRequest || !self.isInListenTogetherParty),
+                  !self.isRenegotiatingAudioSession,
                   self.trackLoadGeneration == loadGen,
                   self.currentSong?.videoId == song.videoId,
                   self.activeStreamSourceKind != .addon,

@@ -19,6 +19,7 @@ public struct FlacParsedMetadata: Sendable, Equatable {
     public let albumArtist: String?
     public let genre: String?
     public let year: Int?
+    public let releaseDate: String?
     public let trackNumber: Int?
     public let discNumber: Int?
     public let firstAudioFrameOffset: Int?
@@ -36,6 +37,7 @@ public struct FlacParsedMetadata: Sendable, Equatable {
         albumArtist: String?,
         genre: String?,
         year: Int?,
+        releaseDate: String? = nil,
         trackNumber: Int?,
         discNumber: Int?,
         firstAudioFrameOffset: Int?,
@@ -52,6 +54,7 @@ public struct FlacParsedMetadata: Sendable, Equatable {
         self.albumArtist = albumArtist
         self.genre = genre
         self.year = year
+        self.releaseDate = releaseDate
         self.trackNumber = trackNumber
         self.discNumber = discNumber
         self.firstAudioFrameOffset = firstAudioFrameOffset
@@ -131,6 +134,7 @@ public enum TolerantFlacMetadataParser: Sendable {
         var albumArtist: String?
         var genre: String?
         var year: Int?
+        var releaseDate: String?
         var trackNumber: Int?
         var discNumber: Int?
         var isMqa = false
@@ -176,9 +180,12 @@ public enum TolerantFlacMetadataParser: Sendable {
                     if albumName == nil { albumName = comments["album"] }
                     if albumArtist == nil { albumArtist = comments["albumartist"] ?? comments["album_artist"] }
                     if genre == nil { genre = comments["genre"] }
-                    if year == nil, let rawDate = comments["date"] ?? comments["year"] {
-                        let prefix = String(rawDate.prefix(4))
-                        if let y = Int(prefix), (1000...2999).contains(y) { year = y }
+                    if let rawDate = comments["date"] ?? comments["originaldate"] ?? comments["year"] {
+                        let parsedDate = ReleaseDateParser.parseReleaseDate(rawDate)
+                        releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, parsedDate)
+                        if year == nil {
+                            year = ReleaseDateParser.parseYear(parsedDate ?? rawDate)
+                        }
                     }
                     if trackNumber == nil, let rawTrack = comments["tracknumber"] {
                         let head = rawTrack.split(separator: "/").first.map(String.init) ?? rawTrack
@@ -223,6 +230,7 @@ public enum TolerantFlacMetadataParser: Sendable {
             albumArtist: albumArtist,
             genre: genre,
             year: year,
+            releaseDate: releaseDate,
             trackNumber: trackNumber,
             discNumber: discNumber,
             firstAudioFrameOffset: audioFrameOffset,
@@ -246,6 +254,7 @@ public enum TolerantFlacMetadataParser: Sendable {
         var albumArtist: String?
         var genre: String?
         var year: Int?
+        var releaseDate: String?
         var trackNumber: Int?
         var discNumber: Int?
         var isMqa = false
@@ -292,9 +301,12 @@ public enum TolerantFlacMetadataParser: Sendable {
                 if albumName == nil { albumName = comments["album"] }
                 if albumArtist == nil { albumArtist = comments["albumartist"] ?? comments["album_artist"] }
                 if genre == nil { genre = comments["genre"] }
-                if year == nil, let rawDate = comments["date"] ?? comments["year"] {
-                    let prefix = String(rawDate.prefix(4))
-                    if let y = Int(prefix), (1000...2999).contains(y) { year = y }
+                if let rawDate = comments["date"] ?? comments["originaldate"] ?? comments["year"] {
+                    let parsedDate = ReleaseDateParser.parseReleaseDate(rawDate)
+                    releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, parsedDate)
+                    if year == nil {
+                        year = ReleaseDateParser.parseYear(parsedDate ?? rawDate)
+                    }
                 }
                 if trackNumber == nil, let rawTrack = comments["tracknumber"] {
                     let head = rawTrack.split(separator: "/").first.map(String.init) ?? rawTrack
@@ -327,6 +339,7 @@ public enum TolerantFlacMetadataParser: Sendable {
             albumArtist: albumArtist,
             genre: genre,
             year: year,
+            releaseDate: releaseDate,
             trackNumber: trackNumber,
             discNumber: discNumber,
             firstAudioFrameOffset: audioFrameOffset,

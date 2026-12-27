@@ -65,7 +65,7 @@ public final class ReChordAppContainer {
                 title: song.title,
                 artist: song.artist,
                 album: song.albumName ?? "",
-                year: song.year.map(String.init) ?? "",
+                year: song.effectiveReleaseDate ?? "",
                 trackNumber: song.trackNumber.map(String.init) ?? "",
                 albumArtist: song.albumArtist ?? "",
                 genre: song.genre ?? "",
@@ -387,6 +387,7 @@ public final class ReChordAppContainer {
         } else if !isInactive {
             hasActivatedScene = true
             player.setAppForeground(false)
+            player.persistQueueNow()
         } else if hasActivatedScene {
             // Transient `.inactive` fires while swiping home, pulling Control Center, or showing
             // system alerts. Keep the audio session warm and republish live Now Playing metadata so
@@ -416,9 +417,10 @@ public final class ReChordAppContainer {
             customUrl: settings.secureDnsCustomUrl
         )
         async let audioBoot: Void = player.bootstrapAudioSystemAsync()
+        async let queueRestore: Void = player.restorePersistedQueueIfNeeded()
         async let statsBoot: Void = statsStore.hydrateFromDiskIfNeeded()
         async let onlineBoot: Void = online.hydrateStartupStateIfNeeded()
-        _ = await (audioBoot, statsBoot, onlineBoot)
+        _ = await (audioBoot, queueRestore, statsBoot, onlineBoot)
         scrobblePresence.start()
         await scrobblePresence.flushListenBrainzOnBootstrap()
     }

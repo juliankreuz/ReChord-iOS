@@ -56,6 +56,7 @@ extension ReChordPlayerEngine {
 
         if keptItems.isEmpty {
             queue = QueueState(repeatMode: queue.repeatMode)
+            schedulePersistQueue(immediate: true)
             return
         }
 
@@ -81,6 +82,7 @@ extension ReChordPlayerEngine {
         }
         reconcileStopAfterTrackWithQueue()
         refreshAutomixPlanIfNeeded()
+        schedulePersistQueue(immediate: true)
     }
 
     // MARK: - Queue & Transport Controls
@@ -95,6 +97,7 @@ extension ReChordPlayerEngine {
         }
         queue = QueueEngine.buildOneOffQueue(from: queue, tappedSong: song)
         reconcileStopAfterTrackWithQueue()
+        schedulePersistQueue()
         loadAndPlayCurrent()
     }
 
@@ -127,6 +130,7 @@ extension ReChordPlayerEngine {
         )
         applySmartQueueOrderingIfEligible()
         reconcileStopAfterTrackWithQueue()
+        schedulePersistQueue()
         loadAndPlayCurrent()
     }
 
@@ -137,6 +141,7 @@ extension ReChordPlayerEngine {
         }
         let wasEmpty = queue.currentSong == nil
         queue = QueueEngine.playNext(song, in: queue)
+        schedulePersistQueue()
         if wasEmpty {
             loadAndPlayCurrent()
         } else {
@@ -151,6 +156,7 @@ extension ReChordPlayerEngine {
         }
         let wasEmpty = queue.currentSong == nil
         queue = QueueEngine.addToQueue(song, in: queue)
+        schedulePersistQueue()
         if wasEmpty {
             loadAndPlayCurrent()
         } else {
@@ -162,6 +168,7 @@ extension ReChordPlayerEngine {
         let removedCurrent = (index == queue.currentIndex)
         queue = QueueEngine.remove(at: index, in: queue)
         reconcileStopAfterTrackWithQueue()
+        schedulePersistQueue()
         if removedCurrent {
             if queue.currentSong != nil {
                 loadAndPlayCurrent()
@@ -196,6 +203,7 @@ extension ReChordPlayerEngine {
             queue = QueueEngine.remove(at: idx, in: queue)
         }
         reconcileStopAfterTrackWithQueue()
+        schedulePersistQueue()
         if removedCurrent {
             if queue.currentSong != nil {
                 loadAndPlayCurrent()
@@ -403,12 +411,14 @@ extension ReChordPlayerEngine {
         queue = QueueEngine.move(from: source, to: destination, in: queue)
         reconcileStopAfterTrackWithQueue()
         refreshAutomixPlanIfNeeded()
+        schedulePersistQueue()
     }
 
     public func jumpToQueueIndex(_ index: Int) {
         guard queue.items.indices.contains(index) else { return }
         queue.currentIndex = index
         reconcileStopAfterTrackWithQueue()
+        schedulePersistQueue()
         loadAndPlayCurrent()
     }
 
@@ -416,11 +426,13 @@ extension ReChordPlayerEngine {
         queue = QueueEngine.toggleShuffle(in: queue)
         reconcileStopAfterTrackWithQueue()
         refreshAutomixPlanIfNeeded()
+        schedulePersistQueue()
     }
 
     public func cycleRepeatMode() {
         queue.repeatMode = queue.repeatMode.next
         refreshAutomixPlanIfNeeded()
+        schedulePersistQueue()
     }
 
     public func clearQueue() {
@@ -428,6 +440,7 @@ extension ReChordPlayerEngine {
             queue = QueueState(items: [], currentIndex: 0, isShuffled: false, repeatMode: queue.repeatMode)
             reconcileStopAfterTrackWithQueue()
             refreshAutomixPlanIfNeeded()
+            schedulePersistQueue(immediate: true)
             return
         }
         queue = QueueState(
@@ -438,6 +451,33 @@ extension ReChordPlayerEngine {
         )
         reconcileStopAfterTrackWithQueue()
         refreshAutomixPlanIfNeeded()
+        schedulePersistQueue(immediate: true)
+    }
+
+    /// Updates metadata for any queued or currently playing local tracks after tag/artwork edits
+    /// without interrupting playback or changing queue order/tiers.
+    public func refreshMetadataInQueue(for updatedSongs: [Song]) {
+        guard !updatedSongs.isEmpty, !queue.items.isEmpty else { return }
+        let byId = Dictionary(updatedSongs.map { ($0.videoId, $0) }, uniquingKeysWith: { _, latest in latest })
+        var didChange = false
+        let mappedItems = queue.items.map { item -> Song in
+            guard let updated = byId[item.videoId] else { return item }
+            didChange = true
+            var replacement = updated
+            replacement.queueTier = item.queueTier
+            replacement.queueEntryId = item.queueEntryId
+            return replacement
+        }
+        guard didChange else { return }
+        queue = QueueState(
+            items: mappedItems,
+            currentIndex: queue.currentIndex,
+            isShuffled: queue.isShuffled,
+            repeatMode: queue.repeatMode,
+            unshuffledContextOrder: queue.unshuffledContextOrder
+        )
+        updateNowPlayingMetadata()
+        schedulePersistQueue(fromUserMutation: false)
     }
 
 }

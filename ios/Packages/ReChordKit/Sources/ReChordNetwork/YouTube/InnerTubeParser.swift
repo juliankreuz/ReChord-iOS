@@ -53,8 +53,30 @@ public enum InnerTubeParser {
         }
 
         let pageArtist = extractPageHeaderArtistCredit(root)
+        let headerYear = extractAlbumHeaderYear(root)
         var shelves: [BrowseShelf] = []
         collectShelves(in: root, fallbackArtist: pageArtist, into: &shelves)
+        if let headerYear {
+            let headerDate = String(format: "%04d", headerYear)
+            shelves = shelves.map { shelf in
+                let updatedItems = shelf.items.map { item -> BrowseItem in
+                    guard case .song(let song) = item, song.year == nil && song.releaseDate == nil else {
+                        return item
+                    }
+                    return .song(song.applyingTagUpdates(year: .some(headerYear), releaseDate: .some(headerDate)))
+                }
+                return BrowseShelf(
+                    id: shelf.id,
+                    title: shelf.title,
+                    subtitle: shelf.subtitle,
+                    items: updatedItems,
+                    layout: shelf.layout,
+                    subjectBrowseId: shelf.subjectBrowseId,
+                    moreBrowseId: shelf.moreBrowseId,
+                    moreParams: shelf.moreParams
+                )
+            }
+        }
 
         let continuation = findFirstContinuationToken(in: root)
         return BrowsePage(

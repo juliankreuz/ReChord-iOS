@@ -299,6 +299,10 @@ extension AudioTagEditor {
         }
 
         var result = AudioTagPayload()
+        var id3PrimaryDate: String?
+        var id3FallbackDate: String?
+        var id3Tdat: String?
+        var rawYearText: String?
         while offset + 10 <= end {
             // Padding starts with 0x00
             if bytes[offset] == 0x00 { break }
@@ -349,7 +353,14 @@ extension AudioTagEditor {
                     case "TPE1": result.artist = text
                     case "TPE2": result.albumArtist = text
                     case "TALB": result.album = text
-                    case "TYER", "TDRC": if result.year.isEmpty { result.year = text }
+                    case "TYER", "TDRC":
+                        if rawYearText == nil { rawYearText = text }
+                        id3PrimaryDate = ReleaseDateParser.preferMoreSpecific(id3PrimaryDate, text)
+                    case "TDRL":
+                        id3FallbackDate = ReleaseDateParser.preferMoreSpecific(id3FallbackDate, text)
+                    case "TDAT":
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { id3Tdat = trimmed }
                     case "TRCK": result.trackNumber = text
                     case "TPOS": result.discNumber = text
                     case "TCON": result.genre = text
@@ -358,6 +369,15 @@ extension AudioTagEditor {
                 }
             }
             offset = frameEnd
+        }
+        if let resolvedDate = ReleaseDateParser.resolveID3ReleaseDate(
+            primary: id3PrimaryDate,
+            fallback: id3FallbackDate,
+            tdat: id3Tdat
+        ) {
+            result.year = resolvedDate
+        } else if let rawYearText {
+            result.year = rawYearText
         }
         return result
     }
@@ -472,17 +492,34 @@ extension AudioTagEditor {
         }
 
         var frames = Data()
-        let yearFrameId = (targetVersion == 3) ? "TYER" : "TDRC"
-        let pairs: [(String, String)] = [
+        var pairs: [(String, String)] = [
             ("TIT2", tags.title),
             ("TPE1", tags.artist),
             ("TPE2", tags.albumArtist),
             ("TALB", tags.album),
-            (yearFrameId, tags.year),
             ("TRCK", tags.trackNumber),
             ("TPOS", tags.discNumber),
             ("TCON", tags.genre),
         ]
+        let trimmedDate = tags.year.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDate.isEmpty {
+            if targetVersion == 3 {
+                // ID3v2.3 specifies 4-digit TYER + 4-digit TDAT ("DDMM").
+                if let parsed = ReleaseDateParser.parseReleaseDate(trimmedDate) {
+                    let parts = parsed.split(separator: "-")
+                    if let y = parts.first {
+                        pairs.append(("TYER", String(y)))
+                    }
+                    if parts.count == 3 {
+                        pairs.append(("TDAT", "\(parts[2])\(parts[1])"))
+                    }
+                } else {
+                    pairs.append(("TYER", trimmedDate))
+                }
+            } else {
+                pairs.append(("TDRC", trimmedDate))
+            }
+        }
         for (id, value) in pairs where !value.isEmpty {
             let payload = encodeID3TextPayload(value, targetVersion: targetVersion)
             appendID3Frame(&frames, id: id, payload: payload, targetVersion: targetVersion)

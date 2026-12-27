@@ -540,6 +540,85 @@ public final class LocalLibraryStore {
         }
     }
 
+    /// Applies edited track metadata in-place across songs, albums, playlists, and folders so
+    /// single-track and bulk album tag edits take effect immediately (including for read-only/CUE tracks).
+    public func applyUpdatedSongs(_ updatedSongs: [Song]) {
+        guard !updatedSongs.isEmpty else { return }
+        let byId = Dictionary(updatedSongs.map { ($0.videoId, $0) }, uniquingKeysWith: { _, latest in latest })
+        let songs = snapshot.songs.map { byId[$0.videoId] ?? $0 }
+
+        // Rebuild album buckets cleanly using the same artist::album key as LocalLibraryScanner
+        // so album renames / artist edits regroup accurately without merging distinct artists' albums.
+        var albumBuckets: [String: [Song]] = [:]
+        var albumOrder: [String] = []
+        for song in songs {
+            let albumTitle = song.albumName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = (albumTitle?.isEmpty == false) ? albumTitle! : "Unknown Album"
+            let rawArtist = (song.albumArtist?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? song.albumArtist!
+                : song.artist
+            let artistKey = rawArtist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let key = "\(artistKey)::\(resolvedTitle.lowercased())"
+            if albumBuckets[key] == nil {
+                albumOrder.append(key)
+                albumBuckets[key] = []
+            }
+            albumBuckets[key]?.append(song)
+        }
+        let albums: [LocalAlbumGroup] = albumOrder.compactMap { key in
+            guard let tracks = albumBuckets[key], !tracks.isEmpty else { return nil }
+            let sortedTracks = tracks.sorted { lhs, rhs in
+                let ld = lhs.discNumber ?? 1
+                let rd = rhs.discNumber ?? 1
+                if ld != rd { return ld < rd }
+                let lt = lhs.trackNumber ?? Int.max
+                let rt = rhs.trackNumber ?? Int.max
+                if lt != rt { return lt < rt }
+                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+            }
+            let title = sortedTracks.compactMap(\.albumName).first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? "Unknown Album"
+            let artist = sortedTracks.compactMap(\.albumArtist).first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                ?? sortedTracks.first?.artist
+                ?? "Unknown Artist"
+            return LocalAlbumGroup(
+                title: title,
+                artist: artist,
+                songs: sortedTracks,
+                isHiRes: sortedTracks.contains(where: \.isHiRes),
+                isLossless: sortedTracks.contains(where: \.isLossless)
+            )
+        }
+
+        let playlists: [LocalPlaylistGroup] = snapshot.playlists.map { group in
+            LocalPlaylistGroup(
+                id: group.id,
+                name: group.name,
+                fileURL: group.fileURL,
+                songs: group.songs.map { byId[$0.videoId] ?? $0 }
+            )
+        }
+        let directories: [LocalDirectoryGroup] = snapshot.directories.map { group in
+            let mapped = group.songs.map { byId[$0.videoId] ?? $0 }
+            return LocalDirectoryGroup(
+                id: group.id,
+                name: group.name,
+                path: group.path,
+                songs: mapped,
+                isHiRes: mapped.contains(where: \.isHiRes),
+                isLossless: mapped.contains(where: \.isLossless)
+            )
+        }
+        snapshot = LocalLibrarySnapshot(
+            songs: songs,
+            albums: albums,
+            playlists: playlists,
+            directories: directories,
+            hiResCount: songs.filter(\.isHiRes).count,
+            losslessCount: songs.filter(\.isLossless).count,
+            scannedFolderCount: snapshot.scannedFolderCount
+        )
+    }
+
     private static func filteringSnapshot(
         _ source: LocalLibrarySnapshot,
         excludingKeys keys: Set<String>

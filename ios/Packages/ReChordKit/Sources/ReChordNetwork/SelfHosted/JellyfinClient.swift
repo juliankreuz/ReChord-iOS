@@ -195,7 +195,7 @@ public actor JellyfinClient {
         var startIndex = 0
         while collected.count < Self.maxItems && startIndex < Self.maxItems {
             try Task.checkCancellation()
-            let urlString = "\(normalized)/Users/\(encodedUserId)/Items?IncludeItemTypes=Audio&Recursive=true&SortBy=AlbumArtist,Album,ParentIndexNumber,IndexNumber,SortName&SortOrder=Ascending&Fields=MediaSources,Genres,AlbumArtist,Artists,RunTimeTicks,ProductionYear&StartIndex=\(startIndex)&Limit=\(Self.pageSize)"
+            let urlString = "\(normalized)/Users/\(encodedUserId)/Items?IncludeItemTypes=Audio&Recursive=true&SortBy=AlbumArtist,Album,ParentIndexNumber,IndexNumber,SortName&SortOrder=Ascending&Fields=MediaSources,Genres,AlbumArtist,Artists,RunTimeTicks,ProductionYear,PremiereDate&StartIndex=\(startIndex)&Limit=\(Self.pageSize)"
             guard let url = URL(string: urlString) else {
                 throw JellyfinError.invalidServerURL
             }
@@ -288,7 +288,7 @@ public actor JellyfinClient {
         guard !cleanPlaylistId.isEmpty else { return [] }
         let encodedPlaylistId = JellyfinConfig.encodePathSegment(cleanPlaylistId)
         let encodedUserId = JellyfinConfig.encodePathSegment(cleanUserId)
-        let urlString = "\(normalized)/Playlists/\(encodedPlaylistId)/Items?UserId=\(encodedUserId)&Fields=MediaSources,Genres,AlbumArtist,Artists,RunTimeTicks,ProductionYear&Limit=\(Self.pageSize)"
+        let urlString = "\(normalized)/Playlists/\(encodedPlaylistId)/Items?UserId=\(encodedUserId)&Fields=MediaSources,Genres,AlbumArtist,Artists,RunTimeTicks,ProductionYear,PremiereDate&Limit=\(Self.pageSize)"
         guard let url = URL(string: urlString) else {
             throw JellyfinError.invalidServerURL
         }
@@ -450,6 +450,7 @@ public actor JellyfinClient {
             container: source?.container ?? item.container,
             genre: genre,
             year: item.productionYear,
+            releaseDate: item.premiereDate,
             sampleRateHz: audioStream?.sampleRate,
             bitDepth: audioStream?.bitDepth,
             channels: audioStream?.channels,
@@ -514,6 +515,7 @@ public actor JellyfinClient {
         let imageTags: ImageTags?
         let runTimeTicks: Int64?
         let productionYear: Int?
+        let premiereDate: String?
         let genres: [String]?
         let container: String?
         let parentIndexNumber: Int?
@@ -531,6 +533,7 @@ public actor JellyfinClient {
             case imageTags = "ImageTags"
             case runTimeTicks = "RunTimeTicks"
             case productionYear = "ProductionYear"
+            case premiereDate = "PremiereDate"
             case genres = "Genres"
             case container = "Container"
             case parentIndexNumber = "ParentIndexNumber"

@@ -533,6 +533,127 @@ public actor QobuzClient {
         }
     }
 
+    /// Fetches a public or private Qobuz playlist via `/api.json/0.2/playlist/get`, paginating
+    /// 100 tracks per request up to 5,000 tracks (matching Android `QobuzClient.fetchPlaylist` #150).
+    public func fetchPlaylist(
+        playlistId: String,
+        tokenOverride: String? = nil
+    ) async throws -> QobuzPlaylistFetchResult {
+        let cleanId = playlistId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, cleanId.count <= 20, cleanId.allSatisfy(\.isASCII), cleanId.allSatisfy(\.isNumber) else {
+            throw QobuzError.networkError("Invalid Qobuz playlist ID.")
+        }
+
+        let token = Self.normalizeAuthToken(tokenOverride) ?? loadTokenFromKeychain()
+        let creds = try await ensureAppCredentials(userAuthToken: token)
+
+        let pageSize = 100
+        let maxPages = 50
+        let maxTracks = 5_000
+        var offset = 0
+        var pagesFetched = 0
+        var totalExpected = Int.max
+        var partial = false
+        var title: String?
+        var coverUrl: String?
+        var tracks: [QobuzTrack] = []
+
+        while pagesFetched < maxPages && offset < totalExpected && tracks.count < maxTracks {
+            try Task.checkCancellation()
+            pagesFetched += 1
+
+            var components = URLComponents(string: "\(Self.apiBase)/playlist/get")!
+            components.queryItems = [
+                URLQueryItem(name: "playlist_id", value: cleanId),
+                URLQueryItem(name: "extra", value: "tracks"),
+                URLQueryItem(name: "limit", value: String(pageSize)),
+                URLQueryItem(name: "offset", value: String(offset)),
+                URLQueryItem(name: "app_id", value: creds.appId),
+            ]
+            guard let url = components.url else {
+                throw QobuzError.networkError("Invalid Qobuz playlist URL.")
+            }
+
+            var request = URLRequest(url: url)
+            request.setValue(creds.appId, forHTTPHeaderField: "X-App-Id")
+            if let token {
+                request.setValue(token, forHTTPHeaderField: "X-User-Auth-Token")
+            }
+            request.setValue(QobuzBundleExtractor.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+            let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
+            guard let http = response as? HTTPURLResponse else {
+                throw QobuzError.networkError("Invalid Qobuz playlist response.")
+            }
+
+            let body = String(data: data, encoding: .utf8) ?? ""
+            if !(200...299).contains(http.statusCode) {
+                let apiMessage = Self.parseApiErrorMessage(body)
+                if Self.isGeoBlockedResponse(statusCode: http.statusCode, body: body, apiMessage: apiMessage) {
+                    throw QobuzError.geoBlocked(apiMessage ?? "Qobuz is blocked in this region.")
+                }
+                if offset > 0 && !tracks.isEmpty {
+                    partial = true
+                    break
+                }
+                if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 404 {
+                    let msg = token == nil
+                        ? "This Qobuz playlist is private or unavailable. Sign in to Qobuz in Settings or make the playlist public."
+                        : "This Qobuz playlist is unavailable or your Qobuz session expired."
+                    throw QobuzError.networkError(msg)
+                }
+                throw QobuzError.networkError(apiMessage ?? "Qobuz playlist unavailable (HTTP \(http.statusCode)).")
+            }
+
+            let decoded = try JSONDecoder().decode(QobuzPlaylistResponse.self, from: data)
+            if offset == 0 {
+                if let name = decoded.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    title = name
+                }
+                coverUrl = decoded.images300?.first(where: { !$0.isEmpty })
+                    ?? decoded.imageRectangle?.first(where: { !$0.isEmpty })
+            }
+            let declaredTotal = decoded.tracks?.total ?? decoded.tracksCount ?? 0
+            if declaredTotal > 0 {
+                totalExpected = declaredTotal
+            }
+            let pageItems = decoded.tracks?.items ?? []
+            if pageItems.isEmpty {
+                if declaredTotal > tracks.count {
+                    partial = true
+                }
+                break
+            }
+            for item in pageItems where !item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if tracks.count >= maxTracks {
+                    partial = true
+                    break
+                }
+                tracks.append(item)
+            }
+            offset += pageItems.count
+            if declaredTotal == 0 || pageItems.count < pageSize {
+                break
+            }
+            if pagesFetched >= maxPages && offset < totalExpected {
+                partial = true
+            }
+        }
+
+        guard !tracks.isEmpty else {
+            throw QobuzError.networkError("No readable tracks in this Qobuz playlist.")
+        }
+
+        return QobuzPlaylistFetchResult(
+            title: title ?? "Qobuz",
+            coverUrl: coverUrl,
+            tracks: tracks,
+            partial: partial
+        )
+    }
+
     private func loadTokenFromKeychain() -> String? {
         Self.normalizeAuthToken(try? keychain.string(forAccount: Self.keychainAccountToken))
     }

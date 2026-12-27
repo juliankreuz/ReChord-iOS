@@ -86,6 +86,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
     public let trackNumber: Int?
     public let discNumber: Int?
     public let year: Int?
+    /// Canonical ISO release date (`"YYYY-MM-DD"`, `"YYYY-MM"`, or `"YYYY"`) when available.
+    public let releaseDate: String?
     public let isVideo: Bool
     public let isVideoOrigin: Bool
     public let isExplicit: Bool
@@ -127,6 +129,7 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         trackNumber: Int? = nil,
         discNumber: Int? = nil,
         year: Int? = nil,
+        releaseDate: String? = nil,
         isVideo: Bool = false,
         isVideoOrigin: Bool? = nil,
         isExplicit: Bool = false,
@@ -151,6 +154,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         isMqa: Bool = false,
         mqaOriginalSampleRateHz: Int? = nil
     ) {
+        let normalizedDate = ReleaseDateParser.parseReleaseDate(releaseDate)
+        let resolvedYear = (year.flatMap { $0 > 0 ? $0 : nil }) ?? ReleaseDateParser.parseYear(normalizedDate)
         self.videoId = videoId
         self.title = title
         self.artist = artist
@@ -164,7 +169,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.genre = genre
         self.trackNumber = trackNumber
         self.discNumber = discNumber
-        self.year = year
+        self.year = resolvedYear
+        self.releaseDate = normalizedDate
         self.isVideo = isVideo
         self.isVideoOrigin = isVideoOrigin ?? isVideo
         self.isExplicit = isExplicit
@@ -188,6 +194,22 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.fileSizeBytes = fileSizeBytes
         self.isMqa = isMqa
         self.mqaOriginalSampleRateHz = mqaOriginalSampleRateHz
+    }
+
+    /// Comparable integer release-date key (`YYYYMMDD`, `YYYYMM00`, or `YYYY0000`) for chronological sorting.
+    public var normalizedReleaseDateKey: Int? {
+        ReleaseDateParser.normalizedKey(releaseDate: releaseDate, year: year)
+    }
+
+    /// Best human-readable release date (`"YYYY-MM-DD"`, `"YYYY-MM"`, or `"YYYY"`).
+    public var effectiveReleaseDate: String? {
+        if let parsed = ReleaseDateParser.parseReleaseDate(releaseDate) {
+            return parsed
+        }
+        if let year, (1000...2999).contains(year) {
+            return String(format: "%04d", year)
+        }
+        return nil
     }
 
     /// Returns a copy of this track with updated title/artist/artwork metadata while preserving all audio, queue, and local fields.
@@ -217,6 +239,77 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
             trackNumber: trackNumber,
             discNumber: discNumber,
             year: year,
+            releaseDate: releaseDate,
+            isVideo: isVideo,
+            isVideoOrigin: isVideoOrigin,
+            isExplicit: isExplicit,
+            setVideoId: setVideoId,
+            queueTier: queueTier,
+            queueEntryId: queueEntryId,
+            radioName: radioName,
+            localURL: localURL,
+            sourceKind: sourceKind,
+            codecName: codecName,
+            sampleRateHz: sampleRateHz,
+            bitDepth: bitDepth,
+            channelCount: channelCount,
+            bitrateKbps: bitrateKbps,
+            replayGainTrackDb: replayGainTrackDb,
+            replayGainAlbumDb: replayGainAlbumDb,
+            cueStartSeconds: cueStartSeconds,
+            cueEndSeconds: cueEndSeconds,
+            dateAdded: dateAdded,
+            dateModified: dateModified,
+            fileSizeBytes: fileSizeBytes,
+            isMqa: isMqa,
+            mqaOriginalSampleRateHz: mqaOriginalSampleRateHz
+        )
+    }
+
+    /// Returns a copy of this track with updated editable local tags while preserving queue, audio, and file identity.
+    public func applyingTagUpdates(
+        title: String? = nil,
+        artist: String? = nil,
+        albumName: String?? = nil,
+        albumArtist: String?? = nil,
+        genre: String?? = nil,
+        trackNumber: Int?? = nil,
+        discNumber: Int?? = nil,
+        year: Int?? = nil,
+        releaseDate: String?? = nil
+    ) -> Song {
+        let nextTitle = title ?? self.title
+        let nextArtist = artist ?? self.artist
+        let nextAlbum = albumName ?? self.albumName
+        let nextAlbumArtist = albumArtist ?? self.albumArtist
+        let nextGenre = genre ?? self.genre
+        let nextTrack = trackNumber ?? self.trackNumber
+        let nextDisc = discNumber ?? self.discNumber
+        let nextReleaseDate = releaseDate ?? self.releaseDate
+        let nextYear: Int?
+        if let explicitYear = year {
+            nextYear = explicitYear ?? ReleaseDateParser.parseYear(nextReleaseDate)
+        } else if releaseDate != nil {
+            nextYear = ReleaseDateParser.parseYear(nextReleaseDate)
+        } else {
+            nextYear = self.year
+        }
+        return Song(
+            videoId: videoId,
+            title: nextTitle,
+            artist: nextArtist,
+            thumbnailURL: thumbnailURL,
+            durationSeconds: durationSeconds,
+            artistId: artistId,
+            artists: artists,
+            albumId: albumId,
+            albumName: nextAlbum,
+            albumArtist: nextAlbumArtist,
+            genre: nextGenre,
+            trackNumber: nextTrack,
+            discNumber: nextDisc,
+            year: nextYear,
+            releaseDate: nextReleaseDate,
             isVideo: isVideo,
             isVideoOrigin: isVideoOrigin,
             isExplicit: isExplicit,
@@ -261,6 +354,7 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
             trackNumber: trackNumber,
             discNumber: discNumber,
             year: year,
+            releaseDate: releaseDate,
             isVideo: true,
             isVideoOrigin: true,
             isExplicit: isExplicit,
@@ -336,6 +430,10 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         let rawRgAlbum = try c.decodeIfPresent(Float.self, forKey: .replayGainAlbumDb)
         let rawCueStart = try c.decodeIfPresent(Double.self, forKey: .cueStartSeconds)
         let rawCueEnd = try c.decodeIfPresent(Double.self, forKey: .cueEndSeconds)
+        let decodedReleaseDate = ReleaseDateParser.parseReleaseDate(
+            try? c.decodeIfPresent(String.self, forKey: .releaseDate)
+        )
+        let decodedYear = try c.decodeIfPresent(Int.self, forKey: .year)
 
         self.videoId = videoId
         self.title = title
@@ -350,7 +448,8 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         self.genre = try c.decodeIfPresent(String.self, forKey: .genre)
         self.trackNumber = try c.decodeIfPresent(Int.self, forKey: .trackNumber)
         self.discNumber = try c.decodeIfPresent(Int.self, forKey: .discNumber)
-        self.year = try c.decodeIfPresent(Int.self, forKey: .year)
+        self.year = (decodedYear.flatMap { $0 > 0 ? $0 : nil }) ?? ReleaseDateParser.parseYear(decodedReleaseDate)
+        self.releaseDate = decodedReleaseDate
         self.isVideo = isVideo
         self.isVideoOrigin = (try? c.decodeIfPresent(Bool.self, forKey: .isVideoOrigin)) ?? isVideo
         self.isExplicit = (try? c.decodeIfPresent(Bool.self, forKey: .isExplicit)) ?? false
