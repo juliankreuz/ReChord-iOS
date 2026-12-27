@@ -118,11 +118,6 @@ extension NowPlayingView {
                             .accessibilityLabel("More Options")
                         }
 
-                        if player.settings.showNerdStats {
-                            nerdStatsStrip
-                                .frame(maxWidth: .infinity, alignment: .center)
-                        }
-
                         if !player.settings.hideVolumeBar(for: skin) {
                             ThinVolumeRow(hapticEnabled: hapticsEnabled)
                         }
@@ -216,11 +211,6 @@ extension NowPlayingView {
                         }
                         .buttonStyle(PlaybackPillPressStyle(reduced: reduceMotion))
                         .accessibilityLabel("More Options")
-                    }
-
-                    if player.settings.showNerdStats {
-                        nerdStatsStrip
-                            .frame(maxWidth: .infinity, alignment: .center)
                     }
 
                     if !player.settings.hideVolumeBar(for: skin) {

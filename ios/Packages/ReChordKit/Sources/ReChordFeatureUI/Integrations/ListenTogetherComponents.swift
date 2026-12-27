@@ -291,6 +291,7 @@ struct PartyCodeField: View {
                 isFocused = true
             }
         }
+        .rechordKeepKeyboardOnTap()
         .onAppear {
             isFocused = true
         }

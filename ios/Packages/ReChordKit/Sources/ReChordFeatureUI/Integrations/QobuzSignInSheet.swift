@@ -393,6 +393,7 @@ public struct QobuzSignInSheet: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(colors.outline, lineWidth: 1)
                     )
+                    .rechordKeepKeyboardOnTap()
                 }
 
                 Button {

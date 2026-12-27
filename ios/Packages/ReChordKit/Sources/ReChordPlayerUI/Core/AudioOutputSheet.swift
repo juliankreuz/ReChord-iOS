@@ -288,13 +288,7 @@ public struct AudioOutputDrawerOverlay: View {
     }
 
     private var activeOutputRow: some View {
-        let baseSubtitle = ReChordL10n.string("audio_output_playing", fallback: "Playing here")
-        let subtitle: String = {
-            if let spatialLabel = player.activeSystemSpatialLabel {
-                return "\(baseSubtitle) · \(spatialLabel)"
-            }
-            return baseSubtitle
-        }()
+        let subtitle = ReChordL10n.string("audio_output_playing", fallback: "Playing here")
         return HStack(spacing: 13) {
             ZStack {
                 Circle()

@@ -304,7 +304,7 @@ extension SettingsView {
 
         // 4. Appearance
         let appearanceTitle = ReChordL10n.string("appearance", fallback: "Appearance")
-        if matches(appearanceTitle, "Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Full-screen", "Cover Art", "Animated", "Canvas", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Speaker", "Lyrics", "Romanize", "Swap", "Blur", "Volume Bar", "Visualizer", "Keep Screen On", "App icon", "Font", "Liquid Glass", "Blend", "Signatures", "Home sections") {
+        if matches(appearanceTitle, "Appearance", "Theme", "AMOLED", "Light", "Dark", "Skin", "Now Playing", "Full-screen", "Cover Art", "Animated", "Canvas", "Vinyl", "Whole Disc", "Poster", "Tape Deck", "Speaker", "Lyrics", "Romanize", "Swap", "Blur", "Volume Bar", "Visualizer", "Keep Screen On", "Font", "Liquid Glass", "Blend", "Signatures", "Home sections") {
             list.append(CategoryRowEntry(id: "appearance", view: AnyView(
                 NavigationLink {
                     AppearanceSettingsSubmenu(player: player)
@@ -399,7 +399,7 @@ extension SettingsView {
 
         // 9. Miscellaneous
         let miscTitle = ReChordL10n.string("miscellaneous", fallback: "Miscellaneous")
-        if matches(miscTitle, "Miscellaneous", "Misc", "Status Bar", "Hide status bar", "Nerd Stats", "Haptic", "Swipe", "Queue", "Repeat", "Status", "Version alignment", "Best part") {
+        if matches(miscTitle, "Miscellaneous", "Misc", "Status Bar", "Hide status bar", "Haptic", "Swipe", "Queue", "Repeat", "Status", "Version alignment", "Best part") {
             list.append(CategoryRowEntry(id: "misc", view: AnyView(
                 NavigationLink {
                     MiscellaneousSettingsSubmenu(settings: player.settings)

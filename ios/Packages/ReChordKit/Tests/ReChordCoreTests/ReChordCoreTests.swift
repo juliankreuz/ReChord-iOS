@@ -364,6 +364,8 @@ struct ReChordCoreTests {
         srcSettings.showNerdStats = true
         srcSettings.localMinDurationSeconds = 30
 
+        #expect(!srcSettings.showNerdStats)
+
         let exported = ReChordBackupCodec.exportSnapshot(settings: srcSettings, stats: stats)
         let encoded = try ReChordBackupCodec.encode(exported)
         let decoded = try ReChordBackupCodec.decode(encoded)
@@ -378,8 +380,33 @@ struct ReChordCoreTests {
         #expect(dstSettings.replayGainMode == .album)
         #expect(dstSettings.hideVolumeBar)
         #expect(dstSettings.keepScreenOnMode == .nowPlaying)
-        #expect(dstSettings.showNerdStats)
+        #expect(!dstSettings.showNerdStats)
         #expect(dstSettings.localMinDurationSeconds == 30)
+    }
+
+    @Test("Disabled showNerdStats stays false across legacy UserDefaults and legacy backup restore")
+    @MainActor
+    func showNerdStatsForcedDisabledOnLegacyState() throws {
+        let suite = "com.rechord.tests.nerdstats.legacy.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set(true, forKey: "rechord.misc.showNerdStats")
+        let settings = AppSettings(defaults: defaults)
+        #expect(!settings.showNerdStats)
+        #expect(!defaults.bool(forKey: "rechord.misc.showNerdStats"))
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("rechord_legacy_nerd_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let stats = ListeningStatsStore(storageURL: tempDir.appendingPathComponent("stats.json"))
+
+        let legacyBackup = ReChordBackupFile(
+            settings: ["showNerdStats": .bool(true)],
+            listening: []
+        )
+        _ = ReChordBackupCodec.apply(legacyBackup, to: settings, stats: stats)
+        #expect(!settings.showNerdStats)
     }
 
     // MARK: - Dynamic Data-Driven Sort & Home Radio Settings Tests

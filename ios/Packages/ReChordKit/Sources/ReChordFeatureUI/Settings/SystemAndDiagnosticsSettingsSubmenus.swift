@@ -139,21 +139,6 @@ struct MiscellaneousSettingsSubmenu: View {
 
                     ReChordRowDivider(colors: colors)
                     ReChordSettingsToggleRow(
-                        icon: "info.square",
-                        title: ReChordL10n.string("show_nerd_stats", fallback: "Show nerd stats"),
-                        subtitle: ReChordL10n.string(
-                            "show_nerd_stats_subtitle",
-                            fallback: "Display live codec, sample rate, and output route telemetry"
-                        ),
-                        isOn: Binding(
-                            get: { settings.showNerdStats },
-                            set: { settings.showNerdStats = $0 }
-                        ),
-                        colors: colors
-                    )
-
-                    ReChordRowDivider(colors: colors)
-                    ReChordSettingsToggleRow(
                         icon: "hand.tap",
                         title: ReChordL10n.string("haptic_feedback", fallback: "Haptic feedback"),
                         subtitle: ReChordL10n.string(

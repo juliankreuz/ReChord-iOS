@@ -189,6 +189,7 @@ public struct PlaylistLinkImportSheet: View {
                         .stroke(colors.outline, lineWidth: 0.75)
                 }
             }
+            .rechordKeepKeyboardOnTap()
 
             // Language preference pills
             VStack(alignment: .leading, spacing: 8) {

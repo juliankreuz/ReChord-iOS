@@ -445,6 +445,7 @@ struct CreateYouTubePlaylistSheet: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .stroke(isNameFocused ? colors.primary : colors.outline, lineWidth: isNameFocused ? 1.2 : 0.5)
                     )
+                    .rechordKeepKeyboardOnTap()
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text(ReChordL10n.string("who_can_see_it", fallback: "Who can see it").uppercased())

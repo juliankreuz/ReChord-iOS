@@ -332,9 +332,6 @@ struct AppearanceSettingsSubmenu: View {
                         )
                     }
                 }
-
-                // 5. App Icon Grid (iOS Alternate App Icons)
-                AppIconPickerSection(settings: player.settings, colors: colors)
             }
             .padding(.bottom, 24)
         }

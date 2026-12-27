@@ -180,11 +180,6 @@ extension NowPlayingView {
                     )
                     .padding(.horizontal, 16)
 
-                    if player.settings.showNerdStats {
-                        nerdStatsStrip
-                            .padding(.top, 10)
-                    }
-
                     Spacer(minLength: 14)
 
                     VStack(spacing: 0) {

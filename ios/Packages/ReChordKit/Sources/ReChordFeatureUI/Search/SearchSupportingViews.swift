@@ -63,6 +63,7 @@ struct SearchFieldPill: View {
                     .stroke(colors.outline, lineWidth: 0.75)
             }
         }
+        .rechordKeepKeyboardOnTap()
     }
 }
 

@@ -558,8 +558,10 @@ public final class AppSettings {
     public var showBestPart: Bool {
         didSet { defaults.set(showBestPart, forKey: Keys.showBestPart) }
     }
+    /// Disabled on iOS — retained as a computed no-op flag for v1 backup compatibility.
     public var showNerdStats: Bool {
-        didSet { defaults.set(showNerdStats, forKey: Keys.showNerdStats) }
+        get { false }
+        set { defaults.set(false, forKey: Keys.showNerdStats) }
     }
     public var hapticFeedback: Bool {
         didSet { defaults.set(hapticFeedback, forKey: Keys.hapticFeedback) }
@@ -867,7 +869,9 @@ public final class AppSettings {
         self.hideSongStatus = defaults.object(forKey: Keys.hideSongStatus) as? Bool ?? false
         self.smartVersionAlignment = defaults.object(forKey: Keys.smartVersionAlignment) as? Bool ?? true
         self.showBestPart = defaults.object(forKey: Keys.showBestPart) as? Bool ?? true
-        self.showNerdStats = defaults.object(forKey: Keys.showNerdStats) as? Bool ?? false
+        if defaults.bool(forKey: Keys.showNerdStats) {
+            defaults.set(false, forKey: Keys.showNerdStats)
+        }
         self.hapticFeedback = defaults.object(forKey: Keys.hapticFeedback) as? Bool ?? true
         self.secureDnsMode = SecureDnsMode.fromStored(defaults.string(forKey: Keys.secureDnsMode))
         self.secureDnsCustomUrl = defaults.string(forKey: Keys.secureDnsCustomUrl) ?? ""

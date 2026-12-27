@@ -281,7 +281,7 @@ public enum ReChordBackupCodec {
         map["keepScreenOnMode"] = .string(settings.keepScreenOnMode.rawValue)
         map["smartVersionAlignment"] = .bool(settings.smartVersionAlignment)
         map["showBestPart"] = .bool(settings.showBestPart)
-        map["showNerdStats"] = .bool(settings.showNerdStats)
+        map["showNerdStats"] = .bool(false)
         map["hapticFeedback"] = .bool(settings.hapticFeedback)
         map["appLanguageCode"] = .string(settings.appLanguageCode)
         map["appleWatchSyncEnabled"] = .bool(settings.appleWatchSyncEnabled)
@@ -615,7 +615,7 @@ public enum ReChordBackupCodec {
         if let v = s["keepScreenOnMode"]?.stringValue.flatMap(KeepScreenOnMode.init) { settings.keepScreenOnMode = v }
         if let v = s["smartVersionAlignment"]?.boolValue { settings.smartVersionAlignment = v }
         if let v = s["showBestPart"]?.boolValue { settings.showBestPart = v }
-        if let v = s["showNerdStats"]?.boolValue { settings.showNerdStats = v }
+        if s["showNerdStats"]?.boolValue != nil { settings.showNerdStats = false }
         if let v = s["hapticFeedback"]?.boolValue { settings.hapticFeedback = v }
         if let v = s["appLanguageCode"]?.stringValue { settings.appLanguageCode = v }
         if let v = s["appleWatchSyncEnabled"]?.boolValue { settings.appleWatchSyncEnabled = v }

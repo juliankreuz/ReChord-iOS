@@ -205,6 +205,7 @@ public struct ReChordRootView: View {
                     && !nowPlayingSheet.isClosing
                     && player.settings.hideStatusBarInPlayer
             )
+            .rechordDismissKeyboardOnTapOutside()
             #endif
             .preferredColorScheme(player.settings.preferredTheme.preferredColorScheme)
             .tint(colors.primary)

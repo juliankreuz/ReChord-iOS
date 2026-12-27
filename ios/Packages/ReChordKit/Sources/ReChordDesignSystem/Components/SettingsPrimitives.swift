@@ -370,5 +370,6 @@ public struct ReChordSettingsSearchField: View {
                     .stroke(colors.outline, lineWidth: 0.75)
             }
         }
+        .rechordKeepKeyboardOnTap()
     }
 }

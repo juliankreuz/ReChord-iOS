@@ -311,6 +311,7 @@ public struct OnboardingView: View {
                             lineWidth: isNameFieldFocused ? 1.25 : 0.85
                         )
                 )
+                .rechordKeepKeyboardOnTap()
 
                 Text(
                     ReChordL10n.string(

@@ -169,11 +169,6 @@ extension NowPlayingView {
                     onSkipNext: { player.skipNext(manual: true) },
                     onSkipPrevious: { player.skipPrevious() }
                 )
-
-                if player.settings.showNerdStats {
-                    nerdStatsStrip
-                        .padding(.bottom, 8)
-                }
             } else {
                 let useNativeAspect = player.settings.nativeAspectArtwork
                 let artBox: CGSize = {
@@ -253,11 +248,6 @@ extension NowPlayingView {
                     onSkipNext: { player.skipNext(manual: true) },
                     onSkipPrevious: { player.skipPrevious() }
                 )
-
-                if player.settings.showNerdStats {
-                    nerdStatsStrip
-                        .padding(.top, 10)
-                }
 
                 Spacer(minLength: 20)
             }
@@ -436,20 +426,12 @@ extension NowPlayingView {
                         onSkipNext: { player.skipNext(manual: true) },
                         onSkipPrevious: { player.skipPrevious() }
                     )
-
-                    if player.settings.showNerdStats {
-                        nerdStatsStrip
-                    }
                 }
                 .frame(maxHeight: .infinity)
             }
 
             VStack(spacing: 0) {
                 Spacer(minLength: 8)
-                if isFullBleed && player.settings.showNerdStats {
-                    nerdStatsStrip
-                        .padding(.bottom, 6)
-                }
                 defaultCreditsRow
                     .padding(.bottom, 4)
                 defaultInlineLyricsSlot
@@ -584,22 +566,6 @@ extension NowPlayingView {
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 24)
             .padding(.bottom, 4)
-        }
-    }
-
-    @ViewBuilder
-    var nerdStatsStrip: some View {
-        let fmt = player.activeFormat
-        if let text = fmt.nerdStatsSummary(fidelityScore: player.fidelityAssessment.score)
-            ?? player.currentSong?.technicalBadgeText {
-            Text(text)
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.72))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color.white.opacity(0.10), in: Capsule())
         }
     }
 

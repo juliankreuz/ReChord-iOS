@@ -24,7 +24,7 @@ extension NowPlayingView {
             let fullHeight = size.height + safeAreaInsets.top + safeAreaInsets.bottom
 
             let compactRail = size.height < 650
-            let estimatedFooter: CGFloat = (player.settings.showNerdStats ? 156 : 128)
+            let estimatedFooter: CGFloat = 128
                 - (player.settings.hideVolumeBar(for: skin) ? 44 : 0)
 
             let posterMetrics = PosterRimGeometry.portraitStageMetrics(
@@ -213,12 +213,8 @@ extension NowPlayingView {
     }
 
     var alternatePortraitFooter: some View {
-        // Footer: Nerd Stats + Volume + Quality/Sleep Timer + 3-slot Action Row
+        // Footer: Volume + Quality/Sleep Timer + 3-slot Action Row
         VStack(spacing: 6) {
-            if player.settings.showNerdStats {
-                nerdStatsStrip
-            }
-
             if !player.settings.hideVolumeBar(for: skin) {
                 ThinVolumeRow(hapticEnabled: hapticsEnabled)
                     .padding(.horizontal, 2)
