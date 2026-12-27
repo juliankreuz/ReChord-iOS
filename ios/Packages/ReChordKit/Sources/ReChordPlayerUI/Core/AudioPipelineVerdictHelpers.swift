@@ -158,14 +158,14 @@ enum AudioPipelineFormatter {
                 (1.0).formatted(.percent)
             )
         }
-        if format.routeKind == .speaker,
-           let src = format.sourceSampleRateHz, src > 0,
-           let out = format.outputSampleRateHz, out > 0,
-           src != out {
+        if AudioFidelity.isFixed48kHzSpeakerResamplingPrimary(assessment: assessment, format: format) {
             return ReChordL10n.string(
                 "pipeline_speaker_fixed_48khz",
                 fallback: "No — Built-in speaker is fixed at 48 kHz by iOS (connect a USB DAC for native rate)"
             )
+        }
+        if let muteDeduction = assessment.deductions.first(where: { $0.points >= 100 }) {
+            return "No — \(muteDeduction.label)"
         }
         if let firstDeduction = assessment.deductions.first {
             return "No — \(firstDeduction.label)"

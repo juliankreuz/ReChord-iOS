@@ -201,4 +201,147 @@ struct V1327AudioSessionAndLatencyTests {
         engine.syncOutputLatency()
         #expect(engine.renderState.outputLatencyUs == 25_000)
     }
+
+    @Test("Stereo direct-hardware clamp applies only to 2ch USB DACs, preserving wired Atmos and multichannel USB")
+    func stereoClampPolicyPreservesWiredAndMultichannelUsb() {
+        #expect(
+            AudioSessionSupervisor.shouldClampStereoDirectHardware(
+                useDirectHardwarePolicy: true,
+                routeKind: .usbDAC,
+                maxOutputChannels: 2
+            )
+        )
+        #expect(
+            !AudioSessionSupervisor.shouldClampStereoDirectHardware(
+                useDirectHardwarePolicy: true,
+                routeKind: .usbDAC,
+                maxOutputChannels: 8
+            )
+        )
+        #expect(
+            !AudioSessionSupervisor.shouldClampStereoDirectHardware(
+                useDirectHardwarePolicy: true,
+                routeKind: .wiredHeadphones,
+                maxOutputChannels: 2
+            )
+        )
+        #expect(
+            !AudioSessionSupervisor.shouldClampStereoDirectHardware(
+                useDirectHardwarePolicy: true,
+                routeKind: .hdmi,
+                maxOutputChannels: 2
+            )
+        )
+        #expect(
+            !AudioSessionSupervisor.shouldClampStereoDirectHardware(
+                useDirectHardwarePolicy: false,
+                routeKind: .usbDAC,
+                maxOutputChannels: 2
+            )
+        )
+    }
+
+    @Test("Late hardware clock lock clears stale unsupported-rate cooldown and preserves probed rate")
+    func lateHardwareClockLockClearsStaleCooldown() async {
+        let nowBox = OSAllocatedUnfairLock<TimeInterval>(initialState: 200.0)
+        let backend = CooldownMockBackend { state in
+            state.supportedRates = [48_000]
+            state.hardwareSampleRateHz = 48_000
+        }
+        let supervisor = AudioSessionSupervisor(
+            backend: backend,
+            nowProvider: { nowBox.withLock { $0 } }
+        )
+
+        // Initial 96 kHz request fails within poll window -> enters 15 s cooldown.
+        let initial = await supervisor.activateAsync(preferredSampleRateHz: 96_000, matchNativeRate: true)
+        #expect(initial.hardwareSampleRateHz == 48_000)
+
+        // 2 seconds later (still inside cooldown), DAC finishes locking to 96 kHz while AVAudioSession lags at 48 kHz.
+        backend.update { state in
+            state.supportedRates = [48_000, 96_000]
+            state.hardwareSampleRateHz = 48_000
+            state.probedHardwareRateHz = 96_000
+        }
+        nowBox.withLock { $0 = 202.0 }
+
+        let reconciled = await supervisor.activateAsync(preferredSampleRateHz: 96_000, matchNativeRate: true)
+        #expect(reconciled.hardwareSampleRateHz == 96_000)
+
+        // Because stale cooldown was cleared, a later drop back to 48 kHz retries 96 kHz immediately without waiting 15 s.
+        backend.update { state in
+            state.hardwareSampleRateHz = 48_000
+            state.probedHardwareRateHz = nil
+        }
+        nowBox.withLock { $0 = 204.0 }
+        let switched = await supervisor.activateAsync(preferredSampleRateHz: 96_000, matchNativeRate: true)
+        #expect(switched.hardwareSampleRateHz == 96_000)
+    }
+
+    @Test("negotiateAudioSessionForTrack syncs currentRouteSnapshot for all transports and lateHardwareRateLock checks configured graph rate")
+    func negotiateSyncsRouteSnapshotAndLateClockLockLogic() async {
+        let backend = CooldownMockBackend { state in
+            state.routeKind = .bluetooth
+            state.portName = "AirPods Pro"
+            state.hardwareSampleRateHz = 48_000
+            state.isSpatialAudioEnabled = true
+            state.renderingMode = .dolbyAtmos
+        }
+        let supervisor = AudioSessionSupervisor(backend: backend)
+        let engine = ReChordPlayerEngine(
+            settings: AppSettings(),
+            sessionSupervisor: supervisor,
+            deferAudioSetup: true
+        )
+
+        let negotiated = await engine.negotiateAudioSessionForTrack(
+            preferredSampleRateHz: 48_000,
+            matchNativeRate: false,
+            preserveRemoteTransport: true
+        )
+        #expect(negotiated.routeKind == .bluetooth)
+        #expect(engine.currentRouteSnapshot.routeKind == .bluetooth)
+        #expect(engine.currentRouteSnapshot.portName == "AirPods Pro")
+        #expect(engine.currentRouteSnapshot.isSpatialAudioEnabled == true)
+        #expect(engine.currentRouteSnapshot.renderingMode == .dolbyAtmos)
+
+        // Late UAC2 hardware clock lock triggers when hardware jumped to desired rate while configured graph is still at 48 kHz.
+        #expect(
+            ReChordPlayerEngine.shouldTriggerLateHardwareRateLock(
+                routeSwitched: false,
+                matchRate: true,
+                desiredRateHz: 96_000,
+                snapshotRateHz: 96_000,
+                configuredGraphRateHz: 48_000
+            )
+        )
+        // Does NOT trigger when configured graph already matches 96 kHz or when route switched / native match disabled.
+        #expect(
+            !ReChordPlayerEngine.shouldTriggerLateHardwareRateLock(
+                routeSwitched: false,
+                matchRate: true,
+                desiredRateHz: 96_000,
+                snapshotRateHz: 96_000,
+                configuredGraphRateHz: 96_000
+            )
+        )
+        #expect(
+            !ReChordPlayerEngine.shouldTriggerLateHardwareRateLock(
+                routeSwitched: true,
+                matchRate: true,
+                desiredRateHz: 96_000,
+                snapshotRateHz: 96_000,
+                configuredGraphRateHz: 48_000
+            )
+        )
+        #expect(
+            !ReChordPlayerEngine.shouldTriggerLateHardwareRateLock(
+                routeSwitched: false,
+                matchRate: false,
+                desiredRateHz: 96_000,
+                snapshotRateHz: 96_000,
+                configuredGraphRateHz: 48_000
+            )
+        )
+    }
 }

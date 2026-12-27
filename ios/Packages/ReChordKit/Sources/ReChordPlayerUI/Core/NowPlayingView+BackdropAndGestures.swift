@@ -243,8 +243,8 @@ extension NowPlayingView {
         }
     }
 
-    func settleInterruptedSheetDragIfNeeded() {
-        guard !isHandleDragAlive && !isBodyDragAlive else { return }
+    func settleInterruptedSheetDragIfNeeded(force: Bool = false) {
+        guard force || (!isHandleDragAlive && !isBodyDragAlive) else { return }
         guard sheetGestureState.activeDragAxis != .undecided || sheetGestureState.isSheetDragging else { return }
 
         let wasDismissing = (sheetGestureState.activeDragAxis == .dismiss) || sheetGestureState.isSheetDragging

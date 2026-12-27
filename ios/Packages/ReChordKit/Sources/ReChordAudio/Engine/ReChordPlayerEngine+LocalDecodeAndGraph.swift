@@ -302,7 +302,8 @@ extension ReChordPlayerEngine {
     func ensureEngineConfigured(
         sampleRate: Double,
         startImmediately: Bool = true,
-        preferDirectOutput: Bool? = nil
+        preferDirectOutput: Bool? = nil,
+        skipDirectOutputAttempt: Bool = false
     ) throws -> Double {
         let safeSampleRate = (sampleRate.isFinite && sampleRate >= 8_000 && sampleRate <= 1_536_000)
             ? sampleRate
@@ -321,12 +322,21 @@ extension ReChordPlayerEngine {
             if hardwareRateMatches {
                 applyPlaybackTuningToNodes()
                 if startImmediately && !existing.isRunning {
-                    try ReChordObjCExceptionGuard.run {
-                        try existing.start()
+                    do {
+                        try ReChordObjCExceptionGuard.run {
+                            try existing.start()
+                        }
+                        syncOutputLatency()
+                        return engineSampleRate
+                    } catch {
+                        // Fall through to teardownEngine() + buildEngine(...) so a direct
+                        // outputNode graph that rejects start() cleanly falls back to unity mainMixerNode.
+                        Self.logger.warning("Reused AVAudioEngine.start() failed (\(error.localizedDescription, privacy: .public)); rebuilding audio graph.")
                     }
+                } else {
+                    syncOutputLatency()
+                    return engineSampleRate
                 }
-                syncOutputLatency()
-                return engineSampleRate
             }
         }
 
@@ -448,25 +458,34 @@ extension ReChordPlayerEngine {
         }
 
         let built: (AVAudioEngine, AVAudioSourceNode, AVAudioUnitTimePitch?, Double, Bool)
-        do {
-            built = try buildEngine(
-                directToOutput: wantDirectOutput,
-                omitTimePitch: wantDirectOutput,
-                preferredRate: safeSampleRate,
-                allowPostStartRebuild: true
-            )
-        } catch {
-            guard wantDirectOutput else { throw error }
-            // Defensive fallback: if an unusual hardware driver (such as an MFi Lightning/USB DAC)
-            // rejects direct outputNode wiring with an Error or NSException, fall back cleanly to
-            // unity-gain mainMixerNode while still omitting AVAudioUnitTimePitch.
-            Self.logger.warning("Direct CoreAudio outputNode graph rejected (\(error.localizedDescription, privacy: .public)); falling back to unity mainMixerNode.")
+        if skipDirectOutputAttempt {
             built = try buildEngine(
                 directToOutput: false,
                 omitTimePitch: wantDirectOutput,
                 preferredRate: safeSampleRate,
                 allowPostStartRebuild: true
             )
+        } else {
+            do {
+                built = try buildEngine(
+                    directToOutput: wantDirectOutput,
+                    omitTimePitch: wantDirectOutput,
+                    preferredRate: safeSampleRate,
+                    allowPostStartRebuild: true
+                )
+            } catch {
+                guard wantDirectOutput else { throw error }
+                // Defensive fallback: if an unusual hardware driver (such as an MFi Lightning/USB DAC)
+                // rejects direct outputNode wiring with an Error or NSException, fall back cleanly to
+                // unity-gain mainMixerNode while still omitting AVAudioUnitTimePitch.
+                Self.logger.warning("Direct CoreAudio outputNode graph rejected (\(error.localizedDescription, privacy: .public)); falling back to unity mainMixerNode.")
+                built = try buildEngine(
+                    directToOutput: false,
+                    omitTimePitch: wantDirectOutput,
+                    preferredRate: safeSampleRate,
+                    allowPostStartRebuild: true
+                )
+            }
         }
 
         self.engine = built.0
@@ -608,6 +627,33 @@ extension ReChordPlayerEngine {
                 }
             } catch {
                 Self.logger.error("AVAudioEngine.start() failed: \(error.localizedDescription, privacy: .public)")
+                let failedDirect = isDirectOutputGraphActive
+                let wantDirect = requestedDirectOutputGraph
+                let targetRate = engineSampleRate
+                teardownEngine()
+                needsEngineReconfigureOnResume = true
+                if failedDirect {
+                    do {
+                        let rebuiltRate = try ensureEngineConfigured(
+                            sampleRate: targetRate,
+                            startImmediately: true,
+                            preferDirectOutput: wantDirect,
+                            skipDirectOutputAttempt: true
+                        )
+                        if abs(rebuiltRate - targetRate) < 1.0 {
+                            needsEngineReconfigureOnResume = false
+                            lastError = nil
+                            return
+                        }
+                        // Hardware clock shifted during fallback; tear down so next reconfigure rebuilds decoders too.
+                        teardownEngine()
+                        needsEngineReconfigureOnResume = true
+                    } catch {
+                        Self.logger.error("Fallback AVAudioEngine.start() failed: \(error.localizedDescription, privacy: .public)")
+                        lastError = "Audio output could not start: \(error.localizedDescription)"
+                        return
+                    }
+                }
                 lastError = "Audio output could not start: \(error.localizedDescription)"
             }
         }

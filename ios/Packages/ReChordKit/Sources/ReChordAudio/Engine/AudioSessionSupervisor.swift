@@ -124,10 +124,13 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
             options: []
         )
         let currentOutputPort = session.currentRoute.outputs.first?.portType
-        let isStereoDirectHardware = useDirectHardwarePolicy
-            && currentOutputPort != .HDMI
-            && currentOutputPort != .displayPort
+        let currentRouteKind = Self.mapPortType(currentOutputPort)
         let maxChannels = session.maximumOutputNumberOfChannels
+        let isStereoDirectHardware = AudioSessionSupervisor.shouldClampStereoDirectHardware(
+            useDirectHardwarePolicy: useDirectHardwarePolicy,
+            routeKind: currentRouteKind,
+            maxOutputChannels: maxChannels
+        )
         if isStereoDirectHardware {
             // Keep stereo direct hardware paths strictly 2-channel so iOS CoreAudio does not
             // force a multichannel spatial mixer onto a stereo UAC2 USB DAC.
@@ -817,7 +820,21 @@ public final class AudioSessionSupervisor {
 
             if let targetRate = validPreferredRate {
                 if knownUnsupportedRate {
-                    return backend.readSnapshot(requestedSampleRateHz: targetRate)
+                    let snap = backend.readSnapshot(requestedSampleRateHz: targetRate)
+                    let sameRoute = snap.routeKind == before.routeKind && snap.portName == before.portName
+                    let lockedRate = abs(snap.hardwareSampleRateHz - targetRate) < 1
+                        ? snap.hardwareSampleRateHz
+                        : (sameRoute && abs(before.hardwareSampleRateHz - targetRate) < 1 ? before.hardwareSampleRateHz : nil)
+                    if snap.routeKind.supportsNativeClockSwitching, let lockedRate {
+                        let resultKey = UnsupportedRateKey(
+                            routeKind: snap.routeKind,
+                            portName: snap.portName,
+                            rateHz: targetRate
+                        )
+                        unsupportedRatesLock.withLock { _ = $0.removeValue(forKey: resultKey) }
+                        return snapshotWithHardwareRate(snap, rateHz: lockedRate)
+                    }
+                    return snap
                 }
                 var postActivate = settleAndVerifySnapshot(
                     backend: backend,
@@ -941,6 +958,16 @@ public final class AudioSessionSupervisor {
             return snapshotWithHardwareRate(snapshot, rateHz: probedRate)
         }
         return snapshot
+    }
+
+    /// Clamps output to stereo 2ch only on stereo UAC2 USB DACs under direct hardware policy so
+    /// wired headphones (binaural Atmos/Spatial Audio), HDMI, and multichannel (>2ch) USB DACs stay multichannel.
+    nonisolated internal static func shouldClampStereoDirectHardware(
+        useDirectHardwarePolicy: Bool,
+        routeKind: AudioRouteKind,
+        maxOutputChannels: Int
+    ) -> Bool {
+        useDirectHardwarePolicy && routeKind == .usbDAC && maxOutputChannels <= 2
     }
 
     nonisolated private static func snapshotWithHardwareRate(

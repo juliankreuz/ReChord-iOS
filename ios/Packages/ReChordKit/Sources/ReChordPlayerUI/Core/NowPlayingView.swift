@@ -46,6 +46,7 @@ public struct NowPlayingView: View {
     public let makeTagEditorSheet: ((Song, @escaping () -> Void) -> AnyView)?
 
     @Environment(\.dismiss) var dismiss
+    @Environment(\.scenePhase) var scenePhase
     @Environment(\.rechordReduceDynamicBlur) var envReduceDynamicBlur
     @Environment(\.rechordSystemColorScheme) var systemColorScheme
     @Environment(\.accessibilityReduceMotion) var systemReduceMotion
@@ -282,6 +283,11 @@ public struct NowPlayingView: View {
         }
         .onChange(of: isBodyDragAlive) { _, _ in
             settleInterruptedSheetDragIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                settleInterruptedSheetDragIfNeeded(force: true)
+            }
         }
         .environment(\.colorScheme, .dark)
         .modifier(StandaloneDarkSchemeModifier(enabled: sheetController == nil))

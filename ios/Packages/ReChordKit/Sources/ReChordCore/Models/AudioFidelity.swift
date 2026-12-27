@@ -379,6 +379,27 @@ public enum AudioFidelity {
         }
     }
 
+    /// True when iOS's fixed 48 kHz built-in speaker rate is the primary unmuted fidelity limitation
+    /// (output rate is actually 48 kHz, differs from source rate, and no mute, bit-depth narrowing,
+    /// or DSD conversion takes precedence).
+    public static func isFixed48kHzSpeakerResamplingPrimary(
+        assessment: Assessment,
+        format: PlaybackAudioFormat
+    ) -> Bool {
+        guard format.routeKind == .speaker,
+              assessment.score > 0,
+              !assessment.deductions.contains(where: { $0.points >= 100 }),
+              let src = format.sourceSampleRateHz, src > 0,
+              let out = format.outputSampleRateHz, out > 0,
+              abs(out - 48_000) <= 50,
+              src != out,
+              let firstDeduction = assessment.deductions.first,
+              firstDeduction.label.hasPrefix("Resampled ") else {
+            return false
+        }
+        return true
+    }
+
     public static func formatRate(_ hz: Int) -> String {
         if hz % 1000 == 0 {
             return "\(hz / 1000) kHz"

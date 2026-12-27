@@ -83,6 +83,7 @@ extension ReChordPlayerEngine {
             matchNativeRateForRoute: matchPolicy,
             forceRateRenegotiation: forceRateRenegotiation
         )
+        currentRouteSnapshot = route
         // Latch `lastNegotiatedRateKey` once negotiation completes for this route + desired rate so
         // trailing `routeChangeNotification` events from our own session cycle never cause an infinite
         // reconfigure loop on fixed-rate (e.g. 48 kHz-only) USB DACs. Late asynchronous UAC2 clock
@@ -359,15 +360,19 @@ extension ReChordPlayerEngine {
             let rateKey = desiredRate.map {
                 RouteRateNegotiationKey(routeKind: snapshot.routeKind, portName: snapshot.portName, desiredSampleRateHz: $0)
             }
+            let configuredGraphRateHz: Int? = (!usingRemoteTransport && engine != nil && engineSampleRate.isFinite && engineSampleRate >= 8_000)
+                ? Int(engineSampleRate.rounded())
+                : nil
             let effectiveHardwareRate = verifiedRateForSameRoute ?? snapshot.hardwareSampleRateHz
             // Detect a late UAC2 hardware clock lock where CoreAudio finished switching to `desiredRate`
-            // after our activation poll window closed, while our running AVAudioEngine is still on the old rate.
-            let lateHardwareRateLock = !routeSwitched
-                && matchRate
-                && desiredRate != nil
-                && abs(snapshot.hardwareSampleRateHz - (desiredRate ?? 0)) < 1
-                && verifiedRateForSameRoute != nil
-                && abs((verifiedRateForSameRoute ?? 0) - (desiredRate ?? 0)) >= 1
+            // after our activation poll window closed, while our configured AVAudioEngine graph is still on the old rate.
+            let lateHardwareRateLock = Self.shouldTriggerLateHardwareRateLock(
+                routeSwitched: routeSwitched,
+                matchRate: matchRate,
+                desiredRateHz: desiredRate,
+                snapshotRateHz: snapshot.hardwareSampleRateHz,
+                configuredGraphRateHz: configuredGraphRateHz
+            )
             let rateMismatch = matchRate
                 && desiredRate != nil
                 && abs(effectiveHardwareRate - (desiredRate ?? 0)) >= 1
@@ -435,6 +440,22 @@ extension ReChordPlayerEngine {
                 verifiedGraphSampleRateHz: sameRoute ? currentVerifiedGraphSampleRateHz : nil
             )
         }
+    }
+
+    internal static func shouldTriggerLateHardwareRateLock(
+        routeSwitched: Bool,
+        matchRate: Bool,
+        desiredRateHz: Int?,
+        snapshotRateHz: Int,
+        configuredGraphRateHz: Int?
+    ) -> Bool {
+        guard !routeSwitched,
+              matchRate,
+              let desired = desiredRateHz, desired >= 8_000,
+              let configured = configuredGraphRateHz, configured >= 8_000 else {
+            return false
+        }
+        return abs(snapshotRateHz - desired) < 1 && abs(configured - desired) >= 1
     }
 
     private var currentVerifiedGraphSampleRateHz: Int? {

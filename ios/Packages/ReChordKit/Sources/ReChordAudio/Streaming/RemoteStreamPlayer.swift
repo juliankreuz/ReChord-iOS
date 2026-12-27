@@ -235,11 +235,12 @@ final class RemoteStreamPlayer {
             }
         }
 
-        timeControlStatusObservation = Self.observeTimeControlStatus(player) { [weak self] tcStatus in
+        timeControlStatusObservation = Self.observeTimeControlStatus(player) { [weak self] _ in
             guard let owner = self else { return }
-            let waiting = (tcStatus == .waitingToPlayAtSpecifiedRate)
             Task { @MainActor in
-                guard owner.loadGeneration == generation else { return }
+                guard owner.loadGeneration == generation,
+                      let currentPlayer = owner.audioPlayer else { return }
+                let waiting = (currentPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate)
                 owner.onBufferingChanged?(waiting)
             }
         }

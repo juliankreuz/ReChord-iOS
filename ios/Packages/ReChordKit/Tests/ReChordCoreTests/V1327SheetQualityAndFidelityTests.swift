@@ -248,4 +248,113 @@ struct V1327SheetQualityAndFidelityTests {
         #expect(!resampledSpeaker.isBitPerfectCandidate)
         #expect(resampledSpeaker.score == 92)
     }
+
+    @Test("Fixed-48 kHz speaker verdict applies only when speaker outputs 48 kHz and resampling is the primary unmuted limitation")
+    func fixed48kHzSpeakerVerdictPredicatePrecision() {
+        // Speaker 44.1 kHz -> 48 kHz unmuted: primary limitation IS iOS fixed 48 kHz speaker rate.
+        let speaker441To48Format = PlaybackAudioFormat(
+            codecName: "FLAC",
+            sourceSampleRateHz: 44_100,
+            outputSampleRateHz: 48_000,
+            sourceBitDepth: 16,
+            outputBitDepth: 32,
+            routeKind: .speaker
+        )
+        let speaker441To48 = AudioFidelity.assess(
+            AudioFidelity.Inputs(
+                routeKind: .speaker,
+                sourceSampleRateHz: 44_100,
+                outputSampleRateHz: 48_000,
+                sourceBitDepth: 16,
+                outputBitDepth: 32,
+                dspBypassed: true,
+                inAppSoftwareVolume: 1.0
+            )
+        )
+        #expect(AudioFidelity.isFixed48kHzSpeakerResamplingPrimary(assessment: speaker441To48, format: speaker441To48Format))
+
+        // Speaker 48 kHz -> 44.1 kHz (output != 48 kHz): MUST NOT claim fixed at 48 kHz.
+        let speaker48To441Format = PlaybackAudioFormat(
+            codecName: "FLAC",
+            sourceSampleRateHz: 48_000,
+            outputSampleRateHz: 44_100,
+            sourceBitDepth: 16,
+            outputBitDepth: 32,
+            routeKind: .speaker
+        )
+        let speaker48To441 = AudioFidelity.assess(
+            AudioFidelity.Inputs(
+                routeKind: .speaker,
+                sourceSampleRateHz: 48_000,
+                outputSampleRateHz: 44_100,
+                sourceBitDepth: 16,
+                outputBitDepth: 32,
+                dspBypassed: true,
+                inAppSoftwareVolume: 1.0
+            )
+        )
+        #expect(!AudioFidelity.isFixed48kHzSpeakerResamplingPrimary(assessment: speaker48To441, format: speaker48To441Format))
+
+        // Muted speaker (score == 0): mute takes precedence over fixed-48 kHz speaker explanation.
+        let mutedSpeaker = AudioFidelity.assess(
+            AudioFidelity.Inputs(
+                routeKind: .speaker,
+                sourceSampleRateHz: 44_100,
+                outputSampleRateHz: 48_000,
+                sourceBitDepth: 16,
+                outputBitDepth: 32,
+                dspBypassed: true,
+                inAppSoftwareVolume: 0.0
+            )
+        )
+        #expect(mutedSpeaker.score == 0)
+        #expect(!AudioFidelity.isFixed48kHzSpeakerResamplingPrimary(assessment: mutedSpeaker, format: speaker441To48Format))
+
+        // DSD decimated to PCM on speaker: DSD conversion takes precedence over resampling.
+        let dsdSpeakerFormat = PlaybackAudioFormat(
+            codecName: "DSD",
+            sourceSampleRateHz: 2_822_400,
+            outputSampleRateHz: 48_000,
+            sourceBitDepth: 1,
+            outputBitDepth: 32,
+            routeKind: .speaker,
+            isDSD: true
+        )
+        let dsdSpeaker = AudioFidelity.assess(
+            AudioFidelity.Inputs(
+                routeKind: .speaker,
+                sourceSampleRateHz: 2_822_400,
+                outputSampleRateHz: 48_000,
+                sourceBitDepth: 1,
+                outputBitDepth: 32,
+                dspBypassed: true,
+                isDSD: true,
+                isDoPActive: false,
+                inAppSoftwareVolume: 1.0
+            )
+        )
+        #expect(!AudioFidelity.isFixed48kHzSpeakerResamplingPrimary(assessment: dsdSpeaker, format: dsdSpeakerFormat))
+
+        // Bit-depth narrowing + resampling on speaker: precision narrowing takes precedence.
+        let narrowedSpeakerFormat = PlaybackAudioFormat(
+            codecName: "FLAC",
+            sourceSampleRateHz: 96_000,
+            outputSampleRateHz: 48_000,
+            sourceBitDepth: 24,
+            outputBitDepth: 16,
+            routeKind: .speaker
+        )
+        let narrowedSpeaker = AudioFidelity.assess(
+            AudioFidelity.Inputs(
+                routeKind: .speaker,
+                sourceSampleRateHz: 96_000,
+                outputSampleRateHz: 48_000,
+                sourceBitDepth: 24,
+                outputBitDepth: 16,
+                dspBypassed: true,
+                inAppSoftwareVolume: 1.0
+            )
+        )
+        #expect(!AudioFidelity.isFixed48kHzSpeakerResamplingPrimary(assessment: narrowedSpeaker, format: narrowedSpeakerFormat))
+    }
 }
