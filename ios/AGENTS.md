@@ -18,7 +18,7 @@ Canonical rules for all work under `ios/` (Xcode workspace root). Repo-wide rule
   - `ReChordPlayerUI`: `Core/` (`NowPlayingView` + extensions, `NowPlayingSheetHost`, `AutomixStatusBadgeView`, `AudioOutputSheet`, `AudioPipelineSheet`, `AudioPipelineVerdictHelpers`, `EqualizerSheet`, `PeqEditorSection`, `SpeedAndPitchSheet`, `QueueSheet`), `LyricsAndVideo/` (`SyncedLyricsView`, `MusicVideoPlayerView`, `CanvasArtworkPlayerView`), `Skins/` (`Vinyl`, `Poster` incl. `PosterAutoMixOverlay` & `PosterLyricsLayoutEngine`, `TapeDeck`, `Speaker`, `Shared`).
   - `ReChordFeatureUI`: `Home/`, `Library/`, `LocalMusic/` (incl. `LocalBatchTagEditorSheet`), `Search/`, `Settings/` (incl. `AutomixSettingsView`), `Integrations/`, `Replay/`.
   - `ReChordUI`: Thin composition root (`ReChordRootView.swift` + `AppContainer/ReChordAppContainer.swift`) wiring `ReChordDesignSystem`, `ReChordPlayerUI`, and `ReChordFeatureUI`.
-- **Tests (`Packages/ReChordKit/Tests/`):** Swift Testing (`import Testing`, `636` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`), including automated `ArchitectureGuardrailTests` and 20-locale `LocalizableCatalogTests`.
+- **Tests (`Packages/ReChordKit/Tests/`):** Swift Testing (`import Testing`, `648` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`), including automated `ArchitectureGuardrailTests` and 20-locale `LocalizableCatalogTests`.
 
 ## Preferred Build & Verification Commands
 Inside Xcode, prefer `xcode-tools` MCP tools (`XcodeRead`, `XcodeWrite`, `XcodeGrep`, `XcodeGlob`, `XcodeRefreshCodeIssuesInFile`, `BuildProject`, `DocumentationSearch`, `RunSomeTests`, `RunAllTests`) before shell commands.

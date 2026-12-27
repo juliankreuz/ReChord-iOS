@@ -229,16 +229,36 @@ public enum PlaylistLinkImporter: Sendable {
             return nil
         }
         let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        guard let match = regex.firstMatch(in: trimmed, options: [], range: range),
-              let matchRange = Range(match.range, in: trimmed) else {
-            return nil
+        let matches = regex.matches(in: trimmed, options: [], range: range)
+        var firstCleaned: String?
+        for match in matches {
+            guard let matchRange = Range(match.range, in: trimmed) else { continue }
+            var value = String(trimmed[matchRange])
+            while let last = value.unicodeScalars.last, trailingPunctuation.contains(last) {
+                value.removeLast()
+            }
+            let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            if firstCleaned == nil {
+                firstCleaned = cleaned
+            }
+            if isRecognizedPlaylistCandidate(cleaned) {
+                return cleaned
+            }
         }
-        var value = String(trimmed[matchRange])
-        while let last = value.unicodeScalars.last, trailingPunctuation.contains(last) {
-            value.removeLast()
+        return firstCleaned
+    }
+
+    private static func isRecognizedPlaylistCandidate(_ candidate: String) -> Bool {
+        if extractSpotifyPlaylistId(from: candidate) != nil { return true }
+        if extractYouTubePlaylistId(from: candidate) != nil { return true }
+        guard let url = URL(string: candidate), url.scheme?.lowercased() == "https" else {
+            return false
         }
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : cleaned
+        return isAppleMusicPlaylistURL(url)
+            || extractQobuzPlaylistId(from: candidate) != nil
+            || extractDeezerPlaylistId(from: candidate) != nil
+            || isDeezerShortLinkURL(url)
     }
 
     /// True when `raw` contains a supported third-party playlist link (Spotify, Apple Music, Qobuz, or Deezer).

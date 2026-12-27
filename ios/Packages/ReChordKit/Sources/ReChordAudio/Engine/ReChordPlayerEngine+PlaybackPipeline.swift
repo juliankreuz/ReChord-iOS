@@ -200,6 +200,9 @@ extension ReChordPlayerEngine {
                         return
                     }
                     let shouldPlay = self.wantsPlayback
+                    let inFlightSeekOffset = self.consumePendingRestoredStartOffset(for: song)
+                    let effectiveStartOffset = inFlightSeekOffset ?? initialOffset
+                    let effectiveStartAt: Double? = effectiveStartOffset > 0.05 ? effectiveStartOffset : nil
                     let cachedSource = RemoteAudioSource(
                         url: cachedURL,
                         headers: [:],
@@ -215,7 +218,7 @@ extension ReChordPlayerEngine {
                         await self.activateAndPlayProgressiveWebMOpus(
                             resolved: cachedSource,
                             for: song,
-                            startAtSeconds: initialStartAt,
+                            startAtSeconds: effectiveStartAt,
                             notifyStarted: true,
                             autoPlay: shouldPlay,
                             loadGeneration: loadGen
@@ -225,7 +228,7 @@ extension ReChordPlayerEngine {
                         self.activeStreamSourceKind = cached.sourceKind
                         self.activeStreamSourceName = cached.sourceName ?? "Stream Cache"
                         self.remotePlayer.stop()
-                        self.startDecoding(url: cachedURL, song: song, startOffsetSeconds: initialOffset, autoPlay: shouldPlay)
+                        self.startDecoding(url: cachedURL, song: song, startOffsetSeconds: effectiveStartOffset, autoPlay: shouldPlay)
                     }
                     guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
@@ -250,6 +253,9 @@ extension ReChordPlayerEngine {
                 }
                 let effectiveSong = self.backfillMetadataIfNeeded(for: song, from: resolved)
                 let shouldPlay = self.wantsPlayback
+                let inFlightSeekOffset = self.consumePendingRestoredStartOffset(for: song)
+                let effectiveStartOffset = inFlightSeekOffset ?? initialOffset
+                let effectiveStartAt: Double? = effectiveStartOffset > 0.05 ? effectiveStartOffset : nil
                 if resolved.url.isFileURL {
                     if ProgressiveWebMOpusStream.shouldUseWebMOpusStreamer(
                         codecName: resolved.codecName,
@@ -259,7 +265,7 @@ extension ReChordPlayerEngine {
                         await self.activateAndPlayProgressiveWebMOpus(
                             resolved: resolved,
                             for: effectiveSong,
-                            startAtSeconds: initialStartAt,
+                            startAtSeconds: effectiveStartAt,
                             notifyStarted: true,
                             autoPlay: shouldPlay,
                             loadGeneration: loadGen
@@ -269,7 +275,7 @@ extension ReChordPlayerEngine {
                         self.activeStreamSourceKind = .download
                         self.activeStreamSourceName = "Downloads"
                         self.remotePlayer.stop()
-                        self.startDecoding(url: resolved.url, song: effectiveSong, startOffsetSeconds: initialOffset, autoPlay: shouldPlay)
+                        self.startDecoding(url: resolved.url, song: effectiveSong, startOffsetSeconds: effectiveStartOffset, autoPlay: shouldPlay)
                     }
                     guard !Task.isCancelled, self.trackLoadGeneration == loadGen else { return }
                     self.schedulePreloadNextIfEligible(loadGeneration: loadGen)
@@ -279,7 +285,7 @@ extension ReChordPlayerEngine {
                 await self.activateAndPlayRemote(
                     resolved: resolved,
                     for: effectiveSong,
-                    startAtSeconds: initialStartAt,
+                    startAtSeconds: effectiveStartAt,
                     notifyStarted: true,
                     autoPlay: shouldPlay,
                     loadGeneration: loadGen
@@ -307,7 +313,7 @@ extension ReChordPlayerEngine {
                 }
             } catch {
                 if Task.isCancelled || self.trackLoadGeneration != loadGen { return }
-                if restoredOffset > 0.05 && self.currentSong?.videoId == song.videoId {
+                if self.pendingRestoredStartOffset == nil && restoredOffset > 0.05 && self.currentSong?.videoId == song.videoId {
                     self.pendingRestoredStartOffset = (videoId: song.videoId, seconds: restoredOffset)
                     self.clock.currentTime = restoredOffset
                 }

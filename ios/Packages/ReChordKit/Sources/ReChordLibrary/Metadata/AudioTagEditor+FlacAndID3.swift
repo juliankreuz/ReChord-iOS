@@ -517,7 +517,8 @@ extension AudioTagEditor {
                     pairs.append(("TYER", trimmedDate))
                 }
             } else {
-                pairs.append(("TDRC", trimmedDate))
+                let canonical = ReleaseDateParser.parseReleaseDate(trimmedDate) ?? trimmedDate
+                pairs.append(("TDRC", canonical))
             }
         }
         for (id, value) in pairs where !value.isEmpty {

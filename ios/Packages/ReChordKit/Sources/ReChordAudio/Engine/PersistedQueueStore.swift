@@ -103,6 +103,7 @@ public actor PersistedQueueStore {
 
     private let storageURL: URL
     private var hasCompletedRestore = false
+    private var lastSavedGeneration: UInt64 = 0
 
     public init(storageURL: URL? = nil) {
         if let storageURL {
@@ -129,8 +130,17 @@ public actor PersistedQueueStore {
 
     /// Persists `snapshot` atomically. When `allowBeforeRestore` is false, writes are ignored until
     /// cold-start restore has completed so launch-time empty state never wipes a saved queue.
-    public func save(_ snapshot: PersistedQueueSnapshot?, allowBeforeRestore: Bool = false) {
+    /// When `generation` is provided, older out-of-order writes are dropped so newer snapshots are never overwritten.
+    public func save(
+        _ snapshot: PersistedQueueSnapshot?,
+        allowBeforeRestore: Bool = false,
+        generation: UInt64? = nil
+    ) {
         guard hasCompletedRestore || allowBeforeRestore else { return }
+        if let generation {
+            guard generation >= lastSavedGeneration else { return }
+            lastSavedGeneration = generation
+        }
         if allowBeforeRestore {
             hasCompletedRestore = true
         }
@@ -152,13 +162,15 @@ extension ReChordPlayerEngine {
     /// snapshot is discarded so user intent is never overwritten.
     public func restorePersistedQueueIfNeeded() async {
         guard !didMutateQueueSinceLaunch, queue.items.isEmpty else {
-            // Still open the store write gate if the user already mutated before restore ran.
+            hasCompletedColdStartRestore = true
             return
         }
         guard let restored = await queueStore.loadForColdStart(localOnly: isLocalOnlyMode) else {
+            hasCompletedColdStartRestore = true
             return
         }
         guard !didMutateQueueSinceLaunch, queue.items.isEmpty else {
+            hasCompletedColdStartRestore = true
             return
         }
         queue = restored.queue
@@ -175,6 +187,7 @@ extension ReChordPlayerEngine {
         } else {
             pendingRestoredStartOffset = nil
         }
+        hasCompletedColdStartRestore = true
         updateNowPlayingMetadata(refreshLiveClock: false)
     }
 
@@ -182,7 +195,7 @@ extension ReChordPlayerEngine {
     func consumePendingRestoredStartOffset(for song: Song) -> Double? {
         guard let pending = pendingRestoredStartOffset else { return nil }
         pendingRestoredStartOffset = nil
-        guard pending.videoId == song.videoId, pending.seconds.isFinite, pending.seconds > 0.05 else {
+        guard pending.videoId == song.videoId, pending.seconds.isFinite, pending.seconds >= 0 else {
             return nil
         }
         return pending.seconds
@@ -193,13 +206,17 @@ extension ReChordPlayerEngine {
         if fromUserMutation {
             didMutateQueueSinceLaunch = true
         }
+        guard didMutateQueueSinceLaunch || hasCompletedColdStartRestore else { return }
         queuePersistTask?.cancel()
+        queuePersistGeneration &+= 1
+        let generation = queuePersistGeneration
         let allowBeforeRestore = didMutateQueueSinceLaunch
         let store = queueStore
         if immediate {
             let snapshot = PersistedQueueSnapshot.from(queue: queue, positionSeconds: clock.currentTime)
             queuePersistTask = Task {
-                await store.save(snapshot, allowBeforeRestore: allowBeforeRestore)
+                guard !Task.isCancelled else { return }
+                await store.save(snapshot, allowBeforeRestore: allowBeforeRestore, generation: generation)
             }
             return
         }
@@ -209,15 +226,16 @@ extension ReChordPlayerEngine {
             } catch {
                 return
             }
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, self.queuePersistGeneration == generation else { return }
             let snapshot = PersistedQueueSnapshot.from(queue: self.queue, positionSeconds: self.clock.currentTime)
             let allow = self.didMutateQueueSinceLaunch
-            await store.save(snapshot, allowBeforeRestore: allow)
+            await store.save(snapshot, allowBeforeRestore: allow, generation: generation)
         }
     }
 
     /// Immediately persists the current queue and live playhead position (called on app backgrounding).
     public func persistQueueNow() {
+        guard didMutateQueueSinceLaunch || hasCompletedColdStartRestore else { return }
         let livePosition: Double = {
             if isPlaying && usingRemoteTransport && remotePlayer.audioPlayer != nil {
                 let live = remotePlayer.currentSeconds()
@@ -228,11 +246,14 @@ extension ReChordPlayerEngine {
             return clock.currentTime
         }()
         queuePersistTask?.cancel()
+        queuePersistGeneration &+= 1
+        let generation = queuePersistGeneration
         let snapshot = PersistedQueueSnapshot.from(queue: queue, positionSeconds: livePosition)
         let allowBeforeRestore = didMutateQueueSinceLaunch
         let store = queueStore
         queuePersistTask = Task {
-            await store.save(snapshot, allowBeforeRestore: allowBeforeRestore)
+            guard !Task.isCancelled else { return }
+            await store.save(snapshot, allowBeforeRestore: allowBeforeRestore, generation: generation)
         }
     }
 }

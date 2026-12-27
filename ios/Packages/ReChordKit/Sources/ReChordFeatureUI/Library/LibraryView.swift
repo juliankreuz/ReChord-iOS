@@ -372,7 +372,7 @@ public struct LibraryView: View {
             }
             .sheet(isPresented: $showImportPlaylist) {
                 PlaylistLinkImportSheet(online: online) { result in
-                    if result.savedLocally && online.isSignedInToYouTube {
+                    if result.fellBackToLocal {
                         showNotice(
                             ReChordL10n.format(
                                 "spotify_import_local_fallback",

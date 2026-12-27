@@ -95,6 +95,7 @@ extension ReChordPlayerEngine {
             lastError = "Online streaming is disabled in Local Only mode."
             return
         }
+        pendingRestoredStartOffset = nil
         queue = QueueEngine.buildOneOffQueue(from: queue, tappedSong: song)
         reconcileStopAfterTrackWithQueue()
         schedulePersistQueue()
@@ -121,6 +122,7 @@ extension ReChordPlayerEngine {
             effectiveSongs = songs
             effectiveStartIndex = startIndex
         }
+        pendingRestoredStartOffset = nil
         let effectiveShuffle = shuffle || (!settings.playResetsShuffle && queue.isShuffled)
         queue = QueueEngine.startContext(
             songs: effectiveSongs,
@@ -170,6 +172,7 @@ extension ReChordPlayerEngine {
         reconcileStopAfterTrackWithQueue()
         schedulePersistQueue()
         if removedCurrent {
+            pendingRestoredStartOffset = nil
             if queue.currentSong != nil {
                 loadAndPlayCurrent()
             } else {
@@ -205,6 +208,7 @@ extension ReChordPlayerEngine {
         reconcileStopAfterTrackWithQueue()
         schedulePersistQueue()
         if removedCurrent {
+            pendingRestoredStartOffset = nil
             if queue.currentSong != nil {
                 loadAndPlayCurrent()
             } else {
@@ -416,6 +420,7 @@ extension ReChordPlayerEngine {
 
     public func jumpToQueueIndex(_ index: Int) {
         guard queue.items.indices.contains(index) else { return }
+        pendingRestoredStartOffset = nil
         queue.currentIndex = index
         reconcileStopAfterTrackWithQueue()
         schedulePersistQueue()
@@ -476,6 +481,10 @@ extension ReChordPlayerEngine {
             repeatMode: queue.repeatMode,
             unshuffledContextOrder: queue.unshuffledContextOrder
         )
+        if let currentId = currentSong?.videoId, byId[currentId] != nil {
+            cachedNowPlayingArtworkSongId = nil
+            nowPlayingBridge.invalidateArtworkCache()
+        }
         updateNowPlayingMetadata()
         schedulePersistQueue(fromUserMutation: false)
     }

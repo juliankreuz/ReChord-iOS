@@ -552,13 +552,13 @@ public actor QobuzClient {
         let maxTracks = 5_000
         var offset = 0
         var pagesFetched = 0
-        var totalExpected = Int.max
+        var totalExpected: Int? = nil
         var partial = false
         var title: String?
         var coverUrl: String?
         var tracks: [QobuzTrack] = []
 
-        while pagesFetched < maxPages && offset < totalExpected && tracks.count < maxTracks {
+        while pagesFetched < maxPages && tracks.count < maxTracks && (totalExpected.map { offset < $0 } ?? true) {
             try Task.checkCancellation()
             pagesFetched += 1
 
@@ -582,9 +582,26 @@ public actor QobuzClient {
             request.setValue(QobuzBundleExtractor.desktopUserAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-            let (data, response) = try await session.data(for: request)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    throw CancellationError()
+                }
+                if offset > 0 && !tracks.isEmpty {
+                    partial = true
+                    break
+                }
+                throw error
+            }
             try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else {
+                if offset > 0 && !tracks.isEmpty {
+                    partial = true
+                    break
+                }
                 throw QobuzError.networkError("Invalid Qobuz playlist response.")
             }
 
@@ -607,13 +624,25 @@ public actor QobuzClient {
                 throw QobuzError.networkError(apiMessage ?? "Qobuz playlist unavailable (HTTP \(http.statusCode)).")
             }
 
-            let decoded = try JSONDecoder().decode(QobuzPlaylistResponse.self, from: data)
+            let decoded: QobuzPlaylistResponse
+            do {
+                decoded = try JSONDecoder().decode(QobuzPlaylistResponse.self, from: data)
+            } catch {
+                if offset > 0 && !tracks.isEmpty {
+                    partial = true
+                    break
+                }
+                throw error
+            }
             if offset == 0 {
                 if let name = decoded.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
                     title = name
                 }
-                coverUrl = decoded.images300?.first(where: { !$0.isEmpty })
+                let rawCover = decoded.images300?.first(where: { !$0.isEmpty })
                     ?? decoded.imageRectangle?.first(where: { !$0.isEmpty })
+                coverUrl = rawCover.map { raw in
+                    URL(string: raw).map { CleartextGuard.upgradingPublicHTTPToHTTPS($0).absoluteString } ?? raw
+                }
             }
             let declaredTotal = decoded.tracks?.total ?? decoded.tracksCount ?? 0
             if declaredTotal > 0 {
@@ -621,7 +650,7 @@ public actor QobuzClient {
             }
             let pageItems = decoded.tracks?.items ?? []
             if pageItems.isEmpty {
-                if declaredTotal > tracks.count {
+                if let expected = totalExpected, expected > tracks.count {
                     partial = true
                 }
                 break
@@ -634,10 +663,14 @@ public actor QobuzClient {
                 tracks.append(item)
             }
             offset += pageItems.count
-            if declaredTotal == 0 || pageItems.count < pageSize {
+            if let expected = totalExpected {
+                if offset >= expected {
+                    break
+                }
+            } else if pageItems.count < pageSize {
                 break
             }
-            if pagesFetched >= maxPages && offset < totalExpected {
+            if pagesFetched >= maxPages, totalExpected.map({ offset < $0 }) ?? (pageItems.count == pageSize) {
                 partial = true
             }
         }

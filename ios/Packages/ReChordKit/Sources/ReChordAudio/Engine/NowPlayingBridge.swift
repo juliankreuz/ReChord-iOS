@@ -207,6 +207,14 @@ public final class NowPlayingBridge {
         #endif
     }
 
+    /// Clears the cached Lock Screen / Dynamic Island artwork so metadata/cover-art edits take effect immediately.
+    public func invalidateArtworkCache() {
+        #if canImport(UIKit)
+        cachedArtworkSongId = nil
+        cachedArtwork = nil
+        #endif
+    }
+
     /// Builds the complete `MPNowPlayingInfoCenter` dictionary including media type, default rate,
     /// and live-stream flags required by iOS Dynamic Island, Lock Screen, and Control Center.
     nonisolated internal static func buildNowPlayingInfo(

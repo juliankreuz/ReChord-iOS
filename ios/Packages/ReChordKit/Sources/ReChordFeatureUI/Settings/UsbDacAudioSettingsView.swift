@@ -262,9 +262,10 @@ struct UsbDacAudioSettingsSubmenu: View {
                 ReChordSettingsToggleRow(
                     icon: "cpu",
                     title: ReChordL10n.string("usb_dop_title", fallback: "DSD over PCM (DoP)"),
-                    subtitle: ReChordL10n.string(
+                    subtitle: ReChordL10n.format(
                         "usb_dop_subtitle",
-                        fallback: "Encapsulate DSD streams for compatible USB DACs (requires 100% volume)"
+                        fallback: "Encapsulate DSD streams for compatible USB DACs (requires %@ volume)",
+                        (1.0).formatted(.percent)
                     ),
                     isOn: Binding(
                         get: { player.settings.enableDoP },

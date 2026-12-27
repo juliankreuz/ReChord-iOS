@@ -10,13 +10,25 @@ import ReChordCore
 actor PlaylistMatchCache {
     static let shared = PlaylistMatchCache()
 
+    private struct InFlightEntry {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<Song?, Error>]
+        var cachePositive: Bool
+    }
+
     private static let maxEntries = 1_000
     private var positiveMatches: [String: Song] = [:]
     private var insertionOrder: [String] = []
-    private var inFlight: [String: (task: Task<Song?, Error>, waiters: Int)] = [:]
+    private var inFlight: [String: InFlightEntry] = [:]
+    private var pendingWaiters: Set<UUID> = []
 
     func cachedSong(for key: String) -> Song? {
         positiveMatches[key]
+    }
+
+    func waiterCount(for key: String) -> Int {
+        inFlight[key]?.waiters.count ?? 0
     }
 
     func clear() {
@@ -24,15 +36,71 @@ actor PlaylistMatchCache {
         insertionOrder.removeAll()
     }
 
-    private func cancelWaiter(for key: String, task: Task<Song?, Error>) {
-        guard var entry = inFlight[key], entry.task == task else { return }
-        entry.waiters -= 1
-        if entry.waiters <= 0 {
+    private func attachWaiter(
+        key: String,
+        waiterId: UUID,
+        cachePositive: Bool,
+        operation: @escaping @Sendable () async throws -> Song?,
+        continuation: CheckedContinuation<Song?, Error>
+    ) {
+        let wasPending = pendingWaiters.remove(waiterId) != nil
+        if Task.isCancelled || !wasPending {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if cachePositive, let cached = positiveMatches[key] {
+            continuation.resume(returning: cached)
+            return
+        }
+        if var existing = inFlight[key] {
+            existing.waiters[waiterId] = continuation
+            existing.cachePositive = existing.cachePositive || cachePositive
+            inFlight[key] = existing
+            return
+        }
+        let entryId = UUID()
+        let task = Task<Void, Never> {
+            do {
+                let result = try await operation()
+                self.finishInFlight(key: key, entryId: entryId, result: .success(result))
+            } catch {
+                self.finishInFlight(key: key, entryId: entryId, result: .failure(error))
+            }
+        }
+        inFlight[key] = InFlightEntry(
+            id: entryId,
+            task: task,
+            waiters: [waiterId: continuation],
+            cachePositive: cachePositive
+        )
+    }
+
+    private func finishInFlight(key: String, entryId: UUID, result: Result<Song?, Error>) {
+        guard let entry = inFlight[key], entry.id == entryId else { return }
+        inFlight.removeValue(forKey: key)
+        if case .success(let song?) = result, entry.cachePositive {
+            store(song, for: key)
+        }
+        for continuation in entry.waiters.values {
+            continuation.resume(with: result)
+        }
+    }
+
+    private func cancelWaiter(for key: String, waiterId: UUID) {
+        if pendingWaiters.remove(waiterId) != nil {
+            return
+        }
+        guard var entry = inFlight[key],
+              let continuation = entry.waiters.removeValue(forKey: waiterId) else {
+            return
+        }
+        if entry.waiters.isEmpty {
             inFlight.removeValue(forKey: key)
             entry.task.cancel()
         } else {
             inFlight[key] = entry
         }
+        continuation.resume(throwing: CancellationError())
     }
 
     func resolve(
@@ -45,37 +113,21 @@ actor PlaylistMatchCache {
             return cached
         }
 
-        let sharedTask: Task<Song?, Error>
-        if var existing = inFlight[key] {
-            existing.waiters += 1
-            inFlight[key] = existing
-            sharedTask = existing.task
-        } else {
-            let task = Task<Song?, Error> {
-                try await operation()
-            }
-            inFlight[key] = (task: task, waiters: 1)
-            sharedTask = task
-        }
+        let waiterId = UUID()
+        pendingWaiters.insert(waiterId)
 
         return try await withTaskCancellationHandler {
-            do {
-                let result = try await sharedTask.value
-                if inFlight[key]?.task == sharedTask {
-                    inFlight.removeValue(forKey: key)
-                }
-                if cachePositive, let result {
-                    store(result, for: key)
-                }
-                return result
-            } catch {
-                if inFlight[key]?.task == sharedTask {
-                    inFlight.removeValue(forKey: key)
-                }
-                throw error
+            try await withCheckedThrowingContinuation { continuation in
+                self.attachWaiter(
+                    key: key,
+                    waiterId: waiterId,
+                    cachePositive: cachePositive,
+                    operation: operation,
+                    continuation: continuation
+                )
             }
         } onCancel: {
-            Task { await self.cancelWaiter(for: key, task: sharedTask) }
+            Task { await self.cancelWaiter(for: key, waiterId: waiterId) }
         }
     }
 
@@ -104,7 +156,7 @@ extension PlaylistLinkImporter {
     static func cacheKey(for track: PlaylistImportTrack, language: String?, allowLooseMatches: Bool) -> String {
         let titleKey = track.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let artistKey = track.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let durBucket = (track.durationMs ?? -1) / 3_000
+        let durBucket = track.durationMs.map { $0 / 3_000 } ?? -1
         let langKey = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         return "\(titleKey)|\(artistKey)|\(durBucket)|\(langKey)|\(allowLooseMatches ? "loose" : "strict")"
     }

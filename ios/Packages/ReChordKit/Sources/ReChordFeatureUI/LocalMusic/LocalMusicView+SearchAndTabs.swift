@@ -510,7 +510,8 @@ extension LocalMusicView {
                 onManageFolders: { openFolderPicker() },
                 onOpenSettings: onOpenSettings,
                 onOpenAccountMenu: onOpenAccountMenu,
-                onSwipeProfile: onSwipeProfile
+                onSwipeProfile: onSwipeProfile,
+                onArtworkUpdated: { artworkReloadNonce &+= 1 }
             )
         } else {
             LocalSongListDetailView(

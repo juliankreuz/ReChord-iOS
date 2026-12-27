@@ -48,6 +48,7 @@ extension ReChordPlayerEngine {
         automixMixViewModel = nil
         automixPendingStartOffsetSongId = nil
         automixPendingStartOffsetSeconds = 0
+        pendingRestoredStartOffset = nil
         upcomingAutomixSummary = nil
         isAnalyzingAutomix = false
         automixActivePlan = nil
@@ -108,6 +109,7 @@ extension ReChordPlayerEngine {
             return
         }
         if let nextIdx = queue.nextIndex(manual: manual) {
+            pendingRestoredStartOffset = nil
             queue.currentIndex = nextIdx
             reconcileStopAfterTrackWithQueue()
             schedulePersistQueue()
@@ -219,6 +221,7 @@ extension ReChordPlayerEngine {
             seek(to: 0)
             return
         }
+        pendingRestoredStartOffset = nil
         queue.currentIndex = prevIdx
         reconcileStopAfterTrackWithQueue()
         schedulePersistQueue()
@@ -251,7 +254,7 @@ extension ReChordPlayerEngine {
         if isAutomixCurrentlyAllowed && automixActivePlan == nil {
             refreshAutomixPlanIfNeeded()
         }
-        if usingRemoteTransport {
+        if usingRemoteTransport && remotePlayer.audioPlayer != nil {
             remotePlayer.seek(to: clamped)
             updateNowPlayingMetadata(refreshLiveClock: false)
             schedulePersistQueue(fromUserMutation: false)
@@ -265,7 +268,7 @@ extension ReChordPlayerEngine {
            activeProgressiveStream == nil,
            activeWebMOpusStream == nil,
            remotePlayer.audioPlayer == nil {
-            pendingRestoredStartOffset = clamped > 0.05 ? (videoId: song.videoId, seconds: clamped) : nil
+            pendingRestoredStartOffset = (clamped > 0.05 || resolveTask != nil) ? (videoId: song.videoId, seconds: clamped) : nil
             updateNowPlayingMetadata(refreshLiveClock: false)
             schedulePersistQueue(fromUserMutation: false)
             return

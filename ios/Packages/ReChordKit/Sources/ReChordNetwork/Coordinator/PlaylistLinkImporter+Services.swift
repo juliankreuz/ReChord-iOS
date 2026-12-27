@@ -222,6 +222,10 @@ extension PlaylistLinkImporter {
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw PlaylistLinkImportError.parseFailure("Deezer tracks page was invalid.")
         }
+        if let err = root["error"] as? [String: Any] {
+            let msg = (err["message"] as? String) ?? "Deezer tracks page returned an error."
+            throw PlaylistLinkImportError.parseFailure(msg)
+        }
         let items = (root["data"] as? [[String: Any]]) ?? []
         let tracks = items.compactMap(parseDeezerTrack)
         let rawNext = (root["next"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -390,7 +394,18 @@ extension PlaylistLinkImporter {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
 
-            let (data, resp) = try await session.data(for: req)
+            let data: Data
+            let resp: URLResponse
+            do {
+                (data, resp) = try await session.data(for: req)
+            } catch {
+                if isCancellationError(error) || Task.isCancelled {
+                    throw CancellationError()
+                }
+                if collected.isEmpty { return nil }
+                partial = true
+                break
+            }
             try Task.checkCancellation()
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -478,7 +493,17 @@ extension PlaylistLinkImporter {
             request.setValue("WebPlayer", forHTTPHeaderField: "App-platform")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-            let (data, response) = try await session.data(for: request)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                if isCancellationError(error) || Task.isCancelled {
+                    throw CancellationError()
+                }
+                partial = true
+                break
+            }
             try Task.checkCancellation()
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 partial = true
@@ -675,9 +700,10 @@ extension PlaylistLinkImporter {
                 let parsed = try parseDeezerTracksPage(pageBody)
                 tracks.append(contentsOf: parsed.tracks)
                 nextUrl = parsed.nextUrl
-            } catch is CancellationError {
-                throw CancellationError()
             } catch {
+                if isCancellationError(error) || Task.isCancelled {
+                    throw CancellationError()
+                }
                 partial = true
                 break
             }
@@ -750,13 +776,15 @@ extension PlaylistLinkImporter {
                     break
                 }
                 nextToken = page.continuationToken
-            } catch is CancellationError {
-                throw CancellationError()
             } catch {
+                if isCancellationError(error) || Task.isCancelled {
+                    throw CancellationError()
+                }
                 partial = true
                 break
             }
         }
+        try Task.checkCancellation()
 
         let title = first.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let coverUrl = first.headerThumbnailURL?.absoluteString ?? songs.first?.thumbnailURL?.absoluteString

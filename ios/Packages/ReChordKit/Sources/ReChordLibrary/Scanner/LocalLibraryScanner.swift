@@ -531,21 +531,29 @@ public actor LocalLibraryScanner {
                                 || identifierRaw.hasSuffix("/tdor") || identifierRaw.hasSuffix("/tory") || identifierRaw.hasSuffix("/©day")
                                 || keyRaw == "tyer" || keyRaw == "tdrc" || keyRaw == "tdrl" || keyRaw == "tdor"
                                 || keyRaw == "tory" || keyRaw == "date" || keyRaw == "originaldate" || keyRaw == "year" || keyRaw == "©day" {
+                        let isFallbackTag = identifierRaw.hasSuffix("/tdrl") || identifierRaw.hasSuffix("/tdor")
+                            || identifierRaw.hasSuffix("/tory") || identifierRaw.hasSuffix("/originaldate")
+                            || keyRaw == "tdrl" || keyRaw == "tdor" || keyRaw == "tory" || keyRaw == "originaldate"
                         if let val = try? await item.load(.stringValue) {
                             let parsedDate = ReleaseDateParser.parseReleaseDate(val)
-                            let isFallbackTag = identifierRaw.hasSuffix("/tdrl") || identifierRaw.hasSuffix("/tdor")
-                                || identifierRaw.hasSuffix("/tory") || keyRaw == "tdrl" || keyRaw == "tdor" || keyRaw == "tory"
                             if isFallbackTag {
                                 id3FallbackDate = ReleaseDateParser.preferMoreSpecific(id3FallbackDate, parsedDate)
                             } else {
                                 id3PrimaryDate = ReleaseDateParser.preferMoreSpecific(id3PrimaryDate, parsedDate)
                                 releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, parsedDate)
+                                if year == nil, let parsedYear = ReleaseDateParser.parseYear(parsedDate ?? val) {
+                                    year = parsedYear
+                                }
                             }
-                            if year == nil, let parsedYear = ReleaseDateParser.parseYear(parsedDate ?? val) {
-                                year = parsedYear
+                        } else if let num = try? await item.load(.numberValue), (1000...2999).contains(num.intValue) {
+                            if isFallbackTag {
+                                id3FallbackDate = ReleaseDateParser.preferMoreSpecific(
+                                    id3FallbackDate,
+                                    String(format: "%04d", num.intValue)
+                                )
+                            } else if year == nil {
+                                year = num.intValue
                             }
-                        } else if year == nil, let num = try? await item.load(.numberValue), (1000...2999).contains(num.intValue) {
-                            year = num.intValue
                         }
                     } else if trackNumber == nil,
                               identifierRaw.contains("tracknumber") || identifierRaw.hasSuffix("/trck") || identifierRaw.hasSuffix("/trkn")
@@ -637,10 +645,11 @@ public actor LocalLibraryScanner {
             }
         }
 
+        let hasPrimaryReleaseInfo = id3PrimaryDate != nil || releaseDate != nil || year != nil
         if let resolvedId3 = ReleaseDateParser.resolveID3ReleaseDate(
             year: year,
             primary: id3PrimaryDate ?? releaseDate,
-            fallback: id3FallbackDate,
+            fallback: hasPrimaryReleaseInfo ? nil : id3FallbackDate,
             tdat: id3TdatRaw
         ) {
             releaseDate = ReleaseDateParser.preferMoreSpecific(releaseDate, resolvedId3)

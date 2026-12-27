@@ -16,9 +16,11 @@ struct LocalCollectionDetailView: View {
     let online: OnlineMusicStore?
     let actions: LocalTrackActions?
     var onOpenSongInfo: ((Song) -> Void)? = nil
+    var onArtworkUpdated: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
+    @Environment(\.rechordArtworkReloadNonce) private var parentArtworkReloadNonce
     @State private var sortedSongs: [Song] = []
     @State private var availableSortFields: [LibrarySortField] = [.title]
     @State private var searchText = ""
@@ -196,6 +198,7 @@ struct LocalCollectionDetailView: View {
                     player: player
                 ) { result in
                     artworkReloadNonce &+= 1
+                    onArtworkUpdated?()
                     if let firstId = result.updatedSongs.first?.id,
                        let refreshed = LocalMusicLibraryQueries.albumGroups(from: library)
                            .first(where: { $0.songs.contains(where: { $0.id == firstId }) }) {
@@ -204,7 +207,7 @@ struct LocalCollectionDetailView: View {
                 }
             }
         }
-        .environment(\.rechordArtworkReloadNonce, artworkReloadNonce)
+        .environment(\.rechordArtworkReloadNonce, parentArtworkReloadNonce &+ artworkReloadNonce)
         .onAppear { recomputeSort() }
         .onChange(of: currentGroup.songs) { _, _ in recomputeSort() }
         .onChange(of: player.settings.localSongsSort) { _, _ in recomputeSort() }

@@ -463,7 +463,7 @@ extension ReChordPlayerEngine {
             return
         }
         isPlaying = true
-        if isAudioHardwareSuspendedForIdle || needsEngineReconfigureOnResume || needsSeekOnResume {
+        if isAudioHardwareSuspendedForIdle || needsEngineReconfigureOnResume || needsSeekOnResume || engine == nil {
             let preferredRate = activeFormat.sourceSampleRateHz
             let forceRenegotiate = needsEngineReconfigureOnResume
             sessionActivationTask = Task { @MainActor [weak self] in

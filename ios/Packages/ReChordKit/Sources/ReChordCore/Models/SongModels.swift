@@ -285,13 +285,24 @@ public struct Song: Codable, Sendable, Hashable, Identifiable {
         let nextGenre = genre ?? self.genre
         let nextTrack = trackNumber ?? self.trackNumber
         let nextDisc = discNumber ?? self.discNumber
-        let nextReleaseDate = releaseDate ?? self.releaseDate
+        let nextReleaseDate: String?
         let nextYear: Int?
-        if let explicitYear = year {
-            nextYear = explicitYear ?? ReleaseDateParser.parseYear(nextReleaseDate)
-        } else if releaseDate != nil {
-            nextYear = ReleaseDateParser.parseYear(nextReleaseDate)
+        if let explicitReleaseDate = releaseDate {
+            nextReleaseDate = explicitReleaseDate
+            if let explicitYear = year {
+                nextYear = explicitYear ?? ReleaseDateParser.parseYear(explicitReleaseDate)
+            } else {
+                nextYear = ReleaseDateParser.parseYear(explicitReleaseDate)
+            }
+        } else if let explicitYear = year {
+            nextYear = explicitYear
+            if explicitYear != ReleaseDateParser.parseYear(self.releaseDate) {
+                nextReleaseDate = nil
+            } else {
+                nextReleaseDate = self.releaseDate
+            }
         } else {
+            nextReleaseDate = self.releaseDate
             nextYear = self.year
         }
         return Song(

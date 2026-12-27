@@ -343,7 +343,8 @@ public struct LocalMusicView: View {
                     library: library,
                     player: player,
                     online: online,
-                    actions: trackActions
+                    actions: trackActions,
+                    onArtworkUpdated: { artworkReloadNonce &+= 1 }
                 )
             }
             .task {

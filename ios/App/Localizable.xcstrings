@@ -79132,121 +79132,121 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wird heruntergeladen · %1$lld%%"
+            "value": "Wird heruntergeladen · %1$@"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Downloading · %1$lld%%"
+            "value": "Downloading · %1$@"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Descargando · %1$lld%%"
+            "value": "Descargando · %1$@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Téléchargement · %1$lld%%"
+            "value": "Téléchargement · %1$@"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "מוריד · %1$lld%%"
+            "value": "מוריד · %1$@"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "डाउनलोड हो रहा है · %1$lld%%"
+            "value": "डाउनलोड हो रहा है · %1$@"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mengunduh · %1$lld%%"
+            "value": "Mengunduh · %1$@"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Download in corso · %1$lld%%"
+            "value": "Download in corso · %1$@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ダウンロード中 · %1$lld%%"
+            "value": "ダウンロード中 · %1$@"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "다운로드 · %1$lld%%"
+            "value": "다운로드 · %1$@"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pobieranie · %1$lld%%"
+            "value": "Pobieranie · %1$@"
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Baixando · %1$lld%%"
+            "value": "Baixando · %1$@"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Загрузка · %1$lld%%"
+            "value": "Загрузка · %1$@"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "กำลังดาวน์โหลด · %1$lld%%"
+            "value": "กำลังดาวน์โหลด · %1$@"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "İndiriliyor · %1$lld%%"
+            "value": "İndiriliyor · %1$@"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Đang tải xuống · %1$lld%%"
+            "value": "Đang tải xuống · %1$@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在下载 · %1$lld%%"
+            "value": "正在下载 · %1$@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在下載 · %1$lld%%"
+            "value": "正在下載 · %1$@"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在下載 · %1$lld%%"
+            "value": "正在下載 · %1$@"
           }
         },
         "zh-TW": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在下載 · %1$lld%%"
+            "value": "正在下載 · %1$@"
           }
         }
       }
@@ -79632,121 +79632,121 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Downloads · %1$lld%%"
+            "value": "Downloads · %1$@"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Downloads · %1$lld%%"
+            "value": "Downloads · %1$@"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Descargas · %1$lld%%"
+            "value": "Descargas · %1$@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Téléchargements · %1$lld%%"
+            "value": "Téléchargements · %1$@"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "הורדות · %1$lld%%"
+            "value": "הורדות · %1$@"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "डाउनलोड · %1$lld%%"
+            "value": "डाउनलोड · %1$@"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unduhan · %1$lld%%"
+            "value": "Unduhan · %1$@"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Download · %1$lld%%"
+            "value": "Download · %1$@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ダウンロード · %1$lld%%"
+            "value": "ダウンロード · %1$@"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "다운로드 · %1$lld%%"
+            "value": "다운로드 · %1$@"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pobieranie · %1$lld%%"
+            "value": "Pobieranie · %1$@"
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Downloads · %1$lld%%"
+            "value": "Downloads · %1$@"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Загрузки · %1$lld%%"
+            "value": "Загрузки · %1$@"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "การดาวน์โหลด · %1$lld%%"
+            "value": "การดาวน์โหลด · %1$@"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "İndirmeler · %1$lld%%"
+            "value": "İndirmeler · %1$@"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tải xuống · %1$lld%%"
+            "value": "Tải xuống · %1$@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "下载 · %1$lld%%"
+            "value": "下载 · %1$@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "下載 · %1$lld%%"
+            "value": "下載 · %1$@"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "下載 · %1$lld%%"
+            "value": "下載 · %1$@"
           }
         },
         "zh-TW": {
           "stringUnit": {
             "state": "translated",
-            "value": "下載 · %1$lld%%"
+            "value": "下載 · %1$@"
           }
         }
       }
@@ -188507,121 +188507,121 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nein — DSD in PCM umgewandelt (Lautstärke für DoP auf 100 % stellen)"
+            "value": "Nein — DSD in PCM umgewandelt (Lautstärke für DoP auf %@ stellen)"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No — DSD converted to PCM (set volume to 100% for DoP)"
+            "value": "No — DSD converted to PCM (set volume to %@ for DoP)"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "No — DSD convertido a PCM (ajusta el volumen al 100 % para DoP)"
+            "value": "No — DSD convertido a PCM (ajusta el volumen al %@ para DoP)"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Non — DSD converti en PCM (réglez le volume à 100 % pour le DoP)"
+            "value": "Non — DSD converti en PCM (réglez le volume à %@ pour le DoP)"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "לא — DSD הומר ל-PCM (הגדר עוצמת קול ל-100% עבור DoP)"
+            "value": "לא — DSD הומר ל-PCM (הגדר עוצמת קול ל-%@ עבור DoP)"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "नहीं — DSD को PCM में बदला गया (DoP के लिए वॉल्यूम 100% पर सेट करें)"
+            "value": "नहीं — DSD को PCM में बदला गया (DoP के लिए वॉल्यूम %@ पर सेट करें)"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tidak — DSD dikonversi ke PCM (atur volume ke 100% untuk DoP)"
+            "value": "Tidak — DSD dikonversi ke PCM (atur volume ke %@ untuk DoP)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "No — DSD convertito in PCM (imposta il volume al 100% per DoP)"
+            "value": "No — DSD convertito in PCM (imposta il volume al %@ per DoP)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "いいえ — DSD を PCM に変換中（DoP には音量を 100% にしてください）"
+            "value": "いいえ — DSD を PCM に変換中（DoP には音量を %@ にしてください）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "아니요 — DSD가 PCM으로 변환됨 (DoP는 볼륨을 100%로 설정)"
+            "value": "아니요 — DSD가 PCM으로 변환됨 (DoP는 볼륨을 %@로 설정)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nie — DSD przekonwertowane na PCM (ustaw głośność na 100% dla DoP)"
+            "value": "Nie — DSD przekonwertowane na PCM (ustaw głośność na %@ dla DoP)"
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Não — DSD convertido para PCM (defina o volume em 100% para DoP)"
+            "value": "Não — DSD convertido para PCM (defina o volume em %@ para DoP)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Нет — DSD преобразован в PCM (установите громкость 100% для DoP)"
+            "value": "Нет — DSD преобразован в PCM (установите громкость %@ для DoP)"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ไม่ — แปลง DSD เป็น PCM (ตั้งระดับเสียงเป็น 100% สำหรับ DoP)"
+            "value": "ไม่ — แปลง DSD เป็น PCM (ตั้งระดับเสียงเป็น %@ สำหรับ DoP)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hayır — DSD, PCM’ye dönüştürüldü (DoP için sesi %100 yapın)"
+            "value": "Hayır — DSD, PCM’ye dönüştürüldü (DoP için sesi %@ yapın)"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Không — DSD đã chuyển sang PCM (đặt âm lượng 100% để dùng DoP)"
+            "value": "Không — DSD đã chuyển sang PCM (đặt âm lượng %@ để dùng DoP)"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "否 — DSD 已轉換為 PCM（請將音量調至 100% 以啟用 DoP）"
+            "value": "否 — DSD 已轉換為 PCM（請將音量調至 %@ 以啟用 DoP）"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "否 — DSD 已转换为 PCM（请将音量设为 100% 以启用 DoP）"
+            "value": "否 — DSD 已转换为 PCM（请将音量设为 %@ 以启用 DoP）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "否 — DSD 已轉換為 PCM（請將音量設為 100% 以啟用 DoP）"
+            "value": "否 — DSD 已轉換為 PCM（請將音量設為 %@ 以啟用 DoP）"
           }
         },
         "zh-TW": {
           "stringUnit": {
             "state": "translated",
-            "value": "否 — DSD 已轉換為 PCM（請將音量設為 100% 以啟用 DoP）"
+            "value": "否 — DSD 已轉換為 PCM（請將音量設為 %@ 以啟用 DoP）"
           }
         }
       }
@@ -189757,121 +189757,121 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aktiv (100 % bitgenaues Unfolding)"
+            "value": "Aktiv (%@ bitgenaues Unfolding)"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Active (100% bit-exact unfolding)"
+            "value": "Active (%@ bit-exact unfolding)"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Activo (despliegue 100% bit-exact)"
+            "value": "Activo (despliegue %@ bit-exact)"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Actif (dépliage 100 % bit-exact)"
+            "value": "Actif (dépliage %@ bit-exact)"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "פעיל (פתיחה מדויקת 100%)"
+            "value": "פעיל (פתיחה מדויקת %@)"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "सक्रिय (100% बिट-सटीक अनफ़ोल्डिंग)"
+            "value": "सक्रिय (%@ बिट-सटीक अनफ़ोल्डिंग)"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aktif (unfolding 100% bit-exact)"
+            "value": "Aktif (unfolding %@ bit-exact)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Attivo (unfolding 100% bit-exact)"
+            "value": "Attivo (unfolding %@ bit-exact)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "有効（100%ビット完全展開）"
+            "value": "有効（%@ビット完全展開）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "활성 (100% 비트 정확 언폴딩)"
+            "value": "활성 (%@ 비트 정확 언폴딩)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aktywne (100% bit-exact unfolding)"
+            "value": "Aktywne (%@ bit-exact unfolding)"
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ativo (unfolding 100% bit-exact)"
+            "value": "Ativo (unfolding %@ bit-exact)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Активно (100% точный unfolding)"
+            "value": "Активно (%@ точный unfolding)"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ทำงานอยู่ (ถอดรหัสตรงบิต 100%)"
+            "value": "ทำงานอยู่ (ถอดรหัสตรงบิต %@)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Etkin (%100 bit-exact açılım)"
+            "value": "Etkin (%@ bit-exact açılım)"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Đang bật (giải nén chuẩn 100% bit)"
+            "value": "Đang bật (giải nén chuẩn %@ bit)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已启用（100% 位精确展开）"
+            "value": "已启用（%@ 位精确展开）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已啟用（100% 位元精確展開）"
+            "value": "已啟用（%@ 位元精確展開）"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "已啟用（100% 位元精確展開）"
+            "value": "已啟用（%@ 位元精確展開）"
           }
         },
         "zh-TW": {
           "stringUnit": {
             "state": "translated",
-            "value": "已啟用（100% 位元精確展開）"
+            "value": "已啟用（%@ 位元精確展開）"
           }
         }
       }
@@ -189882,121 +189882,121 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Software-Lautstärke aktiv (für MQA-Unfolding auf 100 % stellen)"
+            "value": "Software-Lautstärke aktiv (für MQA-Unfolding auf %@ stellen)"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Software volume active (set volume to 100% for MQA unfolding)"
+            "value": "Software volume active (set volume to %@ for MQA unfolding)"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volumen por software activo (sube el volumen al 100 % para MQA)"
+            "value": "Volumen por software activo (sube el volumen al %@ para MQA)"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volume logiciel actif (réglez le volume à 100 % pour le dépliage MQA)"
+            "value": "Volume logiciel actif (réglez le volume à %@ pour le dépliage MQA)"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "עוצמת שמע תוכנתית פעילה (כוון ל-100% לפתיחת MQA)"
+            "value": "עוצמת שמע תוכנתית פעילה (כוון ל-%@ לפתיחת MQA)"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "सॉफ़्टवेयर वॉल्यूम सक्रिय (MQA अनफ़ोल्डिंग के लिए वॉल्यूम 100% रखें)"
+            "value": "सॉफ़्टवेयर वॉल्यूम सक्रिय (MQA अनफ़ोल्डिंग के लिए वॉल्यूम %@ रखें)"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volume perangkat lunak aktif (atur volume ke 100% untuk unfolding MQA)"
+            "value": "Volume perangkat lunak aktif (atur volume ke %@ untuk unfolding MQA)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volume software attivo (imposta il volume al 100% per MQA)"
+            "value": "Volume software attivo (imposta il volume al %@ per MQA)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ソフトウェア音量有効（MQA展開には音量を100%に設定してください）"
+            "value": "ソフトウェア音量有効（MQA展開には音量を%@に設定してください）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "소프트웨어 볼륨 활성 (MQA 언폴딩을 위해 볼륨을 100%로 설정)"
+            "value": "소프트웨어 볼륨 활성 (MQA 언폴딩을 위해 볼륨을 %@로 설정)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Głośność programowa aktywna (ustaw 100% dla unfolding MQA)"
+            "value": "Głośność programowa aktywna (ustaw %@ dla unfolding MQA)"
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volume por software ativo (ajuste para 100% para unfolding MQA)"
+            "value": "Volume por software ativo (ajuste para %@ para unfolding MQA)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Программная громкость активна (установите 100% для MQA)"
+            "value": "Программная громкость активна (установите %@ для MQA)"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "เปิดใช้ระดับเสียงซอฟต์แวร์อยู่ (ตั้งระดับเสียงเป็น 100% เพื่อถอดรหัส MQA)"
+            "value": "เปิดใช้ระดับเสียงซอฟต์แวร์อยู่ (ตั้งระดับเสียงเป็น %@ เพื่อถอดรหัส MQA)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yazılım sesi etkin (MQA açılımı için sesi %100 yapın)"
+            "value": "Yazılım sesi etkin (MQA açılımı için sesi %@ yapın)"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Âm lượng phần mềm đang bật (đặt âm lượng 100% để giải mã MQA)"
+            "value": "Âm lượng phần mềm đang bật (đặt âm lượng %@ để giải mã MQA)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "软件音量已启用（请将音量设为 100% 以展开 MQA）"
+            "value": "软件音量已启用（请将音量设为 %@ 以展开 MQA）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "軟體音量啟用中（請將音量設為 100% 以展開 MQA）"
+            "value": "軟體音量啟用中（請將音量設為 %@ 以展開 MQA）"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "軟件音量啟用中（請將音量設為 100% 以展開 MQA）"
+            "value": "軟件音量啟用中（請將音量設為 %@ 以展開 MQA）"
           }
         },
         "zh-TW": {
           "stringUnit": {
             "state": "translated",
-            "value": "軟體音量啟用中（請將音量設為 100% 以展開 MQA）"
+            "value": "軟體音量啟用中（請將音量設為 %@ 以展開 MQA）"
           }
         }
       }
@@ -223757,121 +223757,121 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jeder DAC startet wie neu, mit höchstens 40 % Lautstärke. Beim angeschlossenen DAC gilt das sofort."
+            "value": "Jeder DAC startet wie neu, mit höchstens %@ Lautstärke. Beim angeschlossenen DAC gilt das sofort."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Every DAC will start as new, at 40% volume or lower. The connected DAC changes now."
+            "value": "Every DAC will start as new, at %@ volume or lower. The connected DAC changes now."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Todos los DAC empezarán como nuevos, con el volumen al 40 % o menos. El DAC conectado cambia ahora."
+            "value": "Todos los DAC empezarán como nuevos, con el volumen al %@ o menos. El DAC conectado cambia ahora."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Chaque DAC repartira comme neuf, à 40 % de volume ou moins. Le DAC connecté change immédiatement."
+            "value": "Chaque DAC repartira comme neuf, à %@ de volume ou moins. Le DAC connecté change immédiatement."
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "כל DAC יתחיל כמו חדש, בעוצמה של 40% או פחות. ה‑DAC המחובר ישתנה עכשיו."
+            "value": "כל DAC יתחיל כמו חדש, בעוצמה של %@ או פחות. ה‑DAC המחובר ישתנה עכשיו."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "हर DAC नए की तरह, 40% या उससे कम वॉल्यूम पर शुरू होगा। जुड़ा हुआ DAC अभी बदल जाएगा।"
+            "value": "हर DAC नए की तरह, %@ या उससे कम वॉल्यूम पर शुरू होगा। जुड़ा हुआ DAC अभी बदल जाएगा।"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Setiap DAC akan mulai seperti baru, dengan volume 40% atau lebih rendah. DAC yang tersambung berubah sekarang."
+            "value": "Setiap DAC akan mulai seperti baru, dengan volume %@ atau lebih rendah. DAC yang tersambung berubah sekarang."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ogni DAC ripartirà come nuovo, con volume al 40% o inferiore. Il DAC collegato cambia subito."
+            "value": "Ogni DAC ripartirà come nuovo, con volume al %@ o inferiore. Il DAC collegato cambia subito."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべての DAC は新規扱いになり、音量は 40% 以下で始まります。接続中の DAC にはすぐ反映されます。"
+            "value": "すべての DAC は新規扱いになり、音量は %@ 以下で始まります。接続中の DAC にはすぐ反映されます。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "모든 DAC가 새 장치처럼 40% 이하의 볼륨으로 시작합니다. 연결된 DAC에는 바로 적용됩니다."
+            "value": "모든 DAC가 새 장치처럼 %@ 이하의 볼륨으로 시작합니다. 연결된 DAC에는 바로 적용됩니다."
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Każdy DAC zacznie jak nowy, z głośnością 40% lub niższą. Podłączony DAC zmieni się od razu."
+            "value": "Każdy DAC zacznie jak nowy, z głośnością %@ lub niższą. Podłączony DAC zmieni się od razu."
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Todos os DACs começarão como novos, com volume em 40% ou menos. O DAC conectado muda agora."
+            "value": "Todos os DACs começarão como novos, com volume em %@ ou menos. O DAC conectado muda agora."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Каждый ЦАП начнёт как новый, с громкостью 40% или ниже. У подключённого ЦАП это изменится сразу."
+            "value": "Каждый ЦАП начнёт как новый, с громкостью %@ или ниже. У подключённого ЦАП это изменится сразу."
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "DAC ทุกตัวจะเริ่มใหม่ที่ระดับเสียง 40% หรือต่ำกว่า DAC ที่เชื่อมต่ออยู่จะเปลี่ยนทันที"
+            "value": "DAC ทุกตัวจะเริ่มใหม่ที่ระดับเสียง %@ หรือต่ำกว่า DAC ที่เชื่อมต่ออยู่จะเปลี่ยนทันที"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Her DAC yeni gibi, %40 veya daha düşük ses düzeyiyle başlar. Bağlı DAC hemen değişir."
+            "value": "Her DAC yeni gibi, %@ veya daha düşük ses düzeyiyle başlar. Bağlı DAC hemen değişir."
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mọi DAC sẽ bắt đầu như mới, với âm lượng 40% hoặc thấp hơn. DAC đang kết nối thay đổi ngay."
+            "value": "Mọi DAC sẽ bắt đầu như mới, với âm lượng %@ hoặc thấp hơn. DAC đang kết nối thay đổi ngay."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "所有 DAC 都会按新设备处理，音量从 40% 或更低开始。当前连接的 DAC 立即生效。"
+            "value": "所有 DAC 都会按新设备处理，音量从 %@ 或更低开始。当前连接的 DAC 立即生效。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "所有 DAC 都會視為新裝置，音量從 40% 或更低開始。目前連接的 DAC 會立即變更。"
+            "value": "所有 DAC 都會視為新裝置，音量從 %@ 或更低開始。目前連接的 DAC 會立即變更。"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "所有 DAC 都會視作新裝置，音量由 40% 或更低開始。目前連接的 DAC 會即時更改。"
+            "value": "所有 DAC 都會視作新裝置，音量由 %@ 或更低開始。目前連接的 DAC 會即時更改。"
           }
         },
         "zh-TW": {
           "stringUnit": {
             "state": "translated",
-            "value": "所有 DAC 都會視為新裝置，音量從 40% 或更低開始。目前連接的 DAC 會立即變更。"
+            "value": "所有 DAC 都會視為新裝置，音量從 %@ 或更低開始。目前連接的 DAC 會立即變更。"
           }
         }
       }
@@ -235888,13 +235888,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "100% on repeat"
+            "value": "Always on repeat"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "100% en bucle"
+            "value": "Siempre en bucle"
           }
         },
         "fr": {
@@ -235948,7 +235948,7 @@
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "100% no repeat"
+            "value": "Sempre no repeat"
           }
         },
         "ru": {
@@ -235960,7 +235960,7 @@
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "100% on repeat"
+            "value": "ฟังซ้ำตลอด"
           }
         },
         "tr": {
@@ -283257,121 +283257,121 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "DSD-Streams für kompatible USB-DACs kapseln (erfordert 100 % Lautstärke)"
+            "value": "DSD-Streams für kompatible USB-DACs kapseln (erfordert %@ Lautstärke)"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Encapsulate DSD streams for compatible USB DACs (requires 100% volume)"
+            "value": "Encapsulate DSD streams for compatible USB DACs (requires %@ volume)"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Encapsula flujos DSD para DAC USB compatibles (requiere volumen al 100 %)"
+            "value": "Encapsula flujos DSD para DAC USB compatibles (requiere volumen al %@)"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Encapsule les flux DSD pour les DAC USB compatibles (nécessite 100 % de volume)"
+            "value": "Encapsule les flux DSD pour les DAC USB compatibles (nécessite %@ de volume)"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "עוטף זרמי DSD עבור התקני USB DAC תואמים (דורש עוצמה של 100%)"
+            "value": "עוטף זרמי DSD עבור התקני USB DAC תואמים (דורש עוצמה של %@)"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "संगत USB DAC के लिए DSD स्ट्रीम को इनकैप्सुलेट करें (100% वॉल्यूम आवश्यक)"
+            "value": "संगत USB DAC के लिए DSD स्ट्रीम को इनकैप्सुलेट करें (%@ वॉल्यूम आवश्यक)"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enkapsulasi aliran DSD untuk USB DAC yang kompatibel (memerlukan volume 100%)"
+            "value": "Enkapsulasi aliran DSD untuk USB DAC yang kompatibel (memerlukan volume %@)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Incapsula i flussi DSD per DAC USB compatibili (richiede volume al 100%)"
+            "value": "Incapsula i flussi DSD per DAC USB compatibili (richiede volume al %@)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "対応 USB DAC 向けに DSD ストリームをカプセル化します（音量 100% が必要）"
+            "value": "対応 USB DAC 向けに DSD ストリームをカプセル化します（音量 %@ が必要）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "호환되는 USB DAC용으로 DSD 스트림을 캡슐화합니다(볼륨 100% 필요)"
+            "value": "호환되는 USB DAC용으로 DSD 스트림을 캡슐화합니다(볼륨 %@ 필요)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enkapsuluje strumienie DSD dla zgodnych USB DAC (wymaga głośności 100%)"
+            "value": "Enkapsuluje strumienie DSD dla zgodnych USB DAC (wymaga głośności %@)"
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Encapsula fluxos DSD para DACs USB compatíveis (requer volume em 100%)"
+            "value": "Encapsula fluxos DSD para DACs USB compatíveis (requer volume em %@)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Инкапсулирует потоки DSD для совместимых USB ЦАП (требуется громкость 100%)"
+            "value": "Инкапсулирует потоки DSD для совместимых USB ЦАП (требуется громкость %@)"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ห่อหุ้มสตรีม DSD สำหรับ USB DAC ที่รองรับ (ต้องตั้งระดับเสียง 100%)"
+            "value": "ห่อหุ้มสตรีม DSD สำหรับ USB DAC ที่รองรับ (ต้องตั้งระดับเสียง %@)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uyumlu USB DAC’ler için DSD akışlarını kapsüller (%100 ses düzeyi gerekir)"
+            "value": "Uyumlu USB DAC’ler için DSD akışlarını kapsüller (%@ ses düzeyi gerekir)"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Đóng gói luồng DSD cho USB DAC tương thích (cần âm lượng 100%)"
+            "value": "Đóng gói luồng DSD cho USB DAC tương thích (cần âm lượng %@)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "为兼容的 USB DAC 封装 DSD 音频流（需 100% 音量）"
+            "value": "为兼容的 USB DAC 封装 DSD 音频流（需 %@ 音量）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "為相容的 USB DAC 封裝 DSD 音訊串流（需 100% 音量）"
+            "value": "為相容的 USB DAC 封裝 DSD 音訊串流（需 %@ 音量）"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "為相容嘅 USB DAC 封裝 DSD 串流（需要 100% 音量）"
+            "value": "為相容嘅 USB DAC 封裝 DSD 串流（需要 %@ 音量）"
           }
         },
         "zh-TW": {
           "stringUnit": {
             "state": "translated",
-            "value": "為相容的 USB DAC 封裝 DSD 音訊串流（需 100% 音量）"
+            "value": "為相容的 USB DAC 封裝 DSD 音訊串流（需 %@ 音量）"
           }
         }
       }

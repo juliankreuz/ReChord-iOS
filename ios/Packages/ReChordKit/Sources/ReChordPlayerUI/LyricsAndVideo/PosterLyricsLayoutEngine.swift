@@ -232,22 +232,24 @@ struct PosterMeasuredLayout {
         side: PosterLineSide,
         spaceFactor: Double
     ) -> PosterMeasuredLayout {
+        let safeMaxWidth = (maxWidth.isFinite && maxWidth > 0) ? min(16_384.0, max(1.0, maxWidth)) : 1.0
+        let safeMaxHeight = (maxHeight.isFinite && maxHeight > 0) ? min(16_384.0, max(1.0, maxHeight)) : 1.0
         guard !words.isEmpty else {
             return PosterMeasuredLayout(
                 cells: [],
                 totalHeight: 0,
                 subCells: [],
-                fitWidth: maxWidth,
-                maxWidth: maxWidth,
+                fitWidth: max(1.0, safeMaxWidth * 0.94),
+                maxWidth: safeMaxWidth,
                 side: side
             )
         }
 
-        let fitWidth = max(1.0, maxWidth * 0.94)
+        let fitWidth = max(1.0, safeMaxWidth * 0.94)
         let safeMaxBase = sanitizedFontSize(maxBase, fallback: 28.0)
         let multiSub = subTexts.count > 1
         let subGap = multiSub ? 4.0 : 6.0
-        let subMaxLines = (multiSub && (maxHeight < 160.0 || isBackground)) ? 1 : 2
+        let subMaxLines = (multiSub && (safeMaxHeight < 160.0 || isBackground)) ? 1 : 2
         let subMinFloor = multiSub ? 11.0 : 13.0
         let subMax = multiSub ? 18.0 : 22.0
         let subScaleRatio = multiSub ? 0.27 : 0.32
@@ -308,7 +310,7 @@ struct PosterMeasuredLayout {
             totalH += rowH
 
             return FitCandidate(
-                base: candidateBase,
+                base: safeBase,
                 sizes: sizes,
                 rows: rows,
                 space: space,
@@ -319,7 +321,7 @@ struct PosterMeasuredLayout {
                     fitWidth: fitWidth,
                     primaryHeight: totalH,
                     subsHeight: subsHeight,
-                    maxHeight: maxHeight
+                    maxHeight: safeMaxHeight
                 )
             )
         }
@@ -353,8 +355,8 @@ struct PosterMeasuredLayout {
             let rowStartX: Double
             switch side {
             case .left: rowStartX = 0.0
-            case .center: rowStartX = max(0.0, (maxWidth - rowWidth) * 0.5)
-            case .right: rowStartX = max(0.0, maxWidth - rowWidth)
+            case .center: rowStartX = max(0.0, (safeMaxWidth - rowWidth) * 0.5)
+            case .right: rowStartX = max(0.0, safeMaxWidth - rowWidth)
             }
 
             if rowIsRtl {
@@ -362,7 +364,7 @@ struct PosterMeasuredLayout {
                 for k in i..<j {
                     let sz = chosen.sizes[k]
                     let sc = scales[k]
-                    let fontSize = chosen.base * sc
+                    let fontSize = sanitizedFontSize(chosen.base * sc, fallback: chosen.base)
                     let y = rowTop + (rowHeight - sz.h)
                     let x = max(0.0, rightCursor - sz.w)
                     frames.append(PosterWordFrame(
@@ -371,7 +373,7 @@ struct PosterMeasuredLayout {
                         endMs: words[k].endMs,
                         sungLength: words[k].sungLength,
                         fontSize: fontSize,
-                        restScale: sc > 1.0 ? (1.0 / sc) : 1.0,
+                        restScale: (sc.isFinite && sc > 1.0) ? (1.0 / sc) : 1.0,
                         x: x,
                         y: y,
                         width: sz.w,
@@ -385,7 +387,7 @@ struct PosterMeasuredLayout {
                 for k in i..<j {
                     let sz = chosen.sizes[k]
                     let sc = scales[k]
-                    let fontSize = chosen.base * sc
+                    let fontSize = sanitizedFontSize(chosen.base * sc, fallback: chosen.base)
                     let y = rowTop + (rowHeight - sz.h)
                     frames.append(PosterWordFrame(
                         text: words[k].text,
@@ -393,7 +395,7 @@ struct PosterMeasuredLayout {
                         endMs: words[k].endMs,
                         sungLength: words[k].sungLength,
                         fontSize: fontSize,
-                        restScale: sc > 1.0 ? (1.0 / sc) : 1.0,
+                        restScale: (sc.isFinite && sc > 1.0) ? (1.0 / sc) : 1.0,
                         x: cx,
                         y: y,
                         width: sz.w,
@@ -428,7 +430,7 @@ struct PosterMeasuredLayout {
             totalHeight: cursorY,
             subCells: subCells,
             fitWidth: fitWidth,
-            maxWidth: maxWidth,
+            maxWidth: safeMaxWidth,
             side: side
         )
     }

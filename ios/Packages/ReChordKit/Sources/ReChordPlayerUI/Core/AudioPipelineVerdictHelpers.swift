@@ -151,9 +151,10 @@ enum AudioPipelineFormatter {
             return format.isDoPActive ? "Yes (CoreAudio USB DoP)" : "Yes (CoreAudio USB native rate)"
         }
         if assessment.dsdBlockedBySoftwareVolume {
-            return ReChordL10n.string(
+            return ReChordL10n.format(
                 "pipeline_dsd_pcm_software_volume",
-                fallback: "No — DSD converted to PCM (set volume to 100% for DoP)"
+                fallback: "No — DSD converted to PCM (set volume to %@ for DoP)",
+                (1.0).formatted(.percent)
             )
         }
         if let firstDeduction = assessment.deductions.first {
@@ -166,15 +167,17 @@ enum AudioPipelineFormatter {
     static func mqaPassthroughStatus(assessment: AudioFidelity.Assessment, isMqa: Bool) -> String? {
         guard isMqa else { return nil }
         if assessment.isMqaPassthrough {
-            return ReChordL10n.string(
+            return ReChordL10n.format(
                 "pipeline_mqa_passthrough_active",
-                fallback: "Active (100% bit-exact unfolding)"
+                fallback: "Active (%@ bit-exact unfolding)",
+                (1.0).formatted(.percent)
             )
         }
         if assessment.mqaNeedsUnityVolume {
-            return ReChordL10n.string(
+            return ReChordL10n.format(
                 "pipeline_mqa_software_volume",
-                fallback: "Software volume active (set volume to 100% for MQA unfolding)"
+                fallback: "Software volume active (set volume to %@ for MQA unfolding)",
+                (1.0).formatted(.percent)
             )
         }
         return ReChordL10n.string(

@@ -15,7 +15,8 @@ extension AudioTagEditor {
         LyricsSerializer.wordLyricsTagField.uppercased(),
     ]
 
-    /// Returns true if the given song supports atomic lossless in-file lyrics embedding (`.flac`, `.mp3`, `.m4a`, `.mp4`, `.webm`).
+    /// Returns true if the given song supports atomic lossless in-file lyrics embedding
+    /// (`.flac`, `.mp3`, `.m4a`, `.m4b`, `.mp4`, `.alac`, `.webm`, `.ogg`, `.oga`, `.opus`).
     public static func canEmbedLyrics(for song: Song) -> Bool {
         guard !LyricsSerializer.isCueVirtualSlice(song), !song.isCueSplitTrack, let url = song.localURL else {
             return false
@@ -25,8 +26,8 @@ extension AudioTagEditor {
 
     // MARK: - Embedded Lyrics Reading
 
-    /// Reads embedded lyrics off the main thread from FLAC (`RECHORD_LYRICS` / `LYRICS` / `UNSYNCEDLYRICS`),
-    /// MP3 (`TXXX:RECHORD_LYRICS` / `USLT`), WebM/Matroska (`LYRICS`), MP4/M4A (`©lyr`), or AVFoundation-supported containers.
+    /// Reads embedded lyrics off the main thread from FLAC / Ogg / Opus (`RECHORD_LYRICS` / `LYRICS` / `UNSYNCEDLYRICS`),
+    /// MP3 (`TXXX:RECHORD_LYRICS` / `USLT`), WebM/Matroska (`LYRICS`), MP4/M4A/M4B/ALAC (`©lyr`), or AVFoundation-supported containers.
     /// Prefers word-timed `RECHORD_LYRICS` over standard lyrics. Fails closed (`nil`) on missing/corrupt data.
     public static func readEmbeddedLyrics(from url: URL) async -> String? {
         let ext = url.pathExtension.lowercased()
@@ -51,7 +52,12 @@ extension AudioTagEditor {
                 guard let rawLyrics = readMatroskaTags(from: url)?.lyrics else { return nil }
                 return sanitizedLyrics(rawLyrics)
             }.value
-        } else if ext == "m4a" || ext == "mp4" {
+        } else if ext == "ogg" || ext == "oga" || ext == "opus" {
+            return await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
+                return readOggEmbeddedLyrics(data)
+            }.value
+        } else if ext == "m4a" || ext == "mp4" || ext == "m4b" || ext == "alac" {
             let mp4Result: String? = await Task.detached(priority: .userInitiated) {
                 guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
                       let rawLyrics = readMP4Tags(data)?.lyrics else { return nil }
@@ -214,7 +220,7 @@ extension AudioTagEditor {
                 }
             }
 
-            if ext == "m4a" || ext == "mp4" || ext == "webm" {
+            if ext == "m4a" || ext == "mp4" || ext == "m4b" || ext == "alac" || ext == "webm" || ext == "ogg" || ext == "oga" || ext == "opus" {
                 guard initialSize <= Self.maxInMemoryContainerBytes else {
                     throw AudioTagEditorError.malformedContainer("Container exceeds 256 MB in-memory lyrics rewrite ceiling.")
                 }
@@ -227,6 +233,8 @@ extension AudioTagEditor {
                 let updated: Data
                 if ext == "webm" {
                     updated = try rewriteMatroskaLyrics(raw, lyrics: expectedReadBack)
+                } else if ext == "ogg" || ext == "oga" || ext == "opus" {
+                    updated = try rewriteOggLyrics(raw, plainOrSynced: cleanPlain, enhancedLrc: cleanEnhanced)
                 } else {
                     updated = try rewriteMP4Lyrics(raw, lyrics: expectedReadBack)
                 }
@@ -249,6 +257,10 @@ extension AudioTagEditor {
                     guard let verified = readMatroskaTags(verifyData)?.lyrics,
                           sanitizedLyrics(verified) == expectedReadBack else {
                         throw AudioTagEditorError.readBackVerificationFailed("WebM lyrics did not match written payload.")
+                    }
+                } else if ext == "ogg" || ext == "oga" || ext == "opus" {
+                    guard readOggEmbeddedLyrics(verifyData) == expectedReadBack else {
+                        throw AudioTagEditorError.readBackVerificationFailed("Ogg/Opus lyrics did not match written payload.")
                     }
                 } else {
                     guard let verified = readMP4Tags(verifyData)?.lyrics,
@@ -899,7 +911,7 @@ extension AudioTagEditor {
         return nil
     }
 
-    private static func sanitizedLyrics(_ raw: String) -> String? {
+    static func sanitizedLyrics(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\0").union(.whitespacesAndNewlines))
         guard !trimmed.isEmpty else { return nil }
         if trimmed.count <= maxEmbeddedLyricsChars {

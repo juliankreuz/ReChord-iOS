@@ -35,8 +35,10 @@ public struct LocalBatchTagEditorSheet: View {
     @State private var releaseDateDraft: String
     @State private var discNumberDraft: String
     @State private var pendingArtworkData: Data?
+    @State private var cachedPendingArtworkImage: Image?
     @State private var showChangeArtwork = false
     @State private var isSaving = false
+    @State private var didFinishWithFallback = false
     @State private var completedCount = 0
     @State private var totalCount = 0
     @State private var statusBanner: String?
@@ -130,16 +132,25 @@ public struct LocalBatchTagEditorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(ReChordL10n.string("cancel", fallback: "Cancel")) { dismiss() }
-                        .disabled(isSaving)
+                if !didFinishWithFallback {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(ReChordL10n.string("cancel", fallback: "Cancel")) { dismiss() }
+                            .disabled(isSaving)
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(ReChordL10n.string("save", fallback: "Save")) {
-                        save()
+                    if didFinishWithFallback {
+                        Button(ReChordL10n.string("done", fallback: "Done")) {
+                            dismiss()
+                        }
+                        .fontWeight(.semibold)
+                    } else {
+                        Button(ReChordL10n.string("save", fallback: "Save")) {
+                            save()
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(isSaving || !currentPatch.hasAnyChanges || songs.isEmpty)
                     }
-                    .fontWeight(.semibold)
-                    .disabled(isSaving || !currentPatch.hasAnyChanges || songs.isEmpty)
                 }
             }
             .sheet(isPresented: $showChangeArtwork) {
@@ -148,6 +159,7 @@ public struct LocalBatchTagEditorSheet: View {
                     navigationTitle: ReChordL10n.string("change_artwork", fallback: "Change artwork")
                 ) { jpegData in
                     pendingArtworkData = jpegData
+                    cachedPendingArtworkImage = Self.decodeArtworkPreview(jpegData)
                 }
                 .environment(\.rechordThemePreference, themePreference)
             }
@@ -160,7 +172,7 @@ public struct LocalBatchTagEditorSheet: View {
     private func summaryColumn(artworkSize: CGFloat) -> some View {
         VStack(spacing: 12) {
             ZStack {
-                if let previewImage = decodedPendingArtworkImage {
+                if let previewImage = cachedPendingArtworkImage {
                     previewImage
                         .resizable()
                         .scaledToFill()
@@ -203,15 +215,16 @@ public struct LocalBatchTagEditorSheet: View {
                     .overlay(Capsule().stroke(colors.outline, lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
-                .disabled(isSaving)
+                .disabled(isSaving || didFinishWithFallback)
 
                 if pendingArtworkData != nil {
                     Button(ReChordL10n.string("clear", fallback: "Clear")) {
                         pendingArtworkData = nil
+                        cachedPendingArtworkImage = nil
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(colors.onSurfaceVariant)
-                    .disabled(isSaving)
+                    .disabled(isSaving || didFinishWithFallback)
                 }
             }
 
@@ -235,6 +248,30 @@ public struct LocalBatchTagEditorSheet: View {
 
     private var fieldsColumn: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if isSaving {
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(value: Double(completedCount), total: Double(max(1, totalCount)))
+                        .tint(colors.primary)
+                    Text(String(
+                        format: ReChordL10n.string("batch_tags_saving_progress", fallback: "Updating tags (%d/%d)…"),
+                        completedCount,
+                        totalCount
+                    ))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(colors.onSurfaceVariant)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if let statusBanner {
+                Text(statusBanner)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(colors.onBackground)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
             Text(ReChordL10n.string("metadata", fallback: "Metadata").uppercased())
                 .font(.caption.weight(.semibold))
                 .tracking(0.4)
@@ -283,30 +320,6 @@ public struct LocalBatchTagEditorSheet: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .stroke(colors.isAmoled ? colors.outline : Color.clear, lineWidth: 0.75)
             )
-
-            if isSaving {
-                VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(value: Double(completedCount), total: Double(max(1, totalCount)))
-                        .tint(colors.primary)
-                    Text(String(
-                        format: ReChordL10n.string("batch_tags_saving_progress", fallback: "Updating tags (%d/%d)…"),
-                        completedCount,
-                        totalCount
-                    ))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(colors.onSurfaceVariant)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else if let statusBanner {
-                Text(statusBanner)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(colors.onBackground)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(colors.surfaceVariant, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
         }
     }
 
@@ -318,14 +331,13 @@ public struct LocalBatchTagEditorSheet: View {
             TextField(placeholder, text: text)
                 .font(.body)
                 .foregroundStyle(colors.onBackground)
-                .disabled(isSaving)
+                .disabled(isSaving || didFinishWithFallback)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
-    private var decodedPendingArtworkImage: Image? {
-        guard let data = pendingArtworkData else { return nil }
+    private static func decodeArtworkPreview(_ data: Data) -> Image? {
         #if canImport(UIKit)
         if let ui = UIImage(data: data) {
             return Image(uiImage: ui)
@@ -390,7 +402,11 @@ public struct LocalBatchTagEditorSheet: View {
             }
 
             onCompleted(result)
-            dismiss()
+            if result.appOnlyCount == 0 {
+                dismiss()
+            } else {
+                didFinishWithFallback = true
+            }
         }
     }
 }

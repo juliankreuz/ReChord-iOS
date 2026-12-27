@@ -123,4 +123,224 @@ struct PersistedQueueStoreTests {
         await engine2.restorePersistedQueueIfNeeded()
         #expect(engine2.queue.items.isEmpty)
     }
+
+    @Test("PersistedQueueStore drops stale out-of-order generation writes and recovers cleanly from corrupt JSON")
+    func generationOrderingAndCorruptRecovery() async throws {
+        let fileURL = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        // Seed corrupt JSON and verify loadForColdStart returns nil yet still opens the write gate.
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{corrupt".utf8).write(to: fileURL)
+        let store = PersistedQueueStore(storageURL: fileURL)
+        let corruptResult = await store.loadForColdStart(localOnly: false)
+        #expect(corruptResult == nil)
+
+        let qNew = QueueEngine.startContext(songs: [makeSong(id: "new", local: true)], startIndex: 0, shuffle: false, repeatMode: .off)
+        let qOld = QueueEngine.startContext(songs: [makeSong(id: "old", local: true)], startIndex: 0, shuffle: false, repeatMode: .off)
+        let snapNew = try #require(PersistedQueueSnapshot.from(queue: qNew, positionSeconds: 12.0))
+        let snapOld = try #require(PersistedQueueSnapshot.from(queue: qOld, positionSeconds: 3.0))
+
+        // Newer generation arrives first; older generation arriving later must NOT overwrite disk.
+        await store.save(snapNew, allowBeforeRestore: false, generation: 5)
+        await store.save(snapOld, allowBeforeRestore: false, generation: 4)
+        await store.save(nil, allowBeforeRestore: false, generation: 3)
+
+        let reloaded = try #require(await PersistedQueueStore(storageURL: fileURL).loadForColdStart(localOnly: false))
+        #expect(reloaded.queue.items.map(\.videoId) == ["new"])
+    }
+
+    @Test("Engine persist guard prevents wiping disk between actor restore and MainActor queue apply")
+    @MainActor
+    func coldStartEnginePersistGuardPreventsWipeBeforeMainActorApply() async throws {
+        let fileURL = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let seedStore = PersistedQueueStore(storageURL: fileURL)
+        let seedQueue = QueueEngine.startContext(
+            songs: [makeSong(id: "keep1", local: true), makeSong(id: "keep2", local: true)],
+            startIndex: 0,
+            shuffle: false,
+            repeatMode: .off
+        )
+        let snap = try #require(PersistedQueueSnapshot.from(queue: seedQueue, positionSeconds: 33.0))
+        await seedStore.save(snap, allowBeforeRestore: true)
+
+        let suiteName = "com.rechord.tests.persistedqueue.race.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+
+        let sharedStore = PersistedQueueStore(storageURL: fileURL)
+        let engine = ReChordPlayerEngine(settings: settings, deferAudioSetup: true, queueStore: sharedStore)
+
+        // Simulate the exact cold-start race window: actor has finished loadForColdStart (opening
+        // its own gate), while MainActor has not yet applied restored queue / set hasCompletedColdStartRestore.
+        let preloaded = await sharedStore.loadForColdStart(localOnly: false)
+        #expect(preloaded != nil)
+        #expect(engine.hasCompletedColdStartRestore == false)
+        #expect(engine.queue.items.isEmpty)
+
+        // Background lifecycle flush arriving in this window MUST be ignored instead of persisting empty queue.
+        engine.persistQueueNow()
+        #expect(engine.queuePersistTask == nil)
+        await engine.queuePersistTask?.value
+
+        engine.schedulePersistQueue(fromUserMutation: false, immediate: true)
+        #expect(engine.queuePersistTask == nil)
+        await engine.queuePersistTask?.value
+
+        let stillOnDisk = try #require(await PersistedQueueStore(storageURL: fileURL).loadForColdStart(localOnly: false))
+        #expect(stillOnDisk.queue.items.map(\.videoId) == ["keep1", "keep2"])
+        #expect(abs(stillOnDisk.positionSeconds - 33.0) < 0.01)
+    }
+
+    private actor ResolverGate {
+        private var entered = false
+        private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+        private var outcome: Result<RemoteAudioSource, Error>?
+        private var outcomeWaiters: [CheckedContinuation<RemoteAudioSource, Error>] = []
+
+        func waitInsideResolver() async throws -> RemoteAudioSource {
+            entered = true
+            let ew = enterWaiters
+            enterWaiters.removeAll()
+            for w in ew { w.resume() }
+
+            if let outcome {
+                return try outcome.get()
+            }
+            return try await withCheckedThrowingContinuation { cont in
+                if let outcome {
+                    cont.resume(with: outcome)
+                } else {
+                    outcomeWaiters.append(cont)
+                }
+            }
+        }
+
+        func waitUntilEntered() async {
+            if entered { return }
+            await withCheckedContinuation { cont in
+                if entered { cont.resume() } else { enterWaiters.append(cont) }
+            }
+        }
+
+        func finish(with result: Result<RemoteAudioSource, Error>) {
+            outcome = result
+            let waiters = outcomeWaiters
+            outcomeWaiters.removeAll()
+            for w in waiters { w.resume(with: result) }
+        }
+    }
+
+    @Test("Seeking during in-flight remote resolve is preserved on error and consumed when resolve finishes")
+    @MainActor
+    func inFlightResolveSeekPreservedOnErrorAndConsumedOnCompletion() async throws {
+        let fileURL = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let suiteName = "com.rechord.tests.persistedqueue.seek.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+
+        let onlineSong = makeSong(id: "yt_inflight", local: false)
+        let seedStore = PersistedQueueStore(storageURL: fileURL)
+        let seedQueue = QueueEngine.startContext(songs: [onlineSong], startIndex: 0, shuffle: false, repeatMode: .off)
+        let snap = try #require(PersistedQueueSnapshot.from(queue: seedQueue, positionSeconds: 64.0))
+        await seedStore.save(snap, allowBeforeRestore: true)
+
+        let engine = ReChordPlayerEngine(settings: settings, deferAudioSetup: true, queueStore: PersistedQueueStore(storageURL: fileURL))
+        await engine.restorePersistedQueueIfNeeded()
+
+        // Part 1: Resolve fails after user seeks in-flight -> new seek offset (145s) must NOT be clobbered back to 64s.
+        let failGate = ResolverGate()
+        engine.remoteStreamResolver = { _ in
+            try await failGate.waitInsideResolver()
+        }
+        engine.resume()
+        await failGate.waitUntilEntered()
+
+        engine.seek(to: 145.0)
+        #expect(engine.pendingRestoredStartOffset?.videoId == "yt_inflight")
+        #expect(abs((engine.pendingRestoredStartOffset?.seconds ?? 0) - 145.0) < 0.01)
+
+        await failGate.finish(with: .failure(URLError(.notConnectedToInternet)))
+        await engine.resolveTask?.value
+
+        #expect(engine.pendingRestoredStartOffset?.videoId == "yt_inflight")
+        #expect(abs((engine.pendingRestoredStartOffset?.seconds ?? 0) - 145.0) < 0.01)
+        #expect(abs(engine.clock.currentTime - 145.0) < 0.01)
+
+        // Part 2: Resolve fails after user seeks back to 0:00 in-flight -> 0:00 must NOT snap back to 145s.
+        let zeroGate = ResolverGate()
+        engine.remoteStreamResolver = { _ in
+            try await zeroGate.waitInsideResolver()
+        }
+        engine.resume()
+        await zeroGate.waitUntilEntered()
+
+        engine.seek(to: 0.0)
+        await zeroGate.finish(with: .failure(URLError(.notConnectedToInternet)))
+        await engine.resolveTask?.value
+
+        #expect(engine.pendingRestoredStartOffset?.videoId == "yt_inflight")
+        #expect(abs((engine.pendingRestoredStartOffset?.seconds ?? -1) - 0.0) < 0.01)
+        #expect(abs(engine.clock.currentTime - 0.0) < 0.01)
+
+        // Part 3: Resolve completes after user seeks in-flight -> pending offset (175s) must be consumed.
+        let completeGate = ResolverGate()
+        engine.remoteStreamResolver = { _ in
+            try await completeGate.waitInsideResolver()
+        }
+        engine.resume()
+        await completeGate.waitUntilEntered()
+
+        engine.seek(to: 175.0)
+        let missingLocal = URL(fileURLWithPath: "/nonexistent/rechord_test_missing_\(UUID().uuidString).flac")
+        await completeGate.finish(with: .success(RemoteAudioSource(url: missingLocal, codecName: "FLAC")))
+        await engine.resolveTask?.value
+
+        #expect(engine.pendingRestoredStartOffset == nil)
+        engine.stop()
+    }
+
+    @Test("Unloaded remote seek updates pending offset, stop() clears it, and refreshMetadataInQueue clears cached artwork ID")
+    @MainActor
+    func unloadedRemoteSeekStopAndMetadataRefresh() async throws {
+        let fileURL = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let suiteName = "com.rechord.tests.persistedqueue.edge.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+
+        let onlineSong = makeSong(id: "yt_cold", local: false)
+        let seedStore = PersistedQueueStore(storageURL: fileURL)
+        let seedQueue = QueueEngine.startContext(songs: [onlineSong], startIndex: 0, shuffle: false, repeatMode: .off)
+        let snap = try #require(PersistedQueueSnapshot.from(queue: seedQueue, positionSeconds: 64.0))
+        await seedStore.save(snap, allowBeforeRestore: true)
+
+        let engine = ReChordPlayerEngine(settings: settings, deferAudioSetup: true, queueStore: PersistedQueueStore(storageURL: fileURL))
+        await engine.restorePersistedQueueIfNeeded()
+
+        // Simulate failed/cancelled remote resolve leaving usingRemoteTransport == true with nil audioPlayer.
+        engine.usingRemoteTransport = true
+        engine.seek(to: 118.0)
+        #expect(engine.pendingRestoredStartOffset?.videoId == "yt_cold")
+        #expect(abs((engine.pendingRestoredStartOffset?.seconds ?? 0) - 118.0) < 0.01)
+
+        // refreshMetadataInQueue invalidates cachedNowPlayingArtworkSongId for the active song.
+        engine.cachedNowPlayingArtworkSongId = "yt_cold"
+        let updatedSong = onlineSong.applyingTagUpdates(title: "Renamed Track")
+        engine.refreshMetadataInQueue(for: [updatedSong])
+        #expect(engine.currentSong?.title == "Renamed Track")
+        #expect(engine.cachedNowPlayingArtworkSongId == nil)
+
+        // stop() clears pendingRestoredStartOffset so fresh playback starts from 0:00.
+        engine.stop()
+        #expect(engine.pendingRestoredStartOffset == nil)
+    }
 }

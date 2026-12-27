@@ -7,12 +7,36 @@ extension InnerTubeParser {
     static func collectShelves(
         in node: Any,
         fallbackArtist: String? = nil,
+        albumHeaderYear: Int? = nil,
+        into shelves: inout [BrowseShelf]
+    ) {
+        var didStampAlbumHeaderYear = false
+        collectShelves(
+            in: node,
+            fallbackArtist: fallbackArtist,
+            albumHeaderYear: albumHeaderYear,
+            didStampAlbumHeaderYear: &didStampAlbumHeaderYear,
+            into: &shelves
+        )
+    }
+
+    private static func collectShelves(
+        in node: Any,
+        fallbackArtist: String?,
+        albumHeaderYear: Int?,
+        didStampAlbumHeaderYear: inout Bool,
         into shelves: inout [BrowseShelf]
     ) {
         guard let dict = node as? [String: Any] else {
             if let array = node as? [Any] {
                 for element in array {
-                    collectShelves(in: element, fallbackArtist: fallbackArtist, into: &shelves)
+                    collectShelves(
+                        in: element,
+                        fallbackArtist: fallbackArtist,
+                        albumHeaderYear: albumHeaderYear,
+                        didStampAlbumHeaderYear: &didStampAlbumHeaderYear,
+                        into: &shelves
+                    )
                 }
             }
             return
@@ -48,7 +72,22 @@ extension InnerTubeParser {
             let subjectBrowseId = extractSubjectBrowseId(from: listShelf["title"])
             let moreEndpoint = extractBrowseEndpoint(listShelf["bottomEndpoint"])
             let contents = listShelf["contents"] as? [Any] ?? []
-            let items = contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: fallbackArtist) }
+            let rawItems = contents.compactMap { parseBrowseItemWithCredit($0, fallbackArtist: fallbackArtist) }
+            let items: [BrowseItem]
+            if let headerYear = albumHeaderYear,
+               !didStampAlbumHeaderYear,
+               rawItems.contains(where: { if case .song = $0 { return true }; return false }) {
+                didStampAlbumHeaderYear = true
+                let headerDate = String(format: "%04d", headerYear)
+                items = rawItems.map { item in
+                    guard case .song(let song) = item, song.year == nil && song.releaseDate == nil else {
+                        return item
+                    }
+                    return .song(song.applyingTagUpdates(year: .some(headerYear), releaseDate: .some(headerDate)))
+                }
+            } else {
+                items = rawItems
+            }
             let layout = inferShelfLayout(title: title, items: items, fromList: true)
             if !items.isEmpty {
                 shelves.append(BrowseShelf(
@@ -113,7 +152,13 @@ extension InnerTubeParser {
                 }
             }
             for nested in nestedElements {
-                collectShelves(in: nested, fallbackArtist: fallbackArtist, into: &shelves)
+                collectShelves(
+                    in: nested,
+                    fallbackArtist: fallbackArtist,
+                    albumHeaderYear: albumHeaderYear,
+                    didStampAlbumHeaderYear: &didStampAlbumHeaderYear,
+                    into: &shelves
+                )
             }
             return
         }
@@ -129,7 +174,13 @@ extension InnerTubeParser {
         }
 
         for value in dict.values {
-            collectShelves(in: value, fallbackArtist: fallbackArtist, into: &shelves)
+            collectShelves(
+                in: value,
+                fallbackArtist: fallbackArtist,
+                albumHeaderYear: albumHeaderYear,
+                didStampAlbumHeaderYear: &didStampAlbumHeaderYear,
+                into: &shelves
+            )
         }
     }
 

@@ -144,7 +144,7 @@ public enum ReleaseDateParser: Sendable {
 
     private static func parseSeparated(_ s: String) -> String? {
         let bytes = Array(s.utf8)
-        guard bytes.count >= 7 else { return nil }
+        guard bytes.count >= 6 else { return nil }
         guard isDigit(bytes[0]), isDigit(bytes[1]), isDigit(bytes[2]), isDigit(bytes[3]) else { return nil }
         let sep1 = bytes[4]
         guard isDateSeparator(sep1) else { return nil }

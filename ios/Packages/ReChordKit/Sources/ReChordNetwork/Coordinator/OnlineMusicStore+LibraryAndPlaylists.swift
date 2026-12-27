@@ -124,6 +124,7 @@ extension OnlineMusicStore {
         public let browseId: String
         public let title: String
         public let savedLocally: Bool
+        public let fellBackToLocal: Bool
         public let addedCount: Int
         public let partialFailure: Bool
         public let collection: BrowseCollection?
@@ -133,6 +134,7 @@ extension OnlineMusicStore {
             browseId: String,
             title: String,
             savedLocally: Bool,
+            fellBackToLocal: Bool = false,
             addedCount: Int,
             partialFailure: Bool = false,
             collection: BrowseCollection? = nil,
@@ -141,6 +143,7 @@ extension OnlineMusicStore {
             self.browseId = browseId
             self.title = title
             self.savedLocally = savedLocally
+            self.fellBackToLocal = fellBackToLocal
             self.addedCount = addedCount
             self.partialFailure = partialFailure
             self.collection = collection
@@ -223,7 +226,8 @@ extension OnlineMusicStore {
         }
 
         let ytEligibleSongs = uniqueSongs.filter { !$0.videoId.contains(":") }
-        if !saveToDevice && isSignedInToYouTube && !ytEligibleSongs.isEmpty {
+        let requestedYouTubeSave = !saveToDevice && isSignedInToYouTube && !uniqueSongs.isEmpty
+        if requestedYouTubeSave && !ytEligibleSongs.isEmpty {
             let initialBatch = Array(ytEligibleSongs.prefix(50))
             do {
                 if let createdId = try await innerTube.createPlaylist(
@@ -266,6 +270,7 @@ extension OnlineMusicStore {
                         browseId: collection.browseId,
                         title: resolvedTitle,
                         savedLocally: false,
+                        fellBackToLocal: false,
                         addedCount: acceptedSongs.count,
                         partialFailure: partialFailure,
                         collection: collection
@@ -281,6 +286,7 @@ extension OnlineMusicStore {
             browseId: local.browseId,
             title: local.title,
             savedLocally: true,
+            fellBackToLocal: requestedYouTubeSave,
             addedCount: local.songs.count,
             localPlaylist: local
         )

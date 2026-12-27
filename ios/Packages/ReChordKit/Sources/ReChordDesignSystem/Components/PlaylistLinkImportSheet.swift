@@ -520,7 +520,9 @@ public struct PlaylistLinkImportSheet: View {
             .padding(.top, 4)
 
             Button {
+                previewGeneration += 1
                 activeTask?.cancel()
+                isRetryingLoose = false
                 preview = nil
                 statusMessage = nil
                 didFail = false
@@ -607,6 +609,11 @@ public struct PlaylistLinkImportSheet: View {
         let generation = previewGeneration
         activeTask?.cancel()
         activeTask = Task {
+            defer {
+                if previewGeneration == generation {
+                    isWorking = false
+                }
+            }
             do {
                 let result = try await PlaylistLinkImporter.load(
                     link: trimmedLink,
@@ -624,8 +631,12 @@ public struct PlaylistLinkImportSheet: View {
                         )
                     }
                 }
-                guard !Task.isCancelled, previewGeneration == generation else { return }
-                if result.songs.isEmpty {
+                guard previewGeneration == generation else { return }
+                if Task.isCancelled {
+                    statusMessage = nil
+                    return
+                }
+                if result.songs.isEmpty && result.missed.isEmpty {
                     didFail = true
                     statusMessage = ReChordL10n.string(
                         "spotify_import_none",
@@ -636,17 +647,21 @@ public struct PlaylistLinkImportSheet: View {
                 }
             } catch is CancellationError {
                 // User cancelled or dismissed sheet.
+                if previewGeneration == generation {
+                    statusMessage = nil
+                }
             } catch {
                 guard previewGeneration == generation else { return }
+                if Task.isCancelled {
+                    statusMessage = nil
+                    return
+                }
                 didFail = true
                 statusMessage = ReChordL10n.format(
                     "spotify_import_failed",
                     fallback: "Couldn't import the playlist: %@",
                     error.localizedDescription
                 )
-            }
-            if previewGeneration == generation {
-                isWorking = false
             }
         }
     }
@@ -661,6 +676,12 @@ public struct PlaylistLinkImportSheet: View {
         let generation = previewGeneration
         activeTask?.cancel()
         activeTask = Task {
+            defer {
+                if previewGeneration == generation {
+                    isRetryingLoose = false
+                    statusMessage = nil
+                }
+            }
             do {
                 let (rescued, stillMissed) = try await PlaylistLinkImporter.retryMissed(
                     current.missed,
@@ -694,10 +715,6 @@ public struct PlaylistLinkImportSheet: View {
                 // Cancelled
             } catch {
                 // Keep existing preview unchanged on transient retry failure.
-            }
-            if previewGeneration == generation {
-                isRetryingLoose = false
-                statusMessage = nil
             }
         }
     }

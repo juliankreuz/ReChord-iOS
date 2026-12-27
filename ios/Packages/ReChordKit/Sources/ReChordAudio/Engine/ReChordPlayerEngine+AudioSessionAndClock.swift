@@ -182,6 +182,7 @@ extension ReChordPlayerEngine {
                     startImmediately: true,
                     preferDirectOutput: preferDirect
                 )
+                needsEngineReconfigureOnResume = false
                 restoreUnityOutputVolume()
                 restartProgressiveDecode(stream: progressive, startOffsetSeconds: currentPos, autoPlay: true)
                 updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
@@ -205,6 +206,7 @@ extension ReChordPlayerEngine {
                     startImmediately: true,
                     preferDirectOutput: preferDirect
                 )
+                needsEngineReconfigureOnResume = false
                 restoreUnityOutputVolume()
                 restartWebMOpusDecode(stream: webmOpus, startOffsetSeconds: currentPos, autoPlay: true)
                 updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
@@ -228,6 +230,7 @@ extension ReChordPlayerEngine {
                     startImmediately: true,
                     preferDirectOutput: preferDirect
                 )
+                needsEngineReconfigureOnResume = false
                 restoreUnityOutputVolume()
                 restartLocalDecode(metadata: meta, startOffsetSeconds: currentPos, autoPlay: true)
                 updateActiveRouteSnapshot(with: route, verifiedGraphSampleRateHz: Int(actualRate.rounded()))
@@ -253,6 +256,9 @@ extension ReChordPlayerEngine {
 
     private func retryOutputReconfigureIfEligible(retryCount: Int, loadGeneration loadGen: UInt64) async -> Bool {
         guard retryCount < 2, wantsPlayback, isPlaying else { return false }
+        // Engine was torn down before reconfigure; mark rebuild required so a pause/resume
+        // during the retry backoff never tries to start a nil AVAudioEngine.
+        needsEngineReconfigureOnResume = true
         let delayMs: UInt64 = retryCount == 0 ? 250 : 600
         try? await Task.sleep(for: .milliseconds(delayMs))
         guard !Task.isCancelled, trackLoadGeneration == loadGen, wantsPlayback, isPlaying else {

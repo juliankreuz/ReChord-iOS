@@ -258,7 +258,11 @@ extension AudioTagEditor {
                                 genre: song.genre ?? "",
                                 discNumber: song.discNumber.map(String.init) ?? ""
                             )
-                            payloadToWrite = patch.applied(to: existing)
+                            var updatedPayload = patch.applied(to: existing)
+                            // Batch album edits never modify lyrics; leaving lyrics empty instructs
+                            // writeTagsAndArtwork to preserve existing RECHORD_LYRICS / USLT frames verbatim.
+                            updatedPayload.lyrics = ""
+                            payloadToWrite = updatedPayload
                         }
                         try await writeTagsAndArtwork(
                             payloadToWrite,

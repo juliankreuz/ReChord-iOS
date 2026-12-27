@@ -188,5 +188,97 @@ struct ReleaseDateAndFidelityV1326Tests {
         )
         #expect(unityDoP.dsdBlockedBySoftwareVolume == false)
         #expect(unityDoP.isBitPerfectCandidate == true)
+
+        // Non-USB routes (Bluetooth / Speaker) must NOT report dsdBlockedBySoftwareVolume.
+        let bluetoothDsd = AudioFidelity.assess(
+            AudioFidelity.Inputs(
+                routeKind: .bluetooth,
+                sourceSampleRateHz: 176_400,
+                outputSampleRateHz: 48_000,
+                sourceBitDepth: 1,
+                outputBitDepth: 24,
+                dspBypassed: true,
+                isDSD: true,
+                isDoPActive: false,
+                systemOutputVolume: 0.75,
+                inAppSoftwareVolume: 0.5
+            )
+        )
+        #expect(bluetoothDsd.dsdBlockedBySoftwareVolume == false)
+
+        // Muted USB output (inAppSoftwareVolume == 0) must NOT fire dsdBlockedBySoftwareVolume.
+        let mutedUsbDsd = AudioFidelity.assess(
+            AudioFidelity.Inputs(
+                routeKind: .usbDAC,
+                sourceSampleRateHz: 176_400,
+                outputSampleRateHz: 176_400,
+                sourceBitDepth: 1,
+                outputBitDepth: 24,
+                dspBypassed: true,
+                isDSD: true,
+                isDoPActive: false,
+                systemOutputVolume: 0.75,
+                inAppSoftwareVolume: 0.0,
+                directOutputGraphActive: true,
+                purePathRequested: true
+            )
+        )
+        #expect(mutedUsbDsd.dsdBlockedBySoftwareVolume == false)
+
+        // Non-finite (NaN) volume readings must be treated as muted, never triggering dsdBlockedBySoftwareVolume.
+        let nanAppVolumeUsbDsd = AudioFidelity.assess(
+            AudioFidelity.Inputs(
+                routeKind: .usbDAC,
+                sourceSampleRateHz: 176_400,
+                outputSampleRateHz: 176_400,
+                sourceBitDepth: 1,
+                outputBitDepth: 24,
+                dspBypassed: true,
+                isDSD: true,
+                isDoPActive: false,
+                systemOutputVolume: 0.75,
+                inAppSoftwareVolume: .nan,
+                directOutputGraphActive: true,
+                purePathRequested: true
+            )
+        )
+        #expect(nanAppVolumeUsbDsd.dsdBlockedBySoftwareVolume == false)
+        #expect(nanAppVolumeUsbDsd.score == 0)
+
+        let nanSystemVolumeUsbDsd = AudioFidelity.assess(
+            AudioFidelity.Inputs(
+                routeKind: .usbDAC,
+                sourceSampleRateHz: 176_400,
+                outputSampleRateHz: 176_400,
+                sourceBitDepth: 1,
+                outputBitDepth: 24,
+                dspBypassed: true,
+                isDSD: true,
+                isDoPActive: false,
+                systemOutputVolume: .nan,
+                inAppSoftwareVolume: 0.75,
+                directOutputGraphActive: true,
+                purePathRequested: true
+            )
+        )
+        #expect(nanSystemVolumeUsbDsd.dsdBlockedBySoftwareVolume == false)
+        #expect(nanSystemVolumeUsbDsd.score == 0)
+    }
+
+    @Test("ReleaseDateParser parses 6-byte YYYY-M dates and Song.applyingTagUpdates(year:) keeps releaseDate consistent")
+    func singleDigitMonthAndYearSync() {
+        #expect(ReleaseDateParser.parseReleaseDate("2024-3") == "2024-03")
+        #expect(ReleaseDateParser.parseReleaseDate("2024/5") == "2024-05")
+
+        let base = Song(videoId: "s1", title: "T", artist: "A", thumbnailURL: nil, year: 2020, releaseDate: "2020-05-10")
+        let changedYear = base.applyingTagUpdates(year: .some(2024))
+        #expect(changedYear.year == 2024)
+        #expect(changedYear.releaseDate == nil)
+        #expect(changedYear.effectiveReleaseDate == "2024")
+
+        let clearedYear = base.applyingTagUpdates(year: .some(nil))
+        #expect(clearedYear.year == nil)
+        #expect(clearedYear.releaseDate == nil)
+        #expect(clearedYear.effectiveReleaseDate == nil)
     }
 }

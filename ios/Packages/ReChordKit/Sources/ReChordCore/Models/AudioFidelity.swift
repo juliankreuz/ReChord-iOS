@@ -160,6 +160,8 @@ public enum AudioFidelity {
             ))
         }
 
+        let appNotMuted = inputs.inAppSoftwareVolume.isFinite && inputs.inAppSoftwareVolume > 0.001
+        let systemNotMuted = inputs.systemOutputVolume.isFinite && inputs.systemOutputVolume > 0.001
         let softwareAttenuated = inputs.inAppSoftwareVolume.isFinite
             && inputs.inAppSoftwareVolume > 0.001
             && inputs.inAppSoftwareVolume < 0.995
@@ -169,6 +171,10 @@ public enum AudioFidelity {
             && inputs.systemOutputVolume < 0.995
         let dsdBlockedBySoftwareVolume = inputs.isDSD
             && !inputs.isDoPActive
+            && inputs.routeKind == .usbDAC
+            && inputs.dspBypassed
+            && appNotMuted
+            && systemNotMuted
             && (softwareAttenuated || usbVolumeAttenuated)
 
         if inputs.isDSD && !inputs.isDoPActive {

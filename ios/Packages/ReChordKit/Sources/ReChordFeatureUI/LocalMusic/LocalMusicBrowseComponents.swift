@@ -514,6 +514,7 @@ struct LocalCategoryGroupsScreen: View {
     let onOpenSettings: (() -> Void)?
     let onOpenAccountMenu: (() -> Void)?
     let onSwipeProfile: ((Bool) -> Bool)?
+    var onArtworkUpdated: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.rechordThemePreference) private var themePreference
@@ -708,8 +709,19 @@ struct LocalCategoryGroupsScreen: View {
                 library: library,
                 player: player,
                 online: online,
-                actions: actions
+                actions: actions,
+                onArtworkUpdated: onArtworkUpdated
             )
+        }
+        .sheet(item: $editingAlbumGroup) { group in
+            LocalBatchTagEditorSheet(
+                albumTitle: group.title,
+                songs: group.songs,
+                library: library,
+                player: player
+            ) { _ in
+                onArtworkUpdated?()
+            }
         }
     }
 }

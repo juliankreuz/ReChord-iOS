@@ -385,6 +385,8 @@ public final class ReChordPlayerEngine {
     var activeLocalMetadata: ActiveLocalTrackMetadata? = nil
     @ObservationIgnored var hasBootstrappedAudioSystem: Bool = false
     @ObservationIgnored var didMutateQueueSinceLaunch: Bool = false
+    @ObservationIgnored var hasCompletedColdStartRestore: Bool = false
+    @ObservationIgnored var queuePersistGeneration: UInt64 = 0
     @ObservationIgnored var pendingRestoredStartOffset: (videoId: String, seconds: Double)? = nil
     var activeLocalPlaybackURL: URL?
     var trackLoadGeneration: UInt64 = 0

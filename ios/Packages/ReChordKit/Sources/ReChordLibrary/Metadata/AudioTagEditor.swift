@@ -536,8 +536,9 @@ public enum AudioTagEditor {
                 throw AudioTagEditorError.readBackVerificationFailed("ID3 audio offset changed on read-back.")
             }
             if let tags {
+                let id3MajorVersion: UInt8 = verifyHeader.count >= 4 ? verifyHeader[3] : 4
                 guard let verifyTags = readID3v2Tags(verifyHeader),
-                      tagsMatchForReadBack(verified: verifyTags, expected: tags) else {
+                      tagsMatchForReadBack(verified: verifyTags, expected: tags, id3MajorVersion: id3MajorVersion) else {
                     throw AudioTagEditorError.readBackVerificationFailed("ID3 tags did not match written payload.")
                 }
             }
@@ -671,12 +672,30 @@ public enum AudioTagEditor {
     static func tagsMatchForReadBack(
         verified: AudioTagPayload,
         expected: AudioTagPayload,
-        requireNumericIndicesOnly: Bool = false
+        requireNumericIndicesOnly: Bool = false,
+        id3MajorVersion: UInt8? = nil
     ) -> Bool {
+        let yearMatches: Bool = {
+            if verified.year == expected.year { return true }
+            guard let id3MajorVersion else { return false }
+            let trimmedExpected = expected.year.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedVerified = verified.year.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedVerified == trimmedExpected { return true }
+            guard let canonical = ReleaseDateParser.parseReleaseDate(trimmedExpected) else {
+                return false
+            }
+            if id3MajorVersion == 3 {
+                // ID3v2.3 stores TYER (YYYY) + TDAT (DDMM), so YYYY-MM persists as YYYY.
+                let parts = canonical.split(separator: "-")
+                let expectedID3v23 = parts.count == 2 ? String(parts[0]) : canonical
+                return trimmedVerified == expectedID3v23
+            }
+            return trimmedVerified == canonical
+        }()
         guard verified.title == expected.title,
               verified.artist == expected.artist,
               verified.album == expected.album,
-              verified.year == expected.year,
+              yearMatches,
               verified.albumArtist == expected.albumArtist,
               verified.genre == expected.genre else {
             return false

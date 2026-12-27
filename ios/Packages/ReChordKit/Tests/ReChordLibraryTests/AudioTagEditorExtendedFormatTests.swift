@@ -428,4 +428,192 @@ struct AudioTagEditorExtendedFormatTests {
         let readYear = try #require(AudioTagEditor.readID3v2Tags(withYearOnly))
         #expect(readYear.year == "2025")
     }
+
+    @Test("MP3 writeTagsAndArtwork succeeds read-back for ID3v2.3 YYYY-MM and ID3v2.4 non-canonical dates")
+    func mp3WriteTagsReadBackVerificationForDates() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rechord_mp3_dates_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let v23URL = dir.appendingPathComponent("v23.mp3")
+        try Data([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFB, 0x90, 0x00]).write(to: v23URL)
+        let song23 = Song(videoId: "mp3_23", title: "Old", artist: "Art", thumbnailURL: nil, localURL: v23URL, sourceKind: .local)
+        try await AudioTagEditor.writeTagsAndArtwork(
+            AudioTagPayload(title: "Title", artist: "Artist", album: "Album", year: "2024-05"),
+            artworkData: nil,
+            to: v23URL,
+            for: song23
+        )
+        let read23 = try await AudioTagEditor.readTags(from: v23URL)
+        #expect(read23.year == "2024")
+
+        let v24URL = dir.appendingPathComponent("v24.mp3")
+        try Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFB, 0x90, 0x00]).write(to: v24URL)
+        let song24 = Song(videoId: "mp3_24", title: "Old", artist: "Art", thumbnailURL: nil, localURL: v24URL, sourceKind: .local)
+        try await AudioTagEditor.writeTagsAndArtwork(
+            AudioTagPayload(title: "Title", artist: "Artist", album: "Album", year: "2024/05/17"),
+            artworkData: nil,
+            to: v24URL,
+            for: song24
+        )
+        let read24 = try await AudioTagEditor.readTags(from: v24URL)
+        #expect(read24.year == "2024-05-17")
+    }
+
+    @Test("Batch album tag edit preserves embedded RECHORD_LYRICS on MP3")
+    func batchAlbumEditPreservesWordTimedLyrics() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rechord_batch_lyr_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mp3URL = dir.appendingPathComponent("track.mp3")
+        try Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFB, 0x90, 0x00]).write(to: mp3URL)
+        let song = Song(videoId: "mp3_lyr", title: "Track", artist: "Art", thumbnailURL: nil, albumName: "OldAlb", localURL: mp3URL, sourceKind: .local)
+
+        let enhanced = "[00:01.00]<00:01.00>Hello <00:01.50>world"
+        try await AudioTagEditor.writeLyrics(plainOrSynced: "[00:01.00]Hello world", enhancedLrc: enhanced, to: mp3URL, for: song)
+        #expect(await AudioTagEditor.readEmbeddedLyrics(from: mp3URL) == enhanced)
+
+        let patch = BatchAlbumTagPatch(genre: .set("Electronic"), releaseDate: .set("2025-02-14"))
+        let result = await AudioTagEditor.applyBatchAlbumTags(patch, to: [song])
+        #expect(result.filesWrittenCount == 1)
+        #expect(await AudioTagEditor.readEmbeddedLyrics(from: mp3URL) == enhanced)
+    }
+
+    @Test("Ogg/Opus supports multi-page artwork, embedded word-timed lyrics, and fails closed on truncated headers")
+    func oggLyricsMultiPageArtworkAndTruncatedGuard() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rechord_ogg_ext_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let opusURL = dir.appendingPathComponent("track.opus")
+        let opusData = makeSyntheticOggOpus(initialComments: [("TITLE", "Original"), ("ARTIST", "Artist")])
+        try opusData.write(to: opusURL)
+        let song = Song(videoId: "opus_lyr", title: "Original", artist: "Artist", thumbnailURL: nil, localURL: opusURL, sourceKind: .local)
+
+        #expect(AudioTagEditor.canEmbedLyrics(for: song) == true)
+        let enhanced = "[00:02.00]<00:02.00>Hi <00:02.50>Opus"
+        try await AudioTagEditor.writeLyrics(plainOrSynced: "[00:02.00]Hi Opus", enhancedLrc: enhanced, to: opusURL, for: song)
+        #expect(await AudioTagEditor.readEmbeddedLyrics(from: opusURL) == enhanced)
+
+        // Multi-page comment header (> 65,025 bytes after base64) must round-trip cleanly with
+        // valid RFC 3533 sequence numbers, page CRCs, and intact trailing EOS audio payload.
+        let largeCover = Data([0xFF, 0xD8, 0xFF, 0xE0] + [UInt8](repeating: 0xAB, count: 60_000))
+        let multiPage = try AudioTagEditor.rewriteOggTagsAndArtwork(opusData, tags: AudioTagPayload(title: "Large", artist: "Art"), artworkData: largeCover, artworkIsPng: false)
+        #expect(AudioTagEditor.extractOggArtwork(multiPage) == largeCover)
+        #expect(AudioTagEditor.readOggTags(multiPage)?.title == "Large")
+
+        let bytes = Array(multiPage)
+        var offset = 0
+        var pageSequences: [UInt32] = []
+        var lastHeaderType: UInt8 = 0
+        var lastBody: [UInt8] = []
+        while offset < bytes.count {
+            #expect(offset + 27 <= bytes.count)
+            #expect(Array(bytes[offset..<(offset + 4)]) == [0x4F, 0x67, 0x67, 0x53])
+            lastHeaderType = bytes[offset + 5]
+            let seq = UInt32(bytes[offset + 18])
+                | (UInt32(bytes[offset + 19]) << 8)
+                | (UInt32(bytes[offset + 20]) << 16)
+                | (UInt32(bytes[offset + 21]) << 24)
+            pageSequences.append(seq)
+            let storedCrc = UInt32(bytes[offset + 22])
+                | (UInt32(bytes[offset + 23]) << 8)
+                | (UInt32(bytes[offset + 24]) << 16)
+                | (UInt32(bytes[offset + 25]) << 24)
+            let segCount = Int(bytes[offset + 26])
+            let bodyStart = offset + 27 + segCount
+            let bodyLen = bytes[(offset + 27)..<bodyStart].reduce(0) { $0 + Int($1) }
+            let pageEnd = bodyStart + bodyLen
+            #expect(pageEnd <= bytes.count)
+            var pageForCrc = Array(bytes[offset..<pageEnd])
+            pageForCrc[22] = 0; pageForCrc[23] = 0; pageForCrc[24] = 0; pageForCrc[25] = 0
+            #expect(AudioTagEditor.oggCrc32(pageForCrc) == storedCrc)
+            lastBody = Array(bytes[bodyStart..<pageEnd])
+            offset = pageEnd
+        }
+        #expect(pageSequences.count >= 4)
+        #expect(pageSequences == (0..<UInt32(pageSequences.count)).map { $0 })
+        #expect((lastHeaderType & 0x04) != 0)
+        #expect(lastBody == [0xFC, 0x01, 0x02, 0x03, 0x04, 0x05])
+
+        // Truncated trailing setup header (unterminated 255-byte segment with no continuation page) must fail closed.
+        var idHeader: [UInt8] = [0x01] + Array("vorbis".utf8) + [UInt8](repeating: 0, count: 23)
+        idHeader[11] = 2
+        var commentHeader: [UInt8] = [0x03] + Array("vorbis".utf8)
+        var vLen = UInt32(0).littleEndian
+        withUnsafeBytes(of: &vLen) { commentHeader.append(contentsOf: $0) }
+        var cCount = UInt32(0).littleEndian
+        withUnsafeBytes(of: &cCount) { commentHeader.append(contentsOf: $0) }
+        commentHeader.append(0x01)
+        let partialSetup = [UInt8](repeating: 0x55, count: 255)
+        var page1: [UInt8] = [0x4F, 0x67, 0x67, 0x53, 0x00, 0x00]
+        var g0 = UInt64(0).littleEndian
+        withUnsafeBytes(of: &g0) { page1.append(contentsOf: $0) }
+        var serial = UInt32(0x11223344).littleEndian
+        withUnsafeBytes(of: &serial) { page1.append(contentsOf: $0) }
+        var seq1 = UInt32(1).littleEndian
+        withUnsafeBytes(of: &seq1) { page1.append(contentsOf: $0) }
+        page1.append(contentsOf: [0, 0, 0, 0, 2, UInt8(commentHeader.count), 255])
+        page1.append(contentsOf: commentHeader)
+        page1.append(contentsOf: partialSetup)
+        var crc1 = AudioTagEditor.oggCrc32(page1).littleEndian
+        withUnsafeBytes(of: &crc1) { b in for i in 0..<4 { page1[22 + i] = b[i] } }
+
+        var truncated = Data()
+        truncated.append(makeOggPage(headerType: 0x02, granule: 0, serial: 0x11223344, sequence: 0, packets: [idHeader]))
+        truncated.append(Data(page1))
+        #expect(throws: AudioTagEditorError.self) {
+            _ = try AudioTagEditor.rewriteOggTagsAndArtwork(truncated, tags: AudioTagPayload(title: "Bad"), artworkData: nil)
+        }
+
+        // Truncated comment packet followed by a non-continuation page (headerType == 0x00) must fail
+        // closed on both read and write rather than splicing audio bytes into the comment packet.
+        var truncCommentPage: [UInt8] = [0x4F, 0x67, 0x67, 0x53, 0x00, 0x00]
+        var g1 = UInt64(0).littleEndian
+        withUnsafeBytes(of: &g1) { truncCommentPage.append(contentsOf: $0) }
+        var ser2 = UInt32(0x11223344).littleEndian
+        withUnsafeBytes(of: &ser2) { truncCommentPage.append(contentsOf: $0) }
+        var seqTrunc = UInt32(1).littleEndian
+        withUnsafeBytes(of: &seqTrunc) { truncCommentPage.append(contentsOf: $0) }
+        truncCommentPage.append(contentsOf: [0, 0, 0, 0, 1, 255])
+        var partialOpusTags: [UInt8] = Array("OpusTags".utf8)
+        partialOpusTags.append(contentsOf: [UInt8](repeating: 0x00, count: 255 - partialOpusTags.count))
+        truncCommentPage.append(contentsOf: partialOpusTags)
+        var crcTrunc = AudioTagEditor.oggCrc32(truncCommentPage).littleEndian
+        withUnsafeBytes(of: &crcTrunc) { b in for i in 0..<4 { truncCommentPage[22 + i] = b[i] } }
+
+        var opusHeadBytes: [UInt8] = Array("OpusHead".utf8)
+        opusHeadBytes.append(contentsOf: [1, 2, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0])
+        var missingContinuation = Data()
+        missingContinuation.append(makeOggPage(headerType: 0x02, granule: 0, serial: 0x11223344, sequence: 0, packets: [opusHeadBytes]))
+        missingContinuation.append(Data(truncCommentPage))
+        missingContinuation.append(makeOggPage(headerType: 0x00, granule: 960, serial: 0x11223344, sequence: 2, packets: [[0xFC, 0x01, 0x02]]))
+        #expect(AudioTagEditor.readOggTags(missingContinuation) == nil)
+        #expect(throws: AudioTagEditorError.self) {
+            _ = try AudioTagEditor.rewriteOggTagsAndArtwork(missingContinuation, tags: AudioTagPayload(title: "Bad"), artworkData: nil)
+        }
+    }
+
+    @Test("Ogg lyrics support UNSYNCED LYRICS space variant, prefer LYRICS over UNSYNCEDLYRICS, and reject whitespace-only writes")
+    func oggLyricsAliasesPrecedenceAndEmptyGuard() throws {
+        let spaceUnsynced = makeSyntheticOggOpus(initialComments: [
+            ("TITLE", "Track"),
+            ("UNSYNCED LYRICS", "Plain lyrics with space key"),
+        ])
+        #expect(AudioTagEditor.readOggTags(spaceUnsynced)?.lyrics == "Plain lyrics with space key")
+        #expect(AudioTagEditor.readOggEmbeddedLyrics(spaceUnsynced) == "Plain lyrics with space key")
+
+        let mixedOrder = makeSyntheticOggOpus(initialComments: [
+            ("TITLE", "Track"),
+            ("UNSYNCEDLYRICS", "Unsynced appears first"),
+            ("LYRICS", "[00:01.00]Synced appears second"),
+        ])
+        #expect(AudioTagEditor.readOggEmbeddedLyrics(mixedOrder) == "[00:01.00]Synced appears second")
+
+        let base = makeSyntheticOggOpus(initialComments: [("TITLE", "Track")])
+        #expect(throws: AudioTagEditorError.self) {
+            _ = try AudioTagEditor.rewriteOggLyrics(base, plainOrSynced: "   \n\t\0  ", enhancedLrc: nil)
+        }
+    }
 }

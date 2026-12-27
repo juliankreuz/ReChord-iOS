@@ -68,6 +68,7 @@ public struct NowPlayingView: View {
     @State var showContextMenu = false
     @State var showAutoMixOverview = false
     @State var editingTagSong: Song?
+    @State var pendingTagEditSong: Song?
     @State var playlistPickerSong: Song?
     @State var webdavUploadSong: Song?
     @State var changeArtworkSong: Song?
@@ -432,18 +433,20 @@ public struct NowPlayingView: View {
                 .environment(\.rechordReduceDynamicBlur, reduceBlur)
                 .preferredColorScheme(player.settings.preferredTheme.resolvedColorScheme(systemFallback: systemColorScheme))
         }
-        .sheet(isPresented: $showSongInfo) {
+        .sheet(isPresented: $showSongInfo, onDismiss: {
+            if let pending = pendingTagEditSong {
+                pendingTagEditSong = nil
+                editingTagSong = pending
+            }
+        }) {
             if let song = infoSongOverride ?? player.currentSong {
                 let canEdit = AudioTagEditor.canEditTags(for: song) && makeTagEditorSheet != nil
                 SongInfoSheet(
                     song: song,
                     activeFormat: player.activeFormat,
                     onEditTags: canEdit ? {
+                        pendingTagEditSong = song
                         showSongInfo = false
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(220))
-                            editingTagSong = song
-                        }
                     } : nil
                 )
                     .environment(\.rechordThemePreference, player.settings.preferredTheme)
