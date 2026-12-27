@@ -11,6 +11,11 @@ import com.music.bitchord.playback.audio.bitperfect.FailureKind
  * changes. A stalled output gets one more chance after [STALL_RETRY_MS] and
  * then stays blocked the same way, so a broken one does not keep interrupting.
  * Anything else is retried after [TRANSIENT_MS].
+ *
+ * Direct USB is never blocked for good by a fault: each new stream tries it
+ * again. Only after [DIRECT_FAILED_STREAMS] streams in a row without it playing
+ * steadily is it held back, for [STALL_RETRY_MS] at a time, so a DAC that cannot
+ * work does not put a silence before every track.
  */
 internal class RouteMemory(
     private val onLasting: (RouteCandidate, SkipReason) -> Unit = { _, _ -> },
@@ -30,6 +35,8 @@ internal class RouteMemory(
     private val entries = LinkedHashMap<RouteCandidate, Entry>()
     private val stalled = HashSet<RouteCandidate>()
     private var usbSettings: UsbSettings? = null
+    private var directFailedStreams = 0
+    private var directFailedInStream = false
 
     /** Moves whenever an open Direct USB session may no longer match its settings. */
     @Volatile var usbRevision = 0L
@@ -49,10 +56,14 @@ internal class RouteMemory(
 
     fun record(candidate: RouteCandidate, kind: FailureKind) {
         val lasting = synchronized(this) {
-            val reason = reasonFor(kind)
+            val reason = if (candidate.driver == BitPerfectDriver.USB_DIRECT) directReason(kind) else reasonFor(kind)
             val expiresAt = when (reason) {
                 SkipReason.FAILED -> clock() + TRANSIENT_MS
-                SkipReason.STALLED -> if (stalled.add(candidate)) clock() + STALL_RETRY_MS else Long.MAX_VALUE
+                SkipReason.STALLED -> if (candidate.driver == BitPerfectDriver.USB_DIRECT || stalled.add(candidate)) {
+                    clock() + STALL_RETRY_MS
+                } else {
+                    Long.MAX_VALUE
+                }
                 else -> Long.MAX_VALUE
             }
             entries.remove(candidate)
@@ -63,8 +74,26 @@ internal class RouteMemory(
         if (lasting != null) onLasting(candidate, lasting)
     }
 
+    private fun directReason(kind: FailureKind): SkipReason {
+        val reason = reasonFor(kind)
+        if (reason == SkipReason.UNSUPPORTED) return reason
+        if (!directFailedInStream) {
+            directFailedInStream = true
+            directFailedStreams++
+        }
+        return if (directFailedStreams >= DIRECT_FAILED_STREAMS) SkipReason.STALLED else SkipReason.FAILED
+    }
+
+    /** Direct USB played steadily, so earlier failed streams no longer count. */
+    @Synchronized
+    fun noteDirectUsbPlayed() {
+        directFailedStreams = 0
+        directFailedInStream = false
+    }
+
     @Synchronized
     fun invalidate(predicate: (RouteCandidate) -> Boolean) {
+        if (entries.keys.any { it.driver == BitPerfectDriver.USB_DIRECT && predicate(it) }) noteDirectUsbPlayed()
         entries.keys.removeAll(predicate)
         stalled.removeAll(predicate)
     }
@@ -73,6 +102,7 @@ internal class RouteMemory(
     fun clear() {
         entries.clear()
         stalled.clear()
+        noteDirectUsbPlayed()
     }
 
     /** True when the settings differ from the last ones seen. */
@@ -88,6 +118,7 @@ internal class RouteMemory(
     @Synchronized
     fun invalidateUsb() {
         usbRevision++
+        noteDirectUsbPlayed()
         // The same DAC reached through Android's side is as stale as its Direct USB entries.
         invalidate { it.driver == BitPerfectDriver.USB_DIRECT || it.attachment.startsWith(ANDROID_ATTACHMENT) }
     }
@@ -95,6 +126,7 @@ internal class RouteMemory(
     /** A new stream starts again from the top: what only failed in passing is forgotten. */
     @Synchronized
     fun newStream() {
+        directFailedInStream = false
         entries.values.removeAll { it.reason == SkipReason.FAILED }
     }
 
@@ -131,6 +163,9 @@ internal class RouteMemory(
         const val ANDROID_ATTACHMENT = "android:"
         const val TRANSIENT_MS = 30_000L
         const val STALL_RETRY_MS = 5 * 60_000L
+
+        /** Streams in a row on which Direct USB may fail before it is held back for a while. */
+        const val DIRECT_FAILED_STREAMS = 3
         private const val MAX_ENTRIES = 128
 
         fun reasonFor(kind: FailureKind): SkipReason = when (kind) {

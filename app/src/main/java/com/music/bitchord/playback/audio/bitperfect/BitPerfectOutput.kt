@@ -28,6 +28,7 @@ import com.music.bitchord.playback.audio.bitperfect.route.AndroidUsbSnapshot
 import com.music.bitchord.playback.audio.bitperfect.route.AndroidWarmup
 import com.music.bitchord.playback.audio.bitperfect.route.DeviceProfiles
 import com.music.bitchord.playback.audio.bitperfect.route.DeviceSnapshot
+import com.music.bitchord.playback.audio.bitperfect.route.MixerAnswerRetry
 import com.music.bitchord.playback.audio.bitperfect.route.OutputRoutePlanner
 import com.music.bitchord.playback.audio.bitperfect.route.OutputSupervisor
 import com.music.bitchord.playback.audio.bitperfect.route.RouteCandidate
@@ -40,16 +41,22 @@ import com.music.bitchord.playback.audio.bitperfect.route.StreamFormat
 import com.music.bitchord.playback.audio.bitperfect.route.UsbArrival
 import com.music.bitchord.playback.audio.bitperfect.route.UsbDirectSnapshot
 import com.music.bitchord.playback.audio.bitperfect.route.WiredSnapshot
+import com.music.bitchord.playback.audio.bitperfect.usb.DacReturnWindow
+import com.music.bitchord.playback.audio.bitperfect.usb.HardwareVolume
+import com.music.bitchord.playback.audio.bitperfect.usb.HardwareVolumeFacts
 import com.music.bitchord.playback.audio.bitperfect.usb.ExactPcmSupport
 import com.music.bitchord.playback.audio.bitperfect.usb.PersistedDsdCapabilities
 import com.music.bitchord.playback.audio.bitperfect.usb.PersistedPcmCapabilities
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbDirectDevices
+import com.music.bitchord.playback.audio.bitperfect.usb.UsbFailureClass
+import com.music.bitchord.playback.audio.bitperfect.usb.UsbRetryPolicy
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbdacDirectTransport
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbdacNativeGuard
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbdacSessionHost
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbdacSessionOptions
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbdacSilentKeepAlive
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbdacTelemetry
+import com.music.bitchord.playback.audio.bitperfect.usb.UsbdacWakeLock
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -120,6 +127,12 @@ internal interface BitPerfectOutputs {
      */
     fun reopenPending(): Boolean = normalOutputPending()
 
+    /** How long the sink may go on trying outputs after a fault before normal output plays instead. */
+    fun failoverLimitMs(): Long = BitPerfectAudioSink.FAILOVER_LIMIT_MS
+
+    /** The open output has played steadily, so its earlier faults no longer count. */
+    fun onPlayedSteadily(transport: BitPerfectTransport) = Unit
+
     /** Called when [BitPerfectAudioSink] stops waiting to reopen at the failover time limit. */
     fun onFailoverTimeout(sampleRate: Int, channels: Int, sourceBits: Int, requester: Any) = Unit
 
@@ -148,6 +161,9 @@ internal interface BitPerfectOutputs {
     /** The DAC may have switched away, so the next open is due its silence again. */
     fun forgetLeadIn() = Unit
 
+    /** Normal output has let go of its Android track. */
+    fun noteNormalOutputStopped() = Unit
+
     /**
      * Stops [requester]'s output but keeps the DAC claimed for its next open. True
      * when kept; otherwise the transport is still open, to be closed and released.
@@ -159,6 +175,21 @@ internal interface BitPerfectOutputs {
 
     /** Another app holds the audio, so an idle DAC is given up quickly. */
     fun audioTakenByAnotherApp(): Boolean = false
+
+    /**
+     * Whether playback stands still because someone wants it to: the listener paused,
+     * the queue ended or another app has the audio. False while it only waits for data.
+     */
+    fun pausedByListener(): Boolean = true
+
+    /** Whether the reopen now due claims Direct USB again, rather than another output. */
+    fun retriesDirectUsb(): Boolean = false
+
+    /** Lets the phone sleep again after a [BitPerfectTransport.closeForRetry] that led nowhere. */
+    fun releaseGuards(generation: Long) = Unit
+
+    /** Playback stood still for [waitedMs] with no audio data; [resumed] when the data came. */
+    fun noteDataWait(waitedMs: Long, resumed: Boolean) = Unit
 
     /** Counts the listener's play and pause presses; see [FocusHandoff]. */
     fun listenerActions(): Int = 0
@@ -257,6 +288,21 @@ internal object BitPerfectOutput {
      */
     @Volatile var onRebuildRequested: (() -> Unit)? = null
 
+    /** How the wait for a DAC that dropped off USB ended; see [DacReturnWindow]. */
+    enum class DacReturnEnd {
+        /** Direct USB has it again and plays on. */
+        RETURNED,
+
+        /** It stayed away: playback must pause. */
+        EXPIRED,
+
+        /** Something else decided meanwhile: a pause, another app, a picked output, Android's driver. */
+        CANCELLED,
+    }
+
+    /** Called outside this object's monitor when a wait for a dropped DAC is over. */
+    @Volatile var onDacReturnEnded: ((DacReturnEnd) -> Unit)? = null
+
     /** True while Android's UsbManager still lists an attached USB audio device. */
     fun isUsbAttached(context: Context): Boolean =
         UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice) != null
@@ -281,10 +327,14 @@ internal object BitPerfectOutput {
     }
 
     /** Fed by the session player; read by the sinks. Releases parked USB claims immediately on focus loss. */
-    val focus = FocusHandoff(onTaken = {
-        val held = synchronized(this) { detachParkedLocked() }
-        closeParkedAsync(held)
-    })
+    val focus = FocusHandoff(
+        onTaken = {
+            val held = synchronized(this) { detachParkedLocked() }
+            closeParkedAsync(held)
+        },
+        // The pause for a DAC that stayed away is over; this play is judged afresh.
+        onListenerPlay = { forgetExpiredDacReturn() },
+    )
 
     private var watching = false
 
@@ -332,7 +382,6 @@ internal object BitPerfectOutput {
     private const val LEGACY_VOLUME_PREFIX = "usb_sw_vol_"
     private const val USB_DSD_CAP_PREFIX = "usb_dsd_"
     private const val USB_PCM_CAP_PREFIX = "usb_pcm_"
-    private const val USB_HW_VOL_PREFIX = "usb_hw_vol_"
     private val probeExecutor = Executors.newSingleThreadExecutor { Thread(it, "ReChord-DAC-probe") }
 
     internal data class WiredCapabilities(
@@ -552,7 +601,9 @@ internal object BitPerfectOutput {
         val carProjection = isCarProjection(context, audio)
         val configuredMode = effectiveConfiguredMode()
         if (configuredMode == BitPerfectMode.OFF || AudioRouting.remoteSpeakerActive) return BitPerfectMode.OFF
-        val hasDirect = UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice) != null
+        // A DAC that is waited for still counts, so nothing else is switched to meanwhile.
+        val hasDirect = dacReturn.open ||
+            UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice) != null
         val hasAndroidUsb = Build.VERSION.SDK_INT >= 34 && audio?.let(MixerTransport::usbDevice) != null
         val hasWired = audio?.let(ExclusiveTransport::wiredHiResDevice) != null
         return resolveEffectiveMode(
@@ -605,7 +656,7 @@ internal object BitPerfectOutput {
             // Android's own driver lets go of the DAC while this one streams,
             // so it is looked for as a USB device, not an audio output.
             BitPerfectMode.USB_DIRECT ->
-                UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice) != null
+                dacReturn.open || UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice) != null
             BitPerfectMode.DAP_EXCLUSIVE -> Build.VERSION.SDK_INT >= 27 &&
                 audio?.let(ExclusiveTransport::wiredHiResDevice) != null
         }
@@ -817,21 +868,10 @@ internal object BitPerfectOutput {
         val hasAndroidUsb = audio?.let(MixerTransport::usbDevice) != null
         val hasWired = audio?.let(ExclusiveTransport::wiredHiResDevice) != null
         val directPermitted = directDevice != null && usbManager.hasPermission(directDevice)
-        val hardwareKnownMissing = if (ctx != null && directDevice != null) {
-            val caps = UsbdacSessionHost.cachedCapabilities(directDevice.deviceId)
-            val prefs = ctx.getSharedPreferences(CAPABILITY_PREFS, Context.MODE_PRIVATE)
-            val prefKey = "usb_hw_vol_${deviceKey(directDevice)}"
-            when {
-                caps != null -> !caps.hasHardwareVolume
-                prefs.contains(prefKey) -> !prefs.getBoolean(prefKey, false)
-                else -> false
-            }
-        } else {
-            false
-        }
+        val hardwareKnownMissing = ctx != null && directDevice != null && !mayUseHardwareVolume(ctx, directDevice)
         val volumeApprovalNeeded = ctx != null && directDevice != null &&
             hardwareKnownMissing &&
-            !AppSettings.usbSoftwareVolume.value &&
+            !wantsSoftwareVolume(ctx, directDevice) &&
             !isFixedVolumeApproved(ctx, directDevice)
         _directUsbBlockReason.value = resolveBlockReason(
             configuredMode = configuredMode,
@@ -862,13 +902,15 @@ internal object BitPerfectOutput {
     private var routeExhausted = false
 
     /** Per-sink reopen/warmup timers so a spare crossfade sink cannot clobber the active sink. */
-    private class ReopenState {
+    private class ReopenState(arrival: UsbArrival) {
         @Volatile var directRetryAtMs = 0L
         @Volatile var policyReopenDirect = false
         @Volatile var androidPollAtMs = 0L
         @Volatile var androidWaitStartedAtMs: Long? = null
-        @Volatile var directMixerRetries = 0
+        val mixerAnswer = MixerAnswerRetry(arrival)
         @Volatile var failedDirectDepth: Int? = null
+        /** The DAC's volume control went missing once in this stream and was given another chance. */
+        @Volatile var volumeRetried = false
         @Volatile var seenDetachGen = 0L
 
         fun syncDetach(gen: Long) {
@@ -876,7 +918,7 @@ internal object BitPerfectOutput {
                 seenDetachGen = gen
                 androidPollAtMs = 0L
                 androidWaitStartedAtMs = null
-                directMixerRetries = 0
+                mixerAnswer.reset()
                 failedDirectDepth = null
             }
         }
@@ -886,8 +928,9 @@ internal object BitPerfectOutput {
             policyReopenDirect = false
             androidPollAtMs = 0L
             androidWaitStartedAtMs = null
-            directMixerRetries = 0
+            mixerAnswer.reset()
             failedDirectDepth = null
+            volumeRetried = false
         }
     }
 
@@ -896,7 +939,7 @@ internal object BitPerfectOutput {
     fun forContext(context: Context, playerToken: Any? = null): BitPerfectOutputs {
         val app = context.applicationContext
         val supervisor = OutputSupervisor(routeMemory)
-        val reopen = ReopenState().apply { seenDetachGen = detachGeneration }
+        val reopen = ReopenState(usbArrival).apply { seenDetachGen = detachGeneration }
         return object : BitPerfectOutputs {
             override fun canOpen(sampleRate: Int, channels: Int, sourceBits: Int, requester: Any) =
                 canOpen(app, sampleRate, channels, sourceBits, requester)
@@ -931,6 +974,7 @@ internal object BitPerfectOutput {
             override fun noteRawDsdFailed() = this@BitPerfectOutput.noteRawDsdFailed()
 
             override fun newStream() {
+                forgetExpiredDacReturn()
                 reopen.reset(detachGeneration)
                 supervisor.newStream()
             }
@@ -969,6 +1013,10 @@ internal object BitPerfectOutput {
 
             override fun reopenPending(): Boolean {
                 reopen.syncDetach(detachGeneration)
+                // Until the DAC is back there is nothing to open, and nothing may play elsewhere.
+                if (dacReturnWaiting()) return true
+                // It has settled: Android taking the DAC back is not waited for.
+                if (dacReturn.open) return false
                 return if (android.os.SystemClock.elapsedRealtime() < reopen.androidPollAtMs) {
                     true
                 } else if (supervisor.retrying || reopen.policyReopenDirect) {
@@ -978,7 +1026,18 @@ internal object BitPerfectOutput {
                 }
             }
 
+            override fun failoverLimitMs(): Long =
+                if (dacReturn.open || (effectiveMode == BitPerfectMode.USB_DIRECT && usbDirectAttached())) {
+                    UsbRetryPolicy.BUDGET_MS
+                } else {
+                    BitPerfectAudioSink.FAILOVER_LIMIT_MS
+                }
+
+            override fun onPlayedSteadily(transport: BitPerfectTransport) = supervisor.notePlayedSteadily()
+
             override fun onFailoverTimeout(sampleRate: Int, channels: Int, sourceBits: Int, requester: Any) {
+                supervisor.giveUpRetrying()
+                giveUpDacReturn()
                 this@BitPerfectOutput.onFailoverTimeout(
                     app, reopen, StreamFormat(sampleRate, channels, sourceBits),
                 )
@@ -1003,11 +1062,33 @@ internal object BitPerfectOutput {
 
             override fun forgetLeadIn() = this@BitPerfectOutput.forgetLeadIn()
 
+            override fun noteNormalOutputStopped() {
+                normalStoppedAtMs = android.os.SystemClock.elapsedRealtime()
+            }
+
             override fun park(requester: Any) = this@BitPerfectOutput.park(requester)
 
             override fun discardParked(requester: Any) = this@BitPerfectOutput.discardParked(requester)
 
             override fun audioTakenByAnotherApp() = focus.taken || isAnotherAppPlayingMedia(app)
+
+            override fun pausedByListener() = focus.stopped || focus.taken
+
+            override fun retriesDirectUsb() = supervisor.retrying || reopen.policyReopenDirect || dacReturn.open
+
+            override fun releaseGuards(generation: Long) {
+                UsbdacWakeLock.release(generation)
+                UsbdacSilentKeepAlive.release(generation)
+            }
+
+            override fun noteDataWait(waitedMs: Long, resumed: Boolean) {
+                val screenOn = app.getSystemService(android.os.PowerManager::class.java)?.isInteractive
+                com.music.bitchord.data.AppDiagnostics.recordUsb(
+                    "no audio data for ${waitedMs / 1_000} s, ${if (resumed) "then playing again" else "then treated as a pause"}: " +
+                        "screen ${if (screenOn == false) "off" else "on"}, " +
+                        "network ${if (com.music.bitchord.playback.AudioCache.isOffline()) "none" else "available"}",
+                )
+            }
 
             override fun listenerActions() = focus.listenerActions
         }
@@ -1027,7 +1108,13 @@ internal object BitPerfectOutput {
     }
 
     /** Fixed-volume approval belongs to a DAC, never to a global setting. */
-    data class FixedVolumeDevice(val key: String, val label: String, val approved: Boolean)
+    data class FixedVolumeDevice(
+        val key: String,
+        val label: String,
+        val approved: Boolean,
+        /** Whether it is known if the DAC has a volume control of its own; false until it first opens. */
+        val volumeKnown: Boolean,
+    )
     private const val FIXED_VOLUME_PREFS = "rechord_usb_fixed_volume_approvals"
     private val _fixedVolumeDevice = MutableStateFlow<FixedVolumeDevice?>(null)
     val fixedVolumeDevice: StateFlow<FixedVolumeDevice?> = _fixedVolumeDevice.asStateFlow()
@@ -1057,23 +1144,58 @@ internal object BitPerfectOutput {
         }
         val key = deviceKey(device)
         val approved = isFixedVolumeApproved(context, device)
-        val info = FixedVolumeDevice(key, device.productName?.takeIf(String::isNotBlank) ?: "USB DAC", approved)
+        val hardwareVolume = knownHardwareVolume(context, device)
+        val info = FixedVolumeDevice(
+            key,
+            device.productName?.takeIf(String::isNotBlank) ?: "USB DAC",
+            approved,
+            volumeKnown = hardwareVolume != HardwareVolume.UNKNOWN,
+        )
         _fixedVolumeDevice.value = info
         if (approved || _fixedVolumeApprovalRequest.value?.key != key) {
             _fixedVolumeApprovalRequest.value = null
         }
-        val prefs = context.getSharedPreferences(CAPABILITY_PREFS, Context.MODE_PRIVATE)
-        val prefKey = "usb_hw_vol_$key"
-        val cachedCaps = UsbdacSessionHost.cachedCapabilities(device.deviceId)
-        if (cachedCaps != null) {
-            prefs.edit().putBoolean(prefKey, cachedCaps.hasHardwareVolume).apply()
-            _usbHasHardwareVolume.value = cachedCaps.hasHardwareVolume
-        } else if (prefs.contains(prefKey)) {
-            _usbHasHardwareVolume.value = prefs.getBoolean(prefKey, false)
-        } else {
-            _usbHasHardwareVolume.value = false
-        }
+        // Only shown here. What is remembered is written after a real open, in one place.
+        _usbHasHardwareVolume.value = hardwareVolume == HardwareVolume.USABLE &&
+            !choseSoftwareVolume(context, device)
     }
+
+    /** The listener turned software volume on for this DAC, although it has a control of its own. */
+    private fun choseSoftwareVolume(context: Context, device: UsbDevice): Boolean =
+        dacMemory(context).softwareVolume(usbDacId(device))
+
+    private fun wantsSoftwareVolume(context: Context, device: UsbDevice): Boolean =
+        AppSettings.usbSoftwareVolume.value || choseSoftwareVolume(context, device)
+
+    private fun hardwareVolumeFacts(context: Context) = HardwareVolumeFacts(
+        object : HardwareVolumeFacts.Store {
+            private val prefs = context.applicationContext
+                .getSharedPreferences(CAPABILITY_PREFS, Context.MODE_PRIVATE)
+
+            override fun flag(key: String) = if (prefs.contains(key)) prefs.getBoolean(key, false) else null
+            override fun version(key: String) = if (prefs.contains(key)) prefs.getInt(key, 0) else null
+            override fun putFlag(key: String, value: Boolean) = prefs.edit().putBoolean(key, value).apply()
+            override fun putVersion(key: String, value: Int) = prefs.edit().putInt(key, value).apply()
+            override fun remove(key: String) = prefs.edit().remove(key).apply()
+        },
+        appVersion = BuildConfig.VERSION_CODE,
+    )
+
+    private fun knownHardwareVolume(context: Context, device: UsbDevice): HardwareVolume =
+        hardwareVolumeFacts(context).known(
+            deviceKey(device),
+            reported = UsbdacSessionHost.cachedCapabilities(device.deviceId)?.hasHardwareVolume,
+        )
+
+    /**
+     * Whether Direct USB may count on the DAC's own volume control. A DAC never opened before is
+     * taken to have one: its first open finds out, and asks for approval without one.
+     */
+    private fun mayUseHardwareVolume(context: Context, device: UsbDevice): Boolean =
+        !choseSoftwareVolume(context, device) && when (knownHardwareVolume(context, device)) {
+            HardwareVolume.USABLE, HardwareVolume.UNKNOWN -> true
+            HardwareVolume.MISSING, HardwareVolume.UNUSABLE -> false
+        }
 
     private fun requestFixedVolumeApproval(context: Context, device: UsbDevice) {
         refreshFixedVolumeDevice(context, device)
@@ -1162,21 +1284,162 @@ internal object BitPerfectOutput {
     /** Attached USB device IDs temporarily promoted to Extended mode after repeated Standard-mode failures. */
     private val autoExtendedDeviceIds = ConcurrentHashMap.newKeySet<Int>()
 
-    /** Called by [UsbdacDirectTransport] on [DacEvent.DeviceLost] to pause immediately on physical unplug. */
+    /** Called by [UsbdacDirectTransport] on [DacEvent.DeviceLost]: the DAC is gone, or resetting itself. */
     internal fun onDirectUsbDeviceLost(deviceId: Int) {
-        val shouldNotify = synchronized(this) {
-            val activeDirect = (active as? UsbdacDirectTransport)?.usbDeviceId == deviceId
-            val parkedDirect = parked?.usbDeviceId == deviceId
-            val statusDirect = _status.value.active && _status.value.driver == BitPerfectDriver.USB_DIRECT.label
-            if ((activeDirect || parkedDirect || statusDirect) && lastDetachNotifiedDeviceId != deviceId) {
-                lastDetachNotifiedDeviceId = deviceId
-                true
-            } else {
-                false
-            }
-        }
-        if (shouldNotify) onDirectUsbDetached?.invoke()
+        val pause = synchronized(this) { departLocked(deviceId) }
+        if (pause) onDirectUsbDetached?.invoke()
     }
+
+    /** The DAC a Direct USB open is claiming, which nothing else shows until it has succeeded. */
+    private class DirectClaim(val deviceId: Int, val usbIds: String)
+    private var openingDirect: DirectClaim? = null
+
+    /** The DAC Direct USB holds or is claiming. */
+    private fun directClaimLocked(): DirectClaim? =
+        ((active as? UsbdacDirectTransport) ?: parked)?.let { DirectClaim(it.usbDeviceId, it.usbIds) } ?: openingDirect
+
+    /** Guarded by this object's monitor, except for a glance at [DacReturnWindow.open]. */
+    private val dacReturn = DacReturnWindow { android.os.SystemClock.elapsedRealtime() }
+
+    /** The sink whose DAC is waited for; no other may take the DAC first. */
+    private var dacReturnFor: Any? = null
+    private var dacReturnLookedAtMs = 0L
+    private val dacReturnTimer by lazy {
+        Executors.newSingleThreadScheduledExecutor { Thread(it, "ReChord-DAC-return").apply { isDaemon = true } }
+    }
+
+    /**
+     * Whether playback stands still for a DAC that dropped off USB. Device changes meanwhile are
+     * part of that and must neither pause playback nor replace the players.
+     */
+    val awaitingDacReturn: Boolean
+        get() = dacReturn.open && synchronized(this) {
+            pollDacReturnLocked()
+            dacReturn.open
+        }
+
+    /** A wait ended without the DAC, and playback has not been paused for it yet. */
+    private var dacReturnPauseOwed = false
+
+    /** Whether playback must pause now because a DAC stayed away. True once for each such wait. */
+    @Synchronized
+    fun takeDacReturnPause(): Boolean {
+        pollDacReturnLocked(now = true)
+        return dacReturnPauseOwed.also { dacReturnPauseOwed = false }
+    }
+
+    private fun dacReturnWaiting(): Boolean = dacReturn.open && synchronized(this) {
+        pollDacReturnLocked()
+        dacReturn.state == DacReturnWindow.State.WAITING
+    }
+
+    /** Whether [deviceId] is a connection the DAC has since replaced: late news of it means nothing. */
+    private fun isEarlierConnectionLocked(deviceId: Int): Boolean {
+        val current = directClaimLocked()?.deviceId ?: dacReturn.deviceId.takeIf { dacReturn.open }
+        return current != null && current != deviceId
+    }
+
+    /** Whether playback must pause because the DAC [deviceId] is gone, rather than wait for it. */
+    private fun departLocked(deviceId: Int): Boolean {
+        if (isEarlierConnectionLocked(deviceId)) return false
+        val held = directClaimLocked()
+        if (beginDacReturnLocked(deviceId)) return false
+        val statusDirect = _status.value.active && _status.value.driver == BitPerfectDriver.USB_DIRECT.label
+        if ((held == null && !statusDirect) || lastDetachNotifiedDeviceId == deviceId) return false
+        lastDetachNotifiedDeviceId = deviceId
+        com.music.bitchord.data.AppDiagnostics.recordUsb("USB DAC gone: playback paused")
+        return true
+    }
+
+    /** Waits for the DAC [deviceId] to come back, if it was playing and still should be. */
+    private fun beginDacReturnLocked(deviceId: Int): Boolean {
+        if (dacReturn.isFor(deviceId)) {
+            dacReturn.begin(deviceId, "")
+            return true
+        }
+        val held = directClaimLocked()?.takeIf { it.deviceId == deviceId } ?: return false
+        if (lastDetachNotifiedDeviceId == deviceId || focus.stopped || focus.taken) return false
+        if (effectiveConfiguredMode() != BitPerfectMode.USB_DIRECT) return false
+        dacReturnFor = owner ?: openingRequester ?: parkedStream?.requester
+        dacReturn.begin(deviceId, held.usbIds)
+        dacReturnLookedAtMs = 0L
+        com.music.bitchord.data.AppDiagnostics.recordUsb("USB DAC ${held.usbIds} gone while playing: waiting for it to return")
+        // The stream looks by itself while it plays; these make sure the wait ends without it too.
+        for (delay in listOf(DacReturnWindow.WINDOW_MS, DacReturnWindow.WINDOW_MS + DacReturnWindow.SETTLE_MS, DacReturnWindow.LIMIT_MS)) {
+            dacReturnTimer.schedule(
+                { synchronized(this) { pollDacReturnLocked(now = true) } }, delay + 20L, TimeUnit.MILLISECONDS,
+            )
+        }
+        return true
+    }
+
+    private fun pollDacReturnLocked(now: Boolean = false) {
+        if (!dacReturn.open) return
+        val picked = AudioRouting.selectedKind
+        // What the listener or another app decides counts at once.
+        if (focus.stopped || focus.taken || AudioRouting.remoteSpeakerActive ||
+            (picked != null && picked != AudioRouting.Kind.USB)
+        ) {
+            endDacReturnLocked(DacReturnEnd.CANCELLED)
+            return
+        }
+        val modeChanged = effectiveConfiguredMode() != BitPerfectMode.USB_DIRECT
+        val atMs = android.os.SystemClock.elapsedRealtime()
+        if (!now && !modeChanged && atMs - dacReturnLookedAtMs < AndroidWarmup.POLL_MS) return
+        dacReturnLookedAtMs = atMs
+        val context = appContextForApprovals ?: return
+        val manager = UsbDirectDevices.manager(context)
+        val device = manager?.let(UsbDirectDevices::audioDevice)
+        if (modeChanged) {
+            // The new mode plays on through an attached DAC. Without one it must not start on the phone speaker.
+            endDacReturnLocked(if (device != null) DacReturnEnd.CANCELLED else DacReturnEnd.EXPIRED)
+            return
+        }
+        val state = dacReturn.look(device?.let(::usbIdsOf), device != null && manager.hasPermission(device))
+        if (state == DacReturnWindow.State.EXPIRED || dacReturn.waitedMs >= DacReturnWindow.LIMIT_MS) {
+            endDacReturnLocked(DacReturnEnd.EXPIRED)
+        }
+    }
+
+    private fun usbIdsOf(device: UsbDevice) =
+        "${UsbdacTelemetry.hex4(device.vendorId)}:${UsbdacTelemetry.hex4(device.productId)}"
+
+    private fun endDacReturnLocked(end: DacReturnEnd) {
+        val waited = dacReturn.waitedMs
+        if (end == DacReturnEnd.EXPIRED) {
+            lastDetachNotifiedDeviceId = dacReturn.deviceId
+            dacReturnPauseOwed = true
+            dacReturn.expire()
+        } else {
+            dacReturn.close()
+        }
+        dacReturnFor = null
+        com.music.bitchord.data.AppDiagnostics.recordUsb(
+            when (end) {
+                DacReturnEnd.RETURNED -> "USB DAC returned: playing again after $waited ms"
+                DacReturnEnd.EXPIRED -> "USB DAC did not return within $waited ms: playback paused"
+                DacReturnEnd.CANCELLED -> "stopped waiting for the USB DAC after $waited ms"
+            },
+        )
+        dacReturnTimer.execute { onDacReturnEnded?.invoke(end) }
+    }
+
+    /** The listener pressed play after that pause, or a new track starts. */
+    @Synchronized
+    private fun forgetExpiredDacReturn() {
+        if (dacReturn.state == DacReturnWindow.State.EXPIRED) dacReturn.close()
+    }
+
+    /** The stream has run out of time to play again: playback pauses, as for a DAC that stays away. */
+    @Synchronized
+    private fun giveUpDacReturn() {
+        if (dacReturn.open) endDacReturnLocked(DacReturnEnd.EXPIRED)
+    }
+
+    /** What an open is told while the DAC is away: the stream waits, silent, and asks again. */
+    private fun awaitingDac(cause: Throwable? = null) = BitPerfectTransportException(
+        "usb_detached", cause, FailureKind.ROUTE_CHANGED, awaitsHandback = true, retrySame = true,
+    )
 
     /**
      * Records a mid-stream Standard-mode clock/feedback/transfer fault so DACs that pass open()
@@ -1214,14 +1477,23 @@ internal object BitPerfectOutput {
     init {
         com.music.bitchord.data.AppDiagnostics.setLiveFeedbackTraceProvider(::captureLiveFeedbackTrace)
         // A detached DAC stops its stream at once rather than at the next write.
-        UsbDirectDevices.onDetached = { deviceId ->
+        UsbDirectDevices.onDetached = detached@{ deviceId ->
             UsbdacSessionHost.onDetached(deviceId)
+            val replaced = synchronized(this) { isEarlierConnectionLocked(deviceId) }
+            if (replaced) {
+                // Late news of a DAC that is already back: what plays now is not touched.
+                com.music.bitchord.data.AppDiagnostics.recordUsb("ignored the departure of an earlier USB connection")
+                return@detached
+            }
+            UsbdacSilentKeepAlive.onDetached()
             standardFailureCountsByDeviceId.remove(deviceId)
             autoExtendedDeviceIds.remove(deviceId)
             rawDsdSuppressedUntilMs = 0L
             var detachedParked: Parked? = null
             var notifyDetachPause = false
             synchronized(this) {
+                // Before the stream is marked, so its fault already finds the wait open.
+                notifyDetachPause = departLocked(deviceId)
                 val activeDirect = (active as? UsbdacDirectTransport)?.takeIf { it.usbDeviceId == deviceId }
                 activeDirect?.let {
                     it.markDetached()
@@ -1229,13 +1501,6 @@ internal object BitPerfectOutput {
                     DacVolume.onSoftwareLevel(null)
                 }
                 val parkedDirect = parked?.takeIf { it.usbDeviceId == deviceId }
-                val statusDirect = _status.value.active && _status.value.driver == BitPerfectDriver.USB_DIRECT.label
-                if ((activeDirect != null || parkedDirect != null || statusDirect) &&
-                    lastDetachNotifiedDeviceId != deviceId
-                ) {
-                    lastDetachNotifiedDeviceId = deviceId
-                    notifyDetachPause = true
-                }
                 routeMemory.invalidateUsb()
                 // A DAC that is really gone has nothing to wait for.
                 handback.clear()
@@ -1295,10 +1560,11 @@ internal object BitPerfectOutput {
      * has not re-attached yet. Until it does the DAC is not an audio output at
      * all, and a track started now would play from the phone's speaker — a local
      * Dolby or multichannel file following a lossless one, say. See [UsbHandback].
+     * An exclusive Android track that is slow to let go is waited for the same way.
      */
     fun normalOutputPending(context: Context): Boolean = handback.pending {
         context.getSystemService(AudioManager::class.java)?.let(MixerTransport::usbDevice) != null
-    }
+    } || AudioTrackTransportSession.releasePending
 
     private val routeMemory = RouteMemory(
         clock = { android.os.SystemClock.elapsedRealtime() },
@@ -1327,7 +1593,10 @@ internal object BitPerfectOutput {
     private fun syncRouteMemory(context: Context, audio: AudioManager?): RouteMemory.UsbSettings {
         val settings = settingsSnapshot()
         if (routedSettings != settings) {
-            if (routedSettings != null) routeMemory.clear()
+            if (routedSettings != null) {
+                routeMemory.clear()
+                usbArrival.clearMixerOnly()
+            }
             routedSettings = settings
             routeExhausted = false
             clearPlannedSkipsLocked()
@@ -1349,7 +1618,10 @@ internal object BitPerfectOutput {
         // A DAC newly attached starts the window in which Android may not yet offer its outputs.
         // The first look only records what is already there.
         usbArrival.look(attachment?.deviceId, android.os.SystemClock.elapsedRealtime())
-        val usbSettings = RouteMemory.UsbSettings(attachment, AppSettings.usbSoftwareVolume.value)
+        val usbSettings = RouteMemory.UsbSettings(
+            attachment,
+            softwareVolume = usb?.let { wantsSoftwareVolume(context, it) } ?: AppSettings.usbSoftwareVolume.value,
+        )
         val previous = lastUsbSettings
         lastUsbSettings = usbSettings
         if (routeMemory.updateUsb(usbSettings)) {
@@ -1384,7 +1656,7 @@ internal object BitPerfectOutput {
                 "software volume ${policy.softwareVolume}->${AppSettings.usbSoftwareVolume.value}"
             policy.convert != AppSettings.convertForLimitedDac.value ->
                 "convert ${policy.convert}->${AppSettings.convertForLimitedDac.value}"
-            policy.options != currentOptions -> "usb dac options changed"
+            !policy.options.honours(currentOptions) -> "usb dac options changed"
             else -> null
         }
     }
@@ -1434,13 +1706,7 @@ internal object BitPerfectOutput {
         if (!inUse || !base.permitted || !UsbdacNativeGuard.available) return base
         val dsdBitRate = format.dsdBitRate
         val caps = UsbdacSessionHost.cachedCapabilities(device.deviceId)
-        val prefs = context.getSharedPreferences(CAPABILITY_PREFS, Context.MODE_PRIVATE)
-        val prefKey = "usb_hw_vol_${deviceKey(device)}"
-        // On a brand-new unseen DAC before DacSession opens, optimistically assume hardware
-        // volume so UsbdacSessionHost.openSession probes it; if absent, openStream throws
-        // VOLUME_UNAVAILABLE, caches false, and shows the Fixed Volume approval dialog.
-        val hardwareAvailable = caps?.hasHardwareVolume
-            ?: if (prefs.contains(prefKey)) prefs.getBoolean(prefKey, false) else true
+        val hardwareAvailable = mayUseHardwareVolume(context, device)
         if (dsdBitRate != null) {
             val options = resolveUsbOptions(context, device)
             val (known, resolved) = resolveDsdStateForDevice(context, device, dsdBitRate, format.channels, options)
@@ -1840,6 +2106,25 @@ internal object BitPerfectOutput {
             DsdTransportMode.DOP
     }
 
+    /**
+     * Whether the DAC would get DSD at [dsdBitRate] as it is in the [chosen] mode, were it not for
+     * the app's own volume, which raw DSD cannot carry.
+     */
+    fun softwareVolumeBlocksRawDsd(
+        context: Context,
+        dsdBitRate: Int,
+        channels: Int,
+        chosen: UsbDsdMode,
+    ): Boolean {
+        if (dsdBitRate <= 0 || channels !in 1..2 || chosen == UsbDsdMode.PCM) return false
+        val device = UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice) ?: return false
+        val blocked = wantsSoftwareVolume(context, device) &&
+            !mayUseHardwareVolume(context, device) &&
+            !isFixedVolumeApproved(context, device)
+        return blocked &&
+            resolveDsdModeForDevice(context, device, dsdBitRate, channels, chosen) != DsdTransportMode.NONE
+    }
+
     private fun probeColdStartDsdCapabilitiesIfNeeded(context: Context, dsdBitRate: Int, channels: Int) {
         if (!UsbdacNativeGuard.available || dsdBitRate <= 0 || channels !in 1..2) return
         if (Looper.myLooper() == Looper.getMainLooper()) return
@@ -1878,7 +2163,8 @@ internal object BitPerfectOutput {
                 context = context,
                 device = device,
                 capabilities = probed,
-                hasHardwareVolume = probed.hasHardwareVolume,
+                // Some DACs show their control only once a stream is open: a probe proves only that there is one.
+                noteVolume = { dac -> if (probed.hasHardwareVolume && !options.copy(requireHardwareVolume = false).keepsStartupVolume) noteUsable(dac) },
                 compatibilityMode = options.compatibilityMode,
                 expectedResetGen = capGen,
             )
@@ -1937,7 +2223,7 @@ internal object BitPerfectOutput {
         context: Context,
         device: UsbDevice,
         capabilities: dev.usbdac.DacCapabilities,
-        hasHardwareVolume: Boolean,
+        noteVolume: HardwareVolumeFacts.(dac: String) -> Unit,
         compatibilityMode: UsbCompatibilityMode,
         expectedResetGen: Long,
     ) {
@@ -1956,13 +2242,13 @@ internal object BitPerfectOutput {
                 existing = existing,
             )
             prefs.edit()
-                .putBoolean("$USB_HW_VOL_PREFIX$devKey", hasHardwareVolume)
                 .putString(
                     "$USB_DSD_CAP_PREFIX$devKey",
                     PersistedDsdCapabilities.from(capabilities, compatibilityMode).encode(),
                 )
                 .putString("$USB_PCM_CAP_PREFIX$devKey", pcm.encode())
                 .apply()
+            hardwareVolumeFacts(context).noteVolume(devKey)
         }
     }
 
@@ -2056,13 +2342,8 @@ internal object BitPerfectOutput {
         if (options.dsdMode == UsbDsdMode.PCM) return false
         val resolved = resolveDsdModeForDevice(context, device, dsdBitRate, channels, options.dsdMode)
         if (resolved == DsdTransportMode.NONE) return false
-        val liveCaps = UsbdacSessionHost.cachedCapabilities(device.deviceId)
-        val prefs = context.getSharedPreferences(CAPABILITY_PREFS, Context.MODE_PRIVATE)
-        val prefKey = "usb_hw_vol_${deviceKey(device)}"
-        val hardwareAvailable = liveCaps?.hasHardwareVolume
-            ?: if (prefs.contains(prefKey)) prefs.getBoolean(prefKey, false) else true
         val volMode = OutputRoutePlanner.volumeMode(
-            hardwareAvailable = hardwareAvailable,
+            hardwareAvailable = mayUseHardwareVolume(context, device),
             softwareEnabled = false,
             fixedApproved = isFixedVolumeApproved(context, device),
         )
@@ -2083,6 +2364,10 @@ internal object BitPerfectOutput {
         if (effectiveConfiguredMode() == BitPerfectMode.OFF) {
             effectiveMode = BitPerfectMode.OFF
             return false
+        }
+        if (dacReturn.open) {
+            if (dacReturnFor != null && dacReturnFor !== requester) return false
+            if (dacReturnWaiting()) return channels in 1..2
         }
         val plan = plan(context, routingInputs(context, audio, format))
         offerBlockedApproval(context, plan)
@@ -2184,6 +2469,15 @@ internal object BitPerfectOutput {
             ) {
                 throw BitPerfectTransportException("busy")
             }
+            if (dacReturn.open) {
+                if (dacReturnFor != null && dacReturnFor !== requester) throw BitPerfectTransportException("busy")
+                if (dacReturnWaiting()) throw awaitingDac()
+            }
+            if (dacReturn.state == DacReturnWindow.State.EXPIRED) {
+                // The stream that waited ends here, and playback pauses.
+                dacReturn.close()
+                throw BitPerfectTransportException("no_usb", kind = FailureKind.ROUTE_CHANGED)
+            }
             val detachGen = detachGeneration
             reopen.syncDetach(detachGen)
             val inputs = routingInputs(context, audio, format)
@@ -2236,13 +2530,14 @@ internal object BitPerfectOutput {
                                 candidate.driver == BitPerfectDriver.DIRECT_PCM &&
                                 !candidate.attachment.startsWith(WIRED_ATTACHMENT) &&
                                 error.message == DIRECT_ROUTED_TO_MIXER &&
-                                reopen.directMixerRetries < MAX_DIRECT_MIXER_WARMUP_RETRIES &&
-                                androidWarmupSince()?.let { it in 0L..AndroidWarmup.WINDOW_MS } == true &&
                                 usbAttachedNow(context)
-                            if (usbDirectMixerWarmup) {
-                                reopen.directMixerRetries++
-                                val now = android.os.SystemClock.elapsedRealtime()
-                                reopen.androidPollAtMs = now + AndroidWarmup.POLL_MS
+                            val mixerRetryMs = if (usbDirectMixerWarmup) {
+                                mixerAnswerDelay(audio, reopen, candidate)
+                            } else {
+                                null
+                            }
+                            if (mixerRetryMs != null) {
+                                reopen.androidPollAtMs = android.os.SystemClock.elapsedRealtime() + mixerRetryMs
                                 throw BitPerfectTransportException(
                                     error.message.orEmpty(), error, error.kind, awaitsHandback = true, retrySame = true,
                                 )
@@ -2261,6 +2556,16 @@ internal object BitPerfectOutput {
                         }
                     }
                 } catch (error: BitPerfectTransportException) {
+                    // The DAC dropped while it was being claimed.
+                    if (dacReturnWaiting()) throw awaitingDac(error)
+                    if (supervisor.retrying) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        reopen.directRetryAtMs = maxOf(reopen.directRetryAtMs, now + supervisor.retryDelayMs)
+                        com.music.bitchord.data.AppDiagnostics.recordUsb(
+                            "Direct USB open to be retried: class=${error.usbFailure?.name ?: "RETUNE"}, " +
+                                "retry=${supervisor.retriesUsed}, waitMs=${reopen.directRetryAtMs - now}",
+                        )
+                    }
                     // Only a claim still waiting for the previous release keeps the short settle.
                     if (!(error.awaitsHandback && error.message == UsbdacDirectTransport.CLOSING_MESSAGE)) {
                         reopen.policyReopenDirect = false
@@ -2286,13 +2591,14 @@ internal object BitPerfectOutput {
                     throw error
                 }
                 reopen.policyReopenDirect = false
-                reopen.directMixerRetries = 0
+                noteMixerAnswerOpened(reopen, opened, chosen)
                 androidUsb = opened !is UsbdacDirectTransport &&
                     opened.driver != BitPerfectDriver.ANDROID_MIXER &&
                     chosen?.attachment?.startsWith(WIRED_ATTACHMENT) == false
                 val direct = opened as? UsbdacDirectTransport
                 val abortReason = synchronized(this) {
-                    val detachedDuringOpen = direct != null && detachGeneration != prep.detachGen
+                    val detachedDuringOpen = direct != null && detachGeneration != prep.detachGen &&
+                        !isUsbDeviceListed(context, direct.usbDeviceId)
                     val wasCancelled = (openingRequester === requester && openCancelledByRelease) ||
                         (owner != null && owner !== requester)
                     when {
@@ -2335,6 +2641,9 @@ internal object BitPerfectOutput {
                             if (direct != null) {
                                 lastDetachNotifiedDeviceId = null
                             }
+                            if (dacReturn.open) {
+                                endDacReturnLocked(if (direct != null) DacReturnEnd.RETURNED else DacReturnEnd.CANCELLED)
+                            }
                             if (direct == null) {
                                 val id = chosen?.let { dacId(context, audio, it.attachment) }
                                 // Android passes a bit-perfect mixer's samples past its media volume,
@@ -2364,12 +2673,14 @@ internal object BitPerfectOutput {
                             if (active !is UsbdacDirectTransport && parked == null) letGoOfUsb()
                         }
                     }
+                    if (abortReason == "usb_detached" && dacReturnWaiting()) throw awaitingDac()
                     throw BitPerfectTransportException(abortReason, kind = FailureKind.ROUTE_CHANGED)
                 }
                 transport = opened
             }
         } finally {
             synchronized(this) {
+                openingDirect = null
                 if (openingRequester === requester) {
                     openingRequester = null
                     openCancelledByRelease = false
@@ -2430,15 +2741,26 @@ internal object BitPerfectOutput {
         val usbAttached = usbDirectAttached()
         val playedAudio = activeAdvancingGeneration == transport.generation
         val dacOutput = transport is UsbdacDirectTransport || leadTarget?.first === transport
-        val mayRetry = dacOutput &&
-            usbAttached &&
-            (!reason.disconnected || playedAudio)
-        // Without the DAC (or after a 0-frame disconnect death), do not retry: pause cleanly.
+        val directLost = transport is UsbdacDirectTransport && reason.disconnected
+        val mayRetry = if (directLost) {
+            // The stream can notice before the news of the unplug arrives.
+            beginDacReturnLocked((transport as UsbdacDirectTransport).usbDeviceId)
+        } else {
+            // Without the DAC (or after a 0-frame disconnect death), do not retry: pause cleanly.
+            dacOutput && usbAttached && (!reason.disconnected || playedAudio)
+        }
+        val attached = appContextForApprovals?.let(UsbDirectDevices::manager)?.let(UsbDirectDevices::audioDevice)
+        val usbFailure = reason.usbFailure?.let { failure ->
+            val context = appContextForApprovals
+            if (context != null && attached != null) answerMissingVolume(context, attached, reopen, failure) else failure
+        }
         val more = supervisor.recordFailure(
             kind = reason.kind,
             mayRetry = mayRetry,
             disconnected = reason.disconnected,
+            usbFailure = usbFailure,
         )
+        if (directLost && !more && dacReturn.open) endDacReturnLocked(DacReturnEnd.EXPIRED)
         if (transport is UsbdacDirectTransport && !reason.disconnected) {
             reopen.failedDirectDepth = transport.negotiatedRequestBits
             clearPreferredDepthOnFailureLocked(transport)
@@ -2457,12 +2779,14 @@ internal object BitPerfectOutput {
         }
         com.music.bitchord.data.AppDiagnostics.recordUsb(
             "output failed while playing: ${transport.driver.name} kind=${reason.kind.name}, " +
-                "code=${OutputDiagnostics.sanitize(reason.message, 64)}, retry=${if (supervisor.retrying) "yes" else "no"}, " +
+                "code=${OutputDiagnostics.sanitize(reason.message, 64)}, " +
+                "class=${usbFailure?.name ?: "none"}, " +
+                "retry=${if (supervisor.retrying) "${supervisor.retriesUsed} in ${supervisor.retryDelayMs} ms" else "no"}, " +
                 "more=${if (more) "yes" else "no"}",
         )
         if (supervisor.retrying) {
             // The claim is given up and taken again after a short settle.
-            reopen.directRetryAtMs = android.os.SystemClock.elapsedRealtime() + UsbHandback.FAILED_CLAIM_SETTLE_MS
+            reopen.directRetryAtMs = android.os.SystemClock.elapsedRealtime() + supervisor.retryDelayMs
         }
         return more
     }
@@ -2476,8 +2800,57 @@ internal object BitPerfectOutput {
         return AndroidWarmup.sinceChange(handback.sinceReleaseMs, usbArrival.seenAtMs?.let { now - it })
     }
 
+    /** When normal output last let go of its Android track. */
+    @Volatile private var normalStoppedAtMs: Long? = null
+
+    /**
+     * As [androidWarmupSince], and also after our own Android tracks: any of them can still hold
+     * the DAC when the next one asks for it. Only for Android's mixer answers, never for the wait
+     * on a DAC that offers nothing at all.
+     */
+    private fun mixerAnswerSince(): Long? {
+        val now = android.os.SystemClock.elapsedRealtime()
+        return listOfNotNull(
+            androidWarmupSince(),
+            AudioTrackTransportSession.sinceReleaseMs,
+            normalStoppedAtMs?.let { now - it },
+        ).minOrNull()
+    }
+
+    /** How long to wait before Direct PCM is asked again; null to take Android's mixer as its answer. */
+    private fun mixerAnswerDelay(audio: AudioManager, reopen: ReopenState, candidate: RouteCandidate): Long? {
+        // An empty list means Android lists no limit.
+        val rates = MixerTransport.usbDevice(audio)?.sampleRates ?: intArrayOf()
+        val delay = reopen.mixerAnswer.next(
+            candidate.sampleRate, mixerAnswerSince(), rateListed = rates.isEmpty() || candidate.sampleRate in rates,
+        )
+        if (delay == null && reopen.mixerAnswer.exhausted) {
+            com.music.bitchord.data.AppDiagnostics.recordUsb(
+                "Direct PCM ${candidate.sampleRate} Hz: Android kept answering with its mixer after " +
+                    "${reopen.mixerAnswer.attempts} repeats; not waited for again on this connection",
+            )
+        }
+        return delay
+    }
+
+    private fun noteMixerAnswerOpened(reopen: ReopenState, opened: BitPerfectTransport, chosen: RouteCandidate?) {
+        val repeats = reopen.mixerAnswer.attempts
+        if (opened.driver == BitPerfectDriver.DIRECT_PCM && chosen?.attachment?.startsWith(WIRED_ATTACHMENT) == false &&
+            reopen.mixerAnswer.opened(chosen.sampleRate)
+        ) {
+            com.music.bitchord.data.AppDiagnostics.recordUsb(
+                "Direct PCM ${chosen.sampleRate} Hz opened exactly after $repeats repeats",
+            )
+        }
+        reopen.mixerAnswer.reset()
+    }
+
     private fun usbAttachedNow(context: Context) =
         UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice) != null
+
+    private fun isUsbDeviceListed(context: Context, deviceId: Int): Boolean = runCatching {
+        UsbDirectDevices.manager(context)?.deviceList?.values?.any { it.deviceId == deviceId }
+    }.getOrNull() == true
 
     private fun attachedUsbDeviceId(context: Context): Int? =
         UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice)?.deviceId
@@ -2621,7 +2994,7 @@ internal object BitPerfectOutput {
         }
     }
 
-    private fun usbDirectAttached() =
+    internal fun usbDirectAttached(): Boolean =
         appContextForApprovals?.let(UsbDirectDevices::manager)?.let(UsbDirectDevices::audioDevice) != null
 
     /** Opens exactly [candidate]. Trying anything else is the supervisor's business. */
@@ -2703,6 +3076,7 @@ internal object BitPerfectOutput {
         if (usb == null || device == null) {
             throw BitPerfectTransportException("no_usb", kind = FailureKind.ROUTE_CHANGED)
         }
+        synchronized(this) { openingDirect = DirectClaim(device.deviceId, usbIdsOf(device)) }
         val devKey = deviceKey(device)
         val prefs = context.getSharedPreferences(CAPABILITY_PREFS, Context.MODE_PRIVATE)
         val id = usbDacId(device)
@@ -2749,7 +3123,7 @@ internal object BitPerfectOutput {
                     asked = kind
                     memory.volume(id, kind) ?: memory.oldDirectVolume(id, legacy)
                 },
-                softwareVolume = AppSettings.usbSoftwareVolume.value,
+                softwareVolume = wantsSoftwareVolume(context, device),
                 options = options,
                 keepAliveSpeaker = context.getSystemService(AudioManager::class.java)
                     ?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -2758,6 +3132,11 @@ internal object BitPerfectOutput {
                 requestedDsdMode = requestedDsdMode,
                 preferWiderContainer = retrying,
                 preferredDepth = preferredDepth,
+                onVolumeControlLost = {
+                    synchronized(this) {
+                        if (capabilityResetGen == capGen) hardwareVolumeFacts(context).noteUnusable(devKey)
+                    }
+                },
             ).also { direct ->
                 val mfr = runCatching { device.manufacturerName }.getOrNull()
                     ?.takeIf(String::isNotBlank)
@@ -2774,7 +3153,14 @@ internal object BitPerfectOutput {
                     context = context,
                     device = device,
                     capabilities = direct.capabilities,
-                    hasHardwareVolume = direct.volume != null,
+                    noteVolume = { dac ->
+                        noteOpened(
+                            dac = dac,
+                            control = direct.volume != null || (direct.leavesVolumeAlone && direct.listsVolumeControl),
+                            kept = direct.keptStartupVolume,
+                            ignored = direct.leavesVolumeAlone,
+                        )
+                    },
                     compatibilityMode = options.compatibilityMode,
                     expectedResetGen = capGen,
                 )
@@ -2786,7 +3172,19 @@ internal object BitPerfectOutput {
                 }
                 onDirectDac(id)
             }
-        } catch (error: BitPerfectTransportException) {
+        } catch (failed: BitPerfectTransportException) {
+            val volumeAnswer = failed.usbFailure?.let { answerMissingVolume(context, device, reopen, it) }
+            if (failed.usbFailure == UsbFailureClass.VOLUME && volumeAnswer == UsbFailureClass.DENIED) {
+                // Android plays next, and must not find the DAC turned down.
+                UsbdacDirectTransport.restoreOwnLevel(context, device, options)
+            }
+            val error = if (volumeAnswer == failed.usbFailure) {
+                failed
+            } else {
+                BitPerfectTransportException(
+                    failed.message.orEmpty(), failed, failed.kind, failed.awaitsHandback, failed.retrySame, volumeAnswer,
+                )
+            }
             if (error.awaitsHandback &&
                 (error.message == UsbdacDirectTransport.CLOSING_MESSAGE ||
                     error.message == UsbdacDirectTransport.CANNOT_OPEN_MESSAGE)
@@ -2801,18 +3199,16 @@ internal object BitPerfectOutput {
             } else if (error.awaitsHandback) {
                 handback.start(UsbHandback.FAILED_CLAIM_SETTLE_MS)
                 val isProtocolFailure = error.message == UsbdacDirectTransport.TRANSFER_FAILED ||
-                    error.message == UsbdacDirectTransport.CLOCK_UNVERIFIED_MESSAGE
-                if (isProtocolFailure) {
-                    val justEscalated = options.compatibilityMode == UsbCompatibilityMode.STANDARD &&
-                        recordStandardModeProtocolFailure(
-                            context = context,
-                            device = device,
-                            usbIds = "${UsbdacTelemetry.hex4(device.vendorId)}:${UsbdacTelemetry.hex4(device.productId)}",
-                            reason = error.message.orEmpty(),
-                        )
-                    if (!retrying || justEscalated) {
-                        reopen.directRetryAtMs = android.os.SystemClock.elapsedRealtime() + UsbHandback.CLOSING_RETRY_MS
-                    }
+                    error.message == UsbdacDirectTransport.CLOCK_UNVERIFIED_MESSAGE ||
+                    error.usbFailure == UsbFailureClass.NOT_READY
+                if (isProtocolFailure && options.compatibilityMode == UsbCompatibilityMode.STANDARD) {
+                    // A DAC that needs more time gets it from Extended compatibility on the next claim.
+                    recordStandardModeProtocolFailure(
+                        context = context,
+                        device = device,
+                        usbIds = "${UsbdacTelemetry.hex4(device.vendorId)}:${UsbdacTelemetry.hex4(device.productId)}",
+                        reason = error.message.orEmpty(),
+                    )
                 }
                 synchronized(this) {
                     // Preserve any armed directHandbackCap from an earlier Direct USB close so
@@ -2822,13 +3218,41 @@ internal object BitPerfectOutput {
                     publishMediaVolume()
                 }
             }
-            if (error.message == "volume_unavailable") {
-                prefs.edit().putBoolean("usb_hw_vol_$devKey", false).apply()
-                _usbHasHardwareVolume.value = false
-                synchronized(this) { requestFixedVolumeApproval(context, device) }
-            }
             throw error
         }
+    }
+
+    /**
+     * A DAC known to have a volume control may miss it once, still settling after
+     * a claim: that is retried. Only when it stays away is the listener asked
+     * whether to play at a fixed volume, which retrying cannot answer. Any other
+     * [failure] is returned as it is.
+     */
+    private fun answerMissingVolume(
+        context: Context,
+        device: UsbDevice,
+        reopen: ReopenState,
+        failure: UsbFailureClass,
+    ): UsbFailureClass {
+        if (failure != UsbFailureClass.VOLUME) return failure
+        val facts = hardwareVolumeFacts(context)
+        val key = deviceKey(device)
+        val reported = UsbdacSessionHost.cachedCapabilities(device.deviceId)?.hasHardwareVolume == true
+        if ((reported || facts.known(key) == HardwareVolume.USABLE) && !reopen.volumeRetried) {
+            reopen.volumeRetried = true
+            return failure
+        }
+        val approved = isFixedVolumeApproved(context, device)
+        // A control the DAC itself lists is not remembered as missing, or one bad moment would
+        // ask for approval on every later plug-in.
+        if (!reported || approved) {
+            facts.noteMissing(key)
+            _usbHasHardwareVolume.value = false
+        }
+        // Approved already: the next claim leaves the DAC at its own level.
+        if (approved) return failure
+        synchronized(this) { requestFixedVolumeApproval(context, device) }
+        return UsbFailureClass.DENIED
     }
 
     /** Where a change on [transport] is saved: its own memory, however late it arrives. */
@@ -3191,7 +3615,6 @@ internal object BitPerfectOutput {
         dacMemory(context).saveFailure(id, candidate, reason)
     }
 
-    private const val MAX_DIRECT_MIXER_WARMUP_RETRIES = 3
     private const val MIN_UNSUPPORTED_WARMUP_MS = 1_500L
 
     /**
@@ -3291,6 +3714,11 @@ internal object BitPerfectOutput {
     private val _usbStrictClockChoice = MutableStateFlow(AppSettings.usbStrictClockVerification.value)
     val usbStrictClockChoice: StateFlow<Boolean> = _usbStrictClockChoice.asStateFlow()
 
+    private val _usbSoftwareVolumeChoice = MutableStateFlow(false)
+
+    /** Software volume chosen for the attached DAC although it has a volume control of its own. */
+    val usbSoftwareVolumeChoice: StateFlow<Boolean> = _usbSoftwareVolumeChoice.asStateFlow()
+
     private val _usbBufferProfileChoice = MutableStateFlow(AppSettings.usbBufferProfile.value)
     val usbBufferProfileChoice: StateFlow<UsbBufferProfile> = _usbBufferProfileChoice.asStateFlow()
 
@@ -3308,21 +3736,13 @@ internal object BitPerfectOutput {
         val memory = dacMemory(context)
         val configuredCompatibility = id?.let { memory.compatibilityMode(it, AppSettings.usbCompatibilityMode.value) }
             ?: AppSettings.usbCompatibilityMode.value
-        val compatibilityMode = if (
-            configuredCompatibility == UsbCompatibilityMode.STANDARD &&
+        val learnedExtended = configuredCompatibility == UsbCompatibilityMode.STANDARD &&
             resolvedDevice != null &&
             resolvedDevice.deviceId in autoExtendedDeviceIds &&
             (id == null || !memory.hasSavedCompatibilityMode(id))
-        ) {
-            UsbCompatibilityMode.EXTENDED
-        } else {
-            configuredCompatibility
-        }
-        val knownNoHardwareVolume = resolvedDevice?.let { dev ->
-            val key = "$USB_HW_VOL_PREFIX${deviceKey(dev)}"
-            val capPrefs = context.getSharedPreferences(CAPABILITY_PREFS, Context.MODE_PRIVATE)
-            capPrefs.contains(key) && !capPrefs.getBoolean(key, true)
-        } == true
+        val compatibilityMode = if (learnedExtended) UsbCompatibilityMode.EXTENDED else configuredCompatibility
+        val softwareVolumeChosen = id?.let(memory::softwareVolume) == true
+        val rememberedVolume = resolvedDevice?.let { hardwareVolumeFacts(context).known(deviceKey(it)) }
         return UsbdacSessionOptions(
             dsdMode = id?.let { memory.dsdMode(it, AppSettings.usbDsdMode.value) } ?: AppSettings.usbDsdMode.value,
             compatibilityMode = compatibilityMode,
@@ -3330,9 +3750,12 @@ internal object BitPerfectOutput {
                 ?: AppSettings.usbStrictClockVerification.value,
             bufferProfile = id?.let { memory.bufferProfile(it, AppSettings.usbBufferProfile.value) }
                 ?: AppSettings.usbBufferProfile.value,
-            preserveFixedStartupVolume = knownNoHardwareVolume,
+            preserveFixedStartupVolume = rememberedVolume == HardwareVolume.MISSING,
+            leaveVolumeAlone = rememberedVolume == HardwareVolume.UNUSABLE || softwareVolumeChosen,
+            softwareVolumeChosen = softwareVolumeChosen,
             quirkOverrides = resolvedDevice?.let { UsbdacSessionHost.quirkOverridesFor(it, compatibilityMode) }.orEmpty(),
             captureFeedbackTrace = true,
+            compatibilityLearned = learnedExtended,
         )
     }
 
@@ -3343,6 +3766,7 @@ internal object BitPerfectOutput {
         _usbCompatibilityChoice.value = resolved.compatibilityMode
         _usbStrictClockChoice.value = resolved.strictClockVerification
         _usbBufferProfileChoice.value = resolved.bufferProfile
+        _usbSoftwareVolumeChoice.value = resolved.softwareVolumeChosen
     }
 
     @Synchronized
@@ -3412,6 +3836,39 @@ internal object BitPerfectOutput {
         UsbDirectDevices.onChanged?.invoke()
     }
 
+    /** The app's volume instead of the attached DAC's own, for a DAC that ignores its own. */
+    @Synchronized
+    fun chooseUsbSoftwareVolume(context: Context, enabled: Boolean) {
+        val device = UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice) ?: return
+        if (enabled && !choseSoftwareVolume(context, device)) startSoftwareVolumeNoLouder(context, device)
+        dacMemory(context).saveSoftwareVolume(usbDacId(device), enabled)
+        rawDsdSuppressedUntilMs = 0L
+        _usbSoftwareVolumeChoice.value = enabled
+        cachedUsbOptions = resolveUsbOptions(context)
+        refreshFixedVolumeDevice(context, device)
+        routeMemory.invalidate { it.driver == BitPerfectDriver.USB_DIRECT }
+        closeParkedAsync(detachParkedLocked())
+        UsbDirectDevices.onChanged?.invoke()
+    }
+
+    /** Software volume takes over from the DAC's own control without getting louder than that is. */
+    private fun startSoftwareVolumeNoLouder(context: Context, device: UsbDevice) {
+        val id = usbDacId(device)
+        val memory = dacMemory(context)
+        val live = ((active as? UsbdacDirectTransport) ?: parked)
+            ?.takeIf { it.usbDeviceId == device.deviceId }
+            ?.volume?.takeIf { it.available }
+        val attenuationDb = live
+            // Muted is silent, whatever its level says.
+            ?.let { if ((it.hasMute && it.muted) || DacVolume.muted.value) DacVolume.FLOOR_DB else it.currentDb - it.maxDb }
+            // Not open now: the longest travel a DAC's control can have, so this is never too loud.
+            ?: memory.volume(id, VolumeKind.DIRECT_HARDWARE)?.let { (1.0 - it) * DacVolume.FLOOR_DB }
+            ?: return
+        val saved = memory.volume(id, VolumeKind.DIRECT_SOFTWARE)
+        val start = DacMemory.softwareStart(saved, attenuationDb)
+        if (start < DacMemory.startLevel(saved)) memory.saveVolume(id, VolumeKind.DIRECT_SOFTWARE, start)
+    }
+
     private fun refreshRateSwitching(context: Context) {
         _reconnectOnRateChange.value =
             attachedDirectDac(context)?.let(dacMemory(context)::reconnectsOnRateChange)
@@ -3452,6 +3909,8 @@ internal object BitPerfectOutput {
     }
 
     private fun discardParked(requester: Any) {
+        // Its player is going: another may take over the wait for a dropped DAC.
+        synchronized(this) { if (dacReturnFor === requester) dacReturnFor = null }
         closeParked { it.requester === requester }
     }
 
@@ -3516,7 +3975,7 @@ internal object BitPerfectOutput {
         return effectiveMode == BitPerfectMode.USB_DIRECT && policy.revision == routeMemory.usbRevision &&
             policy.softwareVolume == AppSettings.usbSoftwareVolume.value &&
             policy.convert == AppSettings.convertForLimitedDac.value &&
-            policy.options == currentOptions
+            policy.options.honours(currentOptions)
     }
 
     /** Starts the handback once Direct USB has closed. */
@@ -3618,7 +4077,8 @@ internal object BitPerfectOutput {
                 context = context,
                 device = dev,
                 capabilities = retuned.capabilities,
-                hasHardwareVolume = retuned.volume != null,
+                // A change of format proves a control, never that there is none.
+                noteVolume = { dac -> if (retuned.volume != null && !retuned.keptStartupVolume) noteUsable(dac) },
                 compatibilityMode = compat,
                 expectedResetGen = capGen,
             )
@@ -3631,6 +4091,8 @@ internal object BitPerfectOutput {
 
     /** Applies the USB driver saved for a newly connected DAC, or the default without one. */
     private fun applySavedDriver(context: Context, audio: AudioManager?) {
+        // A DAC that is waited for has not been unplugged.
+        if (dacReturn.open) return
         val id = UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice)?.let(::usbDacId)
         if (id == null && audio != null && MixerTransport.usbDevice(audio) != null) {
             // Android still lists the USB DAC (e.g. brief USB reset or re-enumeration):
@@ -3676,7 +4138,7 @@ internal object BitPerfectOutput {
                 it.startsWith(LEGACY_VOLUME_PREFIX) ||
                     it.startsWith(USB_DSD_CAP_PREFIX) ||
                     it.startsWith(USB_PCM_CAP_PREFIX) ||
-                    it.startsWith(USB_HW_VOL_PREFIX)
+                    it.startsWith(HardwareVolumeFacts.PREFIX)
             }
             prefs.edit().apply { staleKeys.forEach(::remove) }.apply()
             capabilityResetGen++

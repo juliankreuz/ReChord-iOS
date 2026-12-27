@@ -297,4 +297,35 @@ class LocalTagWriterTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun batchTagPatchPreservesUntouchedFieldsAndAppliesClears() {
+        val song = com.music.bitchord.data.model.Song(
+            videoId = "local:track1",
+            title = "Track One",
+            artist = "Original Artist",
+            thumbnailUrl = null,
+            albumName = "Old Album",
+            localAlbumArtist = "Various Artists",
+            trackNumber = 3,
+            localDiscNumber = 2,
+            localGenre = "Rock",
+            localYear = 2020,
+            localUri = "content://media/external/audio/media/1",
+        )
+        val patch = LocalTagWriter.BatchTagPatch(
+            album = "Remastered Album",
+            genre = "",
+            clearDiscNumber = true,
+        )
+        val merged = LocalTagWriter.applyBatchPatch(song, patch)
+        assertEquals("Track One", merged.title)
+        assertEquals("Original Artist", merged.artist)
+        assertEquals("Remastered Album", merged.album)
+        assertEquals("Various Artists", merged.albumArtist)
+        assertEquals(3, merged.trackNumber)
+        assertEquals(null, merged.discNumber)
+        assertEquals("", merged.genre)
+        assertEquals("2020", merged.year)
+    }
 }

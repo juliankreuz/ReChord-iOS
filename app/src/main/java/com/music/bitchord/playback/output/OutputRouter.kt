@@ -255,7 +255,8 @@ internal class OutputRouter(
     /** True when an output has been connected since the last look. */
     fun syncArrivals(): Boolean {
         val manager = audioManager ?: return false
-        val usbAttached = UsbDirectDevices.manager(context)
+        // A DAC that is waited for keeps its place, so its return is not a new connection.
+        val usbAttached = BitPerfectOutput.awaitingDacReturn || UsbDirectDevices.manager(context)
             ?.let(UsbDirectDevices::audioDevice) != null
         return AudioRouting.sync(manager, usbHeld = usbAttached)
     }

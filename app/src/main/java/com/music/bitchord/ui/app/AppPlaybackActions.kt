@@ -917,6 +917,11 @@ internal fun AppExternalLinkEffect(
                     )
                     shell.showNowPlaying = true
                 }
+                is LinkRequest.ImportPlaylist -> {
+                    actions.dismissPlayer()
+                    shell.pendingImportLink = request.url
+                    shell.showSpotifyImportDialog = true
+                }
             }
             MusicLink.handled(request)
         } catch (cancel: CancellationException) {

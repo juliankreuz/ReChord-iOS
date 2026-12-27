@@ -1471,6 +1471,7 @@
     <string name="pipeline_usb_mode">Mode USB</string>
     <string name="bit_perfect_usb_format_mismatch">Tidak ada format Bit-Perfect Android yang cocok dengan trek ini</string>
     <string name="bit_perfect_usb_request_failed">Android tidak dapat mengaktifkan keluaran USB Bit-Perfect</string>
+    <string name="bit_perfect_usb_open_failed">Tidak dapat membuka DAC ini secara langsung. Memutar melalui Android.</string>
     <string name="bit_perfect_status_usb_waiting">Menunggu Android mengonfirmasi keluaran USB yang didukung</string>
     <string name="bit_perfect_status_usb_pcm_changed">%1$s · PCM yang didekode diubah sebelum keluaran USB</string>
     <string name="bit_perfect_mode_usb_android_subtitle">Android 14 membuka DAC pada rate dan kedalaman bit masing-masing trek, tanpa mixing atau resampling.</string>
@@ -1505,7 +1506,7 @@
     <string name="usb_volume_waiting">Menunggu USB langsung · Sementara memakai volume media Android</string>
     <string name="usb_volume_android">Volume media Android</string>
     <string name="usb_software_volume">Volume perangkat lunak USB</string>
-    <string name="usb_software_volume_subtitle">Gunakan penggeser volume ReChord untuk DAC tanpa kontrol volume perangkat keras</string>
+    <string name="usb_software_volume_subtitle">Gunakan ini jika DAC Anda tidak memiliki kontrol volume, atau jika volume ReChord tidak mengubah suara. DSD diputar sebagai PCM.</string>
     <string name="usb_volume_fixed_permission">Izinkan volume tetap sebagai cadangan</string>
     <string name="bit_perfect_standard_output">Output audio standar</string>
     <string name="local_album_artists">Artis album</string>
@@ -2176,4 +2177,13 @@
     <string name="concert_tuning_528">C5 528 Hz</string>
     <string name="concert_tuning_440_subtitle">Standard concert pitch (A4 = 440 Hz)</string>
     <string name="concert_tuning_528_subtitle">Shift C5 to 528 Hz (+15.6 cents, A4 ≈ 444 Hz)</string>
+    <string name="sort_release_date">Tanggal rilis</string>
+    <string name="sort_release_date_newest">Tanggal rilis (terbaru)</string>
+    <string name="sort_release_date_oldest">Tanggal rilis (terlama)</string>
+    <string name="edit_album_tags">Edit tag album</string>
+    <string name="batch_tags_mixed_placeholder">Beberapa nilai (tidak diubah)</string>
+    <string name="batch_tags_saving_progress">Menyimpan %1$d / %2$d…</string>
+    <string name="batch_tags_saved_files">Tag diperbarui untuk %1$d lagu</string>
+    <string name="batch_tags_saved_app_only">Tag khusus aplikasi disimpan untuk %1$d lagu</string>
+    <string name="batch_tags_saved_mixed">%1$d file diperbarui (%2$d disimpan khusus aplikasi)</string>
 </resources>

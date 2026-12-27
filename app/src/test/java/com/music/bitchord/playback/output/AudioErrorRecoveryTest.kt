@@ -19,17 +19,33 @@ class AudioErrorRecoveryTest {
     fun repeatedFailuresClimbTheLadderAndStop() {
         assertEquals(AudioErrorRecovery.Step.RETRY, recovery.next())
         assertEquals(AudioErrorRecovery.Step.SYSTEM_DEFAULT, recovery.next())
+        assertEquals(AudioErrorRecovery.Step.RETRY_LATER, recovery.next())
         repeat(5) { assertEquals(AudioErrorRecovery.Step.STOP, recovery.next()) }
     }
 
     @Test
     fun aQuietSpellOrANewOutputStartsOver() {
-        repeat(3) { recovery.next() }
+        repeat(2) { recovery.next() }
         now += AudioErrorRecovery.QUIET_MS + 1
         assertEquals(AudioErrorRecovery.Step.RETRY, recovery.next())
         recovery.next()
         recovery.reset()
         assertEquals(AudioErrorRecovery.Step.RETRY, recovery.next())
+    }
+
+    @Test
+    fun failuresAsFarApartAsMedia3NoticesASilentOutputStillEscalate() {
+        assertEquals(AudioErrorRecovery.Step.RETRY, recovery.next())
+        now += 11_000L
+        assertEquals(AudioErrorRecovery.Step.SYSTEM_DEFAULT, recovery.next())
+    }
+
+    @Test
+    fun theRestBeforeTheLateRetryIsNotAQuietSpell() {
+        repeat(3) { recovery.next() }
+        // The rest, the wait for Android's side of the DAC, then Media3's 10 s to notice the silence.
+        now += AudioErrorRecovery.RETRY_LATER_DELAY_MS + OutputErrorRecoverer.HANDBACK_WAIT_MS + 11_000L
+        assertEquals(AudioErrorRecovery.Step.STOP, recovery.next())
     }
 
     @Test
@@ -57,7 +73,7 @@ class AudioErrorRecoveryTest {
             10_000,
         )
         assertTrue(AudioErrorRecovery.isStuckPlayingError(PlaybackException.ERROR_CODE_TIMEOUT, stuckPlaying))
-        assertFalse(AudioErrorRecovery.isStuckPlayingError(PlaybackException.ERROR_CODE_TIMEOUT, stuckNotEnding))
+        assertTrue(AudioErrorRecovery.isStuckPlayingError(PlaybackException.ERROR_CODE_TIMEOUT, stuckNotEnding))
         assertTrue(
             AudioErrorRecovery.isStuckPlayingError(
                 PlaybackException.ERROR_CODE_TIMEOUT,

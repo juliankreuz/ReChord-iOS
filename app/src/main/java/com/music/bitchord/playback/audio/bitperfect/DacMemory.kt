@@ -221,6 +221,11 @@ internal class DacMemory(private val store: Store, private val stamp: String) {
 
     fun saveStrictClockVerification(id: DacId, strict: Boolean) = save(id, STRICT_CLOCK, strict.toString())
 
+    /** Whether the listener wants the app's volume on this DAC although it has a control of its own. */
+    fun softwareVolume(id: DacId): Boolean = first(id, SOFTWARE_VOLUME)?.toBooleanStrictOrNull() ?: false
+
+    fun saveSoftwareVolume(id: DacId, enabled: Boolean) = save(id, SOFTWARE_VOLUME, enabled.toString())
+
     fun bufferProfile(id: DacId, default: UsbBufferProfile = UsbBufferProfile.BALANCED): UsbBufferProfile =
         first(id, BUFFER_PROFILE)?.let { raw -> UsbBufferProfile.entries.firstOrNull { it.name == raw } } ?: default
 
@@ -259,6 +264,20 @@ internal class DacMemory(private val store: Store, private val stamp: String) {
         /** Where a DAC starts: the listener's level, however loud or quiet, else [START_CAP]. */
         fun startLevel(saved: Float?): Float = saved ?: START_CAP
 
+        /**
+         * Where software volume starts when it takes over from the DAC's own control, which stood
+         * [attenuationDb] below full: at its usual start, but never louder than that.
+         */
+        fun softwareStart(saved: Float?, attenuationDb: Double): Float {
+            val usual = startLevel(saved)
+            if (!attenuationDb.isFinite()) return usual
+            val same = 1.0 + attenuationDb.coerceAtMost(0.0) / BitPerfectPcm.SOFTWARE_TRAVEL_DB
+            return minOf(usual, same.toFloat().coerceIn(QUIETEST, 1f))
+        }
+
+        /** The quietest level that is still a level: silence is never saved. */
+        private const val QUIETEST = 0.01f
+
         /** Android's media volume step for [level] of a range of [max] steps. */
         fun mediaIndex(level: Float, max: Int): Int = (level * max + 0.001f).toInt().coerceIn(0, max)
 
@@ -271,6 +290,7 @@ internal class DacMemory(private val store: Store, private val stamp: String) {
         private const val COMPAT_MODE = "compat:"
         private const val STRICT_CLOCK = "strict_clk:"
         private const val BUFFER_PROFILE = "buf:"
+        private const val SOFTWARE_VOLUME = "own_vol_off:"
         private const val RECONNECT = "reconnect"
         private const val KEEP = "keep"
         private const val OLD_VOLUME = "vol:"

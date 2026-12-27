@@ -853,15 +853,20 @@ internal class QualityUpgradeController(host: QualityUpgradeControllerHost) : Qu
         AppSettings.seamlessQualityUpgrade.value && !ListenTogether.state.value.inParty
 
     /**
-     * A direct USB stream is not flushed and re-opened mid-track for an upgrade:
-     * with the seamless setting on, and always in a party, where the swap would
-     * also move this device against the others.
+     * Whether an upgrade must leave a direct USB stream alone for now: always in a
+     * party, where the swap would move this device against the others, and while the
+     * DAC is still being opened. Otherwise the plain swap runs, whatever the seamless
+     * setting says: one DAC cannot blend two streams, and a short gap is better than
+     * a track that never reaches its better copy.
      */
     private fun keepDirectUsbStream(player: ExoPlayer): Boolean {
         val output = BitPerfectOutput.status.value
-        return (AppSettings.seamlessQualityUpgrade.value || ListenTogether.state.value.inParty) &&
-            player.playWhenReady &&
-            ((output.active && output.driver == BitPerfectDriver.USB_DIRECT.label) || output.openingUsb)
+        return holdsUpgrade(
+            wantsToPlay = player.playWhenReady,
+            inParty = ListenTogether.state.value.inParty,
+            openingUsb = output.openingUsb,
+            onDirectUsb = output.active && output.driver == BitPerfectDriver.USB_DIRECT.label,
+        )
     }
 
     private suspend fun swapIn(mediaId: String, stream: SourceStream) {
@@ -1089,8 +1094,8 @@ internal class QualityUpgradeController(host: QualityUpgradeControllerHost) : Qu
                     QualityUpgrade.forcedStream(Uri.parse(upgradedUri))?.url != stream.url
                 ) return@withContext
 
-                // Replacing the active item flushes the Direct USB sink even
-                // when the replacement is already buffered.
+                // Replacing the active item flushes the Direct USB sink, which
+                // keeps the DAC claimed for the replacement.
                 if (keepDirectUsbStream(player)) {
                     QualityUpgrade.shelve(mediaId, stream)
                     return@withContext
@@ -1561,6 +1566,14 @@ internal class QualityUpgradeController(host: QualityUpgradeControllerHost) : Qu
     }
 
     internal companion object {
+        /** See [keepDirectUsbStream]. */
+        internal fun holdsUpgrade(
+            wantsToPlay: Boolean,
+            inParty: Boolean,
+            openingUsb: Boolean,
+            onDirectUsb: Boolean,
+        ): Boolean = wantsToPlay && (openingUsb || (inParty && onDirectUsb))
+
         /**
          * How much of a track has to be left for a mid-track quality swap to
          * be worth the break in the audio it costs.

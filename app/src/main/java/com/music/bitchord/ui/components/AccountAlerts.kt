@@ -4,6 +4,7 @@ import com.music.bitchord.R
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -49,6 +50,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -952,17 +954,30 @@ internal fun AlertScaffold(
      */
     frosted: Boolean = true,
     wide: Boolean = false,
+    scrollable: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
-    val shape = RoundedCornerShape(ALERT_CORNER)
+    val shape = RoundedCornerShape(24.dp)
+    val glassSheen = Brush.verticalGradient(
+        colors = listOf(
+            Color.White.copy(alpha = 0.07f),
+            Color.White.copy(alpha = 0.01f),
+        ),
+    )
+    val glassBorder = Brush.verticalGradient(
+        colors = listOf(
+            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f),
+            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+        ),
+    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(SCRIM_COLOR)
+            .background(Color(0x99000000))
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            .then(if (wide) Modifier.padding(12.dp) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
             .clickable(
                 indication = null,
                 interactionSource = remember { MutableInteractionSource() },
@@ -972,22 +987,24 @@ internal fun AlertScaffold(
     ) {
         Column(
             modifier = Modifier
-                .then(
-                    if (wide) Modifier.widthIn(min = ALERT_WIDTH, max = 320.dp)
-                    else Modifier.width(ALERT_WIDTH),
-                )
+                .fillMaxWidth(if (wide) 0.94f else 0.90f)
+                .widthIn(min = ALERT_WIDTH, max = if (wide) 420.dp else 400.dp)
+                .heightIn(max = 600.dp)
                 .clip(shape)
                 .then(
                     if (reduceDynamicBlur || !frosted) {
                         Modifier.background(MaterialTheme.colorScheme.surface)
                     } else {
-                        Modifier.optimizedHazeEffect(
-                            state = hazeState,
-                            style = HazeMaterials.regular(MaterialTheme.colorScheme.surface),
-                        )
+                        Modifier
+                            .optimizedHazeEffect(
+                                state = hazeState,
+                                style = HazeMaterials.regular(MaterialTheme.colorScheme.surface),
+                            )
+                            .background(glassSheen)
                     },
                 )
-                .verticalScroll(rememberScrollState())
+                .border(1.dp, glassBorder, shape)
+                .then(if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .clickable(
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() },

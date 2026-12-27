@@ -117,4 +117,38 @@ class AndroidWarmupTest {
         assertFalse(arrival.isAndroidUnsupported(9))
         assertFalse(arrival.isAndroidUnsupported(10))
     }
+
+    @Test
+    fun theRepeatsAfterAMixerAnswerTakeOneAndAHalfSecondsInAll() {
+        val delays = generateSequence(0) { it + 1 }.map(AndroidWarmup::mixerRetryDelayMs).takeWhile { it != null }
+        assertEquals(listOf(100L, 200L, 400L, 800L), delays.toList())
+    }
+
+    @Test
+    fun aMixerAnswerIsRepeatedOnlyNearARelease() {
+        assertNull(MixerAnswerRetry(UsbArrival()).next(48_000, sinceChangeMs = null, rateListed = true))
+        assertNull(MixerAnswerRetry(UsbArrival()).next(48_000, AndroidWarmup.WINDOW_MS + 1, rateListed = true))
+        assertNull(MixerAnswerRetry(UsbArrival()).next(44_100, 100L, rateListed = false))
+        assertEquals(100L, MixerAnswerRetry(UsbArrival()).next(48_000, 100L, rateListed = true))
+    }
+
+    @Test
+    fun usedUpRepeatsAreRememberedPerRateUntilTheDacLeavesOrTheRateOpens() {
+        val arrival = UsbArrival()
+        val retry = MixerAnswerRetry(arrival)
+        repeat(4) { retry.next(48_000, 0L, rateListed = true) }
+        assertNull(retry.next(48_000, 0L, rateListed = true))
+        assertTrue(retry.exhausted)
+        // The same track at another depth: no wait, and its opening does not forget the rate.
+        assertFalse(retry.opened(48_000))
+        retry.reset()
+        assertNull(retry.next(48_000, 0L, rateListed = true))
+        assertFalse(retry.exhausted)
+        assertEquals(100L, retry.next(96_000, 0L, rateListed = true))
+
+        retry.reset()
+        arrival.onDetached(7)
+        assertEquals(100L, retry.next(48_000, 0L, rateListed = true))
+        assertTrue(retry.opened(48_000))
+    }
 }

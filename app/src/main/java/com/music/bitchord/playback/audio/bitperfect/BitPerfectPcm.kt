@@ -240,9 +240,12 @@ internal object BitPerfectPcm {
         }
     }
 
-    /** The linear gain a software volume [level] stands for: 60 dB of travel, silent at zero. */
+    /** How far below full the lowest software volume lies. */
+    internal const val SOFTWARE_TRAVEL_DB = 60.0
+
+    /** The linear gain a software volume [level] stands for: [SOFTWARE_TRAVEL_DB] of travel, silent at zero. */
     internal fun softwareGain(level: Float): Double =
-        if (level <= 0f) 0.0 else Math.pow(10.0, (level - 1.0) * 3.0)
+        if (level <= 0f) 0.0 else Math.pow(10.0, (level - 1.0) * SOFTWARE_TRAVEL_DB / 20.0)
 
     /**
      * Scales [bytes] of little-endian integer PCM from [input] into [output],

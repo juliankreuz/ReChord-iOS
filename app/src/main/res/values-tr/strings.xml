@@ -1455,6 +1455,7 @@
     <string name="pipeline_usb_mode">USB modu</string>
     <string name="bit_perfect_usb_format_mismatch">Bu parçayla eşleşen Android Bit-Perfect biçimi yok</string>
     <string name="bit_perfect_usb_request_failed">Android Bit-Perfect USB çıkışını etkinleştiremedi</string>
+    <string name="bit_perfect_usb_open_failed">Bu DAC doğrudan açılamadı. Android üzerinden çalınıyor.</string>
     <string name="bit_perfect_status_usb_waiting">Android’in desteklenen bir USB çıkışını doğrulaması bekleniyor</string>
     <string name="bit_perfect_status_usb_pcm_changed">%1$s · Kodu çözülmüş PCM, USB çıkışından önce değiştirildi</string>
     <string name="bit_perfect_mode_usb_android_subtitle">Android 14, DAC\'ı her parçanın kendi hızında ve bit derinliğinde, miksleme veya yeniden örnekleme olmadan açar.</string>
@@ -1489,7 +1490,7 @@
     <string name="usb_volume_waiting">Doğrudan USB bekleniyor · Bu sırada Android medya ses düzeyi kullanılır</string>
     <string name="usb_volume_android">Android medya ses düzeyi</string>
     <string name="usb_software_volume">USB yazılım sesi</string>
-    <string name="usb_software_volume_subtitle">Donanım ses kontrolü olmayan DAC\'larda ReChord ses kaydırıcısını kullan</string>
+    <string name="usb_software_volume_subtitle">DAC\'ınızda ses kontrolü yoksa veya ReChord\'un sesi değiştirmiyorsa bunu kullanın. DSD, PCM olarak çalınır.</string>
     <string name="usb_volume_fixed_permission">Alternatif olarak sabit ses düzeyine izin ver</string>
     <string name="bit_perfect_standard_output">Standart ses çıkışı</string>
     <string name="local_album_artists">Albüm sanatçıları</string>
@@ -2166,4 +2167,13 @@
     <string name="concert_tuning_528">C5 528 Hz</string>
     <string name="concert_tuning_440_subtitle">Standard concert pitch (A4 = 440 Hz)</string>
     <string name="concert_tuning_528_subtitle">Shift C5 to 528 Hz (+15.6 cents, A4 ≈ 444 Hz)</string>
+    <string name="sort_release_date">Çıkış tarihi</string>
+    <string name="sort_release_date_newest">Çıkış tarihi (en yeni)</string>
+    <string name="sort_release_date_oldest">Çıkış tarihi (en eski)</string>
+    <string name="edit_album_tags">Albüm etiketlerini düzenle</string>
+    <string name="batch_tags_mixed_placeholder">Birden fazla değer (değiştirilmedi)</string>
+    <string name="batch_tags_saving_progress">Kaydediliyor %1$d / %2$d…</string>
+    <string name="batch_tags_saved_files">%1$d parça için etiketler güncellendi</string>
+    <string name="batch_tags_saved_app_only">%1$d parça için yalnızca uygulama etiketleri kaydedildi</string>
+    <string name="batch_tags_saved_mixed">%1$d dosya güncellendi (%2$d yalnızca uygulamada)</string>
 </resources>

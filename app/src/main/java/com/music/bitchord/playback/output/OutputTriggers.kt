@@ -63,6 +63,8 @@ internal class OutputTriggers(
             if (addedUsb && AppSettings.effectiveBitPerfectMode() == BitPerfectMode.USB_DIRECT) {
                 UsbDirectDevices.schedulePermissionRequest(context)
             }
+            // The dropped DAC is coming back; Direct USB claims it itself.
+            if (keepsWaitingFor(addedDevices)) return
             // A new connection takes over; [AudioRouting.sync] drops any earlier pick.
             if (!router.syncArrivals() && foldUsbHandoff(addedDevices)) return
             BitPerfectOutput.refreshReady(context)
@@ -74,6 +76,7 @@ internal class OutputTriggers(
             syncCarMode()
             listener.onDevicesChanging()
             listener.forgetOutputFailures()
+            if (keepsWaitingFor(removedDevices)) return
             // Also drops a pick whose device has gone.
             router.syncArrivals()
             val modeBefore = BitPerfectOutput.currentMode
@@ -106,6 +109,8 @@ internal class OutputTriggers(
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+            // Nothing sounds while a dropped DAC is waited for; the wait itself ends in a pause.
+            if (BitPerfectOutput.awaitingDacReturn) return
             val usbStillAttached = UsbDirectDevices.manager(context)?.let(UsbDirectDevices::audioDevice) != null
             val usbClaimInFlight = usbStillAttached && (
                 BitPerfectOutput.hasActiveDirectUsb ||
@@ -122,6 +127,21 @@ internal class OutputTriggers(
                 }
             }
         }
+    }
+
+    /**
+     * Pauses once for a dropped DAC that stayed away. Another mode ends the wait at once: the
+     * rebuilt player must not start on the phone speaker.
+     */
+    private fun pauseWithoutDac() {
+        if (BitPerfectOutput.takeDacReturnPause()) bluetoothLoss.onDirectUsbDetached()
+    }
+
+    /** Whether a USB output coming or going belongs to the DAC Direct USB is waiting for. */
+    private fun keepsWaitingFor(devices: Array<AudioDeviceInfo>): Boolean {
+        if (devices.isEmpty() || !onlyUsb(devices) || !BitPerfectOutput.awaitingDacReturn) return false
+        BitPerfectOutput.refreshReady(context)
+        return true
     }
 
     private fun onlyUsb(devices: Array<AudioDeviceInfo>) =
@@ -223,7 +243,30 @@ internal class OutputTriggers(
             }
         }
         var usbAccess = BitPerfectOutput.usbAccessSignature(context)
-        UsbDirectDevices.onChanged = {
+        BitPerfectOutput.onDacReturnEnded = { end ->
+            mainHandler.post {
+                when (end) {
+                    BitPerfectOutput.DacReturnEnd.RETURNED -> {
+                        // Playing again on the new connection: nothing is left to rebuild for.
+                        usbAccess = BitPerfectOutput.usbAccessSignature(context)
+                        router.syncArrivals()
+                        BitPerfectOutput.refreshReady(context)
+                    }
+                    BitPerfectOutput.DacReturnEnd.EXPIRED -> {
+                        pauseWithoutDac()
+                        UsbDirectDevices.onChanged?.invoke()
+                    }
+                    BitPerfectOutput.DacReturnEnd.CANCELLED -> UsbDirectDevices.onChanged?.invoke()
+                }
+            }
+        }
+        UsbDirectDevices.onChanged = changed@{
+            if (BitPerfectOutput.awaitingDacReturn) {
+                // Looked at again once the wait is over; permission cannot wait that long.
+                BitPerfectOutput.refreshReady(context)
+                UsbDirectDevices.schedulePermissionRequest(context)
+                return@changed
+            }
             // A DAC plugged in or out while its interface is claimed shows only here.
             val arrived = router.syncArrivals()
             BitPerfectOutput.refreshReady(context)
@@ -273,6 +316,7 @@ internal class OutputTriggers(
         }
         scope.launch {
             AppSettings.bitPerfectMode.drop(1).collect { mode ->
+                pauseWithoutDac()
                 if (mode == BitPerfectMode.USB_DIRECT && !AppSettings.dolbyAtmos.value) {
                     UsbDirectDevices.requestPermission(context, force = true)
                 }
@@ -281,6 +325,7 @@ internal class OutputTriggers(
         }
         scope.launch {
             AppSettings.dolbyAtmos.drop(1).collect { enabled ->
+                pauseWithoutDac()
                 BitPerfectOutput.refreshReady(context)
                 UsbDirectDevices.syncAttachPrompt(context)
                 if (!enabled && AppSettings.bitPerfectMode.value == BitPerfectMode.USB_DIRECT) {
@@ -323,6 +368,7 @@ internal class OutputTriggers(
                 BitPerfectOutput.usbCompatibilityChoice.drop(1),
                 BitPerfectOutput.usbBufferProfileChoice.drop(1),
                 BitPerfectOutput.usbStrictClockChoice.drop(1),
+                BitPerfectOutput.usbSoftwareVolumeChoice.drop(1),
             ).collect {
                 if (AppSettings.effectiveBitPerfectMode() == BitPerfectMode.USB_DIRECT) {
                     listener.request(rebuild = true)
@@ -376,6 +422,7 @@ internal class OutputTriggers(
     fun close() {
         UsbDirectDevices.onChanged = null
         BitPerfectOutput.onDirectUsbDetached = null
+        BitPerfectOutput.onDacReturnEnded = null
         BitPerfectOutput.onRebuildRequested = null
         mainHandler.removeCallbacksAndMessages(null)
         audioManager?.unregisterAudioDeviceCallback(deviceCallback)

@@ -57,10 +57,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
 import com.music.bitchord.data.FastAudioTagReader
 import com.music.bitchord.data.LocalAudioMetadata
 import com.music.bitchord.data.LocalGenreSplitter
+import com.music.bitchord.data.LocalLibraryIndex
 import com.music.bitchord.data.LocalSongSharer
 import com.music.bitchord.data.model.Song
 import java.io.File
@@ -102,18 +104,26 @@ internal fun LocalSongInfoDialog(
 ) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
+    val librarySongs by LocalLibraryIndex.songs.collectAsStateWithLifecycle()
     var currentSong by remember(song) { mutableStateOf(song) }
+    val liveSong = remember(librarySongs, currentSong) {
+        librarySongs.firstOrNull { it.videoId == currentSong.videoId } ?: currentSong
+    }
     var editingTags by remember { mutableStateOf(false) }
-    val details by produceState(initialValue = initialDetails(currentSong), key1 = currentSong) {
-        value = withContext(Dispatchers.IO) { loadLocalSongDetails(context, currentSong) }
+    val details by produceState(initialValue = initialDetails(liveSong), key1 = liveSong) {
+        value = withContext(Dispatchers.IO) { loadLocalSongDetails(context, liveSong) }
     }
 
     if (editingTags) {
         LocalTagEditorDialog(
-            song = currentSong,
+            song = liveSong,
             onSaved = { updated ->
                 currentSong = updated
                 com.music.bitchord.ui.screens.LocalMusicDialogRequests.songTagsUpdated.tryEmit(updated)
+            },
+            onChangeArtwork = {
+                editingTags = false
+                com.music.bitchord.ui.screens.LocalMusicDialogRequests.openSongArtwork(liveSong)
             },
             onDismiss = { editingTags = false },
         )

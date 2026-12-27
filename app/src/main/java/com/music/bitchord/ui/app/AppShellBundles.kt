@@ -452,6 +452,10 @@ internal fun AppShellLifecycleEffects(
     LaunchedEffect(shell.selectedTab) {
         if (shell.selectedTab == TAB_LOCAL) viewModel.refreshLocalLibraryIfConfigured()
     }
+    val searchScrollReset by viewModel.searchScrollReset.collectAsStateWithLifecycle()
+    LaunchedEffect(searchScrollReset) {
+        if (searchScrollReset > 0) shell.searchListState.requestScrollToItem(0)
+    }
     LaunchedEffect(appForeground) {
         if (appForeground) viewModel.refreshTopPicksIfStale()
     }
@@ -618,9 +622,12 @@ internal fun AppShellLifecycleEffects(
     val livePageKeys = navigator.entries.map { AppDestination.Route(it).key } +
         detailStack.map { AppDestination.Release(it.browseId).key }
     LaunchedEffect(livePageKeys) {
-        val gone = shell.pageKeysSeen.filter { it !in livePageKeys }
+        val live = livePageKeys.toSet()
+        val gone = shell.pageKeysSeen.filter { it !in live }
         gone.forEach(shell.pageStates::removeState)
         shell.pageKeysSeen.removeAll(gone.toSet())
+        shell.artistShelfGridStates.keys.retainAll(live)
+        shell.artistShelfListStates.keys.retainAll(live)
     }
     LaunchedEffect(shell.yearStoryOpen) {
         if (shell.yearStoryOpen) controller?.pause()

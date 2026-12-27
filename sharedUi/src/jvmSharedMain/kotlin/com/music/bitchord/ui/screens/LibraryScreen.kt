@@ -50,6 +50,8 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -492,7 +494,12 @@ fun LibraryGridPage(
             keyboard?.show()
         }
     }
+    var lastResetQuery by remember { mutableStateOf(query) }
+    var lastResetSort by remember { mutableStateOf(librarySort) }
     LaunchedEffect(query, librarySort) {
+        if (query == lastResetQuery && librarySort == lastResetSort) return@LaunchedEffect
+        lastResetQuery = query
+        lastResetSort = librarySort
         if (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0) {
             gridState.scrollToItem(0)
         }

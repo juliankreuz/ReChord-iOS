@@ -20,6 +20,7 @@ class AudioPipelineVerdictTest {
         bluetoothCodec: String? = null,
         dsd: Boolean = false,
         bitPerfect: BitPerfectOutput.Status = BitPerfectOutput.Status(),
+        softwareVolume: Boolean = false,
     ) = bitExactVerdict(
         dsd = dsd,
         bitPerfect = bitPerfect,
@@ -33,7 +34,17 @@ class AudioPipelineVerdictTest {
         spatialActive = false,
         bluetooth = bluetooth,
         bluetoothCodec = bluetoothCodec,
+        dsdBlockedBySoftwareVolume = softwareVolume,
     )
+
+    @Test
+    fun convertedDsdNamesSoftwareVolumeOnlyWhenThatIsTheCause() {
+        assertEquals("No — DSD converted to PCM", verdict(true, null, dsd = true))
+        assertEquals(
+            "No — DSD converted to PCM because USB software volume is on",
+            verdict(true, null, dsd = true, softwareVolume = true),
+        )
+    }
 
     @Test
     fun lossyBluetoothCodecIsNeverReportedAsBitExact() {

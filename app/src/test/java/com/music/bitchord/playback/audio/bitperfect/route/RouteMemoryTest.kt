@@ -21,31 +21,63 @@ class RouteMemoryTest {
     }
 
     @Test fun stalledOutputGetsOneMoreChance() {
-        memory.record(usb, FailureKind.TIMEOUT)
+        memory.record(mixer, FailureKind.TIMEOUT)
         now = RouteMemory.STALL_RETRY_MS - 1
-        assertEquals(SkipReason.STALLED, memory.blocked(usb))
+        assertEquals(SkipReason.STALLED, memory.blocked(mixer))
         now = RouteMemory.STALL_RETRY_MS
-        assertNull(memory.blocked(usb))
-        memory.record(usb, FailureKind.TIMEOUT)
+        assertNull(memory.blocked(mixer))
+        memory.record(mixer, FailureKind.TIMEOUT)
         now = Long.MAX_VALUE / 2
-        assertEquals(SkipReason.STALLED, memory.blocked(usb))
-        memory.invalidate { it == usb }
-        memory.record(usb, FailureKind.TIMEOUT)
+        assertEquals(SkipReason.STALLED, memory.blocked(mixer))
+        memory.invalidate { it == mixer }
+        memory.record(mixer, FailureKind.TIMEOUT)
         now += RouteMemory.STALL_RETRY_MS
-        assertNull(memory.blocked(usb))
+        assertNull(memory.blocked(mixer))
+    }
+
+    @Test fun directUsbIsTriedAgainOnEveryTrackUntilThreeInARowFailed() {
+        repeat(RouteMemory.DIRECT_FAILED_STREAMS - 1) {
+            // Several faults in one stream count once.
+            memory.record(usb, FailureKind.TIMEOUT)
+            memory.record(usb, FailureKind.IO)
+            assertEquals(SkipReason.FAILED, memory.blocked(usb))
+            memory.newStream()
+            assertNull(memory.blocked(usb))
+        }
+        memory.record(usb, FailureKind.IO)
+        memory.newStream()
+        assertEquals(SkipReason.STALLED, memory.blocked(usb))
+        // Never for good, however often it fails.
+        repeat(5) {
+            now += RouteMemory.STALL_RETRY_MS
+            assertNull(memory.blocked(usb))
+            memory.record(usb, FailureKind.TIMEOUT)
+            memory.newStream()
+            assertEquals(SkipReason.STALLED, memory.blocked(usb))
+        }
+    }
+
+    @Test fun steadyPlaybackClearsTheCountOfFailedTracks() {
+        repeat(5) {
+            memory.record(usb, FailureKind.IO)
+            memory.newStream()
+            assertNull(memory.blocked(usb))
+            memory.noteDirectUsbPlayed()
+        }
     }
 
     @Test fun repeatedStallAndRejectionLastUntilInvalidated() {
-        memory.record(usb, FailureKind.TIMEOUT)
-        memory.record(usb, FailureKind.TIMEOUT)
+        val pcm = candidate(BitPerfectDriver.DIRECT_PCM)
+        memory.record(pcm, FailureKind.TIMEOUT)
+        memory.record(pcm, FailureKind.TIMEOUT)
         memory.record(mixer, FailureKind.FORMAT_REJECTED)
         now = Long.MAX_VALUE / 2
-        assertEquals(SkipReason.STALLED, memory.blocked(usb))
+        assertEquals(SkipReason.STALLED, memory.blocked(pcm))
         assertEquals(SkipReason.UNSUPPORTED, memory.blocked(mixer))
-        assertNull(memory.blocked(usb.copy(bits = 24)))
-        assertNull(memory.blocked(usb.copy(attachment = "other attachment")))
+        assertNull(memory.blocked(pcm.copy(bits = 24)))
+        assertNull(memory.blocked(pcm.copy(attachment = "other attachment")))
         memory.clear()
-        assertNull(memory.blocked(usb))
+        assertNull(memory.blocked(pcm))
         assertNull(memory.blocked(mixer))
     }
 
@@ -79,10 +111,10 @@ class RouteMemoryTest {
     }
 
     @Test fun oldestEntryIsEvicted() {
-        memory.record(usb, FailureKind.TIMEOUT)
-        for (offset in 1..128) memory.record(usb.copy(sampleRate = usb.sampleRate + offset), FailureKind.TIMEOUT)
-        assertNull(memory.blocked(usb))
-        assertEquals(SkipReason.STALLED, memory.blocked(usb.copy(sampleRate = usb.sampleRate + 128)))
+        memory.record(mixer, FailureKind.TIMEOUT)
+        for (offset in 1..128) memory.record(mixer.copy(sampleRate = mixer.sampleRate + offset), FailureKind.TIMEOUT)
+        assertNull(memory.blocked(mixer))
+        assertEquals(SkipReason.STALLED, memory.blocked(mixer.copy(sampleRate = mixer.sampleRate + 128)))
     }
 
     @Test fun aNewStreamForgetsWhatOnlyFailedInPassingButNotARejectedFormat() {

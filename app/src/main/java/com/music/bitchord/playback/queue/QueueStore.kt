@@ -24,6 +24,7 @@ import com.music.bitchord.playback.queueTier
 import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.playback.toSong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
@@ -451,7 +452,11 @@ private fun prepareLastPlayedRestore(
  */
 internal fun SessionQueue.startInitialRestore(
     exoPlayer: ExoPlayer,
-    onCommit: (items: List<MediaItem>, index: Int, positionMs: Long) -> Unit,
+    awaitPlayerReady: suspend () -> Unit = {},
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    finishDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    onCommit: (player: ExoPlayer, items: List<MediaItem>, index: Int, positionMs: Long) -> Unit,
     onEmpty: () -> Unit,
     onFinished: () -> Unit,
 ) {
@@ -460,7 +465,7 @@ internal fun SessionQueue.startInitialRestore(
     initialRestoreOnFinished = onFinished
     val repeatAll = exoPlayer.repeatMode == Player.REPEAT_MODE_ALL &&
         !autoplayEnabled(ListenTogether.state.value)
-    initialRestoreJob = scope.launch(Dispatchers.IO) {
+    initialRestoreJob = scope.launch(ioDispatcher) {
         val prepared = try {
             prepareInitialRestore(repeatAll = repeatAll)
         } catch (cancel: CancellationException) {
@@ -468,25 +473,33 @@ internal fun SessionQueue.startInitialRestore(
         } catch (_: Throwable) {
             PreparedInitialRestore.Empty()
         }
-        val needsLastFallback = withContext(Dispatchers.Main.immediate) {
-            if (!isActive || player !== exoPlayer || exoPlayer.mediaItemCount > 0 ||
+        val needsLastFallback = withContext(mainDispatcher) {
+            awaitPlayerReady()
+            val activePlayer = player
+            if (!isActive || activePlayer == null || activePlayer.mediaItemCount > 0 ||
                 ListenTogether.state.value.inParty || castPlayback.active ||
                 speakers.active || boundedContextToken != null
             ) {
                 // A real non-party queue replacement preempted a stashed restore:
                 // drop the stale stash so it never overrides the user's newer queue later.
                 if (prepared is PreparedInitialRestore.Stashed &&
-                    exoPlayer.mediaItemCount > 0 &&
+                    activePlayer != null &&
+                    activePlayer.mediaItemCount > 0 &&
                     !ListenTogether.state.value.inParty
                 ) {
                     PartyPersonalQueueStash.clear()
                 }
-                finishInitialRestore()
+                finishInitialRestore(finishDispatcher)
                 return@withContext false
             }
-            val applied = applyPreparedInitialRestore(exoPlayer, prepared, onCommit, onEmpty)
+            val applied = applyPreparedInitialRestore(
+                activePlayer,
+                prepared,
+                { items, index, positionMs -> onCommit(activePlayer, items, index, positionMs) },
+                onEmpty,
+            )
             if (applied) {
-                finishInitialRestore()
+                finishInitialRestore(finishDispatcher)
                 false
             } else {
                 true
@@ -503,17 +516,24 @@ internal fun SessionQueue.startInitialRestore(
             } catch (_: Throwable) {
                 PreparedInitialRestore.Empty(clearBoundedContext = true)
             }
-            withContext(Dispatchers.Main.immediate) {
+            withContext(mainDispatcher) {
                 try {
-                    if (!isActive || player !== exoPlayer || exoPlayer.mediaItemCount > 0 ||
+                    awaitPlayerReady()
+                    val activePlayer = player
+                    if (!isActive || activePlayer == null || activePlayer.mediaItemCount > 0 ||
                         ListenTogether.state.value.inParty || castPlayback.active ||
                         speakers.active || boundedContextToken != null
                     ) {
                         return@withContext
                     }
-                    applyPreparedInitialRestore(exoPlayer, fallback, onCommit, onEmpty)
+                    applyPreparedInitialRestore(
+                        activePlayer,
+                        fallback,
+                        { items, index, positionMs -> onCommit(activePlayer, items, index, positionMs) },
+                        onEmpty,
+                    )
                 } finally {
-                    finishInitialRestore()
+                    finishInitialRestore(finishDispatcher)
                 }
             }
         }

@@ -56,6 +56,10 @@ object AudioFidelity {
         val dsd: Boolean = false,
         /** True when a DoP-capable USB DAC is in Auto DSD mode and fell back to PCM decimation. */
         val usbDsdDopHint: Boolean = false,
+        /** True when raw DSD is ruled out by USB software volume. */
+        val dsdBlockedBySoftwareVolume: Boolean = false,
+        /** True when Direct USB is chosen but could not open the DAC, so Android plays. */
+        val directUsbOpenFailed: Boolean = false,
         val sourceRateHz: Int? = null,
         val outputRateHz: Int? = null,
         val usbOpening: Boolean = false,
@@ -114,7 +118,10 @@ object AudioFidelity {
     const val LABEL_CONVERTED = "Converted"
     const val LABEL_STANDARD = "Standard Output"
 
+    const val DSD_SOFTWARE_VOLUME_LABEL = "DSD converted to PCM because USB software volume is on"
+
     private const val HANDLED_BY_ANDROID_DETAIL = "Handled by Android"
+    private const val DIRECT_USB_UNAVAILABLE_DETAIL = "Direct USB unavailable · Handled by Android"
 
     private const val LOUDNESS_POINTS = 4
     private const val EQUALIZER_POINTS = 8
@@ -193,10 +200,11 @@ object AudioFidelity {
 
         // Only decimated DSD->PCM counts as conversion; Native DSD and DoP carry raw DSD intact.
         if (inputs.dsd && !rawDsdActive) {
-            val label = if (inputs.usbDsdDopHint) {
-                "DSD converted to PCM — switch to DoP in USB & DAC Audio if your DAC supports it"
-            } else {
-                "DSD converted to PCM"
+            val label = when {
+                inputs.dsdBlockedBySoftwareVolume -> DSD_SOFTWARE_VOLUME_LABEL
+                inputs.usbDsdDopHint ->
+                    "DSD converted to PCM — switch to DoP in USB & DAC Audio if your DAC supports it"
+                else -> "DSD converted to PCM"
             }
             deductions += Deduction(label, DSD_CONVERSION_POINTS)
         }
@@ -338,6 +346,7 @@ object AudioFidelity {
                 effectiveTier == VerificationTier.EXCLUSIVE_REQUESTED -> "Exclusive mixer-free path"
                 effectiveTier == VerificationTier.DIRECT_REQUESTED -> "Direct path to DAC"
                 inputs.verifiedTransportActive && !knownFormat -> "Matching DAC output…"
+                pcmPreserved && inputs.directUsbOpenFailed -> DIRECT_USB_UNAVAILABLE_DETAIL
                 pcmPreserved -> HANDLED_BY_ANDROID_DETAIL
                 else -> "Matching DAC output…"
             }

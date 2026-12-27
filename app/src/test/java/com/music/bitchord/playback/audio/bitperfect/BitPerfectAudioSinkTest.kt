@@ -90,6 +90,12 @@ class BitPerfectAudioSinkTest {
         }
         override fun close() { released = true }
 
+        var retryCloses = 0
+        override fun closeForRetry() {
+            retryCloses++
+            close()
+        }
+
         fun advance(frames: Long) {
             played = minOf(written, played + frames)
         }

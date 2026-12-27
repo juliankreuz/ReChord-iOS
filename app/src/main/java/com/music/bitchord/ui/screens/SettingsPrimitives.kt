@@ -1110,6 +1110,7 @@ internal fun SettingsSubRow(
     startInset: Dp = TEXT_INSET,
     indent: Dp = 0.dp,
     titleMaxLines: Int = 1,
+    subtitleMaxLines: Int = 5,
     subtitleEndPadding: Dp = 0.dp,
     icon: ImageVector? = null,
 ) {
@@ -1156,7 +1157,7 @@ internal fun SettingsSubRow(
                     modifier = Modifier.padding(end = subtitleEndPadding),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 5,
+                    maxLines = subtitleMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

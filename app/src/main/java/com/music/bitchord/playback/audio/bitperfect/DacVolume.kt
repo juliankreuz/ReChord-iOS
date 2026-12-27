@@ -50,7 +50,7 @@ internal object DacVolume {
     const val STEPS = 20
 
     private const val STEP = 0.05f
-    private const val FLOOR_DB = -80.0
+    internal const val FLOOR_DB = -80.0
 
     private val _level = MutableStateFlow<Float?>(null)
     val level: StateFlow<Float?> = _level.asStateFlow()

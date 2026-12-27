@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -97,6 +98,9 @@ fun NowPlayingLayoutPicker(
     val layouts = NowPlayingLayout.entries
     val pages = rememberPagerState(initialPage = initialPage.ordinal) { layouts.size }
     val scope = rememberCoroutineScope()
+    // One artwork read shared by every layout card; cards no longer each run their
+    // own palette analysis when they enter composition during a swipe.
+    val sharedArtworkAccent = rememberArtworkPlayerAnalysis(artwork as? String).accent
 
     val layoutLabels = layouts.map { nowPlayingLayoutLabel(it) }
     val layoutTabs: @Composable (Modifier) -> Unit = { tabModifier ->
@@ -145,6 +149,7 @@ fun NowPlayingLayoutPicker(
                         pageSize = PageSize.Fixed(cardWidth),
                         contentPadding = PaddingValues(horizontal = ((maxWidth - cardWidth) / 2).coerceAtLeast(0.dp)),
                         pageSpacing = 14.dp,
+                        beyondViewportPageCount = 1,
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxSize(),
                     ) { page ->
@@ -155,6 +160,7 @@ fun NowPlayingLayoutPicker(
                             LayoutPreview(
                                 layout = layouts[page],
                                 artwork = artwork,
+                                artworkAccent = sharedArtworkAccent,
                                 hideVolume = hideVolumeFor?.invoke(layouts[page]),
                                 fullBleed = defaultArtworkFullBleed,
                                 nativeAspect = defaultArtworkNativeAspect,
@@ -210,6 +216,7 @@ fun NowPlayingLayoutPicker(
                             pageSize = PageSize.Fixed(cardHeight),
                             contentPadding = PaddingValues(vertical = ((maxHeight - cardHeight) / 2).coerceAtLeast(0.dp)),
                             pageSpacing = 10.dp,
+                            beyondViewportPageCount = 1,
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.fillMaxSize(),
                         ) { page ->
@@ -220,6 +227,7 @@ fun NowPlayingLayoutPicker(
                                 LayoutPreview(
                                     layout = layouts[page],
                                     artwork = artwork,
+                                    artworkAccent = sharedArtworkAccent,
                                     hideVolume = hideVolumeFor?.invoke(layouts[page]),
                                     fullBleed = defaultArtworkFullBleed,
                                     nativeAspect = defaultArtworkNativeAspect,
@@ -272,11 +280,13 @@ fun NowPlayingLayoutPicker(
                         pageSize = PageSize.Fixed(cardWidth),
                         contentPadding = PaddingValues(horizontal = ((maxWidth - cardWidth) / 2).coerceAtLeast(0.dp)),
                         pageSpacing = 12.dp,
+                        beyondViewportPageCount = 1,
                         modifier = Modifier.fillMaxWidth(),
                     ) { page ->
                         LayoutPreview(
                             layout = layouts[page],
                             artwork = artwork,
+                            artworkAccent = sharedArtworkAccent,
                             hideVolume = hideVolumeFor?.invoke(layouts[page]),
                             fullBleed = defaultArtworkFullBleed,
                             nativeAspect = defaultArtworkNativeAspect,
@@ -314,7 +324,7 @@ private val LANDSCAPE_PREVIEW_RATIO = STAGE_LONG_SIDE / STAGE_SHORT_SIDE
 
 @Composable
 private fun LayoutPreview(
-    layout: NowPlayingLayout, artwork: Any?, hideVolume: Boolean?,
+    layout: NowPlayingLayout, artwork: Any?, artworkAccent: Color?, hideVolume: Boolean?,
     fullBleed: Boolean?, nativeAspect: Boolean?, playerTheme: PlayerTheme?, modifier: Modifier,
     landscape: Boolean = false, highlighted: Boolean = false,
 ) {
@@ -324,7 +334,7 @@ private fun LayoutPreview(
     val tint = MaterialTheme.colorScheme.primary
     val ink = MaterialTheme.colorScheme.onSurface
     val track = Song("layout-preview", nowPlayingLayoutLabel(layout), "", artwork as? String)
-    val palette = rememberArtworkPlayerAnalysis(track.thumbnailUrl).accent ?: tint
+    val palette = artworkAccent ?: tint
     val line = stringResource(Res.string.lyrics_style_sample)
     Layout(
         modifier = modifier.clip(shape).background(MaterialTheme.colorScheme.surface)

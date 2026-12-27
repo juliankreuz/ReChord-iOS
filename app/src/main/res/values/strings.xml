@@ -1165,6 +1165,7 @@
     <string name="pipeline_usb_mode">USB mode</string>
     <string name="bit_perfect_usb_format_mismatch">High-Precision USB Audio (format adapted)</string>
     <string name="bit_perfect_usb_request_failed">High-Precision USB Audio</string>
+    <string name="bit_perfect_usb_open_failed">Couldn\'t open this DAC directly. Playing through Android.</string>
     <string name="bit_perfect_status_usb_waiting">Waiting for Android to confirm a supported USB output</string>
     <string name="bit_perfect_status_usb_pcm_changed">%1$s · USB output (audio adjusted)</string>
     <string name="bit_perfect_mode_usb_android_subtitle">Android 14 opens the DAC at each track\'s own rate and bit depth, without mixing or resampling.</string>
@@ -1450,13 +1451,20 @@
     <string name="usb_volume_waiting">Waiting for Direct USB · Android media volume during fallback</string>
     <string name="usb_volume_android">Android media volume</string>
     <string name="usb_software_volume">USB software volume</string>
-    <string name="usb_software_volume_subtitle">Use ReChord\'s volume slider on DACs with no hardware volume control</string>
+    <string name="usb_software_volume_subtitle">Use this if your DAC has no volume control, or if ReChord\'s volume doesn\'t change the sound. DSD plays as PCM.</string>
     <string name="usb_volume_fixed_permission">Allow fixed-volume fallback</string>
     <string name="playlist_link_title" translatable="false">Import playlist from link</string>
     <string name="playlist_link_fetching" translatable="false">Reading playlist…</string>
     <string name="playlist_link_track_count" translatable="false">%1$d tracks ready to import</string>
     <string name="playlist_link_partial" translatable="false">The source may only expose part of this playlist.</string>
     <string name="playlist_link_preview" translatable="false">Preview</string>
+    <string name="playlist_link_services" translatable="false">Apple Music · Deezer · Qobuz · Spotify · YouTube Music</string>
+    <string name="playlist_link_paste" translatable="false">Paste</string>
+    <string name="playlist_link_dest_ytm" translatable="false">YouTube Music</string>
+    <string name="playlist_link_dest_device" translatable="false">On this device</string>
+    <string name="playlist_link_copy_unmatched" translatable="false">Copy list</string>
+    <string name="playlist_link_copied" translatable="false">Copied</string>
+    <string name="playlist_link_retry_loose" translatable="false">Retry loose match</string>
     <string name="local_refresh_index">Refresh music library</string>
     <string name="local_scan_running">Updating music library…</string>
     <string name="local_scan_unavailable">Music source unavailable · Retry</string>
@@ -1817,6 +1825,12 @@
     <string name="playback_fade_subtitle">Smoothly fades volume when starting, pausing, or skipping tracks</string>
     <string name="change_artwork">Change artwork</string>
     <string name="change_album_art">Change album art</string>
+    <string name="edit_album_tags">Edit album tags</string>
+    <string name="batch_tags_mixed_placeholder">Multiple values (unchanged)</string>
+    <string name="batch_tags_saving_progress">Saving %1$d / %2$d…</string>
+    <string name="batch_tags_saved_files">Updated tags for %1$d tracks</string>
+    <string name="batch_tags_saved_app_only">Saved app-only tags for %1$d tracks</string>
+    <string name="batch_tags_saved_mixed">Updated %1$d files (%2$d saved app-only)</string>
     <string name="change_cover">Change cover</string>
     <string name="reset_cover">Reset cover</string>
     <string name="choose_from_device">Choose from device</string>
@@ -2087,4 +2101,7 @@
     <string name="concert_tuning_528">C5 528 Hz</string>
     <string name="concert_tuning_440_subtitle">Standard concert pitch (A4 = 440 Hz)</string>
     <string name="concert_tuning_528_subtitle">Shift C5 to 528 Hz (+15.6 cents, A4 ≈ 444 Hz)</string>
+    <string name="sort_release_date">Release date</string>
+    <string name="sort_release_date_newest">Release date (newest)</string>
+    <string name="sort_release_date_oldest">Release date (oldest)</string>
 </resources>

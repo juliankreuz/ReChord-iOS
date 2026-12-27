@@ -1503,6 +1503,7 @@
     <string name="pipeline_usb_mode">Modo USB</string>
     <string name="bit_perfect_usb_format_mismatch">Nenhum formato Bit-Perfect do Android corresponde a esta faixa</string>
     <string name="bit_perfect_usb_request_failed">O Android não conseguiu ativar a saída USB Bit-Perfect</string>
+    <string name="bit_perfect_usb_open_failed">Não foi possível abrir este DAC diretamente. Reproduzindo pelo Android.</string>
     <string name="bit_perfect_status_usb_waiting">Aguardando a confirmação de uma saída USB compatível pelo Android</string>
     <string name="bit_perfect_status_usb_pcm_changed">%1$s · O PCM decodificado foi alterado antes da saída USB</string>
     <string name="bit_perfect_mode_usb_android_subtitle">O Android 14 abre o DAC na taxa e na profundidade de bits de cada faixa, sem mixagem nem reamostragem.</string>
@@ -1537,7 +1538,7 @@
     <string name="usb_volume_waiting">Aguardando USB direto · Enquanto isso, volume de mídia do Android</string>
     <string name="usb_volume_android">Volume de mídia do Android</string>
     <string name="usb_software_volume">Volume por software USB</string>
-    <string name="usb_software_volume_subtitle">Usa o controle deslizante de volume do ReChord em DACs sem controle de volume por hardware</string>
+    <string name="usb_software_volume_subtitle">Use isto se seu DAC não tem controle de volume, ou se o volume do ReChord não muda o som. DSD é reproduzido como PCM.</string>
     <string name="usb_volume_fixed_permission">Permitir volume fixo como alternativa</string>
     <string name="bit_perfect_standard_output">Saída de áudio padrão</string>
     <string name="local_album_artists">Artistas dos álbuns</string>
@@ -2214,4 +2215,13 @@
     <string name="concert_tuning_528">C5 528 Hz</string>
     <string name="concert_tuning_440_subtitle">Standard concert pitch (A4 = 440 Hz)</string>
     <string name="concert_tuning_528_subtitle">Shift C5 to 528 Hz (+15.6 cents, A4 ≈ 444 Hz)</string>
+    <string name="sort_release_date">Data de lançamento</string>
+    <string name="sort_release_date_newest">Data de lançamento (mais recente)</string>
+    <string name="sort_release_date_oldest">Data de lançamento (mais antiga)</string>
+    <string name="edit_album_tags">Editar tags do álbum</string>
+    <string name="batch_tags_mixed_placeholder">Vários valores (inalterado)</string>
+    <string name="batch_tags_saving_progress">Salvando %1$d / %2$d…</string>
+    <string name="batch_tags_saved_files">Tags atualizadas para %1$d faixas</string>
+    <string name="batch_tags_saved_app_only">Tags salvas apenas no app para %1$d faixas</string>
+    <string name="batch_tags_saved_mixed">%1$d arquivos atualizados (%2$d salvos apenas no app)</string>
 </resources>

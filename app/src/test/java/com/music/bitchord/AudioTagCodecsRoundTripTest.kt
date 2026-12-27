@@ -206,6 +206,36 @@ class AudioTagCodecsRoundTripTest {
         assertEquals(-3.5f, parsedVorbis.replayGainTrackDb!!, 0.01f)
         // Verify setup packet magic survived in output
         assertTrue(String(outVorbis.readBytes(), Charsets.ISO_8859_1).contains("\u0005vorbis"))
+
+        // Verify Ogg Vorbis cover art embedding (METADATA_BLOCK_PICTURE) and removal
+        val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4)
+        val withCover = File(dir, "track_cover.ogg")
+        assertTrue(
+            com.music.bitchord.data.tags.OggTagCodec.rewriteWithExtras(
+                inputFile = outVorbis,
+                outputFile = withCover,
+                tags = null,
+                extras = com.music.bitchord.data.tags.ExtraTagPayload(
+                    coverArt = com.music.bitchord.data.tags.CoverArtSpec(fakeJpeg, "image/jpeg", isPng = false),
+                    replaceCover = true,
+                ),
+            ),
+        )
+        assertTrue(String(withCover.readBytes(), Charsets.ISO_8859_1).contains("METADATA_BLOCK_PICTURE="))
+
+        val clearedCover = File(dir, "track_no_cover.ogg")
+        assertTrue(
+            com.music.bitchord.data.tags.OggTagCodec.rewriteWithExtras(
+                inputFile = withCover,
+                outputFile = clearedCover,
+                tags = null,
+                extras = com.music.bitchord.data.tags.ExtraTagPayload(
+                    coverArt = null,
+                    replaceCover = true,
+                ),
+            ),
+        )
+        assertTrue(!String(clearedCover.readBytes(), Charsets.ISO_8859_1).contains("METADATA_BLOCK_PICTURE="))
     }
 
     @Test

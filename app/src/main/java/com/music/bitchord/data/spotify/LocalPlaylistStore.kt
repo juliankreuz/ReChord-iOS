@@ -20,6 +20,7 @@ data class LocalPlaylist(
     val id: String,
     val title: String,
     val songs: List<Song>,
+    val coverUrl: String? = null,
 ) {
     val browseId: String get() = "local:playlist:$id"
 }
@@ -175,7 +176,8 @@ object LocalPlaylistStore {
                 for (j in 0 until songsArray.length()) {
                     songs.add(parseSong(songsArray.getJSONObject(j)))
                 }
-                list.add(LocalPlaylist(id, title, songs))
+                val coverUrl = obj.optNullableString("coverUrl")
+                list.add(LocalPlaylist(id, title, songs, coverUrl))
             } catch (_: Exception) {
                 skippedMalformedRow = true
             }
@@ -203,9 +205,9 @@ object LocalPlaylistStore {
 
     private val idSequence = java.util.concurrent.atomic.AtomicInteger(0)
 
-    fun savePlaylist(title: String, songs: List<Song>): LocalPlaylist {
+    fun savePlaylist(title: String, songs: List<Song>, coverUrl: String? = null): LocalPlaylist {
         val id = "sp_local_${System.currentTimeMillis()}_${idSequence.incrementAndGet()}"
-        val playlist = LocalPlaylist(id = id, title = title, songs = songs)
+        val playlist = LocalPlaylist(id = id, title = title, songs = songs, coverUrl = coverUrl)
         mutate { list -> listOf(playlist) + list.filterNot { it.id == id } }
         return playlist
     }
@@ -342,6 +344,7 @@ object LocalPlaylistStore {
                 val pObj = JSONObject()
                 pObj.put("id", playlist.id)
                 pObj.put("title", playlist.title)
+                playlist.coverUrl?.let { pObj.put("coverUrl", it) }
                 val songsArray = JSONArray()
                 for (song in playlist.songs) {
                     val sObj = JSONObject()

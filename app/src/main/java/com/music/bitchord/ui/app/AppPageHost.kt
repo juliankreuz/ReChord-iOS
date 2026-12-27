@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.pulltorefresh.PullToRefreshState
@@ -243,6 +244,16 @@ internal fun AppPageHost(
                 shell.detailListStates.getOrPut(key) { LazyListState() }
             }
         }
+        val shelfKey = navigator.visibleEntry(detailStack.size)
+            ?.takeIf { it.route is AppRoute.ArtistShelf }
+            ?.let { AppDestination.Route(it).key }
+            .orEmpty()
+        val pageShelfGridState = remember(shelfKey) {
+            if (shelfKey.isEmpty()) null else shell.artistShelfGridStates.getOrPut(shelfKey) { LazyGridState() }
+        }
+        val pageShelfListState = remember(shelfKey) {
+            if (shelfKey.isEmpty()) null else shell.artistShelfListStates.getOrPut(shelfKey) { LazyListState() }
+        }
         PageDestinationSlot(
             barsMotion = artworkMotion && transition.targetState == EnterExitState.Visible,
             destination = destination,
@@ -285,6 +296,8 @@ internal fun AppPageHost(
                     activeLocalPage = activeLocalPage,
                     detailActiveShelf = detailActiveShelf,
                     pageDetailListState = pageDetailListState,
+                    artistShelfGridState = pageShelfGridState,
+                    artistShelfListState = pageShelfListState,
                     detailSongSorts = detailSongSorts,
                     folderSortOf = folderSortOf,
                     folderViewTypeOf = folderViewTypeOf,
@@ -568,6 +581,8 @@ private fun AppReleaseDetailPage(
     activeLocalPage: DetailPage?,
     detailActiveShelf: HomeShelf?,
     pageDetailListState: LazyListState,
+    artistShelfGridState: LazyGridState?,
+    artistShelfListState: LazyListState?,
     detailSongSorts: Map<String, SongSort>,
     folderSortOf: (String) -> LocalMusicSort,
     folderViewTypeOf: (String) -> LibraryViewType,
@@ -648,6 +663,8 @@ private fun AppReleaseDetailPage(
         currentSong = player.song,
         isPlaying = player.isPlaying,
         listState = pageDetailListState,
+        shelfGridState = artistShelfGridState,
+        shelfListState = artistShelfListState,
         activeShelf = detailActiveShelf,
         onActiveShelfChange = { shelf ->
             if (shelf != null) navigator.push(AppRoute.ArtistShelf(page.browseId, shelf))
@@ -1019,7 +1036,6 @@ private fun SearchTabContent(
     val typeaheadResults by viewModel.typeaheadResults.collectAsStateWithLifecycle()
     val addonHistory by viewModel.addonSearchHistory.collectAsStateWithLifecycle()
     val searchLoadingMore by viewModel.searchLoadingMore.collectAsStateWithLifecycle()
-    val searchScrollReset by viewModel.searchScrollReset.collectAsStateWithLifecycle()
     val addonCeiling = AppSettings.ceilingFor(
         wifi = AppSettings.audioQualityWifi.collectAsStateWithLifecycle().value,
         cellular = AppSettings.audioQualityCellular.collectAsStateWithLifecycle().value,
@@ -1038,7 +1054,6 @@ private fun SearchTabContent(
         loadingMore = searchLoadingMore,
         onLoadMore = viewModel::loadMoreSearchResults,
         listState = shell.searchListState,
-        scrollResetTrigger = searchScrollReset,
         focusRequested = shell.searchFocusRequested,
         onFocusHandled = { shell.searchFocusRequested = false },
         onSongClick = { songs, index ->
@@ -1260,7 +1275,10 @@ private fun LibraryTabContent(
             }
         },
         onImportSpotifyPlaylist = { shell.showSpotifyImportDialog = true },
-        onShowAll = { shelf -> navigator.push(AppRoute.LibraryShowAll(shelf)) },
+        onShowAll = { shelf ->
+            navigator.push(AppRoute.LibraryShowAll(shelf))
+            shell.libraryShowAllGridState.requestScrollToItem(0)
+        },
         replay = {
             LibraryReplayEntry(
                 cards = replayCards,

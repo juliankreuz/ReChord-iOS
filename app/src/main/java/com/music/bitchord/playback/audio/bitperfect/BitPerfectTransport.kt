@@ -9,6 +9,7 @@
  */
 package com.music.bitchord.playback.audio.bitperfect
 
+import com.music.bitchord.playback.audio.bitperfect.usb.UsbFailureClass
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 
@@ -92,6 +93,13 @@ internal interface BitPerfectTransport {
 
     /** Fences the endpoint within its transport-specific deadline. */
     fun close()
+
+    /**
+     * Closes an output that is claimed again in a moment. Direct USB overrides this to
+     * keep the phone awake for the wait; the caller lets go through
+     * [BitPerfectOutputs.releaseGuards] when no new claim takes over.
+     */
+    fun closeForRetry() = close()
 }
 
 /**
@@ -115,6 +123,8 @@ internal class BitPerfectTransportException(
     val awaitsHandback: Boolean = false,
     /** Nothing is wrong with the candidate: try it again, afresh, once the DAC is back. */
     val retrySame: Boolean = false,
+    /** What kind of trouble Direct USB met; null for every other output. */
+    val usbFailure: UsbFailureClass? = null,
 ) : Exception(message, cause)
 
 internal enum class FailureKind { FORMAT_REJECTED, ROUTE_CHANGED, IO, TIMEOUT, PROTOCOL }
@@ -129,6 +139,7 @@ internal data class TransportFailure(
     val message: String,
     val policy: Boolean = false,
     val disconnected: Boolean = false,
+    val usbFailure: UsbFailureClass? = null,
 )
 
 internal sealed interface WriteResult {

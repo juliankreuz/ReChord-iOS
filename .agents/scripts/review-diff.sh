@@ -27,6 +27,7 @@ rm -rf "$out"; mkdir -p "$out"
 
 # area|pathspec (first match wins; anything left goes to "other")
 areas=(
+  "playback-usb|app/src/main/java/com/music/bitchord/playback/audio/bitperfect app/src/test/java/com/music/bitchord/playback/audio/bitperfect"
   "playback|app/src/main/java/com/music/bitchord/playback app/src/test/java/com/music/bitchord/playback app/src/androidTest"
   "audio-native|app/src/main/cpp native"
   "download|app/src/main/java/com/music/bitchord/download"
@@ -55,12 +56,12 @@ for entry in "${areas[@]}"; do
   name=${entry%%|*}; specs=${entry#*|}
   if [ "$worktree_mode" -eq 1 ]; then
     # shellcheck disable=SC2086
-    git diff HEAD -- $specs > "$out/$name.diff" || true
+    git diff HEAD -- $specs ${claimed[@]+"${claimed[@]}"} > "$out/$name.diff" || true
     # shellcheck disable=SC2086
-    append_untracked "$out/$name.diff" $specs
+    append_untracked "$out/$name.diff" $specs ${claimed[@]+"${claimed[@]}"}
   else
     # shellcheck disable=SC2086
-    git diff "$base"...HEAD -- $specs > "$out/$name.diff" || true
+    git diff "$base"...HEAD -- $specs ${claimed[@]+"${claimed[@]}"} > "$out/$name.diff" || true
   fi
   if [ -s "$out/$name.diff" ]; then
     # shellcheck disable=SC2086

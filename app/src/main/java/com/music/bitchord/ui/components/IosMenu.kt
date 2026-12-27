@@ -178,6 +178,8 @@ fun Modifier.iosMenuPanel(
     rimOverride: Color? = null,
     /** False where the caller casts [iosMenuShadow] itself, apart from the panel. */
     castsShadow: Boolean = true,
+    /** True when the panel's dark rows draw plainly without [additiveChrome], needing the denser slab. */
+    plainSlab: Boolean = false,
 ): Modifier {
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val plain by AppSettings.disableBlendEffects.collectAsStateWithLifecycle()
@@ -187,7 +189,7 @@ fun Modifier.iosMenuPanel(
     val fill = fillOverride ?: if (backdropFrost || hazeFrost) {
         // Thinner on a dark panel while its rows are blended, which takes them
         // further into the colour behind; plain rows want the denser slab back.
-        colors.fill.copy(alpha = if (!colors.dark) 0.72f else if (plain) 0.80f else 0.60f)
+        colors.fill.copy(alpha = if (!colors.dark) 0.72f else if (plain || plainSlab) 0.80f else 0.60f)
     } else {
         colors.fill
     }
@@ -522,9 +524,10 @@ fun <T : Any> IosMenuPopover(
     PlayerBackHandler(enabled = open, onBack = onDismiss)
 
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val plain by AppSettings.disableBlendEffects.collectAsStateWithLifecycle()
     val scrim = Color.Black.copy(alpha = if (dark) 0.30f else 0.14f)
-    val menuColors = iosMenuColors()
+    // Popover rows draw directly onto the panel without a nested additiveChrome
+    // GraphicsLayer so tall scrollable menus never drop content inside HWUI layers.
+    val menuColors = if (dark) PlainDarkMenu else LightMenu
     val showFrost = stillBackdrop == null ||
         !isGlassSupported() || reduceDynamicBlur ||
         (snapshotFrost && stillBackdrop.hasStill)
@@ -573,29 +576,11 @@ fun <T : Any> IosMenuPopover(
                         backdrop = panelBackdrop,
                         hazeState = panelHaze,
                         castsShadow = false,
+                        plainSlab = dark,
                     ),
                 propagateMinConstraints = true,
             ) {
-                // The rows in a layer of their own. The frost under them is
-                // drawn again on every frame of the growth — it holds the
-                // still in place while the panel scales over it — and drawn
-                // in the same layer, every label and glyph went with it, each
-                // frame at a new scale: rasterized again and uploaded again on
-                // the render thread. Apart, they are drawn once, full size,
-                // and only scaled. On a dark panel that layer is the blend's
-                // own, added onto the frost; on a light one it would wash the
-                // dark labels out, so it stays plain.
-                Column(
-                    Modifier
-                        .then(
-                            if (dark && !plain) {
-                                Modifier.additiveChrome(true)
-                            } else {
-                                Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                            },
-                        )
-                        .padding(vertical = 8.dp),
-                ) {
+                Column(Modifier.padding(vertical = 8.dp)) {
                     CompositionLocalProvider(LocalIosMenuColors provides menuColors) {
                         content(menuItem)
                     }
@@ -638,14 +623,23 @@ fun <T : Any> IosMenuPopover(
             shadowPlate.placeWithLayer(panelX, panelY, layerBlock = growth)
             panel.placeWithLayer(panelX, panelY) {
                 growth()
-                // Drawn full size into a layer of its own, and only that
-                // picture scaled. Scaled as it was drawn, the panel's
-                // continuous corners — a path, not a rounded rect — were
-                // rasterized again on the CPU for its clips and rim at every
-                // new scale, and uploaded again, frame after frame of the
-                // growth. At one size the masks are made once and kept.
-                compositingStrategy = CompositingStrategy.Offscreen
+                // Offscreen only while actively scaling so continuous-corner clip
+                // masks are not re-rasterized per frame, then Auto once settled so
+                // tall scrollable menus and live Haze frost never stay trapped in a
+                // permanent full-height offscreen texture.
+                compositingStrategy = popoverPanelCompositingStrategy(progress.value, reduceMotion)
             }
         }
     }
 }
+
+/** Uses an offscreen layer only while the popover panel is actively scaling. */
+internal fun popoverPanelCompositingStrategy(
+    progress: Float,
+    reduceMotion: Boolean,
+): CompositingStrategy =
+    if (!reduceMotion && progress > 0f && progress < 1f) {
+        CompositingStrategy.Offscreen
+    } else {
+        CompositingStrategy.Auto
+    }

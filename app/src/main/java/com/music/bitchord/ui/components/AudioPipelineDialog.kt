@@ -88,6 +88,7 @@ import com.music.bitchord.playback.audio.bitperfect.DsdTransportMode
 import com.music.bitchord.playback.audio.bitperfect.UsbVolumeMode
 import com.music.bitchord.playback.audio.bitperfect.VerificationTier
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbDirectDevices
+import com.music.bitchord.playback.audio.bitperfect.usb.UsbdacDirectTransport
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbdacTelemetry
 import com.music.bitchord.playback.dsd.DsdFilter
 import com.music.bitchord.playback.dsd.DsdFormat
@@ -123,6 +124,7 @@ internal data class LiveAudioFidelity(
     val loudnessNormalization: Boolean,
     val replayGainMode: com.music.bitchord.data.settings.ReplayGainMode,
     val usbDsdDopHint: Boolean = false,
+    val dsdBlockedBySoftwareVolume: Boolean = false,
     val convertForLimitedDac: Boolean = true,
     val normalSourceBits: Int? = null,
     val normalOutputBits: Int? = null,
@@ -168,6 +170,27 @@ internal fun rememberLiveAudioFidelity(): LiveAudioFidelity {
     val rawDsdMode = bitPerfect.verification?.dsdMode
         ?.takeIf { bitPerfect.active && it != DsdTransportMode.NONE }
     val dsdChannels = nerdStats?.channels ?: 2
+    val sharedSoftwareVolume by AppSettings.usbSoftwareVolume.collectAsStateWithLifecycle()
+    val dacSoftwareVolume by BitPerfectOutput.usbSoftwareVolumeChoice.collectAsStateWithLifecycle()
+    val fixedVolumeDevice by BitPerfectOutput.fixedVolumeDevice.collectAsStateWithLifecycle()
+    val dsdBlockedBySoftwareVolume = remember(
+        dsdRateHz,
+        dsdChannels,
+        rawDsdMode,
+        bitPerfect.dacOutputVerified,
+        bitPerfect.deviceName,
+        bitPerfect.generation,
+        usbDsdMode,
+        usbCompatibility,
+        sharedSoftwareVolume,
+        dacSoftwareVolume,
+        fixedVolumeDevice?.approved,
+    ) {
+        dsdRateHz != null &&
+            rawDsdMode == null &&
+            bitPerfect.dacOutputVerified &&
+            BitPerfectOutput.softwareVolumeBlocksRawDsd(context, dsdRateHz, dsdChannels, usbDsdMode)
+    }
     val usbDsdDopHint = remember(
         dsdRateHz,
         dsdChannels,
@@ -178,12 +201,17 @@ internal fun rememberLiveAudioFidelity(): LiveAudioFidelity {
         usbDsdMode,
         usbCompatibility,
         bitPerfect.driver,
+        sharedSoftwareVolume,
+        dacSoftwareVolume,
+        fixedVolumeDevice?.approved,
     ) {
         dsdRateHz != null &&
             rawDsdMode == null &&
             bitPerfect.dacOutputVerified &&
             usbDsdMode == UsbDsdMode.AUTO &&
-            BitPerfectOutput.connectedUsbSupportsDop(context, dsdRateHz, dsdChannels)
+            BitPerfectOutput.connectedUsbSupportsDop(context, dsdRateHz, dsdChannels) &&
+            // DoP cannot carry software volume either, so it would not help.
+            !BitPerfectOutput.softwareVolumeBlocksRawDsd(context, dsdRateHz, dsdChannels, UsbDsdMode.DOP)
     }
     val normalSourceBits = nerdStats?.takeIf { it.isLossless && dsdRateHz == null }
         ?.bitDepth?.takeIf { it > 0 }
@@ -229,6 +257,10 @@ internal fun rememberLiveAudioFidelity(): LiveAudioFidelity {
             speedPitchActive = speedPitchActive,
             dsd = dsdRateHz != null,
             usbDsdDopHint = usbDsdDopHint,
+            dsdBlockedBySoftwareVolume = dsdBlockedBySoftwareVolume,
+            directUsbOpenFailed = !bitPerfect.active && bitPerfectMode == BitPerfectMode.USB_DIRECT &&
+                bitPerfect.fallbackReason == UsbdacDirectTransport.CANNOT_OPEN_MESSAGE &&
+                outputStatus.routeKind == AudioRouting.Kind.USB,
             sourceRateHz = if (bitPerfect.active) bitPerfect.sourceRateHz else pcmRateHz,
             outputRateHz = if (bitPerfect.active) bitPerfect.sampleRateHz else comparableAudioTrackRate,
             verification = bitPerfect.verification.takeIf { bitPerfect.active },
@@ -286,6 +318,7 @@ internal fun rememberLiveAudioFidelity(): LiveAudioFidelity {
         loudnessNormalization = loudnessNormalization,
         replayGainMode = replayGainMode,
         usbDsdDopHint = usbDsdDopHint,
+        dsdBlockedBySoftwareVolume = dsdBlockedBySoftwareVolume,
         convertForLimitedDac = convertForLimitedDac,
         normalSourceBits = normalSourceBits,
         normalOutputBits = normalOutputBits,
@@ -386,6 +419,7 @@ internal fun bitExactVerdict(
     bluetoothCodec: String? = null,
     sourceBits: Int? = null,
     outputBits: Int? = null,
+    dsdBlockedBySoftwareVolume: Boolean = false,
 ): String {
     val verification = bitPerfect.verification
     val rawDsdMode = verification?.dsdMode?.takeIf { bitPerfect.active && it != DsdTransportMode.NONE }
@@ -397,6 +431,7 @@ internal fun bitExactVerdict(
             (sourceBits == null || outputBits == null || outputBits >= sourceBits)
         )
     return when {
+        dsd && !rawDsdActive && dsdBlockedBySoftwareVolume -> "No — ${AudioFidelity.DSD_SOFTWARE_VOLUME_LABEL}"
         dsd && !rawDsdActive -> "No — DSD converted to PCM"
         bitPerfect.active && bitPerfect.dacLimited ->
             "No — ${bitPerfect.sourceBits}-bit / ${rateText(bitPerfect.sourceRateHz)} converted to " +
@@ -921,6 +956,7 @@ fun AudioPipelineDialog(
                             bluetoothCodec = outputStatus.bluetoothTelemetry?.takeIf { it.hasNamedCodec }?.codecName,
                             sourceBits = if (bitPerfect.active) null else live.normalSourceBits,
                             outputBits = if (bitPerfect.active) null else live.normalOutputBits,
+                            dsdBlockedBySoftwareVolume = live.dsdBlockedBySoftwareVolume,
                         ),
                     )
                 }

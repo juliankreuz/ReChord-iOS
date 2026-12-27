@@ -35,6 +35,12 @@ sealed interface LinkRequest {
      * handed over. See [com.music.bitchord.data.LocalMediaRepository.songFromUri].
      */
     data class LocalFile(val uri: Uri) : LinkRequest
+
+    /**
+     * A third-party playlist link (Spotify, Apple Music, Qobuz, or Deezer) shared
+     * into ReChord — opens the playlist import dialog pre-filled with [url].
+     */
+    data class ImportPlaylist(val url: String) : LinkRequest
 }
 
 /**
@@ -126,6 +132,10 @@ object MusicLink {
      * podcasts, and search URLs.
      */
     fun parseUrl(raw: String): LinkRequest? {
+        if (com.music.bitchord.data.spotify.PlaylistLinkImporter.isExternalPlaylistLink(raw)) {
+            val cleaned = com.music.bitchord.data.spotify.PlaylistLinkImporter.extractSupportedUrl(raw) ?: raw.trim()
+            return LinkRequest.ImportPlaylist(cleaned)
+        }
         val parsed = runCatching { java.net.URI(raw.trim()) }.getOrNull() ?: return null
         val host = parsed.host?.lowercase()?.removePrefix("www.") ?: return null
         val segments = parsed.rawPath.orEmpty()

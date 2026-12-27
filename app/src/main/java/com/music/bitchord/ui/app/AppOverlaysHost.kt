@@ -539,6 +539,10 @@ private fun AppLocalAndAccountDialogs(
             viewModel.onLocalSongMetadataUpdated(updated)
             syncEditedSongMetadataInPlayer(controller, updated)
         },
+        onBatchTagsUpdated = { updated ->
+            viewModel.onLocalSongsMetadataUpdated(updated, includeArtwork = false)
+            syncEditedSongsMetadataInPlayer(controller, updated, includeArtwork = false)
+        },
         onArtworkUpdated = { updated ->
             viewModel.onLocalSongsMetadataUpdated(updated, includeArtwork = true)
             syncEditedSongsMetadataInPlayer(controller, updated, includeArtwork = true)

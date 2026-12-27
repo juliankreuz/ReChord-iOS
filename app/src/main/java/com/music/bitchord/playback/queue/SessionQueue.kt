@@ -22,6 +22,7 @@ import com.music.bitchord.playback.cast.RemoteSpeaker
 import com.music.bitchord.playback.cast.Speakers
 import com.music.bitchord.playback.output.OutputRouter
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -135,13 +136,13 @@ internal class SessionQueue(
      * [Dispatchers.Main] (never re-entrant) so callers like [prepareBoundedContext]
      * finish installing their queue before [CastController.attach] runs.
      */
-    internal fun finishInitialRestore() {
+    internal fun finishInitialRestore(dispatcher: CoroutineDispatcher = Dispatchers.Main) {
         initialRestorePending = false
         initialRestoreJob = null
         val callback = initialRestoreOnFinished
         initialRestoreOnFinished = null
         if (callback != null) {
-            scope.launch(Dispatchers.Main) { callback() }
+            scope.launch(dispatcher) { callback() }
         }
     }
 

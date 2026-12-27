@@ -5,13 +5,15 @@ import com.music.bitchord.playback.audio.bitperfect.RawDsdFallbackException
 /**
  * What to do when the audio output itself fails. The track is not at fault, so
  * it is never skipped for this: the same output is tried again, then Android's
- * own choice of output, then playback waits for the listener or a new output.
+ * own choice of output, then the first output once more after a longer rest. Only
+ * after that does playback wait for the listener or a new output.
  */
 internal class AudioErrorRecovery(private val clock: () -> Long) {
-    enum class Step { RETRY, SYSTEM_DEFAULT, STOP }
+    enum class Step { RETRY, SYSTEM_DEFAULT, RETRY_LATER, STOP }
 
     private var failures = 0
-    private var lastAtMs = 0L
+    /** When the last failure, and the rest its step takes first, was over. */
+    private var quietFromMs = 0L
     private var retryDueUntilMs = 0L
     private var lastRawDsdFallbackAtMs = 0L
 
@@ -26,15 +28,25 @@ internal class AudioErrorRecovery(private val clock: () -> Long) {
     @Synchronized
     fun next(): Step {
         val now = clock()
-        if (failures > 0 && now - lastAtMs > QUIET_MS) failures = 0
-        lastAtMs = now
+        if (failures > 0 && now - quietFromMs > QUIET_MS) failures = 0
         failures++
         val step = when (failures) {
             1 -> Step.RETRY
             2 -> Step.SYSTEM_DEFAULT
+            3 -> Step.RETRY_LATER
             else -> Step.STOP
         }
-        retryDueUntilMs = if (step == Step.STOP) 0L else now + RETRY_WINDOW_MS
+        // Its own rest must not pass for a quiet spell, or a dead output is retried for ever.
+        quietFromMs = if (step == Step.RETRY_LATER) {
+            now + RETRY_LATER_DELAY_MS + OutputErrorRecoverer.HANDBACK_WAIT_MS
+        } else {
+            now
+        }
+        retryDueUntilMs = when (step) {
+            Step.STOP -> 0L
+            Step.RETRY_LATER -> now + RETRY_LATER_DELAY_MS + RETRY_WINDOW_MS
+            else -> now + RETRY_WINDOW_MS
+        }
         return step
     }
 
@@ -63,7 +75,15 @@ internal class AudioErrorRecovery(private val clock: () -> Long) {
     }
 
     companion object {
-        const val QUIET_MS = 10_000L
+        /**
+         * Failures further apart than this are separate. Longer than the 10 s Media3
+         * takes to notice a player without progress, or a silent output would be
+         * retried for ever as if each failure were the first.
+         */
+        const val QUIET_MS = 15_000L
+
+        /** The rest an output gets before [Step.RETRY_LATER] tries it once more. */
+        const val RETRY_LATER_DELAY_MS = 5_000L
 
         /** Minimum spacing between strike-free raw-DSD -> PCM fallbacks before escalating. */
         const val RAW_DSD_FALLBACK_WINDOW_MS = 5_000L
@@ -77,7 +97,8 @@ internal class AudioErrorRecovery(private val clock: () -> Long) {
         /**
          * Media3's audio output errors (5000s), plus a stuck-playing timeout (1003)
          * caused by [androidx.media3.common.util.StuckPlayerException] when a wedged
-         * audio sink stops advancing playback position. Buffering timeouts remain
+         * audio sink stops advancing playback position or never reports the end of the
+         * track. Buffering timeouts remain
          * stream recovery errors.
          */
         @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -103,7 +124,8 @@ internal class AudioErrorRecovery(private val clock: () -> Long) {
             var depth = 0
             while (current != null && depth < 8) {
                 if (current is androidx.media3.common.util.StuckPlayerException) {
-                    return current.stuckType == androidx.media3.common.util.StuckPlayerException.STUCK_PLAYING_NO_PROGRESS
+                    return current.stuckType == androidx.media3.common.util.StuckPlayerException.STUCK_PLAYING_NO_PROGRESS ||
+                        current.stuckType == androidx.media3.common.util.StuckPlayerException.STUCK_PLAYING_NOT_ENDING
                 }
                 current = current.cause
                 depth++

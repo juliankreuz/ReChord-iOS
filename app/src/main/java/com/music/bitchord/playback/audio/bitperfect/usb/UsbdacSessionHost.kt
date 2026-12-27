@@ -377,10 +377,33 @@ internal data class UsbdacSessionOptions(
     val strictClockVerification: Boolean = false,
     val bufferProfile: UsbBufferProfile = UsbBufferProfile.BALANCED,
     val requireHardwareVolume: Boolean = true,
+    /** The DAC lists no volume control: it is not turned down at the start. */
     val preserveFixedStartupVolume: Boolean = false,
+    /** The DAC's volume control is neither touched nor used, although it may list one. */
+    val leaveVolumeAlone: Boolean = false,
+    /** The listener chose the app's volume for this DAC, which has a control of its own. */
+    val softwareVolumeChosen: Boolean = false,
     val quirkOverrides: List<QuirkOverride> = emptyList(),
     val captureFeedbackTrace: Boolean = true,
-)
+    /** [compatibilityMode] is what repeated failures taught us, not what the listener chose. */
+    val compatibilityLearned: Boolean = false,
+) {
+    /** Whether the DAC starts at the level it has, which it may only where that level is allowed. */
+    val keepsStartupVolume: Boolean
+        get() = !requireHardwareVolume && (preserveFixedStartupVolume || leaveVolumeAlone)
+
+    /**
+     * Whether a stream opened with these options still honours [current]. Only the
+     * listener's choices count: what is learned about the DAC meanwhile applies at the
+     * next open, and never interrupts a stream that plays.
+     */
+    fun honours(current: UsbdacSessionOptions): Boolean =
+        dsdMode == current.dsdMode &&
+            strictClockVerification == current.strictClockVerification &&
+            bufferProfile == current.bufferProfile &&
+            softwareVolumeChosen == current.softwareVolumeChosen &&
+            (compatibilityMode == current.compatibilityMode || current.compatibilityLearned)
+}
 
 /**
  * Single owner of `dev.usbdac` configuration mapping, cached per-attachment
@@ -424,6 +447,26 @@ internal object UsbdacSessionHost {
     /** Serializes concurrent cold-start probes for the same attached UsbDevice. */
     private val probeLocksByDeviceId = ConcurrentHashMap<Int, Any>()
 
+    /** Attachments whose refused claim is already described in the log. */
+    private val refusedClaimsLogged = ConcurrentHashMap.newKeySet<Int>()
+
+    /** Describes a DAC that could not be claimed, once per attachment. It names no serial number. */
+    private fun logRefusedClaim(device: UsbDevice, error: DacException) {
+        if (error.code != DacErrorCode.CLAIM || !refusedClaimsLogged.add(device.deviceId)) return
+        runCatching {
+            val configurations = (0 until device.configurationCount).joinToString(" ") { index ->
+                val configuration = device.getConfiguration(index)
+                val interfaces = (0 until configuration.interfaceCount).map(configuration::getInterface)
+                    .joinToString(",") { "${it.id}.${it.alternateSetting}:${it.interfaceClass}/${it.interfaceSubclass}" }
+                "cfg${configuration.id}[$interfaces]"
+            }
+            com.music.bitchord.data.AppDiagnostics.recordUsb(
+                "USB claim refused: usb=${UsbdacTelemetry.hex4(device.vendorId)}:${UsbdacTelemetry.hex4(device.productId)} " +
+                    "phone=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} $configurations",
+            )
+        }
+    }
+
     internal const val PROBE_FAILURE_COOLDOWN_MS = 30_000L
 
     private val cleanupExecutor by lazy {
@@ -465,6 +508,7 @@ internal object UsbdacSessionHost {
         userConfirmedDbByDeviceId.remove(deviceId)
         uac3LegacyRejectedByDeviceId.remove(deviceId)
         lastCleanupErrorByDeviceId.remove(deviceId)
+        refusedClaimsLogged.remove(deviceId)
         pendingSessionHandBacksByDeviceId.remove(deviceId)
         probeCooldownUntilByDeviceId.remove(deviceId)
         probeLocksByDeviceId.remove(deviceId)
@@ -802,30 +846,27 @@ internal object UsbdacSessionHost {
         }
         val bufferTargetMs = ringTargetMs(options.bufferProfile)
         val bufferCapacityMs: Int
-        val startThresholdMs: Int
+        val startThresholdMs = startThresholdMs(options.bufferProfile)
         val queueProfile: UsbQueueProfile
         val adaptiveQueue: Boolean
         when (options.bufferProfile) {
             UsbBufferProfile.BALANCED -> {
                 bufferCapacityMs = 1_000
-                startThresholdMs = 100
                 queueProfile = UsbQueueProfile.BALANCED
                 adaptiveQueue = true
             }
             UsbBufferProfile.LOW_LATENCY -> {
                 bufferCapacityMs = 500
-                startThresholdMs = 80
                 queueProfile = UsbQueueProfile.LOW_LATENCY
                 adaptiveQueue = false
             }
             UsbBufferProfile.LOW_CPU -> {
                 bufferCapacityMs = 1_500
-                startThresholdMs = 120
                 queueProfile = UsbQueueProfile.LOW_CPU
                 adaptiveQueue = false
             }
         }
-        val startupVolume = if (!options.requireHardwareVolume && options.preserveFixedStartupVolume) {
+        val startupVolume = if (options.keepsStartupVolume) {
             StartupVolume.Keep
         } else {
             StartupVolume.Attenuate(STARTUP_CAP_DB)
@@ -854,11 +895,22 @@ internal object UsbdacSessionHost {
         ).withUsbQueueProfile(queueProfile)
     }
 
-    /** Opens a `dev.usbdac.DacSession` off the main thread and caches its capabilities. */
+    /** Audio usbdac waits for before it starts, or restarts after running dry. */
+    internal fun startThresholdMs(profile: UsbBufferProfile): Int = when (profile) {
+        UsbBufferProfile.BALANCED -> 100
+        UsbBufferProfile.LOW_LATENCY -> 80
+        UsbBufferProfile.LOW_CPU -> 120
+    }
+
+    /**
+     * Opens a `dev.usbdac.DacSession` off the main thread and caches its capabilities, unless
+     * [remember] is off for a session that must not change what is known about the DAC.
+     */
     fun openSession(
         context: Context,
         device: UsbDevice,
         options: UsbdacSessionOptions,
+        remember: Boolean = true,
     ): DacSession {
         if (!UsbdacNativeGuard.available) {
             throw BitPerfectTransportException("unsupported", kind = FailureKind.FORMAT_REJECTED)
@@ -871,9 +923,10 @@ internal object UsbdacSessionHost {
         val config = buildConfig(options)
         return try {
             val session = UsbDac.open(context.applicationContext, info, config)
-            rememberCapabilities(device.deviceId, session.capabilities)
+            if (remember) rememberCapabilities(device.deviceId, session.capabilities)
             session
         } catch (error: DacException) {
+            logRefusedClaim(device, error)
             throw mapException(error, claimed = error.code != DacErrorCode.PERMISSION_DENIED && error.code != DacErrorCode.BUSY)
         } catch (error: Throwable) {
             throw BitPerfectTransportException(
@@ -881,6 +934,7 @@ internal object UsbdacSessionHost {
                 error,
                 kind = FailureKind.IO,
                 awaitsHandback = true,
+                usbFailure = UsbFailureClass.CONTENTION,
             )
         }
     }
@@ -927,6 +981,7 @@ internal object UsbdacSessionHost {
                 failure,
                 kind = FailureKind.IO,
                 awaitsHandback = true,
+                usbFailure = UsbFailureClass.CONTENTION,
             )
         } catch (error: DacException) {
             throw mapException(error, claimed = error.code != DacErrorCode.PERMISSION_DENIED && error.code != DacErrorCode.BUSY)
@@ -936,6 +991,7 @@ internal object UsbdacSessionHost {
                 error,
                 kind = FailureKind.IO,
                 awaitsHandback = true,
+                usbFailure = UsbFailureClass.CONTENTION,
             )
         }
     }
@@ -1150,11 +1206,21 @@ internal object UsbdacSessionHost {
         else -> FailureKind.IO
     }
 
+    /** As the code says, unless the kernel's own reason shows that the DAC has left. */
+    internal fun failureKindFor(error: DacException): FailureKind =
+        if (UsbFailureClass.of(error.code, error.detail) == UsbFailureClass.GONE) {
+            FailureKind.ROUTE_CHANGED
+        } else {
+            failureKindFor(error.code)
+        }
+
     fun mapException(error: DacException, claimed: Boolean): BitPerfectTransportException {
-        val kind = failureKindFor(error.code)
+        val usbFailure = UsbFailureClass.of(error.code, error.detail)
+        val kind = failureKindFor(error)
+        // Held by another handle: the DAC was not claimed, but it is worth waiting for.
         val transientContention = error.code == DacErrorCode.BUSY || error.code == DacErrorCode.EXCLUSIVE_UNAVAILABLE
         val codeMessage = when (error.code) {
-            DacErrorCode.VOLUME_UNAVAILABLE -> "volume_unavailable"
+            DacErrorCode.VOLUME_UNAVAILABLE -> UsbdacDirectTransport.VOLUME_UNAVAILABLE
             DacErrorCode.BUSY, DacErrorCode.EXCLUSIVE_UNAVAILABLE -> UsbdacDirectTransport.CLOSING_MESSAGE
             DacErrorCode.OPEN_FAILED, DacErrorCode.CLAIM -> UsbdacDirectTransport.CANNOT_OPEN_MESSAGE
             DacErrorCode.UNSUPPORTED -> UsbdacDirectTransport.RATE_NOT_OFFERED
@@ -1166,8 +1232,8 @@ internal object UsbdacSessionHost {
             message = codeMessage,
             cause = error,
             kind = kind,
-            awaitsHandback = claimed,
-            retrySame = transientContention,
+            awaitsHandback = claimed || transientContention,
+            usbFailure = usbFailure,
         )
     }
 }

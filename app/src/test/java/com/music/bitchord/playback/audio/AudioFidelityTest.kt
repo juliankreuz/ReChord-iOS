@@ -411,6 +411,14 @@ class AudioFidelityTest {
         assertPositiveCompact(a)
     }
 
+    @Test fun aDacDirectUsbCouldNotOpenIsSaidToPlayThroughAndroid() {
+        val a = AudioFidelity.assess(input(route = AudioRouting.Kind.USB).copy(directUsbOpenFailed = true))
+        assertEquals("Direct USB unavailable · Handled by Android", a.verificationDetail)
+        assertEquals(100, a.score)
+        assertEquals("USB Audio", a.outputLabel)
+        assertFalse(a.bitPerfectVerified)
+    }
+
     @Test fun ordinaryMixerCanBe100ButUnverified() {
         val a = AudioFidelity.assess(input(route = AudioRouting.Kind.USB))
         assertEquals(100, a.score)

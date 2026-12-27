@@ -1,5 +1,7 @@
 package com.music.bitchord.ui.player
 
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.sp
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricWord
 import com.music.bitchord.data.settings.LyricsStyle
@@ -10,6 +12,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PosterExpressiveLyricsSizingTest {
+
+    @Test
+    fun aSizeThatCannotBeLaidOutNeverReachesTheTextStyle() {
+        for (bad in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 0f, -8f)) {
+            val style = posterExpressiveType(bad.sp, fontFamily = null)
+            assertEquals("size for $bad", 12.sp, style.fontSize)
+            assertEquals("line height for $bad", TextUnit.Unspecified, style.lineHeight)
+        }
+        val unspecified = posterExpressiveType(TextUnit.Unspecified, fontFamily = null)
+        assertEquals(12.sp, unspecified.fontSize)
+    }
+
+    @Test
+    fun ordinarySizesKeepTheirLineHeight() {
+        for (size in listOf(0.5f, 14f, 63.4f, 116f)) {
+            val style = posterExpressiveType(size.sp, fontFamily = null)
+            assertEquals(size.sp, style.fontSize)
+            assertEquals(size.sp * 0.96f, style.lineHeight)
+        }
+    }
 
     @Test
     fun posterMaxBaseSpScalesAboveLegacyCapsAcrossFormFactors() {

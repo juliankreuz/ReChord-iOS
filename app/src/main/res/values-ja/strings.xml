@@ -1472,6 +1472,7 @@
     <string name="pipeline_usb_mode">USB モード</string>
     <string name="bit_perfect_usb_format_mismatch">この曲に一致する Android のビットパーフェクト形式がありません</string>
     <string name="bit_perfect_usb_request_failed">Android はビットパーフェクト USB 出力を有効にできませんでした</string>
+    <string name="bit_perfect_usb_open_failed">この DAC を直接開けませんでした。Android 経由で再生しています。</string>
     <string name="bit_perfect_status_usb_waiting">Android が対応する USB 出力を確認しています</string>
     <string name="bit_perfect_status_usb_pcm_changed">%1$s · USB 出力前にデコード済み PCM が変更されました</string>
     <string name="bit_perfect_mode_usb_android_subtitle">Android 14 が各トラックのサンプルレートとビット深度で DAC を開きます。ミキシングやリサンプリングは行いません。</string>
@@ -1506,7 +1507,7 @@
     <string name="usb_volume_waiting">ダイレクトUSBを待機中 · 代替出力ではAndroidのメディア音量を使用</string>
     <string name="usb_volume_android">Androidのメディア音量</string>
     <string name="usb_software_volume">USB ソフトウェア音量</string>
-    <string name="usb_software_volume_subtitle">ハードウェア音量のない DAC で ReChord の音量スライダーを使用します</string>
+    <string name="usb_software_volume_subtitle">DAC に音量調節機能がない場合、または ReChord の音量で音が変わらない場合に使用します。DSD は PCM として再生されます。</string>
     <string name="usb_volume_fixed_permission">代替出力として固定音量を許可</string>
     <string name="bit_perfect_standard_output">標準の音声出力</string>
     <string name="local_album_artists">アルバムアーティスト</string>
@@ -2177,4 +2178,13 @@
     <string name="concert_tuning_528">C5 528 Hz</string>
     <string name="concert_tuning_440_subtitle">標準ピッチ (A4 = 440 Hz)</string>
     <string name="concert_tuning_528_subtitle">C5を528 Hzにシフト (+15.6セント、A4 ≈ 444 Hz)</string>
+    <string name="sort_release_date">リリース日</string>
+    <string name="sort_release_date_newest">リリース日（新しい順）</string>
+    <string name="sort_release_date_oldest">リリース日（古い順）</string>
+    <string name="edit_album_tags">アルバムのタグを編集</string>
+    <string name="batch_tags_mixed_placeholder">複数の値（変更なし）</string>
+    <string name="batch_tags_saving_progress">保存中 %1$d / %2$d…</string>
+    <string name="batch_tags_saved_files">%1$d曲のタグを更新しました</string>
+    <string name="batch_tags_saved_app_only">%1$d曲のタグをアプリ内のみに保存しました</string>
+    <string name="batch_tags_saved_mixed">%1$d件のファイルを更新しました（%2$d件はアプリ内のみ）</string>
 </resources>

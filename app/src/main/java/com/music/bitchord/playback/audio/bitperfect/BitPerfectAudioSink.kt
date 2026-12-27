@@ -93,6 +93,11 @@ internal class BitPerfectAudioSink(
     private var pausedAtMs: Long? = null
     private var starvedSinceMs: Long? = null
     private var pausedForStarvation = false
+    /** Stopped only to wait for data, so Direct USB keeps the phone awake; see [releaseKeptGuards]. */
+    private var guardsKept = false
+    private var guardsKeptSinceMs = 0L
+    /** The closed output whose guards last until Direct USB is claimed again. */
+    private var retryGuards: Long? = null
     /** Set while the DAC is released to another app: the listener's action count at that moment. */
     private var yieldedAt: Int? = null
     /** The earliest the DAC may be claimed again once the audio is back. */
@@ -121,6 +126,7 @@ internal class BitPerfectAudioSink(
     private var joinedExact: Boolean? = null
     private var joinedFrame = 0L
     private var advancingReported = false
+    private var steadyReported = false
     private var androidStatusPublished = false
     private var presentedGain = 1f
     private var lastPublishedVerification: TransportVerification? = null
@@ -168,6 +174,9 @@ internal class BitPerfectAudioSink(
 
     /** Normal output is taking over, so the DAC may switch before it is heard here again. */
     fun noteNormalOutput() = outputs.forgetLeadIn()
+
+    /** Normal output has let go of the DAC, which Android may take a moment to free. */
+    fun noteNormalOutputStopped() = outputs.noteNormalOutputStopped()
 
     /** Suppresses raw DSD briefly after a raw-DSD failure so re-prepare falls back to PCM. */
     fun noteRawDsdFailed() = outputs.noteRawDsdFailed()
@@ -284,6 +293,7 @@ internal class BitPerfectAudioSink(
 
     /** Renderer ticks after the last decoded buffer also run health and advance staging. */
     fun tick() {
+        releaseKeptGuards()
         if (!handingOff && failure == null) drive()
         settleFailure()
     }
@@ -301,7 +311,7 @@ internal class BitPerfectAudioSink(
                 if (!openOrAwait(requireNotNull(current), newStream = true)) return
             } catch (error: AudioSink.InitializationException) {
                 val since = failingSinceMs ?: clock().also { failingSinceMs = it }
-                if (!idleResumeRetried && clock() - since + RESUME_RETRY_DELAY_MS < FAILOVER_LIMIT_MS) {
+                if (!idleResumeRetried && clock() - since + RESUME_RETRY_DELAY_MS < outputs.failoverLimitMs()) {
                     idleResumeRetried = true
                     resumeRetryAtMs = clock() + RESUME_RETRY_DELAY_MS
                     wakeAfter(RESUME_RETRY_DELAY_MS + WAKE_MARGIN_MS) { tick() }
@@ -324,7 +334,7 @@ internal class BitPerfectAudioSink(
             )
             return
         }
-        if (!playing && active.driver.releasesWhenIdle) {
+        if (!playing && !guardsKept && active.driver.releasesWhenIdle) {
             val taken = outputs.audioTakenByAnotherApp()
             if (acceptedWireFrames > 0 || taken) {
                 val pausedAt = pausedAtMs ?: clock().also { pausedAtMs = it }
@@ -403,18 +413,19 @@ internal class BitPerfectAudioSink(
             failureIsFinal = true
             return
         }
-        if (playing && clock() - since >= FAILOVER_LIMIT_MS) {
+        if (playing && clock() - since >= outputs.failoverLimitMs()) {
             // Bit-perfect has been trying long enough: normal output plays the rest.
             Log.w(TAG, "${active.driver.label} failed; no time left for another output")
             com.music.bitchord.data.AppDiagnostics.recordUsb(
                 "time limit hit after ${clock() - since} ms, ${active.driver.name} fault ${reason.kind.name}; " +
                     "normal output takes over",
             )
+            current?.let { outputs.onFailoverTimeout(it.sampleRate, it.channelCount, it.sourceBits, this) }
             failureIsFinal = true
             return
         }
         Log.w(TAG, "${active.driver.label} failed; trying the next output")
-        fenceTransport()
+        fenceTransport(forRetry = playing && outputs.retriesDirectUsb())
         outputs.publishIdle(this)
         failure = null
         recovering = reason
@@ -463,13 +474,13 @@ internal class BitPerfectAudioSink(
     }
 
     /**
-     * Whether the reopen after [fault] must wait. Once [FAILOVER_LIMIT_MS] have
+     * Whether the reopen after [fault] must wait. Once [BitPerfectOutputs.failoverLimitMs] have
      * passed since the first fault with no audio confirmed, the wait ends and
      * [fault] stands, so normal output takes over: never a long silence.
      */
     private fun reopenWaits(fault: TransportFailure): Boolean {
         val since = failingSinceMs
-        if (playing && since != null && clock() - since >= FAILOVER_LIMIT_MS) {
+        if (playing && since != null && clock() - since >= outputs.failoverLimitMs()) {
             Log.w(TAG, "No output confirmed audio in time; leaving bit-perfect for this track")
             com.music.bitchord.data.AppDiagnostics.recordUsb(
                 "time limit hit after ${clock() - since} ms while reopening, fault ${fault.kind.name}; " +
@@ -606,6 +617,12 @@ internal class BitPerfectAudioSink(
         // Audio is flowing again: a later fault starts its own time limit.
         if (confirmed > confirmedWireFrames && health.failureReason == null) failingSinceMs = null
         if (confirmed > 0) noteFirstAudio()
+        if (!steadyReported && health.failureReason == null &&
+            confirmed - leadFrames >= active.sampleRate.toLong() * STEADY_PLAYBACK_MS / 1_000L
+        ) {
+            steadyReported = true
+            outputs.onPlayedSteadily(active)
+        }
         if (confirmed >= confirmedWireFrames) {
             confirmedWireFrames = confirmed
             val input = requireNotNull(current)
@@ -686,6 +703,8 @@ internal class BitPerfectAudioSink(
             resumeRetryAtMs = 0L
         }
         playing = true
+        noteDataWait(resumed = true)
+        guardsKept = false
         pausedAtMs = null
         focusPollScheduled = false
         focusPollEpoch++
@@ -704,19 +723,73 @@ internal class BitPerfectAudioSink(
         playing = false
         openedAtMs = null
         started = false
-        pausedAtMs = clock()
+        // Media3 stops the sink the same way for the listener and for an empty buffer.
+        guardsKept = !outputs.pausedByListener() &&
+            (transport?.driver == BitPerfectDriver.USB_DIRECT || retryGuards != null)
+        pausedAtMs = if (guardsKept) null else clock()
         starvedSinceMs = null
         pausedForStarvation = false
         firstWriteBlockedAtMs = null
+        try {
+            if (guardsKept) transport?.pauseForStarvation() else transport?.pause()
+        } catch (error: BitPerfectTransportException) {
+            latch(TransportFailure(FailureKind.IO, error.message.orEmpty()))
+        }
+        if (guardsKept) {
+            guardsKeptSinceMs = clock()
+            // The listener's own pause can be known here a moment after the player's.
+            wakeAfter(GUARD_FIRST_CHECK_MS) { tick() }
+            scheduleGuardCheck(++guardCheckEpoch)
+        } else {
+            dropRetryGuards()
+            wakeForIdleRelease()
+        }
+    }
+
+    private var guardCheckEpoch = 0L
+
+    /** While data is awaited nothing else may tick, so the wait looks after itself. */
+    private fun scheduleGuardCheck(epoch: Long) {
+        wakeAfter(GUARD_CHECK_MS) {
+            if (guardsKept && epoch == guardCheckEpoch) {
+                tick()
+                if (guardsKept) scheduleGuardCheck(epoch)
+            }
+        }
+    }
+
+    /** What began as a wait for data has become a pause: the phone may sleep, and the DAC's idle time starts. */
+    private fun releaseKeptGuards() {
+        if (!guardsKept || playing) return
+        if (!outputs.pausedByListener() && clock() - guardsKeptSinceMs < GUARD_LIMIT_MS) return
+        noteDataWait(resumed = false)
+        guardsKept = false
+        pausedAtMs = clock()
         try {
             transport?.pause()
         } catch (error: BitPerfectTransportException) {
             latch(TransportFailure(FailureKind.IO, error.message.orEmpty()))
         }
-        if (transport?.driver?.releasesWhenIdle == true) {
-            wakeAfter(FOCUS_RELEASE_MS + WAKE_MARGIN_MS) { tick() }
-            wakeAfter(IDLE_RELEASE_MS + WAKE_MARGIN_MS) { tick() }
-        }
+        dropRetryGuards()
+        wakeForIdleRelease()
+    }
+
+    private fun noteDataWait(resumed: Boolean) {
+        if (!guardsKept || (resumed && outputs.pausedByListener())) return
+        val waited = clock() - guardsKeptSinceMs
+        if (waited >= DATA_WAIT_REPORT_MS) outputs.noteDataWait(waited, resumed)
+    }
+
+    private fun wakeForIdleRelease() {
+        if (transport?.driver?.releasesWhenIdle != true) return
+        wakeAfter(FOCUS_RELEASE_MS + WAKE_MARGIN_MS) { tick() }
+        wakeAfter(IDLE_RELEASE_MS + WAKE_MARGIN_MS) { tick() }
+    }
+
+    private fun dropRetryGuards() {
+        val generation = retryGuards ?: return
+        retryGuards = null
+        outputs.releaseGuards(generation)
     }
 
     override fun handleDiscontinuity() {
@@ -759,6 +832,8 @@ internal class BitPerfectAudioSink(
     /** Fence the session and transfer the remaining decoded PCM to the router. */
     fun beginHandoff(): DecodedPcmStaging? {
         handingOff = true
+        guardsKept = false
+        dropRetryGuards()
         lastFault = null
         val fallback = failure?.takeUnless { it.kind == FailureKind.ROUTE_CHANGED }?.let { reason ->
             if (transport is MixerTransport) BitPerfectOutput.ANDROID_MIXER_REJECTED else reason.message
@@ -882,6 +957,8 @@ internal class BitPerfectAudioSink(
 
     override fun reset() {
         flushStream(keepClaim = false)
+        guardsKept = false
+        dropRetryGuards()
         outputs.discardParked(this)
         configured = null
         remainingPrimingAfterSeek = null
@@ -954,6 +1031,8 @@ internal class BitPerfectAudioSink(
             )
         }
         transport = active
+        // The new Direct USB stream takes the guards over when it plays; any other output needs none.
+        if (active.driver == BitPerfectDriver.USB_DIRECT && playing) retryGuards = null else dropRetryGuards()
         current = input
         val convertingRate = !active.isRawDsd && active.sampleRate != input.sampleRate
         val deviceSourceFrames = active.bufferSizeFrames * input.sampleRate / active.sampleRate
@@ -1000,6 +1079,7 @@ internal class BitPerfectAudioSink(
         exact = true
         joinedExact = null
         advancingReported = false
+        steadyReported = false
         androidStatusPublished = false
         presentedGain = gainOn(active)
         lastPublishedVerification = null
@@ -1033,8 +1113,10 @@ internal class BitPerfectAudioSink(
         )
     }
 
-    /** Stops the open output at its last confirmed frame; [keepClaim] asks to leave the device claimed. */
-    private fun fenceTransport(keepClaim: Boolean = false) {
+    /** Stops the open output at its last confirmed frame; [keepClaim] asks to leave the device
+     * claimed, and [forRetry] to keep the phone awake until Direct USB is claimed again.
+     */
+    private fun fenceTransport(keepClaim: Boolean = false, forRetry: Boolean = false) {
         val active = transport ?: return
         val pcm = staging
         if (pcm != null) runCatching { refresh(active, pcm, fencing = true) }
@@ -1042,7 +1124,8 @@ internal class BitPerfectAudioSink(
         try {
             parked = keepClaim && outputs.park(this)
             if (!parked) {
-                runCatching { active.close() }.onFailure { Log.w(TAG, "Could not close exclusive output", it) }
+                if (forRetry) retryGuards = active.generation
+                runCatching { if (forRetry) active.closeForRetry() else active.close() }.onFailure { Log.w(TAG, "Could not close exclusive output", it) }
             }
             if (pcm != null) runCatching { refresh(active, pcm, fencing = true) }
         } finally {
@@ -1131,6 +1214,7 @@ internal class BitPerfectAudioSink(
         if (failure != null) return
         failure = reason
         failureIsFinal = final
+        if (final) dropRetryGuards()
         val active = transport ?: return
         val detail = "${active.driver.name} ${active.sampleRate} Hz/${active.outputBits}-bit, " +
             "played $confirmedWireFrames of $acceptedWireFrames frames: ${reason.message}"
@@ -1167,6 +1251,8 @@ internal class BitPerfectAudioSink(
          */
         internal const val FAILOVER_LIMIT_MS = 4_000L
         private const val SLOW_START_MS = 1_500L
+        /** Confirmed audio on one opening after which the output counts as recovered. */
+        internal const val STEADY_PLAYBACK_MS = 10_000L
         internal const val USB_STARVATION_PAUSE_MS = 1_500L
         internal const val STARVATION_RESUME_MS = 80L
         private const val MAX_STAGING_SECONDS = 2
@@ -1179,6 +1265,16 @@ internal class BitPerfectAudioSink(
 
         /** The same when another app took the audio: it cannot play properly until the DAC is back. */
         const val FOCUS_RELEASE_MS = 500L
+
+        /** How soon, and then how often, a wait for data asks whether it has become a pause. */
+        private const val GUARD_FIRST_CHECK_MS = 100L
+        private const val GUARD_CHECK_MS = 1_000L
+
+        /** A wait for data at least this long is worth a line in the log. */
+        internal const val DATA_WAIT_REPORT_MS = 10_000L
+
+        /** A wait for data longer than this counts as a pause: the DAC and the phone are let go. */
+        internal const val GUARD_LIMIT_MS = 5 * 60_000L
 
         /** Interval while paused to detect another app starting audio without an explicit focus loss. */
         private const val FOCUS_POLL_MS = 1_500L

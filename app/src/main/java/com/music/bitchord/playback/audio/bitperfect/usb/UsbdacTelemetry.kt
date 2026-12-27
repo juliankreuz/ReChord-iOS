@@ -72,7 +72,9 @@ internal object UsbdacTelemetry {
     ): TransportVerification {
         val blocker = when (bitPerfectState) {
             is BitPerfectState.Verified -> null
-            is BitPerfectState.NotVerified -> bitPerfectState.blocker ?: stats?.bitPerfectBlocker
+            // usbdac notes the state's reason only when verified turns on or off. Below full software
+            // volume it never turns on, so that reason stays the one from the start of the stream.
+            is BitPerfectState.NotVerified -> stats?.bitPerfectBlocker ?: bitPerfectState.blocker
             else -> stats?.bitPerfectBlocker
         }
         val tier = if (bitPerfectState.isVerified) {

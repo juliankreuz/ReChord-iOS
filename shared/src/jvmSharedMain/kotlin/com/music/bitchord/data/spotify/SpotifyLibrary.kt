@@ -2,6 +2,8 @@ package com.music.bitchord.data.spotify
 
 import com.music.bitchord.data.Http
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -38,6 +40,12 @@ data class SpotifyTrack(
     val album: String?,
     val durationMs: Int,
     val imageUrl: String?,
+)
+
+data class SpotifyPlaylistDetails(
+    val title: String,
+    val coverUrl: String?,
+    val tracks: List<SpotifyTrack>,
 )
 
 object SpotifyLibrary {
@@ -111,6 +119,42 @@ object SpotifyLibrary {
             if (raw == 0 || offset >= total) break
         }
         collected
+    }
+
+    /**
+     * Title, cover artwork, and every track of a playlist using the signed-in
+     * Spotify session — works for both public and private playlists.
+     */
+    suspend fun playlistDetails(playlistId: String): SpotifyPlaylistDetails = withContext(Dispatchers.IO) {
+        val headers = authHeaders()
+        val collected = mutableListOf<SpotifyTrack>()
+        var title: String? = null
+        var coverUrl: String? = null
+        var offset = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val variables = buildJsonObject {
+                put("uri", "spotify:playlist:$playlistId")
+                put("offset", offset)
+                put("limit", 100)
+                put("enableWatchFeedEntrypoint", false)
+            }
+            val root = gql("fetchPlaylist", PLAYLIST, variables, headers)
+            if (offset == 0) {
+                val playlistV2 = root.obj("data")?.obj("playlistV2")
+                title = playlistV2?.str("name")?.takeIf { it.isNotBlank() }
+                coverUrl = largestSource(playlistV2?.obj("images"))
+            }
+            val (items, total, raw) = parseTrackPage(root)
+            collected += items
+            offset += raw
+            if (raw == 0 || offset >= total) break
+        }
+        SpotifyPlaylistDetails(
+            title = title ?: "Imported Spotify Playlist",
+            coverUrl = coverUrl,
+            tracks = collected,
+        )
     }
 
     private fun playlistPage(headers: Map<String, String>, offset: Int): Triple<List<SpotifyPlaylist>, Int, Int> {

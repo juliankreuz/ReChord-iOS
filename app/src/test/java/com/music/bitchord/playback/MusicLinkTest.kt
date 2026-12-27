@@ -63,6 +63,18 @@ class MusicLinkTest {
             LinkRequest.Search("Blinding Lights", play = false),
             MusicLink.parseUrl("https://music.youtube.com/search?q=Blinding+Lights"),
         )
+        assertEquals(
+            LinkRequest.ImportPlaylist("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"),
+            MusicLink.parseUrl("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"),
+        )
+        assertEquals(
+            LinkRequest.ImportPlaylist("https://open.qobuz.com/playlist/12345678"),
+            MusicLink.parseUrl("https://open.qobuz.com/playlist/12345678"),
+        )
+        assertEquals(
+            LinkRequest.ImportPlaylist("https://www.deezer.com/us/playlist/908622995"),
+            MusicLink.parseUrl("https://www.deezer.com/us/playlist/908622995"),
+        )
         assertNull(MusicLink.parseUrl("https://open.spotify.com/track/123"))
     }
 

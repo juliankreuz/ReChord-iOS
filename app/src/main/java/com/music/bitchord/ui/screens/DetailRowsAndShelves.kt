@@ -65,6 +65,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -963,14 +964,21 @@ internal fun ArtistShelfGridPage(
     applyShelfSort: Boolean = false,
     alphabet: LocalAlphabet = LocalAlphabet(Locale.getDefault(), ignoreThe = false),
     fallbackSongsFor: (ShelfItem) -> List<Song> = { emptyList() },
+    providedGridState: LazyGridState? = null,
 ) {
-    val gridState = rememberLazyGridState()
+    val localGridState = rememberLazyGridState()
+    val gridState = providedGridState ?: localGridState
     val filteredItems = remember(shelf.items, sort, applyShelfSort, alphabet, query) {
         val ordered = if (applyShelfSort) sortArtistShelfItems(shelf.items, sort, alphabet) else shelf.items
         filterArtistShelfItems(ordered, query)
     }
     val cardKeys = remember(filteredItems) { uniqueKeys(filteredItems) { it.browseId ?: it.videoId ?: it.title } }
+    var lastResetQuery by remember { mutableStateOf(query) }
+    var lastResetSort by remember { mutableStateOf(sort) }
     LaunchedEffect(query, sort) {
+        if (query == lastResetQuery && sort == lastResetSort) return@LaunchedEffect
+        lastResetQuery = query
+        lastResetSort = sort
         if (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0) {
             gridState.scrollToItem(0)
         }
@@ -1195,14 +1203,19 @@ internal fun ArtistAllSongsPage(
     onSongSwipe: (Song) -> Unit,
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
+    providedListState: LazyListState? = null,
 ) {
-    val listState = rememberLazyListState()
+    val localListState = rememberLazyListState()
+    val listState = providedListState ?: localListState
     val filteredSongs = remember(songs, query) {
         if (query.isBlank()) songs else songs.filter { it.matchesSearch(query) }
     }
     val songKeys = remember(filteredSongs) { uniqueKeys(filteredSongs) { it.videoId } }
     val isCurrentRow = playingRowMatcher(filteredSongs, currentSong)
+    var lastResetQuery by remember { mutableStateOf(query) }
     LaunchedEffect(query) {
+        if (query == lastResetQuery) return@LaunchedEffect
+        lastResetQuery = query
         if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
             listState.scrollToItem(0)
         }

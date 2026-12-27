@@ -192,6 +192,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         )
     }
 
+    /** How many of the Smart mix models are held in memory now, for the memory report. */
+    val loadedModels: Int get() = listOf(tracker.isLoaded, vocals.isLoaded).count { it }
+
     private val resultsLock = Any()
     private val results = object : LinkedHashMap<String, TrackAnalysis>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TrackAnalysis>): Boolean =

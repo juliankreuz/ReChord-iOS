@@ -1105,13 +1105,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         privacy: PlaylistPrivacy,
         videoIds: List<String>,
         songs: List<Song> = emptyList(),
+        forceLocal: Boolean = false,
+        coverUrl: String? = null,
         /** [savedLocally] is true when the playlist went to this device, not YouTube Music. */
         onResult: ((browseId: String?, title: String, savedLocally: Boolean) -> Unit)? = null,
     ) {
         val name = title.trim().ifBlank { text(R.string.new_playlist) }
-        val cleanIds = videoIds.filter { it.isNotBlank() && !it.startsWith(SPOTIFY_PENDING_PREFIX) && !it.startsWith(SPOTIFY_MISSING_PREFIX) }.distinct()
+        val cleanIds = videoIds.filter {
+            it.isNotBlank() &&
+                !it.startsWith(SPOTIFY_PENDING_PREFIX) &&
+                !it.startsWith(SPOTIFY_MISSING_PREFIX) &&
+                com.music.bitchord.data.sources.SourceRegistry.parseTrackKey(it) == null
+        }.distinct()
+        val uniqueSongs = songs.distinctBy { it.videoId }
         viewModelScope.launch {
-            if (authStore.isSignedIn && cleanIds.isNotEmpty()) {
+            if (!forceLocal && authStore.isSignedIn && cleanIds.isNotEmpty()) {
                 val initialBatch = cleanIds.take(50)
                 YtMusicRepository.createPlaylist(
                     title = name,
@@ -1157,12 +1165,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         onResult?.invoke(browseId, name, false)
                     },
                     onFailure = {
-                        val local = com.music.bitchord.data.spotify.LocalPlaylistStore.savePlaylist(name, songs)
+                        val local = com.music.bitchord.data.spotify.LocalPlaylistStore.savePlaylist(name, uniqueSongs, coverUrl)
                         onResult?.invoke(local.browseId, local.title, true)
                     },
                 )
             } else {
-                val local = com.music.bitchord.data.spotify.LocalPlaylistStore.savePlaylist(name, songs)
+                val local = com.music.bitchord.data.spotify.LocalPlaylistStore.savePlaylist(name, uniqueSongs, coverUrl)
                 onResult?.invoke(local.browseId, local.title, true)
             }
         }
@@ -2207,7 +2215,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (localPlaylist != null) {
                 name = localPlaylist.title
                 credit = getApplication<Application>().getString(R.string.local_playlist_subtitle, localPlaylist.songs.size)
-                artwork = localPlaylist.songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                artwork = localPlaylist.coverUrl?.takeIf { it.isNotBlank() }
+                    ?: localPlaylist.songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
             }
             // Named by the store rather than by whatever opened it, which
             // may be a "Playing from" label from before a rename.

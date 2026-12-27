@@ -28,11 +28,21 @@ class AudioErrorRecoveryPendingTest {
     }
 
     @Test
+    fun theLateRetryIsPendingUntilItsLongerRestIsOver() {
+        repeat(2) { recovery.next() }
+        assertEquals(AudioErrorRecovery.Step.RETRY_LATER, recovery.next())
+        now += AudioErrorRecovery.RETRY_LATER_DELAY_MS
+        assertTrue(recovery.retryPending)
+        now += AudioErrorRecovery.RETRY_WINDOW_MS
+        assertFalse(recovery.retryPending)
+    }
+
+    @Test
     fun theStopStepLeavesNothingPendingSoAPartyMayTryAgain() {
-        recovery.next()
-        now += 2_000L
-        recovery.next()
-        now += 2_000L
+        repeat(3) {
+            recovery.next()
+            now += 2_000L
+        }
         assertEquals(AudioErrorRecovery.Step.STOP, recovery.next())
         assertFalse(recovery.retryPending)
     }

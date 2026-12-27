@@ -2,20 +2,29 @@ package com.music.bitchord.playback
 
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.model.PlaybackSourceType
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.playback.cast.CastPlayback
+import com.music.bitchord.playback.cast.Speakers
 import com.music.bitchord.playback.queue.PreparedInitialRestore
 import com.music.bitchord.playback.queue.SessionQueue
 import com.music.bitchord.playback.queue.prepareInitialRestore
 import com.music.bitchord.playback.queue.saveQueueSnapshot
 import com.music.bitchord.playback.queue.saveQueueSnapshotImmediately
+import com.music.bitchord.playback.queue.startInitialRestore
+import com.music.bitchord.ui.components.popoverPanelCompositingStrategy
 import java.lang.reflect.Proxy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -207,6 +216,121 @@ class InitialQueueRestoreTest {
         queue.saveQueueSnapshotImmediately(emptyPlayer)
         assertEquals(null, LastPlayed.load())
         assertEquals(null, BoundedContextPersistence.load())
+    }
+
+    private fun fakePlayer(itemCount: () -> Int): ExoPlayer = Proxy.newProxyInstance(
+        ExoPlayer::class.java.classLoader,
+        arrayOf(ExoPlayer::class.java),
+    ) { _, method, _ ->
+        when (method.name) {
+            "getMediaItemCount" -> itemCount()
+            "getRepeatMode" -> Player.REPEAT_MODE_OFF
+            else -> null
+        }
+    } as ExoPlayer
+
+    private fun testQueueHost(currentPlayer: () -> ExoPlayer?): SessionQueue.Host {
+        val cast = CastPlayback(testScope, currentPlayer, { null }, {})
+        val speakers = Speakers(emptyList())
+        return Proxy.newProxyInstance(
+            SessionQueue.Host::class.java.classLoader,
+            arrayOf(SessionQueue.Host::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlayer" -> currentPlayer()
+                "getCastPlayback" -> cast
+                "getSpeakers" -> speakers
+                else -> null
+            }
+        } as SessionQueue.Host
+    }
+
+    @Test
+    fun `startInitialRestore commits onto rebuilt active player when player changes mid-restore`() = runBlocking {
+        val savedSongs = listOf(song("yt-1"), song("yt-2"))
+        LastPlayed.saveQueueImmediately(savedSongs, index = 1, positionMs = 15_000L)
+
+        val initialPlayer = fakePlayer { 0 }
+        val rebuiltPlayer = fakePlayer { 0 }
+        var activePlayer: ExoPlayer = initialPlayer
+        val queue = SessionQueue(ContextWrapper(null), testScope, testQueueHost { activePlayer })
+
+        val rebuildGate = CompletableDeferred<Unit>()
+        var committedPlayer: ExoPlayer? = null
+        var committedIds: List<String> = emptyList()
+        var committedIndex = -1
+        var committedPos = -1L
+        var finished = false
+
+        queue.startInitialRestore(
+            exoPlayer = initialPlayer,
+            awaitPlayerReady = {
+                rebuildGate.await()
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+            finishDispatcher = Dispatchers.Unconfined,
+            onCommit = { target, items, index, pos ->
+                committedPlayer = target
+                committedIds = items.map { it.mediaId }
+                committedIndex = index
+                committedPos = pos
+            },
+            onEmpty = {},
+            onFinished = { finished = true },
+        )
+
+        // Simulate OutputCoordinator replacing the player while restore is in flight.
+        activePlayer = rebuiltPlayer
+        rebuildGate.complete(Unit)
+        queue.awaitInitialRestore()
+
+        assertTrue("Restore must target the rebuilt active player", committedPlayer === rebuiltPlayer)
+        assertEquals(listOf("yt-1", "yt-2"), committedIds)
+        assertEquals(1, committedIndex)
+        assertEquals(15_000L, committedPos)
+        assertTrue(finished)
+        assertFalse(queue.initialRestorePending)
+    }
+
+    @Test
+    fun `startInitialRestore aborts when rebuilt player is already populated before commit`() = runBlocking {
+        val savedSongs = listOf(song("yt-old"))
+        LastPlayed.saveQueueImmediately(savedSongs, index = 0, positionMs = 3_000L)
+
+        val initialPlayer = fakePlayer { 0 }
+        val populatedRebuiltPlayer = fakePlayer { 2 }
+        var activePlayer: ExoPlayer = initialPlayer
+        val queue = SessionQueue(ContextWrapper(null), testScope, testQueueHost { activePlayer })
+
+        val rebuildGate = CompletableDeferred<Unit>()
+        var committed = false
+
+        queue.startInitialRestore(
+            exoPlayer = initialPlayer,
+            awaitPlayerReady = { rebuildGate.await() },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+            finishDispatcher = Dispatchers.Unconfined,
+            onCommit = { _, _, _, _ -> committed = true },
+            onEmpty = {},
+            onFinished = {},
+        )
+
+        activePlayer = populatedRebuiltPlayer
+        rebuildGate.complete(Unit)
+        queue.awaitInitialRestore()
+
+        assertFalse("Preempted restore must not overwrite a populated player", committed)
+        assertFalse(queue.initialRestorePending)
+    }
+
+    @Test
+    fun `popoverPanelCompositingStrategy uses Offscreen only while scaling with motion enabled`() {
+        assertEquals(CompositingStrategy.Auto, popoverPanelCompositingStrategy(0f, reduceMotion = false))
+        assertEquals(CompositingStrategy.Offscreen, popoverPanelCompositingStrategy(0.5f, reduceMotion = false))
+        assertEquals(CompositingStrategy.Auto, popoverPanelCompositingStrategy(1f, reduceMotion = false))
+        assertEquals(CompositingStrategy.Auto, popoverPanelCompositingStrategy(0.5f, reduceMotion = true))
     }
 
     private class FakePrefs : SharedPreferences {

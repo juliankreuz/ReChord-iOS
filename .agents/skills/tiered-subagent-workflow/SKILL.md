@@ -7,7 +7,7 @@ description: MANDATORY for every /plan, feature, bug fix, codebase exploration, 
 Pre-authorized 3-tier routing—apply automatically without asking the user to confirm tiers.
 
 ## Core Gates (Mandatory)
-1. **Evidence First & Graphify Sync:** Check `graphify-local` `graph_stats` (`Built at commit` vs `HEAD`) and run `graphify update .` whenever stale (or after commits/pulls/merges). Use `graphify-local` (`affected`, `import_cycles`, `query_graph`) plus exact `file:///...#Lstart-Lend` reads before planning; never guess root causes or callers, and never stage `graphify-out/`.
+1. **Evidence First & Graphify Sync:** Check `graphify-local` `graph_stats` (`Built at commit` vs `HEAD`) and run `graphify update .` whenever stale (or after commits/pulls/merges). Use `graphify-local` (`affected`, `import_cycles`, `query_graph`) plus exact `file:///...#Lstart-Lend` reads before planning; never guess root causes or callers, and never stage `graphify-out/`. Work as described in [problem-solving](../../rules/problem-solving.md); a bug-fix or feature plan without its filled-in block is not ready to present.
 2. **No Code Before Approval:** Stay read-only (no edits, branch switches, or modifying commands) until explicit `/plan` approval.
 3. **Plain-English Chat:** Keep `implementation_plan.md` technical; write chat summaries in plain English (no Kotlin/Compose jargon).
 4. **Pre-Presentation Gap Audit (5/5):** Before every `/plan`, silently audit and close gaps across:

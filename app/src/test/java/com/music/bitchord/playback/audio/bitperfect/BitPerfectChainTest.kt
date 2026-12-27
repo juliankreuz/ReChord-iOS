@@ -81,7 +81,7 @@ class BitPerfectChainTest {
 
         override fun recover(transport: BitPerfectTransport, reason: TransportFailure, requester: Any) =
             supervisor.recordFailure(reason.kind, mayRetry = retryDirect && transport.driver == USB_DIRECT).also {
-                if (supervisor.retrying) retryAt = now + UsbHandback.FAILED_CLAIM_SETTLE_MS
+                if (supervisor.retrying) retryAt = now + supervisor.retryDelayMs
             }
 
         override fun reopenPending() = if (supervisor.retrying) now < retryAt else normalOutputPending()
@@ -139,27 +139,28 @@ class BitPerfectChainTest {
     }
 
     @Test
-    fun directUsbFailingMidSongIsClaimedOnceMoreBeforeTheLadderMovesOn() {
+    fun directUsbFailingMidSongIsClaimedAgainBeforeTheLadderMovesOn() {
         val play = Playback(BitPerfectMode.USB_DIRECT)
         play.outputs.retryDirect = true
         play.start()
         assertTrue(play.offer())
-        play.outputs.opened.last().fault = stalled
-        play.tick()
-        // Only the short settle: Android need not take the DAC back first.
-        assertEquals(listOf(USB_DIRECT), play.outputs.attempts)
-        play.outputs.androidListed = true
-        play.outputs.now = UsbHandback.FAILED_CLAIM_SETTLE_MS
-        play.tick()
-        assertEquals(listOf(USB_DIRECT, USB_DIRECT), play.outputs.attempts)
-        assertTrue(play.router.isBitPerfect)
+        for ((retry, wait) in listOf(500L, 1_000L, 2_000L).withIndex()) {
+            play.outputs.opened.last().fault = stalled
+            play.tick()
+            // Only the wait for this retry: Android need not take the DAC back first.
+            assertEquals(retry + 1, play.outputs.attempts.size)
+            play.outputs.now += wait
+            play.tick()
+            assertEquals(List(retry + 2) { USB_DIRECT }, play.outputs.attempts)
+            assertTrue(play.router.isBitPerfect)
+        }
 
-        // A second failure is not retried: the ladder moves on.
+        // The retries are used up: the ladder moves on.
         play.outputs.opened.last().fault = stalled
         play.tick()
         play.outputs.androidListed = true
         play.tick()
-        assertEquals(listOf(USB_DIRECT, USB_DIRECT, ANDROID_MIXER), play.outputs.attempts)
+        assertEquals(List(4) { USB_DIRECT } + ANDROID_MIXER, play.outputs.attempts)
         assertTrue(play.normal.samples.isEmpty())
     }
 

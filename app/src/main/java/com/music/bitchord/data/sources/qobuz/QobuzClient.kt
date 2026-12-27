@@ -9,8 +9,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.sources.ModuleSource
+import com.music.bitchord.data.sources.SourceKind
+import com.music.bitchord.data.sources.SourceRegistry
+import com.music.bitchord.data.spotify.PlaylistLinkImporter
+import com.music.bitchord.data.spotify.SpotifyImportTrack
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -301,6 +315,154 @@ class QobuzClient(
             }
         }
     }
+
+    /**
+     * Fetches a Qobuz playlist's title, cover artwork, and tracks (up to 500 per page).
+     * Sends `user_auth_token` when signed in so both private and public playlists work;
+     * when signed out, public playlists still work via `app_id`.
+     */
+    suspend fun getPlaylistTracks(playlistId: String): PlaylistLinkImporter.ExternalPlaylistFetch =
+        withContext(Dispatchers.IO) {
+            val token = normalizeAuthToken(tokenProvider())
+            val creds = try {
+                ensureAppCredentials(userAuthToken = token)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: QobuzGeoBlockedException) {
+                throw e
+            } catch (e: Exception) {
+                appCredentialsProvider()
+                    ?: throw IllegalStateException("Could not determine Qobuz app ID. Sign in to Qobuz in Settings and try again.")
+            }
+
+            val tracks = mutableListOf<SpotifyImportTrack>()
+            var title: String? = null
+            var coverUrl: String? = null
+            var offset = 0
+            var total = Int.MAX_VALUE
+            var partial = false
+            val pageSize = 500
+
+            var pages = 0
+            while (offset < total) {
+                currentCoroutineContext().ensureActive()
+                if (++pages > 200) {
+                    partial = true
+                    break
+                }
+                val urlBuilder = "$API_BASE/playlist/get".toHttpUrl().newBuilder()
+                    .addQueryParameter("playlist_id", playlistId)
+                    .addQueryParameter("extra", "tracks")
+                    .addQueryParameter("limit", pageSize.toString())
+                    .addQueryParameter("offset", offset.toString())
+                    .addQueryParameter("app_id", creds.appId)
+                if (!token.isNullOrBlank()) {
+                    urlBuilder.addQueryParameter("user_auth_token", token)
+                }
+                val request = Request.Builder()
+                    .url(urlBuilder.build())
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "application/json")
+                    .build()
+
+                val body = httpClient.newCall(request).execute().use { response ->
+                    val payload = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val apiMessage = parseApiErrorMessage(payload)
+                        if (isGeoBlockedResponse(response.code, payload, apiMessage)) {
+                            throw QobuzGeoBlockedException(apiMessage ?: "Qobuz is blocked in this region.")
+                        }
+                        if (offset > 0 && tracks.isNotEmpty()) {
+                            partial = true
+                            return@use null
+                        }
+                        if (response.code == 401 || response.code == 403 || response.code == 404) {
+                            error(
+                                if (token.isNullOrBlank()) {
+                                    "This Qobuz playlist is private or unavailable. Sign in to Qobuz in Settings or make the playlist public."
+                                } else {
+                                    "This Qobuz playlist is unavailable or your Qobuz session expired."
+                                },
+                            )
+                        }
+                        error(apiMessage ?: "Qobuz playlist unavailable (HTTP ${response.code}).")
+                    }
+                    payload
+                } ?: break
+
+                val root = json.parseToJsonElement(body) as? JsonObject
+                    ?: error("Qobuz returned an unexpected playlist response.")
+                if (offset == 0) {
+                    title = (root["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                    coverUrl = (root["images300"] as? JsonArray)?.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull }
+                        ?: (root["image_rectangle"] as? JsonArray)?.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull }
+                }
+                val tracksObj = root["tracks"] as? JsonObject
+                total = (tracksObj?.get("total") as? JsonPrimitive)?.intOrNull
+                    ?: (root["tracks_count"] as? JsonPrimitive)?.intOrNull
+                    ?: 0
+                val items = (tracksObj?.get("items") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+                if (items.isEmpty()) {
+                    if (tracks.size < total) partial = true
+                    break
+                }
+                val qobuzConfigId = if (QobuzAuth.isSignedIn && QobuzAuth.state.value.canStream) {
+                    SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.QOBUZ && it.enabled }?.id
+                } else {
+                    null
+                }
+                for (item in items) {
+                    val trackTitle = (item["title"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    if (trackTitle.isEmpty()) continue
+                    val artist = ((item["performer"] as? JsonObject)?.get("name") as? JsonPrimitive)?.contentOrNull
+                        ?: (((item["album"] as? JsonObject)?.get("artist") as? JsonObject)?.get("name") as? JsonPrimitive)?.contentOrNull
+                        ?: ""
+                    val durationSec = (item["duration"] as? JsonPrimitive)?.longOrNull
+                    val trackId = (item["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val albumObj = item["album"] as? JsonObject
+                    val albumTitle = (albumObj?.get("title") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val albumImage = (albumObj?.get("image") as? JsonObject)?.let { img ->
+                        (img["large"] as? JsonPrimitive)?.contentOrNull
+                            ?: (img["small"] as? JsonPrimitive)?.contentOrNull
+                    }
+                    val hires = (item["hires_streamable"] as? JsonPrimitive)?.contentOrNull == "true" ||
+                        (item["hires"] as? JsonPrimitive)?.contentOrNull == "true"
+                    val fallbackSong = if (qobuzConfigId != null && trackId != null) {
+                        Song(
+                            videoId = SourceRegistry.trackKey(qobuzConfigId, trackId),
+                            title = trackTitle,
+                            artist = artist.trim(),
+                            albumName = albumTitle,
+                            thumbnailUrl = albumImage ?: coverUrl,
+                            durationText = durationSec?.takeIf { it > 0 }?.let {
+                                "${it / 60}:${"%02d".format(Locale.ROOT, it % 60)}"
+                            },
+                            sourceQuality = ModuleSource.LOSSLESS,
+                            sourceHiRes = hires,
+                        )
+                    } else {
+                        null
+                    }
+                    tracks.add(
+                        SpotifyImportTrack(
+                            title = trackTitle,
+                            artist = artist.trim(),
+                            durationMs = durationSec?.takeIf { it > 0 }?.times(1000L),
+                            directFallbackSong = fallbackSong,
+                        ),
+                    )
+                }
+                offset += items.size
+            }
+
+            check(tracks.isNotEmpty()) { "No readable tracks in this Qobuz playlist." }
+            PlaylistLinkImporter.ExternalPlaylistFetch(
+                title = title ?: "Qobuz",
+                tracks = tracks,
+                partial = partial,
+                coverUrl = coverUrl,
+            )
+        }
 
     fun clearCompletedCalls() {
         searches.clearCompleted()

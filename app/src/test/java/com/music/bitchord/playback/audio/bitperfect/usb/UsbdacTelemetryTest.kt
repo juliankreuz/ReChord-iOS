@@ -187,6 +187,23 @@ class UsbdacTelemetryTest {
         assertEquals(UsbdacTelemetry.BLOCKER_SOFTWARE_GAIN, swOnly.blockerCode)
         assertEquals(VerificationTier.VERIFIED, UsbdacTelemetry.effectiveVerificationTier(swOnly))
 
+        // The state still holds the reason from the start of the stream; the live one counts.
+        for (stale in listOf(BitPerfectBlocker.NO_STREAM, BitPerfectBlocker.FEEDBACK_UNLOCKED, BitPerfectBlocker.PAYLOAD_UNVERIFIED)) {
+            fun verification(live: BitPerfectBlocker) = UsbdacTelemetry.buildVerification(
+                bitPerfectState = BitPerfectState.NotVerified(stale, "start"),
+                uacVersion = UacVersion.V2,
+                clock = defaultClock,
+                pacing = Pacing.ExplicitFeedback(0x81),
+                stats = streamStats(bitPerfect = false, blocker = live),
+                dsdMode = DsdTransportMode.NONE,
+                dsdBitRate = null,
+            )
+            val quiet = verification(BitPerfectBlocker.SOFTWARE_GAIN)
+            assertEquals(VerificationTier.VERIFIED, UsbdacTelemetry.effectiveVerificationTier(quiet))
+            val clock = verification(BitPerfectBlocker.CLOCK_UNVERIFIED)
+            assertEquals(VerificationTier.DIRECT_UNVERIFIED, UsbdacTelemetry.effectiveVerificationTier(clock))
+        }
+
         val hostPaced = UsbdacTelemetry.buildVerification(
             bitPerfectState = BitPerfectState.NotVerified(BitPerfectBlocker.SOFTWARE_GAIN, "gain"),
             uacVersion = UacVersion.V2,

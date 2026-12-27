@@ -68,15 +68,21 @@ internal object UsbdacWakeLock {
         }
     }
 
+    /**
+     * Keeps the lock for a stream that still wants it: renews it in time, and takes it
+     * again when it was lost or an earlier acquire failed.
+     */
     fun refresh(generation: Long, nowMs: Long = SystemClock.elapsedRealtime()) {
         val context = UsbDirectDevices.applicationContext() ?: return
         synchronized(lock) {
-            if (ownerGeneration != generation || !held) return
+            if (!isGenerationAllowed(ownerGeneration, generation)) return
+            ownerGeneration = generation
             val wl = ensureWakeLockLocked(context) ?: return
             val currentlyHeld = runCatching { wl.isHeld }.getOrDefault(false)
-            if (currentlyHeld && !shouldRefresh(held, lastAcquiredAtMs, nowMs)) return
+            if (held && currentlyHeld && !shouldRefresh(held, lastAcquiredAtMs, nowMs)) return
             runCatching {
                 wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+                held = true
                 lastAcquiredAtMs = nowMs
             }.onFailure { error ->
                 Log.w(TAG, "USB wake lock refresh failed", error)
@@ -126,6 +132,10 @@ internal object UsbdacSilentKeepAlive {
     private const val TAG = "UsbdacKeepAlive"
     internal const val STOP_GRACE_MS = 500L
     internal const val KEEP_ALIVE_GAIN = 0.0001f
+    internal const val MAX_RETRIES = 3
+    internal const val RETRY_DELAY_MS = 30_000L
+    private const val MAX_STILL_CHECKS = 2
+    private const val NO_HEAD = -1
 
     private val executor = Executors.newSingleThreadExecutor {
         Thread(it, "ReChord-usb-keepalive").apply { isDaemon = true }
@@ -135,7 +145,12 @@ internal object UsbdacSilentKeepAlive {
     @Volatile private var ownerGeneration: Long = 0L
     @Volatile private var active: Boolean = false
     @Volatile private var lastStoppedAtMs: Long = 0L
-    @Volatile private var unsupported: Boolean = false
+    /** Failed starts on this attachment, and when the next one may be tried; see [mayStart]. */
+    @Volatile private var failures = 0
+    @Volatile private var retryAtMs = 0L
+    @Volatile private var noSpeakerReported = false
+    private var lastHeadPosition = NO_HEAD
+    private var stillChecks = 0
     @Volatile private var stallDetected: Boolean = false
     private var track: AudioTrack? = null
 
@@ -154,6 +169,10 @@ internal object UsbdacSilentKeepAlive {
         graceMs: Long = STOP_GRACE_MS,
     ): Boolean = active || (lastStoppedAtMs > 0L && nowMs >= lastStoppedAtMs && nowMs - lastStoppedAtMs < graceMs)
 
+    /** A failed start is often the audio system being busy, so it is tried again, but not for ever. */
+    internal fun mayStart(failures: Int, retryAtMs: Long, nowMs: Long): Boolean =
+        failures == 0 || (failures <= MAX_RETRIES && nowMs >= retryAtMs)
+
     /** True while keep-alive is playing or paused recently enough that AudioFlinger may still report it active. */
     fun isActiveOrRecentlyStopped(nowMs: Long = SystemClock.elapsedRealtime()): Boolean =
         isActiveOrRecentlyStopped(active, lastStoppedAtMs, nowMs)
@@ -166,44 +185,104 @@ internal object UsbdacSilentKeepAlive {
 
     fun start(generation: Long, speaker: AudioDeviceInfo?) {
         if (!shouldStartProactively(Build.VERSION.SDK_INT, Build.MANUFACTURER.orEmpty()) && !stallDetected) return
-        if (unsupported || speaker == null || ownerGeneration > generation) return
-        val seq = commandSeq.incrementAndGet()
-        ownerGeneration = generation
-        active = true
-        executor.execute {
-            runCatching {
-                if (unsupported || commandSeq.get() != seq) return@execute
-                val t = track ?: createTrack(speaker)?.also { track = it } ?: run {
-                    unsupported = true
-                    if (commandSeq.get() == seq) markStopped()
-                    return@execute
-                }
-                if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    t.play()
-                    if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                        runCatching { t.release() }
-                        track = null
-                        unsupported = true
-                        if (commandSeq.get() == seq) markStopped()
-                        AppDiagnostics.recordUsb("USB keep-alive track did not enter PLAYING state; disabling")
-                    }
-                }
-            }.onFailure { error ->
-                runCatching { track?.release() }
-                track = null
-                unsupported = true
-                if (commandSeq.get() == seq) markStopped()
-                Log.w(TAG, "SilentKeepAlive start failed; disabling", error)
-                AppDiagnostics.recordUsb(
-                    "USB keep-alive start failed: ${OutputDiagnostics.sanitize(error.message ?: error.javaClass.simpleName, 120)}",
-                )
+        if (speaker == null) {
+            if (!noSpeakerReported) {
+                noSpeakerReported = true
+                AppDiagnostics.recordUsb("USB keep-alive skipped: no built-in speaker")
             }
+            return
+        }
+        if (ownerGeneration > generation || !mayStartNow()) return
+        val seq = claim(generation) ?: return
+        executor.execute { startOnExecutor(seq, speaker) }
+    }
+
+    /**
+     * Checks that the track still plays for a stream that needs it, and starts it again
+     * if Android stopped it or it died. A pause or release asked for meanwhile wins.
+     */
+    fun ensure(generation: Long, speaker: AudioDeviceInfo?) {
+        if (speaker == null || ownerGeneration > generation) return
+        val seen = commandSeq.get()
+        executor.execute {
+            if (commandSeq.get() != seen || isTrackAlive() || !mayStartNow()) return@execute
+            val seq = claim(generation, onlyAfter = seen) ?: return@execute
+            discardTrack()
+            startOnExecutor(seq, speaker)
         }
     }
 
+    /**
+     * Makes [generation] the owner, unless a newer stream already is or, with
+     * [onlyAfter], another command came meanwhile. Null when refused.
+     */
+    @Synchronized
+    private fun claim(generation: Long, onlyAfter: Long? = null): Long? {
+        if (ownerGeneration > generation || (onlyAfter != null && commandSeq.get() != onlyAfter)) return null
+        ownerGeneration = generation
+        active = true
+        return commandSeq.incrementAndGet()
+    }
+
+    /** The turn of a pause or release by [generation]; null when a newer stream owns the track. */
+    @Synchronized
+    private fun letGo(generation: Long): Long? =
+        if (ownerGeneration > generation) null else commandSeq.incrementAndGet()
+
+    /** A new DAC, or the same one plugged in again, starts with a clean record. */
+    fun onDetached() {
+        failures = 0
+        retryAtMs = 0L
+    }
+
+    private fun mayStartNow() = mayStart(failures, retryAtMs, SystemClock.elapsedRealtime())
+
+    /** A dead track can still claim to be playing, but its position no longer moves. */
+    private fun isTrackAlive(): Boolean {
+        val current = track ?: return false
+        return runCatching {
+            if (current.playState != AudioTrack.PLAYSTATE_PLAYING) return false
+            val head = current.playbackHeadPosition
+            stillChecks = if (head == lastHeadPosition) stillChecks + 1 else 0
+            lastHeadPosition = head
+            stillChecks < MAX_STILL_CHECKS
+        }.getOrDefault(false)
+    }
+
+    private fun discardTrack() {
+        track?.let { runCatching { it.release() } }
+        track = null
+        lastHeadPosition = NO_HEAD
+        stillChecks = 0
+    }
+
+    private fun startOnExecutor(seq: Long, speaker: AudioDeviceInfo) {
+        if (commandSeq.get() != seq) return
+        val problem = runCatching {
+            val t = track ?: createTrack(speaker)?.also { track = it }
+            if (t == null) {
+                "track could not be created"
+            } else {
+                if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
+                if (t.playState == AudioTrack.PLAYSTATE_PLAYING) null else "track did not start"
+            }
+        }.getOrElse { error ->
+            Log.w(TAG, "SilentKeepAlive start failed", error)
+            OutputDiagnostics.sanitize(error.message ?: error.javaClass.simpleName, 120)
+        }
+        if (problem == null) {
+            failures = 0
+            return
+        }
+        discardTrack()
+        failures++
+        retryAtMs = SystemClock.elapsedRealtime() + RETRY_DELAY_MS
+        if (commandSeq.get() == seq) markStopped()
+        AppDiagnostics.recordUsb("USB keep-alive start failed ($failures): $problem")
+    }
+
     fun pause(generation: Long) {
-        if (ownerGeneration > generation) return
-        val seq = commandSeq.incrementAndGet()
+        val seq = letGo(generation) ?: return
         executor.execute {
             if (commandSeq.get() != seq) return@execute
             runCatching {
@@ -215,18 +294,11 @@ internal object UsbdacSilentKeepAlive {
 
     /** Releases the native AudioTrack when Direct USB closes so no AudioFlinger slot stays pinned. */
     fun release(generation: Long) {
-        if (ownerGeneration > generation) return
-        val seq = commandSeq.incrementAndGet()
+        val seq = letGo(generation) ?: return
         executor.execute {
             if (commandSeq.get() != seq) return@execute
-            val current = track
-            track = null
-            if (current != null) {
-                runCatching {
-                    if (current.playState == AudioTrack.PLAYSTATE_PLAYING) current.pause()
-                }
-                runCatching { current.release() }
-            }
+            runCatching { track?.takeIf { it.playState == AudioTrack.PLAYSTATE_PLAYING }?.pause() }
+            discardTrack()
             markStopped()
         }
     }

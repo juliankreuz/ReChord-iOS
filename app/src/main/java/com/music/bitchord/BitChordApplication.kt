@@ -120,6 +120,10 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         SpotifyLibrary.auth = SpotifyLibrary.Auth {
             SpotifyToken.accessToken()?.let { SpotifyLibrary.Tokens(it, SpotifyToken.clientToken()) }
         }
+        val qobuzPlaylistClient = lazy { com.music.bitchord.data.sources.qobuz.QobuzClient() }
+        com.music.bitchord.data.spotify.PlaylistLinkImporter.qobuzPlaylistFetcher = { playlistId ->
+            qobuzPlaylistClient.value.getPlaylistTracks(playlistId)
+        }
         // The per-app language picker, which YouTube Music's `hl` follows.
         // Full tag (zh-Hant / zh-Hans preserved); Innertube maps to hl/gl.
         Innertube.appLanguage = { AppCompatDelegate.getApplicationLocales().get(0)?.toLanguageTag() }
@@ -336,6 +340,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         com.music.bitchord.data.PlaylistSnapshotCache.trimMemory()
         com.music.bitchord.data.PlaylistMembershipIndex.trimMemory()
         com.music.bitchord.data.spotify.SpotifySnapshotCache.trimMemory()
+        com.music.bitchord.data.spotify.SpotifyImporter.trimMemory()
         com.music.bitchord.data.YtMusicRepository.trimMemory()
         SourceRegistry.trimMemory()
     }

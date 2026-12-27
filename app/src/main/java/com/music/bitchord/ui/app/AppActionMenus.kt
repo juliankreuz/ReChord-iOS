@@ -794,26 +794,38 @@ internal fun AppPlaylistPickersHost(
         SpotifyImportAlert(
             hazeState = shell.hazeState,
             signedIn = signedIn,
-            onImported = { title, privacy, songs ->
+            initialLink = shell.pendingImportLink,
+            onImported = { title, privacy, songs, saveLocally, coverUrl ->
+                val uniqueSongs = songs.distinctBy { it.videoId }
                 viewModel.createPlaylistWithVideoIds(
-                    title,
-                    privacy,
-                    songs.map { it.videoId },
-                    songs,
+                    title = title,
+                    privacy = privacy,
+                    videoIds = uniqueSongs.map { it.videoId },
+                    songs = uniqueSongs,
+                    forceLocal = saveLocally,
+                    coverUrl = coverUrl,
                 ) { browseId, pTitle, savedLocally ->
                     shell.showQueueNotice(
                         context.getString(
-                            if (savedLocally && signedIn) R.string.spotify_import_local_fallback
+                            if (savedLocally && signedIn && !saveLocally) R.string.spotify_import_local_fallback
                             else R.string.spotify_import_done,
                             pTitle,
                         ),
                     )
                     browseId?.let { id ->
-                        viewModel.openDetail(id, pTitle, "${songs.size} songs", songs.firstOrNull()?.thumbnailUrl)
+                        viewModel.openDetail(
+                            id,
+                            pTitle,
+                            "${uniqueSongs.size} songs",
+                            coverUrl ?: uniqueSongs.firstOrNull()?.thumbnailUrl,
+                        )
                     }
                 }
             },
-            onDismiss = { shell.showSpotifyImportDialog = false },
+            onDismiss = {
+                shell.showSpotifyImportDialog = false
+                shell.pendingImportLink = null
+            },
         )
     }
 }
@@ -1138,6 +1150,19 @@ private fun AppBrowseMenuBody(
                     subtitle = target.subtitle.orEmpty(),
                     songs = songs,
                     currentCoverUrl = target.thumbnailUrl,
+                )
+            }
+        },
+        onEditAlbumTags = target.browseId?.takeIf { LocalGroups.isAlbum(it) }?.let { albumBrowseId ->
+            {
+                val songs = target.songs.ifEmpty {
+                    LocalGroups.songsOf(albumBrowseId, LocalLibraryIndex.songs.value)
+                }
+                shell.browseActions = null
+                LocalMusicDialogRequests.openAlbumTagEditor(
+                    title = target.title,
+                    subtitle = target.subtitle.orEmpty(),
+                    songs = songs,
                 )
             }
         },

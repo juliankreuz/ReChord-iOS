@@ -68,6 +68,9 @@ internal class BitPerfectRoutingSink(
     private var sawPauseAfterDisconnect = false
     private var disconnectHoldUntilMs = 0L
     private var normalNeedsConfigure = false
+
+    /** Normal output has been fed since it was last reset, so it holds an Android track. */
+    private var normalFed = false
     private var awaitingNormalPosition = AudioSink.CURRENT_POSITION_NOT_SET
     private var endRequested = false
     private var normalDrainStarted = false
@@ -112,6 +115,7 @@ internal class BitPerfectRoutingSink(
         awaitingNormalPosition = AudioSink.CURRENT_POSITION_NOT_SET
         val isRawDsd = config.format.sampleMimeType == DsdFormat.RAW_DSD_MIME
         if (wantsExclusive) {
+            noteNormalStopped()
             try {
                 bitPerfect.configureSelected(config)
                 active = bitPerfect
@@ -224,6 +228,7 @@ internal class BitPerfectRoutingSink(
         // Android must reclaim the USB interface before normal output starts,
         // including the first buffer after an exclusive transport fails.
         if (bitPerfect.holdsNormalOutput()) return false
+        normalFed = true
         PhoneVolume.scalable = true
         syncReduction()
         if (reportNormalConfig) {
@@ -231,6 +236,12 @@ internal class BitPerfectRoutingSink(
             activeConfig?.format?.let(bitPerfect::reportAndroidMixerFallback)
         }
         return true
+    }
+
+    private fun noteNormalStopped() {
+        if (!normalFed) return
+        normalFed = false
+        bitPerfect.noteNormalOutputStopped()
     }
 
     override fun playToEndOfStream() {
@@ -391,6 +402,7 @@ internal class BitPerfectRoutingSink(
         reportNormalConfig = false
         awaitingNormalPosition = AudioSink.CURRENT_POSITION_NOT_SET
         normal.reset()
+        noteNormalStopped()
         bitPerfect.reset()
         active = normal
     }

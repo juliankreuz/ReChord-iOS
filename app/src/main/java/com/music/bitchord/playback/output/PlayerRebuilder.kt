@@ -1,5 +1,8 @@
 package com.music.bitchord.playback.output
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+
 /**
  * Replaces the players when the sink configuration no longer suits the output,
  * keeping what was playing and the listener's play or pause choice. A rebuild
@@ -62,9 +65,16 @@ internal class PlayerRebuilder<P : Any, I>(private val host: Host<P, I>) {
     var isRunning = false
         private set
 
+    private val busy = MutableStateFlow(false)
+
     /** True while the players may be released or half built. */
     val isBusy: Boolean
         get() = isRunning || unfinished != null
+
+    /** Suspends until any in-flight or unfinished player rebuild settles (returns immediately when idle). */
+    suspend fun awaitIdle() {
+        if (busy.value) busy.first { !it }
+    }
 
     /** A play or pause that lands on a player about to be replaced. */
     fun onPlayIntent(playing: Boolean) {
@@ -74,6 +84,7 @@ internal class PlayerRebuilder<P : Any, I>(private val host: Host<P, I>) {
     suspend fun rebuild() {
         val old = host.activePlayer() ?: return
         isRunning = true
+        busy.value = true
         try {
             // After a failed attempt, a player still holding the queue is the truth,
             // edits included; the earlier snapshot covers one released or half built.
@@ -107,6 +118,7 @@ internal class PlayerRebuilder<P : Any, I>(private val host: Host<P, I>) {
             halfBuilt = null
         } finally {
             isRunning = false
+            busy.value = unfinished != null
         }
     }
 }

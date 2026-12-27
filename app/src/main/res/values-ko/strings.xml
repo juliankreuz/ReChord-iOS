@@ -1351,6 +1351,7 @@
     <string name="pipeline_usb_mode">USB 모드</string>
     <string name="bit_perfect_usb_format_mismatch">이 트랙에 맞는 Android 비트 퍼펙트 형식이 없습니다</string>
     <string name="bit_perfect_usb_request_failed">Android가 비트 퍼펙트 USB 출력을 활성화하지 못했습니다</string>
+    <string name="bit_perfect_usb_open_failed">이 DAC를 직접 열 수 없습니다. Android를 통해 재생 중입니다.</string>
     <string name="bit_perfect_status_usb_waiting">Android가 지원되는 USB 출력을 확인하기를 기다리는 중</string>
     <string name="bit_perfect_status_usb_pcm_changed">%1$s · USB 출력 전에 디코딩된 PCM이 변경되었습니다</string>
     <string name="bit_perfect_mode_usb_android_subtitle">Android 14가 믹싱이나 리샘플링 없이 각 트랙의 샘플레이트와 비트 심도로 DAC를 엽니다.</string>
@@ -1385,7 +1386,7 @@
     <string name="usb_volume_waiting">직접 USB 대기 중 · 대체 출력에는 Android 미디어 볼륨 사용</string>
     <string name="usb_volume_android">Android 미디어 볼륨</string>
     <string name="usb_software_volume">USB 소프트웨어 볼륨</string>
-    <string name="usb_software_volume_subtitle">하드웨어 볼륨 조절이 없는 DAC에서 ReChord 볼륨 슬라이더를 사용합니다</string>
+    <string name="usb_software_volume_subtitle">DAC에 볼륨 조절 기능이 없거나 ReChord 볼륨으로 소리가 바뀌지 않으면 사용하세요. DSD는 PCM으로 재생됩니다.</string>
     <string name="usb_volume_fixed_permission">대체 방식으로 고정 볼륨 허용</string>
     <string name="bit_perfect_standard_output">표준 오디오 출력</string>
     <string name="local_album_artists">앨범 아티스트</string>
@@ -2056,4 +2057,13 @@
     <string name="concert_tuning_528">C5 528 Hz</string>
     <string name="concert_tuning_440_subtitle">Standard concert pitch (A4 = 440 Hz)</string>
     <string name="concert_tuning_528_subtitle">Shift C5 to 528 Hz (+15.6 cents, A4 ≈ 444 Hz)</string>
+    <string name="sort_release_date">발매일</string>
+    <string name="sort_release_date_newest">발매일(최신순)</string>
+    <string name="sort_release_date_oldest">발매일(오래된순)</string>
+    <string name="edit_album_tags">앨범 태그 편집</string>
+    <string name="batch_tags_mixed_placeholder">여러 값 (변경 안 됨)</string>
+    <string name="batch_tags_saving_progress">저장 중 %1$d / %2$d…</string>
+    <string name="batch_tags_saved_files">%1$d곡의 태그가 업데이트되었습니다</string>
+    <string name="batch_tags_saved_app_only">%1$d곡의 태그가 앱 전용으로 저장되었습니다</string>
+    <string name="batch_tags_saved_mixed">%1$d개 파일 업데이트됨 (%2$d개 앱 전용 저장)</string>
 </resources>

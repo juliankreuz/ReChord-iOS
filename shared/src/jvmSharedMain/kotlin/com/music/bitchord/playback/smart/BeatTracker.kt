@@ -74,6 +74,9 @@ class BeatTracker(
     )
 
     @Volatile private var session: OrtSession? = null
+
+    /** Whether the model is held in memory now. */
+    val isLoaded: Boolean get() = session != null
     @Volatile private var sessionThreads = 0
     private val rwLock = ReentrantReadWriteLock()
 

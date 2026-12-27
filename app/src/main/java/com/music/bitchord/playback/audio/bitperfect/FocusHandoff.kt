@@ -9,6 +9,8 @@ import androidx.media3.common.Player
  */
 internal class FocusHandoff(
     private val onTaken: () -> Unit = {},
+    /** The listener pressed play, here or from a remote. */
+    private val onListenerPlay: () -> Unit = {},
 ) {
     /** Lost until the listener acts, and lost until the other app finishes. */
     @Volatile
@@ -22,6 +24,13 @@ internal class FocusHandoff(
     @Volatile
     var playerPaused: Boolean = false
         private set
+
+    /** The queue ended, or the player was stopped. */
+    @Volatile
+    private var finished = false
+
+    /** Nothing is meant to be playing, as opposed to playback waiting for data. */
+    val stopped: Boolean get() = playerPaused || finished
 
     @Volatile
     var listenerActions = 0
@@ -38,9 +47,14 @@ internal class FocusHandoff(
                 lasting = false
                 passing = false
                 listenerActions++
+                if (playWhenReady) onListenerPlay()
             }
         }
         if (!wasTaken && taken) onTaken()
+    }
+
+    fun onPlaybackState(state: Int) {
+        finished = state == Player.STATE_ENDED || state == Player.STATE_IDLE
     }
 
     fun onSuppression(reason: Int) {

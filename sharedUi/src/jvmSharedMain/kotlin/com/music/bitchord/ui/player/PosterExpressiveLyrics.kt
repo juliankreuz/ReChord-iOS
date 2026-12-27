@@ -92,6 +92,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** The smallest size a line of poster lyrics is fitted to. */
+private const val POSTER_MIN_LINE_SP = 12f
+
+/** Whether text can be laid out at this size: Compose throws on a negative or NaN line height. */
+private fun TextUnit.isUsableSize(): Boolean = isSp && value.isFinite() && value > 0f
+
+/** [size], or the smallest poster size when it cannot be used. */
+internal fun posterSafeSize(size: TextUnit): TextUnit = if (size.isUsableSize()) size else POSTER_MIN_LINE_SP.sp
+
+/** [ratio] of [size] as a line height, or the font's own when that cannot be used. */
+internal fun posterLineHeight(size: TextUnit, ratio: Float): TextUnit =
+    if (size.isUsableSize()) (size * ratio).takeIf { it.isUsableSize() } ?: TextUnit.Unspecified else TextUnit.Unspecified
+
 /**
  * Tight poster display typography with vertical glyph padding trimmed so stacked
  * rows sit close together like a concert poster.
@@ -102,8 +115,8 @@ internal fun posterExpressiveType(
     weight: FontWeight = FontWeight.Bold,
 ): TextStyle = TextStyle(
     fontFamily = fontFamily,
-    fontSize = size,
-    lineHeight = size * 0.96f,
+    fontSize = posterSafeSize(size),
+    lineHeight = posterLineHeight(size, 0.96f),
     fontWeight = weight,
     letterSpacing = (-0.035).em,
     platformStyle = posterPlatformTextStyle(),
@@ -965,6 +978,8 @@ private fun measurePosterLine(
     fontFamily: FontFamily?,
     side: PosterLineSide,
 ): PosterLineCells {
+    val minSizePx = with(density) { POSTER_MIN_LINE_SP.sp.toPx() }
+    val maxBasePx = basePx.takeIf { it.isFinite() && it > 0f } ?: minSizePx
     val words = posterTimedWords(entry.line, nextStartMs)
     val multiSub = entry.subTexts.size > 1
     val subGap = with(density) { (if (multiSub) 4.dp else 6.dp).toPx() }
@@ -990,10 +1005,12 @@ private fun measurePosterLine(
         if (entry.subTexts.isEmpty()) return emptyList()
         val subFloorPx = minOf(subMinFloorPx, candidateBase * subFloorRatio)
         val subPx = (candidateBase * subScaleRatio).coerceIn(subFloorPx, subMaxPx)
+        val subSize = with(density) { subPx.toSp() }
         val style = TextStyle(
             fontFamily = fontFamily,
-            fontSize = with(density) { subPx.toSp() },
-            lineHeight = with(density) { (subPx * subLineHeightRatio).toSp() },
+            fontSize = posterSafeSize(subSize),
+            lineHeight = with(density) { (subPx * subLineHeightRatio).toSp() }
+                .let { posterLineHeight(it, 1f) },
             fontWeight = FontWeight.SemiBold,
             letterSpacing = (-0.02).em,
             color = color,
@@ -1060,9 +1077,9 @@ private fun measurePosterLine(
         )
     }
 
-    val minBasePx = minOf(basePx, with(density) { 12.sp.toPx() })
+    val minBasePx = minOf(maxBasePx, minSizePx)
     var bestFit: LineFit? = null
-    binarySearchMaxFit(minBasePx, basePx, iterations = 8) { candidate ->
+    binarySearchMaxFit(minBasePx, maxBasePx, iterations = 8) { candidate ->
         val result = evaluate(candidate)
         if (result.fits) bestFit = result
         result.fits

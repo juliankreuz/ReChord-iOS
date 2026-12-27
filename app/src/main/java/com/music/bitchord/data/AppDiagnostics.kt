@@ -350,6 +350,15 @@ internal object AppDiagnostics {
             "Android SDK $sdk"
     }
 
+    /** Sizes are in kB, 0 when Android did not measure them; a low importance number is an app in use. */
+    internal fun exitLine(reason: String, timestamp: Long, pssKb: Long, rssKb: Long, importance: Int): String {
+        val memory = listOfNotNull(
+            pssKb.takeIf { it > 0 }?.let { "pss: ${it / 1024} MB" },
+            rssKb.takeIf { it > 0 }?.let { "rss: ${it / 1024} MB" },
+        )
+        return "$reason (${(listOf("time: $timestamp") + memory + "importance: $importance").joinToString(", ")})"
+    }
+
     private fun systemExits(context: Context): List<String> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
         return runCatching {
@@ -362,7 +371,7 @@ internal object AppDiagnostics {
                         ApplicationExitInfo.REASON_LOW_MEMORY -> "Low memory kill"
                         else -> return@mapNotNull null
                     }
-                    "$reason (time: ${exit.timestamp})"
+                    exitLine(reason, exit.timestamp, exit.pss, exit.rss, exit.importance)
                 }
         }.getOrDefault(emptyList())
     }

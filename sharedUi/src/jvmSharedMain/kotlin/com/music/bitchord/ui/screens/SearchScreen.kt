@@ -104,7 +104,6 @@ fun SearchScreen(
     loadingMore: Boolean,
     onLoadMore: () -> Unit,
     listState: LazyListState,
-    scrollResetTrigger: Int,
     focusRequested: Boolean,
     onFocusHandled: () -> Unit,
     onSongClick: (List<Song>, Int) -> Unit,
@@ -205,12 +204,6 @@ fun SearchScreen(
             keyboardController?.show()
             onFocusHandled()
         }
-    }
-    // Search keeps one list state while its contents change. Reset it for each
-    // new request so choosing a recent search cannot inherit the history's
-    // previous scroll position (or a previous result page's position).
-    LaunchedEffect(scrollResetTrigger) {
-        if (scrollResetTrigger > 0) listState.scrollToItem(0)
     }
     // A non-empty suggestion list means the field is mid-edit — see
     // MainViewModel.suggestions. Nothing below it is worth showing while it is

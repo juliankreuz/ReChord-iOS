@@ -299,6 +299,7 @@ internal class AudioTrackTransportSession(
         if (wasStreaming) reportUnderruns()
         val canReconcile = routeVerified && failure?.kind != FailureKind.ROUTE_CHANGED
         routeVerified = false
+        val release = releases.begin()
         val fence = cleanup.submit<Long> {
             var finalConfirmed = confirmedFrame
             try {
@@ -321,6 +322,8 @@ internal class AudioTrackTransportSession(
                     try {
                         restoreMixer()
                     } finally {
+                        lastReleaseAtMs = SystemClock.elapsedRealtime()
+                        releases.end(release)
                         onReleased()
                     }
                 }
@@ -346,17 +349,56 @@ internal class AudioTrackTransportSession(
         return reason
     }
 
-    private companion object {
-        const val MAX_WRITE_FRAMES = 4096
-        const val ROUTE_CHECK_MS = 250L
-        const val START_TIMEOUT_MS = 2000L
-        const val CLOSE_TIMEOUT_MS = 250L
+    companion object {
+        private val releases = PendingReleases { System.nanoTime() / 1_000_000L }
 
-        val mixerChecks = Executors.newSingleThreadExecutor { work ->
+        /**
+         * Whether an exclusive Android track is still letting go of the output. Until its
+         * mixer setting is cleared, a normal track started there may never be heard.
+         */
+        val releasePending: Boolean get() = releases.pending
+
+        @Volatile private var lastReleaseAtMs: Long? = null
+
+        /** Time since an exclusive Android track let go of its output: 0 while one still is. */
+        val sinceReleaseMs: Long?
+            get() = if (releases.pending) 0L else lastReleaseAtMs?.let { SystemClock.elapsedRealtime() - it }
+
+        private const val MAX_WRITE_FRAMES = 4096
+        private const val ROUTE_CHECK_MS = 250L
+        private const val START_TIMEOUT_MS = 2000L
+        private const val CLOSE_TIMEOUT_MS = 250L
+
+        private val mixerChecks = Executors.newSingleThreadExecutor { work ->
             Thread(work, "Android audio route verification").apply { isDaemon = true }
         }
-        val cleanup = Executors.newCachedThreadPool { work ->
+        private val cleanup = Executors.newCachedThreadPool { work ->
             Thread(work, "Android audio release").apply { isDaemon = true }
         }
+    }
+}
+
+/** Releases that outlive the short wait for them, each counted for at most [LIMIT_MS]. */
+internal class PendingReleases(private val clock: () -> Long) {
+    private val startedAtMs = HashMap<Long, Long>()
+    private var nextId = 0L
+
+    val pending: Boolean
+        @Synchronized get() {
+            val now = clock()
+            startedAtMs.values.removeAll { now - it >= LIMIT_MS }
+            return startedAtMs.isNotEmpty()
+        }
+
+    @Synchronized
+    fun begin(): Long = nextId++.also { startedAtMs[it] = clock() }
+
+    @Synchronized
+    fun end(id: Long) {
+        startedAtMs.remove(id)
+    }
+
+    companion object {
+        const val LIMIT_MS = 3_000L
     }
 }
