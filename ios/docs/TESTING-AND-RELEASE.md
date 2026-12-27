@@ -3,7 +3,7 @@
 Standard verification order, review policy, Simulator checks, and distribution workflow for `ios/`. Read alongside [AGENTS.md](../AGENTS.md) and repo-root [../.agents/workflows/neon-review.md](../../.agents/workflows/neon-review.md).
 
 ## Test Stack (`Packages/ReChordKit/Tests/`)
-All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, under `1,000` lines per file, and free of flaky network dependencies (`663` tests across `5` targets).
+All test targets use Apple's **Swift Testing** framework (`import Testing`, `@Test`, `#expect`). Keep unit tests deterministic, offline-safe, under `1,000` lines per file, and free of flaky network dependencies (`667` tests across `5` targets).
 
 | Test Target | Test Files & Coverage |
 | --- | --- |

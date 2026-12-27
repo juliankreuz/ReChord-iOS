@@ -27,7 +27,7 @@ Native SwiftUI, `AVAudioEngine`, CoreAudio, and C++17 DSP port of ReChord (`v1.3
 | `Packages/ReChordKit/Sources/ReChordPlayerUI/` | Now Playing chrome, unified fixed-height `AudioQualityTierBadge`, 5 skins (**Default**, **Vinyl**, **Poster**, **Tape Deck**, **Speaker**), 3-way Equalizer (`12-Band` / `Tone Pad` / `20-Band Parametric EQ`), `SpeedAndPitchSheet`, live AutoMix badge & overview, skin appearance editors, multi-layer synced lyrics & Music Video |
 | `Packages/ReChordKit/Sources/ReChordFeatureUI/` | Home, Library (including Favorite Local Artists), Local Music (including `LocalBatchTagEditorSheet` bulk album tag editor), Search, Settings hub & submenus (including AutoMix, Speed & Pitch, and Parametric EQ), Listen Together, Replay, account & remote library integrations |
 | `Packages/ReChordKit/Sources/ReChordUI/` | Thin app composition root (`ReChordRootView` + `ReChordAppContainer`) |
-| `Packages/ReChordKit/Tests/` | 5 Swift Testing targets (`663` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`) including automated `ArchitectureGuardrailTests` |
+| `Packages/ReChordKit/Tests/` | 5 Swift Testing targets (`667` tests across `ReChordCoreTests`, `ReChordDSPTests`, `ReChordLibraryTests`, `ReChordAudioTests`, `ReChordNetworkTests`) including automated `ArchitectureGuardrailTests` |
 | `scripts/` | `build-sidestore-ipa.sh` (unsigned sideload IPA, Prod/Preview), `generate-altstore-source.py` (AltStore/SideStore feed JSON), and `publish-testflight.sh` (App Store Connect upload) |
 | `docs/` | Detailed iOS engineering rules and checklists |
 
